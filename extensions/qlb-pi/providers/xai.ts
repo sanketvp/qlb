@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { qlbUnavailable, type ActiveAccess, type ActiveAccessSource } from '../active-access.js';
+import { qlbOwnedAuth, withoutAuthorization, type QlbOwnedAuth } from '../owned-auth.js';
 
 export interface XaiModel {
   id: string;
@@ -17,7 +18,7 @@ export interface XaiEventSink {
 
 export interface XaiProviderApi {
   unregisterProvider(name: string): void;
-  registerProvider(name: string, config: {
+  registerProvider(name: string, config: QlbOwnedAuth & {
     api: string;
     streamSimple: (model: XaiModel, context: unknown, options?: Record<string, unknown>) => unknown;
   }): void;
@@ -191,14 +192,7 @@ export function createXaiAccessSource(gate: XaiGate = createXaiGate()): XaiAcces
 }
 
 function withQlbAccess(options: Record<string, unknown>, apiKey: string): Record<string, unknown> {
-  const headers = options.headers;
-  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
-    return { ...options, apiKey };
-  }
-  const safeHeaders = Object.fromEntries(
-    Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'authorization'),
-  );
-  return { ...options, apiKey, headers: safeHeaders };
+  return { ...options, apiKey, headers: withoutAuthorization(options.headers as Record<string, unknown> | undefined) };
 }
 
 export interface RegisterXaiProviderDeps {
@@ -220,6 +214,7 @@ export function registerXaiProvider(
   pi.unregisterProvider('xai');
   pi.registerProvider('xai', {
     api: 'openai-responses',
+    ...qlbOwnedAuth('xai'),
     streamSimple: (model, context, options = {}) => {
       const output = deps.createStream();
       void (async () => {
