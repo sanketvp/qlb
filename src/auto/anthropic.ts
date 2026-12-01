@@ -246,7 +246,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       kind: 'now',
       loginUnchanged: async () => {
         const current = await otherActiveLogin(accountId);
-        return current !== null && current.activeId === activeNow && current.live === live;
+        return current !== null && current.live === live;
       },
     };
     if (live === null || looksLikeApiKey(live)) return now;
