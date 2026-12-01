@@ -256,6 +256,32 @@ describe('test runtime wiring', () => {
     assert.deepEqual(discovered.filter((file) => !loadsGuardFirst(ROOT, file)), []);
   });
 
+  it('flags a file that loads without running the guard first, whatever its text says', () => {
+    const load = 'require("../test-support/runtime-guard");';
+    const planted: Record<string, string> = {
+      'guarded.test.js': `${load}\n${CANARY_BODY}`,
+      'line-comment.test.js': `// ${load}\n${CANARY_BODY}`,
+      'block-comment.test.js': `/* ${load} */\n${CANARY_BODY}`,
+      'string.test.js': `'${load}';\n${CANARY_BODY}`,
+      'never-called.test.js': `() => { ${load} };\n${CANARY_BODY}`,
+      'swallowed.test.js': `try { ${load} } catch {}\n${CANARY_BODY}`,
+      'late.test.js': `require('node:test');\n${load}\n${CANARY_BODY}`,
+    };
+    const tests = join(dir, 'dist-test', 'test');
+    mkdirSync(join(dir, 'dist-test', 'test-support'), { recursive: true });
+    mkdirSync(tests);
+    copyFileSync(GUARD, join(dir, 'dist-test', 'test-support', 'runtime-guard.js'));
+    for (const [name, source] of Object.entries(planted)) writeFileSync(join(tests, name), source);
+
+    const commentedOut = launch(['--test', join(tests, 'line-comment.test.js')]);
+    assert.equal(commentedOut.status, 0, commentedOut.output);
+    assert.deepEqual(readdirSync(fakeHome), ['.qlb'], 'the commented-out guard does not protect the home');
+    rmSync(join(fakeHome, '.qlb'), { recursive: true });
+
+    const unguarded = Object.keys(planted).filter((name) => name !== 'guarded.test.js').map((name) => `dist-test/test/${name}`);
+    assert.deepEqual(discoverTestFiles(dir).filter((file) => !loadsGuardFirst(dir, file)).sort(), unguarded.sort());
+  });
+
   it('covers exactly the files Node executes, whatever they contain', () => {
     const executable = ['test.mjs', 'test-a.cjs', 'a-test.js', 'a_test.js', 'a.test.js', 'sub/a.test.ts', 'test/a.ts',
       'test/support/probe.test.cjs', 'test/support/plain.cjs', 'test/fixtures/plain.cjs', 'dist-test/test/a.test.js',
