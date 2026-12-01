@@ -171,6 +171,7 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   private readonly importRuns = new Map<string, ImportRunRecord>();
   readonly accounts: Array<{ id: string; provider: string; label: string; status: string }> = [];
   readonly relogins: Array<{ provider: string; accountId: string; kind: string; detail?: string | null; evidence?: string | null }> = [];
+  private readonly replacedAt = new Map<string, number>();
   activeLogin: { provider: string; accountId: string; setBy: string } | null = null;
   generation = 0;
 
@@ -196,9 +197,8 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   }
 
   lastOwnerLoginAt(accountId: string): number {
-    return Math.max(0, ...this.transitions
-      .filter((row) => row.accountId === accountId && (row.cause === 'add' || row.cause === 'replace' || row.cause === 'import'))
-      .map((row) => row.ts));
+    return Math.max(this.replacedAt.get(accountId) ?? 0,
+      ...this.transitions.filter((row) => row.accountId === accountId && row.cause === 'add').map((row) => row.ts));
   }
 
   async withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T> {
@@ -345,6 +345,7 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
       this.activeLogin = { provider: ANTHROPIC_PROVIDER, accountId: input.accountId, setBy: 'adopt' };
     }
     this.relogins.push({ provider: ANTHROPIC_PROVIDER, accountId: input.accountId, kind: 'identity-replaced' });
+    this.replacedAt.set(input.accountId, input.now);
     this.generation += 1;
     return { kind: input.credentialUnchanged ? 'already-current' : 'replaced', slotNum: existing.slotNum ?? 0 };
   }
@@ -416,9 +417,10 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   }
 
   lastOwnerLoginAt(accountId: string): number {
-    const row = this.db.prepare(`SELECT MAX(ts) AS ts FROM lineage_log
-      WHERE provider = ? AND account_id = ? AND cause IN ('add', 'replace', 'import')`)
-      .get(ANTHROPIC_PROVIDER, accountId) as { ts: number | null };
+    const row = this.db.prepare(`SELECT MAX(ts) AS ts FROM (
+      SELECT ts FROM lineage_log WHERE provider = ? AND account_id = ? AND cause = 'add'
+      UNION ALL SELECT ts FROM relogin_events WHERE provider = ? AND account_id = ? AND kind = 'identity-replaced')`)
+      .get(ANTHROPIC_PROVIDER, accountId, ANTHROPIC_PROVIDER, accountId) as { ts: number | null };
     return row.ts ?? 0;
   }
 

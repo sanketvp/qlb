@@ -16,7 +16,7 @@ import {
   type FetchActiveUsageDeps,
   type ResyncRotatedBackupDeps,
 } from '../cc-resync';
-import { readLiveClaudeCredentials } from '../cc-credentials';
+import { looksLikeApiKey, readLiveClaudeCredentials } from '../cc-credentials';
 import { isCredentialNotFound } from '../credential-backends';
 import { ClaudeSlots } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
@@ -238,7 +238,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     const login = await otherActiveLogin(accountId);
     if (login === null) return 'later';
     const { activeId: activeNow, live } = login;
-    if (live === null) return 'now';
+    if (live === null || looksLikeApiKey(live)) return 'now';
     const blob = parseCredentialBlob(live);
     if (blob !== null && !blob.oauth?.refreshToken) return 'now';
     const lineage = credentialLineage(live);
