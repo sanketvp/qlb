@@ -12,7 +12,6 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -483,8 +482,7 @@ export async function installRelease(options: ReleaseInstallOptions): Promise<Re
     if (existsSync(releaseDir)) assertExistingRelease(releaseDir, options.sha, sourceDigest);
 
     let backupPath: string | undefined;
-    // An empty file is a database that another process is still creating.
-    if (existsSync(options.dbPath) && statSync(options.dbPath).size > 0) {
+    if (existsSync(options.dbPath)) {
       backupPath = await (options.backup ?? backupBeforeMigrate)(options.dbPath);
     }
     if (!existsSync(releaseDir)) {

@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
-import { openStore } from '../src/store';
+import { openStore, openStoreConnection } from '../src/store';
 
 const support = join(__dirname, '..', '..', 'test', 'support');
 const holderPath = join(support, 'hold-exclusive.cjs');
@@ -312,12 +312,12 @@ describe('Store constructor contention and cleanup', () => {
     try {
       await new Promise<void>((resolve) => { holder.stdout.once('data', () => resolve()); });
 
-      openStore(dbPath).close();
+      const db = openStoreConnection(dbPath);
 
       assert.equal(await holderExit, 0);
-      const reopened = new DatabaseSync(dbPath, { readOnly: true });
-      assert.equal((reopened.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode, 'wal');
-      reopened.close();
+      assert.equal(db.prepare('PRAGMA journal_mode').get()!.journal_mode, 'wal');
+      assert.equal(db.prepare('PRAGMA busy_timeout').get()!.timeout, 5000);
+      db.close();
     } finally {
       await holderExit;
       rmSync(dir, { recursive: true, force: true });

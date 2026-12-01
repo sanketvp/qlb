@@ -428,10 +428,13 @@ function switchToWal(db: DatabaseSync): void {
   for (;;) {
     try {
       db.exec('PRAGMA journal_mode = WAL');
+      db.exec('PRAGMA busy_timeout = 5000');
       return;
     } catch (error) {
       // SQLite skips the busy handler while another process writes to a rollback-journal database.
-      if ((error as { errcode?: number }).errcode !== 5 || Date.now() >= deadline) throw error;
+      const remaining = deadline - Date.now();
+      if ((error as { errcode?: number }).errcode !== 5 || remaining <= 0) throw error;
+      db.exec(`PRAGMA busy_timeout = ${remaining}`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
@@ -624,15 +627,18 @@ export function verifyBackup(source: DatabaseSync, copy: DatabaseSync): boolean 
  * Creates an online SQLite backup before migration and verifies the copy before
  * the caller changes the source. Copy and verification share one WAL read
  * snapshot, so writers neither wait for them nor change what they compare.
+ * An empty database has nothing to back up and returns undefined.
  */
 export async function backupBeforeMigrate(
   dbPath: string,
   backupPath: string = join(dirname(dbPath), 'backups', `db-${Date.now()}.sqlite`),
   verify: BackupVerifier = verifyBackup,
-): Promise<string> {
+): Promise<string | undefined> {
   const source = new DatabaseSync(dbPath);
   try {
     source.exec('PRAGMA busy_timeout = 5000');
+    const { page_count: pageCount } = source.prepare('PRAGMA page_count').get() as { page_count: number };
+    if (pageCount === 0) return undefined;
     const { journal_mode: journalMode } = source.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
     if (journalMode !== 'wal') {
       throw new Error(`${dbPath} is not in WAL mode; run \`qlb why\` once to convert it, then retry`);
