@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { tokenCallAllowed } from '../src/commands/token';
+import { tokenCallAllowed } from '../src/token-guard';
 import { beginCutover } from '../src/lifecycle';
 import { runPiGate } from '../src/pi-gate';
 import { openStore } from '../src/store';
@@ -104,7 +104,7 @@ function runTitleProbe(title: 'pi' | 'pi-rpc'): TitleReport {
   const { root, script } = fakePiPackage();
   copyFileSync(fixturePath('title-probe.js'), script);
   chmodSync(script, 0o755);
-  const tokenModule = join(__dirname, '..', 'src', 'commands', 'token.js');
+  const tokenModule = join(__dirname, '..', 'src', 'token-guard.js');
   assert.equal(existsSync(tokenModule), true, tokenModule);
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', script, title], {
     encoding: 'utf8',
