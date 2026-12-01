@@ -423,13 +423,27 @@ export function openDecisionsReader(path: string): DecisionsReader | null {
   }
 }
 
+function switchToWal(db: DatabaseSync): void {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      return;
+    } catch (error) {
+      // SQLite skips the busy handler while another process writes to a rollback-journal database.
+      if ((error as { errcode?: number }).errcode !== 5 || Date.now() >= deadline) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+}
+
 /** Opens a short-lived store connection with the same lock contract as Store. */
 export function openStoreConnection(dbPath: string, readOnly = false): DatabaseSync {
   const db = new DatabaseSync(dbPath, { readOnly });
   try {
     // Match Store: install the busy handler before a lock-taking WAL request.
     db.exec('PRAGMA busy_timeout = 5000');
-    if (!readOnly && dbPath !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
+    if (!readOnly && dbPath !== ':memory:') switchToWal(db);
     return db;
   } catch (error) {
     try { db.close(); } catch { /* preserve the open error */ }
