@@ -766,8 +766,24 @@ describe('auto anthropic poll (G8)', () => {
       assert.equal(await f.slotToken(), 'next-next-refresh-rt2');
     });
 
+    it('holds the account when a successor of an adopted token could be stored nowhere', async () => {
+      const f = await rejectedSlot(['refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive');
+      const set = f.backend.set.bind(f.backend);
+      f.backend.set = async (service, account, value) => {
+        if (value.includes('next-refresh-rt2')) throw new Error('fixture keychain full');
+        return set(service, account, value);
+      };
+      f.slots.stashUnclaimed = async () => { throw new Error('fixture stash full'); };
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
+      assert.equal(f.status(), 'consume-consume-gate-unpersisted');
+      assert.equal(f.slot()?.dead, false);
+      assert.equal(f.store.listUsagePolls('anthropic').inactive?.backoffUntil, NOW + 3600);
+    });
+
     for (const { name, change } of [
-      { name: 'Claude Code logged in with the stashed token', change: (f: RejectedSlot) => f.setLive(credential('rt2', EXPIRED)) },
+      { name: 'Claude Code logged in with the stashed token',change: (f: RejectedSlot) => f.setLive(credential('rt2', EXPIRED)) },
       { name: 'Claude Code rotated its login', change: (f: RejectedSlot) => f.setLive(credential('rotated')) },
       { name: 'the account became the active login', change: async (f: RejectedSlot) => { f.store.setActiveLogin('anthropic', 'inactive', 'fixture', NOW); } },
     ]) {
