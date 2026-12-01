@@ -181,8 +181,8 @@ describe('source refusal in a test process', () => {
     const resolved = { status: 0, output: fakeHome };
     assert.deepEqual(launch([probe(HOME_MODULE)], { NODE_TEST_CONTEXT: '' }), resolved);
     const stashProbe = fixture(`process.stdout.write(require(${JSON.stringify(join(ROOT, 'dist', 'single-stash.js'))}).resolveQlbHome());`, 'stash.js');
-    assert.deepEqual(launch([stashProbe], { NODE_TEST_CONTEXT: '' }), resolved);
-    assert.match(launch([stashProbe], { NODE_TEST_CONTEXT: 'child-v8' }).output, /an explicit home is required/);
+    assert.deepEqual(launch(['--no-warnings', stashProbe], { NODE_TEST_CONTEXT: '' }), resolved);
+    assert.match(launch(['--no-warnings', stashProbe], { NODE_TEST_CONTEXT: 'child-v8' }).output, /an explicit home is required/);
     assert.match(launch([probe(HOME_MODULE)], { NODE_TEST_CONTEXT: 'child-v8' }).output, /REAL_HOME_IN_TEST/);
 
     const installed = join(dir, 'dist-test', 'dist');

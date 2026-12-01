@@ -18,19 +18,21 @@ function refuse(reason: string): never {
 }
 
 function existing(path: string): string | null {
-  try { return realpathSync(path); } catch { return null; }
+  try { return realpathSync.native(path); } catch { return null; }
 }
 
 function isolatedRoot(): string {
   if (process.env.QLB_TEST_MODE !== '1') refuse('QLB_TEST_MODE=1 is not set');
   const home = process.env.QLB_HOME ? existing(process.env.QLB_HOME) : null;
   if (home === null) refuse('QLB_HOME is not an existing directory');
-  const realHome = realpathSync(userInfo().homedir);
+  const realHome = realpathSync.native(userInfo().homedir);
   // macOS `mktemp -d` uses /var/folders even when TMPDIR is unset or points elsewhere.
   const tempRoots = [tmpdir(), '/tmp', '/var/folders'].map(existing).filter((root) => root !== null);
   if (tempRoots.includes(home) || !tempRoots.some((root) => isStrictlyBelow(home, root))) refuse('QLB_HOME is not below the OS temp directory');
-  if (home === realHome || /^\.[^.]/.test(relative(realHome, home))) {
-    refuse("QLB_HOME is inside the account's real state");
+  for (const [name, path] of [['QLB_HOME', home], ['TMPDIR', existing(tmpdir())]] as const) {
+    if (path === realHome || (path !== null && /^\.[^.]/.test(relative(realHome, path)))) {
+      refuse(`${name} is inside the account's real state`);
+    }
   }
   return home;
 }
