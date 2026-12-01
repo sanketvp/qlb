@@ -102,7 +102,9 @@ const pi = {
   }, registerCommand() {}, registerShortcut() {},
 };
 await factory(pi);
-const lifecycleContext = { ui: { setStatus() {} }, modelRegistry: { runtime: {
+const lifecycleContext = { ui: { setStatus() {} }, modelRegistry: {
+  getProviderAuthStatus: (provider) => ({ configured: true, source: provider in runtimeApiKeys ? 'runtime' : 'stored' }),
+  runtime: {
   setRuntimeApiKey(provider, key) { runtimeApiKeys[provider] = key; if (process.env.RUNTIME_KEY_CALLS_VOID !== '1') return Promise.resolve(); },
   removeRuntimeApiKey(provider) { delete runtimeApiKeys[provider]; if (process.env.RUNTIME_KEY_CALLS_VOID !== '1') return Promise.resolve(); },
 } } };
@@ -571,6 +573,12 @@ describe('qlb-pi provider wiring', { skip: piAvailable ? false : 'global Pi inst
     assert.deepEqual(result.oauth, { resolve: 0, refresh: 0 });
   });
 
+  it('leaves Pi\'s Anthropic registration alone in a rehearsal when Pi\'s transport cannot be loaded (SAN-230)', () => {
+    const result = load(undefined, false, false, undefined, false, false, false, undefined, true, 0, { noTransport: true });
+    assert.equal(result.replaced.anthropic, false);
+    assert.deepEqual(result.calls.filter((call) => call.endsWith(':anthropic')), []);
+  });
+
   it('does not merge Pi OAuth or touch shadow-retained auth.json after QLB takes Codex', () => {
     const result = load(undefined, false, true, JSON.stringify({
       owner: 'qlb', accounts: [{ provider: 'openai-codex' }],
@@ -578,7 +586,7 @@ describe('qlb-pi provider wiring', { skip: piAvailable ? false : 'global Pi inst
     assert.equal(result.oauth.resolve, 0);
     assert.equal(result.oauth.refresh, 0);
     assert.deepEqual(result.authJson, { reads: 0, writes: 0 });
-    assert.deepEqual(result.runtimeApiKeys, { 'openai-codex': 'qlb-managed' });
+    assert.deepEqual(result.runtimeApiKeys, { 'openai-codex': QLB_RUNTIME_AUTH_SENTINEL });
   });
 
   it('fails closed once for an unavailable Codex gate without reaching a transport', () => {

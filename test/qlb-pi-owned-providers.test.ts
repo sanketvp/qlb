@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { QLB_RUNTIME_AUTH_SENTINEL } from '../extensions/qlb-pi/providers/openai-codex';
 import { beginCutover } from '../src/lifecycle';
 import { resolvePiPackageRoot } from '../src/pi-integration';
 import { openStore } from '../src/store';
@@ -36,6 +37,12 @@ const MODELS: Record<Provider, string> = {
   'kimi-coding': 'k3',
   openrouter: '~deepseek/deepseek-flash-latest',
 };
+/** Pi APIs the owned registration does not serve. */
+const UNSERVED_APIS: Record<OAuthProvider, readonly string[]> = {
+  anthropic: ['openai-completions', 'openai-responses', 'google-generative-ai', 'mistral-conversations', 'azure-openai-responses', 'openai-codex-responses', 'pi-messages'],
+  xai: ['openai-completions'],
+  'kimi-coding': ['anthropic-messages'],
+};
 const PLACEHOLDER = { type: 'oauth', access: 'qlb-managed', refresh: '', expires: 4_102_444_800_000 };
 const NATIVE_OPENROUTER_KEY = 'NATIVE-OPENROUTER-KEY';
 
@@ -46,6 +53,7 @@ interface PiRun {
   nativeKeyCommandRan: boolean;
   blockedConnections: string[];
   authJsonAfter: unknown;
+  authJsonBytesKept: boolean;
   output: string;
 }
 
@@ -54,6 +62,8 @@ interface PiRunOptions {
   auth?: Record<string, unknown> | null;
   letPiChooseModel?: boolean;
   otherExtensionAddsHeader?: boolean;
+  /** Runs a models.json model of this API under the provider instead of a built-in one. */
+  customApi?: string;
 }
 
 function removeHome(home: string): void {
@@ -67,6 +77,11 @@ function lines(path: string): string[] {
 function readAuth(agentDir: string): unknown {
   const path = join(agentDir, 'auth.json');
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+}
+
+function authBytes(agentDir: string): string {
+  const path = join(agentDir, 'auth.json');
+  return existsSync(path) ? readFileSync(path, 'utf8') : '{}';
 }
 
 function nativeEntry(provider: OAuthProvider) {
@@ -131,7 +146,11 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-  const providerConfig: Record<string, unknown> = { baseUrl };
+  const providerConfig: Record<string, unknown> = opts.customApi === undefined
+    ? { baseUrl }
+    : { models: [{ id: 'custom', api: opts.customApi, baseUrl, contextWindow: 100_000, maxTokens: 1000 }] };
+  const model = opts.customApi === undefined ? MODELS[provider] : 'custom';
+  const bytesBefore = authBytes(agentDir);
   if (provider === 'openrouter') {
     // Pi's own `!command` key, as on the live Mac (there it runs `security`).
     providerConfig.apiKey = `!${process.execPath} -e "require('fs').writeFileSync(process.argv[1],'1');process.stdout.write('${NATIVE_OPENROUTER_KEY}')" ${keyCommandMarker}`;
@@ -146,7 +165,7 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
       PI_CLI, '-p', '--no-session', '--offline', '--no-extensions', '-e', join(extensionDir, 'index.ts'),
       ...(opts.otherExtensionAddsHeader ? ['-e', headerExtension] : []),
       '--no-mcp', '--no-skills', '-nc', '-na', '-nt',
-      ...(opts.letPiChooseModel ? [] : ['--model', `${provider}/${MODELS[provider]}`]), 'reply ok',
+      ...(opts.letPiChooseModel ? [] : ['--model', `${provider}/${model}`]), 'reply ok',
     ], {
       env: { ...env, OWNED_REFUSE: opts.refuse ? '1' : '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -168,6 +187,7 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
       nativeKeyCommandRan: existsSync(keyCommandMarker),
       blockedConnections: lines(blockedLog),
       authJsonAfter: readAuth(agentDir),
+      authJsonBytesKept: authBytes(agentDir) === bytesBefore,
       output,
     };
   } finally {
@@ -217,6 +237,8 @@ const settingsManager = pi.SettingsManager.create(process.cwd(), agentDir);
 const resourceLoader = new pi.DefaultResourceLoader({ cwd: process.cwd(), agentDir, settingsManager, noExtensions: true, additionalExtensionPaths: [extension] });
 await resourceLoader.reload();
 const { session } = await pi.createAgentSession({ cwd: process.cwd(), agentDir, modelRuntime, resourceLoader, settingsManager, sessionManager: pi.SessionManager.inMemory() });
+let beforeSessionStart;
+try { beforeSessionStart = (await modelRuntime.getAuth(provider))?.auth.apiKey; } catch (error) { beforeSessionStart = error?.cause?.message; }
 await session.bindExtensions({});
 const native = () => { throw new Error('native login started'); };
 let login = 'logged in';
@@ -226,7 +248,7 @@ try {
   login = String(error?.cause?.message ?? error?.message);
 }
 const apiKey = (await modelRuntime.getAuth(provider))?.auth.apiKey;
-console.log(JSON.stringify({ login, apiKey, subscription: modelRuntime.isUsingSubscription(provider) }));
+console.log(JSON.stringify({ beforeSessionStart, login, apiKey }));
 process.exit(0);
 `;
 
@@ -234,23 +256,46 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
   for (const provider of OAUTH_PROVIDERS) {
     const placeholder = { [provider]: PLACEHOLDER };
     const expired = { [provider]: { ...nativeEntry(provider), expires: 1 } };
+    const expiredPlaceholder = { [provider]: { ...PLACEHOLDER, expires: 1 } };
     const states: Array<[string, PiRunOptions & { auth: Record<string, unknown> | null }]> = [
       ['an expired native login stored', { auth: expired }],
       ['an expired native login stored and another extension adding headers', { auth: expired, otherExtensionAddsHeader: true }],
+      ['an expired placeholder stored', { auth: expiredPlaceholder }],
       ['the placeholder stored and no --model', { auth: placeholder, letPiChooseModel: true }],
       ['no entry stored and no --model', { auth: {}, letPiChooseModel: true }],
       ['no auth.json and no --model', { auth: null, letPiChooseModel: true }],
     ];
     for (const [name, opts] of states) {
-      it(`${provider}, ${name}: the request goes through the gate, Pi contacts nobody and auth.json keeps its values`, async () => {
+      it(`${provider}, ${name}: the request goes through the gate, Pi contacts nobody and auth.json keeps its bytes`, async () => {
         const run = await runPi(provider, [provider], opts);
         assert.deepEqual(run.blockedConnections, [], run.output);
         assert.deepEqual(run.gateCalls, [['gate', provider, '--json']], run.output);
-        assert.deepEqual(run.authJsonAfter, opts.auth ?? {}, run.output);
+        assert.equal(run.authJsonBytesKept, true, JSON.stringify(run.authJsonAfter));
         assert.equal(run.authorizations.length, 1, run.output);
         assert.match(run.authorizations[0] ?? '', new RegExp(`GATE-SENTINEL-${provider}$`));
       });
     }
+
+    const apiKeyEntry = { [provider]: { type: 'api_key', key: 'USER-API-KEY' } };
+    for (const [name, auth] of [['no entry', {}], ['the placeholder', placeholder], ['an expired placeholder', expiredPlaceholder], ['an API key', apiKeyEntry]] as const) {
+      for (const customApi of UNSERVED_APIS[provider]) {
+        it(`${provider}, ${name} stored, a custom ${customApi} model: fails closed with a QLB error and sends nothing`, async () => {
+          const run = await runPi(provider, [provider], { auth, customApi });
+          assert.deepEqual(run.authorizations, [], run.output);
+          assert.deepEqual(run.blockedConnections, [], run.output);
+          assert.deepEqual(run.gateCalls, [], run.output);
+          assert.notEqual(run.code, 0, run.output);
+          assert.match(run.output, /QLB manages this provider in Pi/);
+          assert.equal(run.authJsonBytesKept, true, JSON.stringify(run.authJsonAfter));
+        });
+      }
+    }
+
+    it(`${provider} not owned, a custom model: Pi does send it (the stub above would show it)`, async () => {
+      const run = await runPi(provider, ['openrouter'], { auth: apiKeyEntry, customApi: UNSERVED_APIS[provider][0] });
+      assert.equal(run.authorizations.length, 1, run.output);
+      assert.match(run.authorizations[0] ?? '', /USER-API-KEY$/);
+    });
 
     it(`${provider} not owned, expired native login: Pi does refresh it (the block above would show it)`, async () => {
       const run = await runPi(provider, ['openrouter'], { auth: expired });
@@ -258,8 +303,13 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
       assert.deepEqual(run.gateCalls, [], run.output);
     });
 
-    it(`${provider} owned: Pi refuses its OAuth /login, never hands out the stored login, and auth.json keeps its bytes`, async () => {
-      const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome([provider], { [provider]: nativeEntry(provider) });
+    const refused = `QLB owns ${provider} in Pi and never refreshes its auth.json entry. Run qlb doctor.`;
+    for (const [name, auth, beforeSessionStart] of [
+      ['a native login', { [provider]: nativeEntry(provider) }, QLB_RUNTIME_AUTH_SENTINEL],
+      ['an expired native login', expired, refused],
+      ['an expired placeholder', expiredPlaceholder, refused],
+    ] as const) it(`${provider} owned, ${name} stored: Pi refuses its OAuth /login, never hands out the stored login, and auth.json keeps its bytes`, async () => {
+      const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome([provider], auth);
       try {
         const before = readFileSync(join(agentDir, 'auth.json'));
         const child = spawn(process.execPath, [
@@ -269,9 +319,9 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
         child.stdout.on('data', (chunk: Buffer) => { output += chunk.toString('utf8'); });
         await new Promise((resolve) => child.on('close', resolve));
         assert.deepEqual(JSON.parse(output.trim().split('\n').pop() ?? ''), {
+          beforeSessionStart,
           login: `QLB owns ${provider} in Pi. To log in natively, start pi --no-extensions, or restart Pi if QLB no longer owns it.`,
-          apiKey: 'qlb-managed',
-          subscription: true,
+          apiKey: QLB_RUNTIME_AUTH_SENTINEL,
         });
         assert.deepEqual(lines(blockedLog), []);
         assert.deepEqual(readFileSync(join(agentDir, 'auth.json')), before);
