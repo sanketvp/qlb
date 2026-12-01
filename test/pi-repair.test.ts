@@ -246,19 +246,26 @@ describe('qlb pi repair', () => {
     assert.equal(keptFiles().length, 2);
   });
 
-  it('a copy that does not read back byte for byte stops the repair with auth.json unchanged', async (t) => {
-    own('xai', LOGIN);
-    const before = readFileSync(fx.authJsonPath, 'utf8');
-    const read = fs.readFileSync as (...args: unknown[]) => unknown;
-    t.mock.method(fs, 'readFileSync', ((path: unknown, ...rest: unknown[]) => {
-      const bytes = read(path, ...rest);
-      return String(path).startsWith(keptDir()) ? Buffer.alloc((bytes as Buffer).length) : bytes;
-    }) as typeof fs.readFileSync);
-    const failed = await qlb('pi', 'repair', 'xai');
-    assert.equal(failed.code, 1);
-    assert.match(failed.err, /was not kept/);
-    assert.equal(read(fx.authJsonPath, 'utf8'), before);
-  });
+  const unkept: Array<[string, (copy: string) => void]> = [
+    ['a link to auth.json takes its place', (copy) => { rmSync(copy); symlinkSync(fx.authJsonPath, copy); }],
+    ['its bytes change', (copy) => writeFileSync(copy, Buffer.alloc(statSync(copy).size))],
+    ['it is removed', (copy) => rmSync(copy)],
+  ];
+  for (const [name, act] of unkept) {
+    it(`stops with auth.json unchanged when the copy is made and then ${name}`, async (t) => {
+      own('xai', LOGIN);
+      const before = readFileSync(fx.authJsonPath, 'utf8');
+      const { renameSync: rename } = fs;
+      t.mock.method(fs, 'renameSync', (from: string, to: string) => {
+        rename(from, to);
+        if (to.startsWith(keptDir())) act(to);
+      });
+      const failed = await qlb('pi', 'repair', 'xai');
+      assert.equal(failed.code, 1, failed.out);
+      assert.equal(lstatSync(fx.authJsonPath).isFile(), true);
+      assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+    });
+  }
 
   it('syncs the kept file and every directory above it before it touches auth.json', async (t) => {
     own('xai', LOGIN);
@@ -346,22 +353,6 @@ describe('qlb pi repair', () => {
     assert.equal(repaired.code, 0, repaired.err);
     assert.equal(lstatSync(kept).isFile(), true);
     assert.deepEqual(readFileSync(kept), original);
-  });
-
-  it('a kept copy that another file takes the place of stops the repair with auth.json unchanged', async (t) => {
-    own('xai', LOGIN);
-    const before = readFileSync(fx.authJsonPath, 'utf8');
-    const { renameSync: rename } = fs;
-    t.mock.method(fs, 'renameSync', (from: string, to: string) => {
-      rename(from, to);
-      if (!to.startsWith(keptDir())) return;
-      rmSync(to);
-      symlinkSync(fx.authJsonPath, to);
-    });
-    const failed = await qlb('pi', 'repair', 'xai');
-    assert.equal(failed.code, 1);
-    assert.match(failed.err, /was not kept/);
-    assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
   });
 
   it('--json reports the repair and the refusal', async () => {
@@ -908,6 +899,59 @@ describe('qlb pi repair', () => {
         });
       }
     }
+
+    it('a path that leads elsewhere only until the temporary file is made is not written through', async (t) => {
+      own('xai', LOGIN);
+      heldByPi('b.json');
+      const { openSync } = fs;
+      t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+        const opened = String(args[0]);
+        if (opened === home) { renameSync(fx.authJsonPath, inAgent('aside.json')); repoint('auth.json', 'b.json'); }
+        const fd = openSync(...args);
+        if (/^\.qlb-(auth|b)\.json/.test(basename(opened))) { rmSync(fx.authJsonPath); renameSync(inAgent('aside.json'), fx.authJsonPath); }
+        return fd;
+      }) as typeof openSync);
+      const held = readFileSync(inAgent('b.json'));
+      const result = await qlb('pi', 'repair', 'xai');
+      assert.deepEqual([result.code, readFileSync(inAgent('b.json'))], [0, held], result.err);
+      assert.equal(readJson<Record<string, { access: string }>>(fx.authJsonPath).xai!.access, 'qlb-managed');
+      assertUnlocked();
+    });
+
+    function onlyWhileReading(t: TestContext, matches: (path: string) => boolean, there: () => void, back: () => void): void {
+      const read = fs.readFileSync as (...args: unknown[]) => unknown;
+      t.mock.method(fs, 'readFileSync', ((path: unknown, ...rest: unknown[]) => {
+        if (!matches(String(path))) return read(path, ...rest);
+        there();
+        try { return read(path, ...rest); } finally { back(); }
+      }) as typeof fs.readFileSync);
+    }
+
+    it('a link that leads elsewhere only while auth.json is read: keeps and replaces what its locked target held', async (t) => {
+      own('xai');
+      file('a.json', 'a');
+      writeFileSync(inAgent('b.json'), JSON.stringify({ xai: PLACEHOLDER }));
+      repoint('auth.json', 'a.json');
+      const original = readFileSync(inAgent('a.json'));
+      onlyWhileReading(t, (path) => /\/(a|auth)\.json$/.test(path), () => repoint('auth.json', 'b.json'), () => repoint('auth.json', 'a.json'));
+      const result = await qlb('pi', 'repair', 'xai');
+      assert.deepEqual([result.code, keptFiles().length], [0, 1], result.out + result.err);
+      assert.deepEqual(readFileSync(join(keptDir(), keptFiles()[0]!)), original);
+      assert.equal(readJson<Record<string, { access: string }>>(inAgent('a.json')).xai!.access, 'qlb-managed');
+    });
+
+    it('an agent directory that leads elsewhere only while the owner file is read: the locked directory decides', (t) => {
+      own('xai', LOGIN);
+      const other = mkdtempSync(join(tmpdir(), 'qlb-pi-repair-other-'));
+      renameSync(fx.ownerPath, join(other, 'qlb-owner.json'));
+      const linked = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-linked-')), 'agent');
+      const leadTo = (dir: string) => { rmSync(linked, { force: true }); symlinkSync(dir, linked); };
+      leadTo(fx.agentDir);
+      onlyWhileReading(t, (path) => basename(path) === 'qlb-owner.json', () => leadTo(other), () => leadTo(fx.agentDir));
+      const before = authFiles();
+      assert.deepEqual(repair({}, join(linked, 'auth.json')), { state: 'refused', code: 'owner-entry-missing' });
+      assert.deepEqual([authFiles(), keptFiles()], [before, []]);
+    });
 
     it('just before it publishes a missing auth.json: a writer that ignores the lock creates it', async (t) => {
       own('xai', LOGIN);
