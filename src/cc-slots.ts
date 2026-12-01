@@ -377,6 +377,26 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   }
 }
 
+function toSlot(row: Record<string, unknown>): ClaudeSlot {
+  return {
+    accountId: String(row.account_id), slotNum: row.slot_num as number | null,
+    email: row.email as string | null, alias: row.alias as string | null,
+    orgUuid: row.org_uuid as string | null, configJson: String(row.config_json),
+    fingerprint: row.fingerprint as string | null, prevFingerprint: row.prev_fingerprint as string | null,
+    threshold: row.threshold as number | null, dead: Number(row.dead) !== 0,
+    deadReason: row.dead_reason as string | null, deadAt: row.dead_at as number | null,
+    healedAt: row.healed_at as number | null, addedAt: Number(row.added_at),
+    lastActiveAt: row.last_active_at as number | null, source: row.source as string | null,
+    archivedAt: row.archived_at as number | null,
+  };
+}
+
+export function readClaudeSlots(db: ReturnType<typeof openStoreConnection>): ClaudeSlot[] {
+  return (db.prepare(`SELECT account_id, slot_num, email, alias, org_uuid, config_json,
+    fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
+    added_at, last_active_at, source, archived_at FROM claude_slots ORDER BY slot_num, account_id`).all() as Record<string, unknown>[]).map(toSlot);
+}
+
 /** SQLite adapter for the v5 `claude_slots`, `lineage_log`, and config tables. */
 export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   private static readonly writeQueues = new Map<string, Promise<void>>();
@@ -406,7 +426,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     const row = this.db.prepare(`SELECT account_id, slot_num, email, alias, org_uuid, config_json,
       fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
       added_at, last_active_at, source, archived_at FROM claude_slots WHERE account_id = ?`).get(accountId) as Record<string, unknown> | undefined;
-    return row ? this.toSlot(row) : null;
+    return row ? toSlot(row) : null;
   }
 
   lineageUsed(accountId: string, fingerprint: string): boolean {
@@ -437,9 +457,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   }
 
   listSlots(): ClaudeSlot[] {
-    return (this.db.prepare(`SELECT account_id, slot_num, email, alias, org_uuid, config_json,
-      fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
-      added_at, last_active_at, source, archived_at FROM claude_slots ORDER BY slot_num, account_id`).all() as Record<string, unknown>[]).map((row) => this.toSlot(row));
+    return readClaudeSlots(this.db);
   }
 
   async withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T> {
@@ -704,20 +722,6 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
       row.ts, row.provider, row.accountId, row.fromFp, row.toFp, row.cause, row.by, row.evidence ?? null,
     );
-  }
-
-  private toSlot(row: Record<string, unknown>): ClaudeSlot {
-    return {
-      accountId: String(row.account_id), slotNum: row.slot_num as number | null,
-      email: row.email as string | null, alias: row.alias as string | null,
-      orgUuid: row.org_uuid as string | null, configJson: String(row.config_json),
-      fingerprint: row.fingerprint as string | null, prevFingerprint: row.prev_fingerprint as string | null,
-      threshold: row.threshold as number | null, dead: Number(row.dead) !== 0,
-      deadReason: row.dead_reason as string | null, deadAt: row.dead_at as number | null,
-      healedAt: row.healed_at as number | null, addedAt: Number(row.added_at),
-      lastActiveAt: row.last_active_at as number | null, source: row.source as string | null,
-      archivedAt: row.archived_at as number | null,
-    };
   }
 }
 
