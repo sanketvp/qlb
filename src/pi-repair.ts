@@ -1,7 +1,4 @@
-// `qlb pi repair` puts back the auth.json placeholder of a provider QLB owns in
-// Pi. The doctor row reads the same facts and the same decision.
-
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -38,7 +35,6 @@ export function decidePiRepair({ owner, settled, fault }: PiRepairFacts): PiRepa
   return settled ? { kind: 'write', fault } : { kind: 'refuse', code: 'migration-unfinished' };
 }
 
-/** What the operator does next about a refusal. */
 export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider): string {
   switch (code) {
     case 'owner-file-malformed': return 'restore a valid Pi owner file';
@@ -73,7 +69,6 @@ function isAbsent(path: string): boolean {
   try { lstatSync(path); return false; } catch (error) { return errno(error) === 'ENOENT'; }
 }
 
-/** Whether no commit or rollback of this provider is part way. Unreadable state counts as part way. */
 export function piOwnershipSettled(db: DatabaseSync, provider: PiRepairProvider, journalDir: string): boolean {
   if (!isAbsent(join(journalDir, `pi-migrate-${provider}.json`))) return false;
   try {
@@ -93,7 +88,6 @@ export function piOwnershipSettled(db: DatabaseSync, provider: PiRepairProvider,
   }
 }
 
-/** Reads auth.json once, so a repair writes back exactly what it judged. */
 export function readPiRepairState(
   db: DatabaseSync, provider: PiRepairProvider, paths: PiRepairPaths,
 ): PiRepairFacts & PiAuthState & { key: string } {
@@ -126,8 +120,7 @@ export type PiRepairResult =
 export function repairPiPlaceholder(
   db: DatabaseSync, provider: PiRepairProvider, paths: PiRepairPaths, timing: AuthLockTiming = {},
 ): PiRepairResult {
-  // Without an owner file Pi's agent directory may not exist, and then neither can the lock.
-  if (ownerClaim(paths.agentDir, provider) === 'none') return { state: 'refused', code: 'owner-entry-missing' };
+  if (!existsSync(paths.agentDir)) return { state: 'refused', code: 'owner-entry-missing' };
   return underAuthLock((path, fn) => withPiAuthLocks(path, fn, timing), paths.authPath, (refresh) => {
     const { key, auth, ...facts } = readPiRepairState(db, provider, paths);
     const decision = decidePiRepair(facts);

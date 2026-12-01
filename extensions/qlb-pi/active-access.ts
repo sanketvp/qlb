@@ -148,7 +148,6 @@ const FIXED_CAUSE_CODES = new Set([
   "refresh-deferred-slot-write-failed",
   "refresh-deferred-unexpected",
 ]);
-/** Causes `qlb pi repair` fixes. */
 const REPAIRABLE_CAUSES = new Set(["auth-json-missing", "placeholder-missing", "placeholder-replaced"]);
 const REFUSED_LIFECYCLE_PHASES = new Set(["pre-cutover", "undoing", "rolled-back", "aborted"]);
 

@@ -11,7 +11,6 @@ const NAME = 'pi:placeholder';
 
 export default check(NAME, NAME);
 
-/** One row per provider whose owner entry needs the placeholder; reads only. */
 export function piPlaceholderChecks(dbPath: string, phase: string, paths: PiRepairPaths): HealthCheck[] {
   if (phase === 'unknown') return [{ name: NAME, level: 'WARN', message: 'lifecycle phase unavailable; Pi placeholders cannot be evaluated' }];
   if (!PHASE_RULES[phase as LifecycleState]?.has('gate')) return [{ name: NAME, level: 'N/A', message: `not applicable in phase=${phase}` }];

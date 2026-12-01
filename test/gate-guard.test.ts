@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { appendEvidenceGap, GateFailure, GateRefused, runPiGate } from '../src/pi-gate';
@@ -462,16 +463,12 @@ describe('qlb gate core (S30/S54)', () => {
     const v2 = (provider: string) => ({ providers: { [provider]: { mode: 'qlb', since: 1 } } });
     const v1 = (provider: string) => ({ owner: 'qlb', accounts: [{ provider }] });
 
-    async function gateWith(provider: string, owner: unknown, auth: string | null, authKey?: string): Promise<string> {
+    async function gateWith(provider: string, owner: unknown, auth: string | null, prepareDb?: (dbPath: string) => void): Promise<string> {
       const agentDir = mkdtempSync(join(tmpdir(), 'qlb-gate-entry-'));
       writeFileSync(join(agentDir, 'qlb-owner.json'), JSON.stringify(owner));
       if (auth !== null) writeFileSync(join(agentDir, 'auth.json'), auth);
       const dbPath = fixtureDb();
-      if (authKey) {
-        const store = openStore(dbPath);
-        store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ authJsonKey: authKey }));
-        store.close();
-      }
+      prepareDb?.(dbPath);
       const stderr: string[] = [];
       const code = await runPiGate(provider, {
         dbPath, env: { QLB_PI_TOKEN_CALL: '1' }, deliver: () => undefined, stderr: (line) => stderr.push(line),
@@ -505,8 +502,22 @@ describe('qlb gate core (S30/S54)', () => {
     }
 
     it('reads the auth key the migration staged', async () => {
-      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ grok: PLACEHOLDER }), 'grok'), 'served');
-      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ grok: LOGIN, xai: PLACEHOLDER }), 'grok'), 'placeholder-replaced');
+      const stagedUnderGrok = (dbPath: string) => {
+        const store = openStore(dbPath);
+        store.upsertMigration('pi-xai', 'QLB_OWNED', JSON.stringify({ authJsonKey: 'grok' }));
+        store.close();
+      };
+      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ grok: PLACEHOLDER }), stagedUnderGrok), 'served');
+      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ grok: LOGIN, xai: PLACEHOLDER }), stagedUnderGrok), 'placeholder-replaced');
+    });
+
+    it('reads the provider key when the migration journal cannot be read', async () => {
+      const dropMigrations = (dbPath: string) => {
+        const db = new DatabaseSync(dbPath);
+        db.exec('DROP TABLE migrations');
+        db.close();
+      };
+      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ xai: PLACEHOLDER }), dropMigrations), 'served');
     });
 
     it('a v1 claim keeps its own admission rule and its own refusal code', async () => {

@@ -1,6 +1,3 @@
-// The Pi auth.json entry QLB leaves for a provider it owns. Leaf module: the
-// gate, doctor, repair and the migrations all read the entry through it.
-
 import { readFileSync } from 'node:fs';
 
 export type PiPlaceholderFault = 'auth-json-missing' | 'auth-json-malformed' | 'placeholder-missing' | 'placeholder-replaced';
@@ -18,9 +15,7 @@ export function isPiPlaceholder(entry: unknown): boolean {
 }
 
 export interface PiAuthState {
-  /** Why auth.json does not hold the placeholder under the key, or null when it does. */
   fault: PiPlaceholderFault | null;
-  /** The parsed file; empty when it is missing or malformed. */
   auth: Record<string, unknown>;
 }
 

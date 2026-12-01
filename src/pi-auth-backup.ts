@@ -94,12 +94,10 @@ export function writePiAuthBackup(authPath: string, key: string, cycleId: string
   return backup;
 }
 
-/** Outside backups/pi-auth, which holds rollback baselines and which qlb retire cswap deletes. */
 export function replacedPiAuthDir(home = qlbHomeDir()): string {
   return join(home, '.qlb', 'backups', 'pi-replaced');
 }
 
-/** Keep an entry `qlb pi repair` is about to replace. Named by content, so a rerun rewrites the same file. */
 export function keepReplacedPiAuthEntry(authPath: string, key: string, entry: unknown, home = qlbHomeDir()): string {
   const digest = createHash('sha256').update(JSON.stringify(entry), 'utf8').digest('hex').slice(0, 16);
   const path = join(replacedPiAuthDir(home), `${key}.${digest}.json`);

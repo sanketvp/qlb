@@ -159,21 +159,19 @@ function ownerFormatsIn(path: string, provider: PiGateProvider): OwnerFormat[] {
   return formats;
 }
 
-/** Every writer format that claims this provider in Pi's agent directory; throws on a malformed owner file. */
 export function piOwnerFormats(agentDir: string, provider: PiGateProvider): OwnerFormat[] {
   return ['qlb-owner.json', `qlb-owner-${provider}.json`]
     .map((name) => join(agentDir, name))
     .flatMap((path) => existsSync(path) ? ownerFormatsIn(path, provider) : []);
 }
 
-/** The auth.json key that holds this provider's placeholder. */
 export function piGateAuthKey(db: DatabaseSync, provider: PiGateProvider): string {
   let detailJson: string | undefined;
   try {
     const row = db.prepare('SELECT detail_json FROM migrations WHERE store = ?').get(`pi-${provider}`) as { detail_json?: unknown } | undefined;
     detailJson = typeof row?.detail_json === 'string' ? row.detail_json : undefined;
   } catch {
-    // A missing or unreadable journal falls back to the provider key.
+    return provider;
   }
   return genericAuthJsonKey(provider, detailJson);
 }

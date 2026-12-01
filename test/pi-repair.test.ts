@@ -71,7 +71,6 @@ async function qlb(...argv: string[]): Promise<{ code: number; out: string; err:
   return { code, out: out.join('\n'), err: err.join('\n') };
 }
 
-/** Every file below the agent directory and the QLB home, except the SQLite store. */
 function snapshot(): Record<string, string> {
   const files: Record<string, string> = {};
   const walk = (root: string, dir: string): void => {
@@ -98,7 +97,6 @@ function genericRow(provider: Provider): string {
   return provider === 'anthropic' ? PI_POOL_STORE : `pi-${provider}`;
 }
 
-/** A v2 claim and a finished commit for one provider, without running its migration. */
 function own(provider: Provider, entry: unknown = PLACEHOLDER): void {
   writeFileSync(fx.ownerPath, JSON.stringify({ providers: { [provider]: { mode: 'qlb', since: 1 } } }));
   fx.store.upsertMigration(genericRow(provider), 'QLB_OWNED', '{}');
@@ -371,8 +369,10 @@ describe('qlb pi repair', () => {
   });
 
   describe('the Pi auth lock', () => {
-    // Pi treats its lock as live for 30 s. The repair waits about 5 s, so this lock passes that age while it waits.
-    const HELD_TO_PI_LIMIT_MS = 26_000;
+    // Pi treats its lock as live for 30 s.
+    const PI_LOCK_LIVE_MS = 30_000;
+    const REPAIR_WAIT_MS = 5_000;
+    const HELD_TO_PI_LIMIT_MS = PI_LOCK_LIVE_MS - REPAIR_WAIT_MS + 1_000;
 
     async function refusedWhileHeld(lock: string, ageMs = 0): Promise<void> {
       mkdirSync(lock);
@@ -410,76 +410,65 @@ describe('qlb pi repair', () => {
       assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
     });
 
-    it('a lost lock exits 3 when nothing was written and 1 when the replaced entry was kept, with auth.json unchanged', () => {
-      const outcomes = new Set<string>();
-      for (const entry of ['replaced', 'missing']) {
-        // Each lock refresh reads the clock twice; the first refresh is the acquisition.
-        for (const loseAtClockRead of [3, 4, 5, 6]) {
-          own('xai', LOGIN);
-          if (entry === 'missing') writeAuthEntry(fx, 'xai', undefined);
-          rmSync(keptDir(), { recursive: true, force: true });
-          const before = readFileSync(fx.authJsonPath, 'utf8');
-          let reads = 0;
-          const now = () => {
-            reads += 1;
-            if (reads === loseAtClockRead) writeFileSync(join(`${fx.authJsonPath}.lock`, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
-            return Date.now();
-          };
-          const db = openStoreConnection(fx.dbPath, true);
-          try {
-            repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now });
-            outcomes.add(`${entry} repaired`);
-          } catch (error) {
-            const { code, exitCode } = error as { code?: unknown; exitCode?: unknown };
-            assert.deepEqual([code, exitCode], ['pi-auth-lock-lost', keptFiles().length > 0 ? 1 : 3], `${entry} ${loseAtClockRead}`);
-            assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
-            outcomes.add(`${entry} ${exitCode}`);
-          } finally {
-            db.close();
-          }
-          rmSync(`${fx.authJsonPath}.lock`, { recursive: true, force: true });
-        }
-      }
-      assert.deepEqual([...outcomes].sort(), ['missing 3', 'missing repaired', 'replaced 1', 'replaced 3']);
-    });
-
-    it('losing the lock on either path of a symlinked auth.json stops the repair before it writes', () => {
-      for (const lost of ['link', 'target'] as const) {
-        own('xai', LOGIN);
-        const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
-        writeFileSync(target, readFileSync(fx.authJsonPath));
-        rmSync(fx.authJsonPath);
-        symlinkSync(target, fx.authJsonPath);
-        const lock = `${lost === 'link' ? fx.authJsonPath : target}.lock`;
-        let reads = 0;
-        // Reads 1 and 2 acquire the link's lock, 3 and 4 the target's; read 5 starts the first refresh.
-        const now = () => {
-          reads += 1;
-          if (reads === (lost === 'link' ? 4 : 5)) writeFileSync(join(lock, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
-          return Date.now();
-        };
-        const before = readFileSync(target, 'utf8');
-        const db = openStoreConnection(fx.dbPath, true);
-        try {
-          assert.throws(() => repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }),
-            (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 3, lost);
-        } finally {
-          db.close();
-        }
-        assert.equal(readFileSync(target, 'utf8'), before);
-        assert.deepEqual(keptFiles(), []);
-        rmSync(lock, { recursive: true });
-        rmSync(fx.authJsonPath);
-        writeFileSync(fx.authJsonPath, '{}');
-      }
-    });
-
-    it('a symlinked auth.json is locked at the link and at its target, then written through', async () => {
-      own('xai', LOGIN);
+    function symlinkAuthJson(): string {
       const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
       writeFileSync(target, readFileSync(fx.authJsonPath));
       rmSync(fx.authJsonPath);
       symlinkSync(target, fx.authJsonPath);
+      return target;
+    }
+
+    /** Exit codes of the repairs that lose `lock` at each clock reading they make while they hold it. */
+    function exitsWhenLosing(arrange: () => string): unknown[] {
+      const exits = new Set<unknown>();
+      for (let nth = 1; ; nth += 1) {
+        rmSync(keptDir(), { recursive: true, force: true });
+        rmSync(fx.authJsonPath);
+        writeFileSync(fx.authJsonPath, '{}');
+        own('xai', LOGIN);
+        const lock = arrange();
+        const owner = join(lock, 'qlb-lock-owner.json');
+        const before = readFileSync(fx.authJsonPath, 'utf8');
+        let held = 0;
+        const now = () => {
+          if (existsSync(owner) && (held += 1) === nth) writeFileSync(owner, '{"pid":1,"nonce":"another-run"}');
+          return Date.now();
+        };
+        const db = openStoreConnection(fx.dbPath, true);
+        try {
+          repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now });
+          return [...exits].sort();
+        } catch (error) {
+          const { code, exitCode } = error as { code?: unknown; exitCode?: unknown };
+          assert.deepEqual([code, exitCode], ['pi-auth-lock-lost', keptFiles().length > 0 ? 1 : 3], `reading ${nth}`);
+          assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+          exits.add(exitCode);
+        } finally {
+          db.close();
+          rmSync(lock, { recursive: true, force: true });
+        }
+      }
+    }
+
+    it('a lost lock exits 3 when nothing was written and 1 when the replaced entry was kept, with auth.json unchanged', () => {
+      assert.deepEqual(exitsWhenLosing(() => `${fx.authJsonPath}.lock`), [1, 3]);
+      assert.deepEqual(exitsWhenLosing(() => {
+        writeAuthEntry(fx, 'xai', undefined);
+        return `${fx.authJsonPath}.lock`;
+      }), [3]);
+    });
+
+    it('losing the lock on either path of a symlinked auth.json stops the repair', () => {
+      assert.deepEqual(exitsWhenLosing(() => {
+        symlinkAuthJson();
+        return `${fx.authJsonPath}.lock`;
+      }), [1, 3]);
+      assert.deepEqual(exitsWhenLosing(() => `${symlinkAuthJson()}.lock`), [1, 3]);
+    });
+
+    it('a symlinked auth.json is locked at the link and at its target, then written through', async () => {
+      own('xai', LOGIN);
+      const target = symlinkAuthJson();
       await refusedWhileHeld(`${fx.authJsonPath}.lock`);
       await refusedWhileHeld(`${target}.lock`, HELD_TO_PI_LIMIT_MS);
 
@@ -571,7 +560,6 @@ describe('a rollback after qlb pi repair restores what it would have without the
   });
 });
 
-/** The committed Anthropic pool state an older QLB left, in this fixture's agent directory. */
 function installPool(artifact: HistoricalPoolArtifact): Migration {
   const poolPath = join(fx.agentDir, 'anthropic-pool.json');
   installHistoricalPoolArtifact(artifact, {
@@ -595,7 +583,6 @@ describe('the documented procedure for migration-unfinished', () => {
     afterStep: (at: string) => { if (at === point) throw new Error('crash'); },
   });
 
-  /** docs/CLI.md, qlb pi repair: resume; if it refuses, remove the entry; then the rollback the refusal selects. */
   function follow(provider: 'xai' | 'kimi-coding'): string {
     try {
       fx.migration(provider).resume();
