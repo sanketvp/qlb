@@ -17,6 +17,7 @@ export async function claudeUnclaimedCheck(
   stashDir: string,
   phase: string,
   now = Date.now(),
+  deadLineageByAccount: ReadonlyMap<string, string | null> = new Map(),
 ): Promise<HealthCheck> {
   if (phase === 'unknown') {
     return { name: 'claude:unclaimed', level: 'WARN', message: 'lifecycle phase unavailable; unclaimed Claude stashes cannot be evaluated' };
@@ -38,15 +39,15 @@ export async function claudeUnclaimedCheck(
     return { name: 'claude:unclaimed', level: 'FAIL', message };
   }
 
+  const forDeadSlot = entries.filter((entry) => entry.accountId !== null && deadLineageByAccount.has(entry.accountId)
+    && (entry.consumedFp === '' || entry.consumedFp === deadLineageByAccount.get(entry.accountId)));
   const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS);
-  if (stale.length > 0) {
-    const restore = stale.map((entry) =>
-      `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
-    return {
-      name: 'claude:unclaimed', level: 'WARN',
-      message: `${stale.length} unclaimed Claude stash(es) older than 30 days: ${restore}`,
-    };
-  }
+  const restore = (stashes: typeof entries): string => stashes.map((entry) =>
+    `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
+  const warnings: string[] = [];
+  if (forDeadSlot.length > 0) warnings.push(`${forDeadSlot.length} unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restore(forDeadSlot)}`);
+  if (stale.length > 0) warnings.push(`${stale.length} unclaimed Claude stash(es) older than 30 days: ${restore(stale)}`);
+  if (warnings.length > 0) return { name: 'claude:unclaimed', level: 'WARN', message: warnings.join('; ') };
   if (entries.length > 0) {
     return { name: 'claude:unclaimed', level: 'INFO', message: `${entries.length} unclaimed Claude stash(es) younger than 30 days` };
   }

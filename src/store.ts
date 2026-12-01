@@ -230,7 +230,6 @@ export function refreshLeaseName(accountId: string): string {
 export interface AutoswitchSettings {
   threshold: number;
   weeklyThreshold: number | null;
-  intervalSeconds: number;
   cooldownSeconds: number;
   hysteresisPct: number;
   unhealthyTicks: number;
@@ -1505,6 +1504,95 @@ function toReading(row: {
   return reading;
 }
 
+export function readConfig(db: DatabaseSync, key: string): string | null {
+  const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+export interface ActiveLoginRow {
+  provider: string;
+  accountId: string | null;
+  since: number;
+  setBy: string;
+}
+
+export function readActiveLogin(db: DatabaseSync, provider: string): ActiveLoginRow | null {
+  const row = db.prepare('SELECT provider, account_id, since, set_by FROM active_login WHERE provider = ?').get(provider) as
+    | { provider: string; account_id: string | null; since: number; set_by: string }
+    | undefined;
+  return row ? { provider: row.provider, accountId: row.account_id, since: row.since, setBy: row.set_by } : null;
+}
+
+export function readAllSnapshots(db: DatabaseSync, accountId: string): Record<string, BucketReading> {
+  const rows = db.prepare('SELECT * FROM snapshots WHERE account_id = ?').all(accountId) as Array<{
+    bucket: string;
+    used_pct: number | null;
+    used: number | null;
+    limit_val: number | null;
+    remaining: number | null;
+    reset_at: number | null;
+    fetched_at: number | null;
+    source: string;
+    confidence: string;
+  }>;
+  const out: Record<string, BucketReading> = {};
+  for (const row of rows) {
+    out[row.bucket] = toReading(row);
+  }
+  return out;
+}
+
+export function readUsagePolls(db: DatabaseSync, provider: string): Record<string, UsagePollRow> {
+  const rows = db.prepare(`SELECT account_id, last_fetch_at, last_attempt_at, next_due_at,
+    poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until
+    FROM usage_polls WHERE provider = ?`).all(provider) as Array<Record<string, unknown>>;
+  const out: Record<string, UsagePollRow> = {};
+  for (const row of rows) {
+    const value = (key: string): number | null => typeof row[key] === 'number' ? row[key] : null;
+    const accountId = String(row.account_id);
+    out[accountId] = {
+      accountId,
+      lastFetchAt: value('last_fetch_at'), lastAttemptAt: value('last_attempt_at'),
+      nextDueAt: value('next_due_at'), pollIntervalS: value('poll_interval_s'),
+      lastStatus: typeof row.last_status === 'string' ? row.last_status : null,
+      consecutiveFailures: typeof row.consecutive_failures === 'number' ? row.consecutive_failures : 0,
+      backoffUntil: value('backoff_until'), last429At: value('last_429_at'), heldUntil: value('held_until'),
+    };
+  }
+  return out;
+}
+
+/** Settings.py:128-170 bounds; out-of-range persisted strings clamp, not reject. */
+export function readAutoswitchSettings(db: DatabaseSync): AutoswitchSettings {
+  // settings.py:128-134: threshold and weeklyThreshold are 50..99.9.
+  const threshold = clampedConfigNumber(readConfig(db, 'autoswitch.threshold'), 90, 50, 99.9);
+  const weeklyRaw = readConfig(db, 'autoswitch.weeklyThreshold');
+  // settings.py:141-143: cooldownSeconds is 0..86400 seconds.
+  const cooldownSeconds = clampedConfigNumber(readConfig(db, 'autoswitch.cooldownSeconds'), 300, 0, 86400);
+  // settings.py:145-147: hysteresisPct is 0..50.
+  const hysteresisPct = clampedConfigNumber(readConfig(db, 'autoswitch.hysteresisPct'), 10, 0, 50);
+  // settings.py:158-160: unhealthyTicks is an integer from 1..100.
+  const unhealthyTicks = clampedConfigNumber(readConfig(db, 'autoswitch.unhealthyTicks'), 3, 1, 100, true);
+  const strategyRaw = readConfig(db, 'autoswitch.strategy');
+  return {
+    threshold,
+    weeklyThreshold: weeklyRaw == null || weeklyRaw.trim() === '' ? null : clampedConfigNumber(weeklyRaw, threshold, 50, 99.9),
+    cooldownSeconds,
+    hysteresisPct,
+    unhealthyTicks,
+    strategy: strategyRaw === 'consume-first' ? 'consume-first' : 'best',
+  };
+}
+
+export function readLatestCommittedAnthropicAutoswitchAt(db: DatabaseSync): number | undefined {
+  const row = db.prepare(`SELECT committed_at FROM switch_log
+    WHERE provider = 'anthropic' AND outcome = 'ok' AND trigger <> 'manual'
+      AND committed_at IS NOT NULL
+      AND (detail IS NULL OR detail <> 'fault-injection:breaker-rows:seed')
+    ORDER BY committed_at DESC, id DESC LIMIT 1`).get() as { committed_at: number } | undefined;
+  return row?.committed_at;
+}
+
 function isDirectProviderSource(source: string): boolean {
   return source === 'provider-poll' || source === 'provider-headers';
 }
@@ -1678,7 +1766,6 @@ export class Store {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly getSnapStmt: StatementSync;
-  private readonly getAllSnapStmt: StatementSync;
   private readonly insertDecisionStmt: StatementSync;
   private readonly getOverrideStmt: StatementSync;
   private readonly claimPollStmt: StatementSync;
@@ -1703,7 +1790,6 @@ export class Store {
   private readonly getPolicyStmt: StatementSync;
   private readonly listPoliciesStmt: StatementSync;
   private readonly listPoliciesByHarnessStmt: StatementSync;
-  private readonly getConfigStmt: StatementSync;
   private readonly setConfigStmt: StatementSync;
   private readonly deleteAccountStmt: StatementSync;
   private readonly deleteSnapshotsByAccountStmt: StatementSync;
@@ -1794,7 +1880,6 @@ export class Store {
     this.getSnapStmt = this.db.prepare(
       'SELECT * FROM snapshots WHERE account_id = ? AND bucket = ?',
     );
-    this.getAllSnapStmt = this.db.prepare('SELECT * FROM snapshots WHERE account_id = ?');
     this.insertDecisionStmt = this.db.prepare(`
       INSERT INTO decisions (
         ts, session, harness, requested_model, effort, served_model,
@@ -1903,7 +1988,6 @@ export class Store {
     this.listPoliciesByHarnessStmt = this.db.prepare(
       'SELECT harness, virtual_model, real_model, effort, fallback_json, session_mode, created_at FROM policies WHERE harness = ? ORDER BY virtual_model',
     );
-    this.getConfigStmt = this.db.prepare('SELECT value FROM config WHERE key = ?');
     this.setConfigStmt = this.db.prepare(`
       INSERT INTO config (key, value) VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -2103,11 +2187,8 @@ export class Store {
   }
 
   /** Current provider-owned login, if an adoption or switch has recorded one. */
-  getActiveLogin(provider: string): { provider: string; accountId: string | null; since: number; setBy: string } | null {
-    const row = this.db.prepare('SELECT provider, account_id, since, set_by FROM active_login WHERE provider = ?').get(provider) as
-      | { provider: string; account_id: string | null; since: number; set_by: string }
-      | undefined;
-    return row ? { provider: row.provider, accountId: row.account_id, since: row.since, setBy: row.set_by } : null;
+  getActiveLogin(provider: string): ActiveLoginRow | null {
+    return readActiveLogin(this.db, provider);
   }
 
   /** Identity needed to match a QLB slot row or a legacy C-swap cache row. */
@@ -2156,22 +2237,7 @@ export class Store {
   }
 
   getAllSnapshots(accountId: string): Record<string, BucketReading> {
-    const rows = this.getAllSnapStmt.all(accountId) as Array<{
-      bucket: string;
-      used_pct: number | null;
-      used: number | null;
-      limit_val: number | null;
-      remaining: number | null;
-      reset_at: number | null;
-      fetched_at: number | null;
-      source: string;
-      confidence: string;
-    }>;
-    const out: Record<string, BucketReading> = {};
-    for (const row of rows) {
-      out[row.bucket] = toReading(row);
-    }
-    return out;
+    return readAllSnapshots(this.db, accountId);
   }
 
   recordDecision(input: DecisionInput): number {
@@ -2310,23 +2376,7 @@ export class Store {
   }
 
   listUsagePolls(provider: string): Record<string, UsagePollRow> {
-    const rows = this.db.prepare(`SELECT account_id, last_fetch_at, last_attempt_at, next_due_at,
-      poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until
-      FROM usage_polls WHERE provider = ?`).all(provider) as Array<Record<string, unknown>>;
-    const out: Record<string, UsagePollRow> = {};
-    for (const row of rows) {
-      const value = (key: string): number | null => typeof row[key] === 'number' ? row[key] : null;
-      const accountId = String(row.account_id);
-      out[accountId] = {
-        accountId,
-        lastFetchAt: value('last_fetch_at'), lastAttemptAt: value('last_attempt_at'),
-        nextDueAt: value('next_due_at'), pollIntervalS: value('poll_interval_s'),
-        lastStatus: typeof row.last_status === 'string' ? row.last_status : null,
-        consecutiveFailures: typeof row.consecutive_failures === 'number' ? row.consecutive_failures : 0,
-        backoffUntil: value('backoff_until'), last429At: value('last_429_at'), heldUntil: value('held_until'),
-      };
-    }
-    return out;
+    return readUsagePolls(this.db, provider);
   }
 
   /** Atomically retain accepted readings or record a redacted failed attempt. */
@@ -2781,26 +2831,6 @@ export class Store {
     this.deleteLeaseByHolderStmt.run(name, holderId);
   }
 
-  /**
-   * Step 4 `invalid_grant` handler. Returns true if this is a lost race
-   * (generation moved — not revocation). Otherwise marks the account
-   * `auth_revoked` and returns false.
-   */
-  handleAuthRevoked(
-    accountId: string,
-    holderId: string,
-    expectedGen: number,
-  ): boolean {
-    const name = refreshLeaseName(accountId);
-    return this.runImmediate(() => {
-      const gen = this.getGrantGeneration(accountId);
-      this.deleteLeaseByHolderStmt.run(name, holderId);
-      if (gen !== expectedGen) return true;
-      this.setStatusStmt.run('auth_revoked', accountId);
-      return false;
-    });
-  }
-
   /** Fault injection for T-CONC-6 (`lease:steal`). Not used in production paths. */
   stealLease(name: string, newHolderId: string): void {
     this.stealLeaseStmt.run(newHolderId, name);
@@ -2857,13 +2887,12 @@ export class Store {
   }
 
   getConfig(key: string): string | null {
-    const row = this.getConfigStmt.get(key) as { value: string } | undefined;
-    return row?.value ?? null;
+    return readConfig(this.db, key);
   }
 
   /** True when a config row exists, even one whose value is NULL. */
   hasConfig(key: string): boolean {
-    return this.getConfigStmt.get(key) !== undefined;
+    return this.db.prepare('SELECT 1 FROM config WHERE key = ?').get(key) !== undefined;
   }
 
   setConfig(key: string, value: string): void {
@@ -2925,29 +2954,8 @@ export class Store {
     return { appended, wipedEvent };
   }
 
-  /** Settings.py:128-170 bounds; out-of-range persisted strings clamp, not reject. */
   getAutoswitchSettings(): AutoswitchSettings {
-    // settings.py:128-134: threshold and weeklyThreshold are 50..99.9.
-    const threshold = clampedConfigNumber(this.getConfig('autoswitch.threshold'), 90, 50, 99.9);
-    const weeklyRaw = this.getConfig('autoswitch.weeklyThreshold');
-    // settings.py:137-139: intervalSeconds is 15..3600 seconds.
-    const intervalSeconds = clampedConfigNumber(this.getConfig('autoswitch.intervalSeconds'), 60, 15, 3600);
-    // settings.py:141-143: cooldownSeconds is 0..86400 seconds.
-    const cooldownSeconds = clampedConfigNumber(this.getConfig('autoswitch.cooldownSeconds'), 300, 0, 86400);
-    // settings.py:145-147: hysteresisPct is 0..50.
-    const hysteresisPct = clampedConfigNumber(this.getConfig('autoswitch.hysteresisPct'), 10, 0, 50);
-    // settings.py:158-160: unhealthyTicks is an integer from 1..100.
-    const unhealthyTicks = clampedConfigNumber(this.getConfig('autoswitch.unhealthyTicks'), 3, 1, 100, true);
-    const strategyRaw = this.getConfig('autoswitch.strategy');
-    return {
-      threshold,
-      weeklyThreshold: weeklyRaw == null || weeklyRaw.trim() === '' ? null : clampedConfigNumber(weeklyRaw, threshold, 50, 99.9),
-      intervalSeconds,
-      cooldownSeconds,
-      hysteresisPct,
-      unhealthyTicks,
-      strategy: strategyRaw === 'consume-first' ? 'consume-first' : 'best',
-    };
+    return readAutoswitchSettings(this.db);
   }
 
   recordSwitch(row: {
@@ -3086,14 +3094,8 @@ export class Store {
     return listAnthropicAutoswitchBreakerRows(this.db);
   }
 
-  /** Recovery for a completed auto switch whose config timestamp did not land. */
   latestCommittedAnthropicAutoswitchAt(): number | undefined {
-    const row = this.db.prepare(`SELECT committed_at FROM switch_log
-      WHERE provider = 'anthropic' AND outcome = 'ok' AND trigger <> 'manual'
-        AND committed_at IS NOT NULL
-        AND (detail IS NULL OR detail <> 'fault-injection:breaker-rows:seed')
-      ORDER BY committed_at DESC, id DESC LIMIT 1`).get() as { committed_at: number } | undefined;
-    return row?.committed_at;
+    return readLatestCommittedAnthropicAutoswitchAt(this.db);
   }
 
   /** The actual transaction commit time for one successful Claude switch. */

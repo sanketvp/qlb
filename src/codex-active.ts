@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 
 import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, needsRefresh, type CodexAuthDocument, type CodexAuthStableWithStatResult } from './codex-auth';
-import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock } from './cc-locks';
-import { consumeCodexSlot, withCodexConsumeThenSwitchLocks, type CodexConsumeResult } from './codex-consume';
+import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised } from './cc-locks';
+import { consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
 import { codexIdentityParts, holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
 import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
 import { CodexStashUnverifiable } from './codex-slots';
@@ -178,12 +178,7 @@ export async function withActiveCodexLocks<T>(
   fn: (assertHeld: () => void) => Promise<T> | T,
 ): Promise<T> {
   if (deps.withLocks) return deps.withLocks(accountId, fn);
-  return withCodexConsumeThenSwitchLocks(deps.dbPath, accountId, (consumeLock, switchLock) =>
-    withCodexAuthLock({ ...deps.authLockOptions, ...(deps.lockTimeoutMs === undefined ? {} : { timeoutMs: deps.lockTimeoutMs }) }, (authLock) => fn(() => {
-      consumeLock.assertNotCompromised();
-      switchLock.assertNotCompromised();
-      authLock.assertNotCompromised();
-    })), { timeoutMs: deps.lockTimeoutMs });
+  return withCodexSlotLocks(deps.dbPath, accountId, deps.authLockOptions ?? {}, fn, { timeoutMs: deps.lockTimeoutMs });
 }
 
 type SettledRepublishClass = CodexRepublishResult;

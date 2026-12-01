@@ -107,7 +107,7 @@ The `retired` lifecycle phase does not admit `qlb codex import-active` (it is re
 
 1. Revert the flag and install that build, as in steps 1 and 2 above.
 2. Run `codex login` natively so Codex keeps working.
-3. Re-add the slot with `qlb codex add`. It runs its own isolated `codex login`, so the native login is untouched. When a slot with the same identity already exists, use `qlb codex add --replace <slot-id>`. A replace records an `identity-replaced` relogin, which the sweep records as a new stop.
+3. Re-add the slot with `qlb codex add`. It runs its own isolated `codex login`, so the native login is untouched. When a slot with the same identity already exists, use `qlb codex add --replace <slot-id>`. A replace records an `identity-replaced` relogin, which the sweep records as a new stop. When the replace refuses because the slot's Keychain item is missing or malformed, follow "A Codex slot's Keychain copy is missing or malformed" instead.
 4. Probe the latch, read the report, fix the cause, and clear through the newest stop the probe names, as in steps 5 to 8 above.
 
 The stages cannot restart in `retired`: `qlb codex stage start` and `qlb codex stage close` are admitted only in `cutover`, so they are refused with `phase=retired`. After the clear, Codex stays dark. Taking it live again from `retired` needs a lifecycle decision outside this runbook.
@@ -120,6 +120,24 @@ qlb codex latch clear
 qlb codex stage report
 qlb doctor
 qlb codex latch clear --through <stop-id> --reason "<one line: what the stop was and what fixed it>"
+```
+
+## A Codex slot's Keychain copy is missing or malformed
+
+A `slot-split` fence, or a refusal that names `qlb codex repair`, means that QLB's Keychain copy of a Codex slot is missing or does not hold a login of that slot's account. These steps work in the `cutting-over`, `cutover` and `retired` phases.
+
+1. Run `qlb codex repair --check`. It reads each slot's Keychain item and the native login, and changes nothing. It prints one line for each slot, with the slot's state and what to do.
+2. For each slot that the check lists as `missing` or `malformed`, run `codex login` as that account if the check says so. Then run `qlb codex repair <slot-id>`. The repair restores the item from the native login of the same account and records the restore. If the native login is another account, the repair refuses and changes nothing.
+3. If the account you want Codex on is not the one you repaired last, run `codex login` as that account.
+4. Run `qlb codex latch clear` with no flags. It checks the recovery again and prints anything that still blocks a clear.
+
+A slot that the check lists as `diverged` holds a valid login of its account at another fingerprint. The repair does not overwrite it, and no other `qlb` command resolves it yet.
+
+```bash
+qlb codex repair --check
+codex login
+qlb codex repair <slot-id>
+qlb codex latch clear
 ```
 
 ## Restarting after the fix

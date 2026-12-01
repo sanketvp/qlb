@@ -78,7 +78,6 @@ export {
   MACOS_SECURITY_TIMEOUT_MS,
 } from './credential-backends';
 
-/** Existing name used by migration / refresh-lease / credentials. */
 export type KeychainBackend = CredentialBackend;
 
 /** Spec Keychain table: account attribute for every QLB-owned `qlb:*` item. */

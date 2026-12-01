@@ -4,7 +4,9 @@ import { dirname, join } from 'node:path';
 
 import {
   ProperLockfileCompromised,
+  type CodexAuthLockOptions,
   type HeldProperLockfile,
+  withCodexAuthLock,
   withProperLockfile,
 } from './cc-locks';
 import {
@@ -81,6 +83,21 @@ export async function withCodexConsumeThenSwitchLocks<T>(
   const paths = codexLockPaths(dbPath, id);
   return withCodexOwnerTokenLock(paths.consume, (heldConsume) =>
     withCodexOwnerTokenLock(paths.switch, (heldSwitch) => fn(heldConsume, heldSwitch), timeoutMs), timeoutMs);
+}
+
+export async function withCodexSlotLocks<T>(
+  dbPath: string,
+  id: string,
+  authLock: CodexAuthLockOptions,
+  fn: (assertHeld: () => void) => Promise<T> | T,
+  { timeoutMs }: CodexSwitchLockOptions = {},
+): Promise<T> {
+  return withCodexConsumeThenSwitchLocks(dbPath, id, (heldConsume, heldSwitch) =>
+    withCodexAuthLock({ ...authLock, ...(timeoutMs === undefined ? {} : { timeoutMs }) }, (heldAuth) => fn(() => {
+      heldConsume.assertNotCompromised();
+      heldSwitch.assertNotCompromised();
+      heldAuth.assertNotCompromised();
+    })), { timeoutMs });
 }
 
 type SqlStore = Pick<Store, 'dbPath'>;

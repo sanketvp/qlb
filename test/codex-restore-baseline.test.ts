@@ -193,7 +193,6 @@ describe('Codex restore baseline', () => {
 
   it('a renewal that writes the Keychain successor and crashes before its DB commit checks differ:keychain', () => {
     const f = baselineFixture();
-    // refresh-lease.ts writes the successor to Keychain before bumpGrantGeneration.
     f.keychain.setSync(qlbKeychainService('xai', 'xai-default'), 'Grok (xAI)', '{"fixture":"successor"}');
     assert.deepEqual(checkRestorePrecondition(f.path, { keychain: f.keychain }), { verdict: 'differ', reasons: ['keychain'] });
   });

@@ -592,11 +592,9 @@ describe('store v5 schema (AC38)', () => {
     const store = openStore(':memory:');
     try {
       store.setConfig('autoswitch.threshold', '101');
-      store.setConfig('autoswitch.intervalSeconds', '1');
       store.setConfig('autoswitch.unhealthyTicks', '999');
       const settings = store.getAutoswitchSettings();
       assert.equal(settings.threshold, 99.9);
-      assert.equal(settings.intervalSeconds, 15);
       assert.equal(settings.unhealthyTicks, 100);
     } finally { store.close(); }
   });

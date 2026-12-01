@@ -233,7 +233,6 @@ function validBackup(backup: SingleGrantBackup | null): SingleGrantBackup | null
   return backup && (!backup.entryPresent || isValidEntry(backup.entry)) ? backup : null;
 }
 
-/** RefreshLease stamps writes with `${processUuid}:${operationUuid}`. */
 function isRefreshLeaseWriter(value: string | undefined): boolean {
   return typeof value === 'string'
     && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);

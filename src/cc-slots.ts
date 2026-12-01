@@ -14,7 +14,7 @@ import { chmod, link, lstat, mkdir, open, readdir, readFile, rm } from 'node:fs/
 import { join } from 'node:path';
 import { openStoreConnection, persistUsageObservation } from './store';
 import { assertAdmittedInConnection } from './lifecycle';
-import { credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
+import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
 import { withClaudeSwitchLock } from './cc-locks';
 import { recordRelogin } from './relogin';
 import { isCredentialNotFound } from './credential-backends';
@@ -136,6 +136,12 @@ export interface ClaudeSlotRepository {
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
   strikeDead(accountId: string, strike: ClaudeSlotStrike): 'struck' | 'already-dead' | 'lineage-moved';
   listSlots(): ClaudeSlot[];
+  /** Evidence `lineage` proves nothing here: `writeSlot` records it when its caller gave none. */
+  lineageUsed(accountId: string, fingerprint: string): boolean;
+  lineageProven(accountId: string, fingerprint: string): boolean;
+  identityAdopted(accountId: string, fingerprint: string): boolean;
+  /** When the owner last gave this account its login, or 0. A later one may belong to another organization. */
+  lastOwnerLoginAt(accountId: string): number;
   createSlot(slot: ClaudeSlot): void;
   /** Holds SQLite's write lock across the credential and metadata effects. */
   withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T>;
@@ -166,6 +172,7 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   private readonly importRuns = new Map<string, ImportRunRecord>();
   readonly accounts: Array<{ id: string; provider: string; label: string; status: string }> = [];
   readonly relogins: Array<{ provider: string; accountId: string; kind: string; detail?: string | null; evidence?: string | null }> = [];
+  private readonly replacedAt = new Map<string, number>();
   activeLogin: { provider: string; accountId: string; setBy: string } | null = null;
   generation = 0;
 
@@ -176,6 +183,28 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
 
   listSlots(): ClaudeSlot[] {
     return [...this.slots.values()].map(cloneSlot);
+  }
+
+  lineageUsed(accountId: string, fingerprint: string): boolean {
+    return [...this.slots.values()].some((slot) => slot.fingerprint === fingerprint)
+      || this.transitions.some((row) => row.fromFp === fingerprint
+        && (row.cause === 'post' || row.cause === 'stash-adopt'
+          || (row.accountId === accountId && (row.evidence === 'post' || row.evidence === 'oracle' || row.evidence === 'identity'))));
+  }
+
+  lineageProven(accountId: string, fingerprint: string): boolean {
+    return this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint
+      && (row.cause === 'stash-adopt' || row.evidence === 'post' || row.evidence === 'oracle' || row.evidence === 'identity' || row.evidence === 'import'));
+  }
+
+  identityAdopted(accountId: string, fingerprint: string): boolean {
+    return this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint
+      && row.cause === 'stash-adopt' && row.evidence === 'identity');
+  }
+
+  lastOwnerLoginAt(accountId: string): number {
+    return Math.max(this.replacedAt.get(accountId) ?? 0,
+      ...this.transitions.filter((row) => row.accountId === accountId && row.cause === 'add').map((row) => row.ts));
   }
 
   async withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T> {
@@ -322,6 +351,7 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
       this.activeLogin = { provider: ANTHROPIC_PROVIDER, accountId: input.accountId, setBy: 'adopt' };
     }
     this.relogins.push({ provider: ANTHROPIC_PROVIDER, accountId: input.accountId, kind: 'identity-replaced' });
+    this.replacedAt.set(input.accountId, input.now);
     this.generation += 1;
     return { kind: input.credentialUnchanged ? 'already-current' : 'replaced', slotNum: existing.slotNum ?? 0 };
   }
@@ -345,6 +375,26 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   currentGeneration(): number {
     return this.generation;
   }
+}
+
+function toSlot(row: Record<string, unknown>): ClaudeSlot {
+  return {
+    accountId: String(row.account_id), slotNum: row.slot_num as number | null,
+    email: row.email as string | null, alias: row.alias as string | null,
+    orgUuid: row.org_uuid as string | null, configJson: String(row.config_json),
+    fingerprint: row.fingerprint as string | null, prevFingerprint: row.prev_fingerprint as string | null,
+    threshold: row.threshold as number | null, dead: Number(row.dead) !== 0,
+    deadReason: row.dead_reason as string | null, deadAt: row.dead_at as number | null,
+    healedAt: row.healed_at as number | null, addedAt: Number(row.added_at),
+    lastActiveAt: row.last_active_at as number | null, source: row.source as string | null,
+    archivedAt: row.archived_at as number | null,
+  };
+}
+
+export function readClaudeSlots(db: ReturnType<typeof openStoreConnection>): ClaudeSlot[] {
+  return (db.prepare(`SELECT account_id, slot_num, email, alias, org_uuid, config_json,
+    fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
+    added_at, last_active_at, source, archived_at FROM claude_slots ORDER BY slot_num, account_id`).all() as Record<string, unknown>[]).map(toSlot);
 }
 
 /** SQLite adapter for the v5 `claude_slots`, `lineage_log`, and config tables. */
@@ -376,13 +426,38 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     const row = this.db.prepare(`SELECT account_id, slot_num, email, alias, org_uuid, config_json,
       fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
       added_at, last_active_at, source, archived_at FROM claude_slots WHERE account_id = ?`).get(accountId) as Record<string, unknown> | undefined;
-    return row ? this.toSlot(row) : null;
+    return row ? toSlot(row) : null;
+  }
+
+  lineageUsed(accountId: string, fingerprint: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM claude_slots WHERE fingerprint = ?
+      UNION ALL SELECT 1 FROM lineage_log WHERE provider = ? AND from_fp = ?
+        AND (cause IN ('post', 'stash-adopt') OR (account_id = ? AND evidence IN ('post', 'oracle', 'identity'))) LIMIT 1`)
+      .get(fingerprint, ANTHROPIC_PROVIDER, fingerprint, accountId) !== undefined;
+  }
+
+  lineageProven(accountId: string, fingerprint: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ?
+      AND (cause = 'stash-adopt' OR evidence IN ('post', 'oracle', 'identity', 'import')) LIMIT 1`)
+      .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+  }
+
+  identityAdopted(accountId: string, fingerprint: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ?
+      AND cause = 'stash-adopt' AND evidence = 'identity' LIMIT 1`)
+      .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+  }
+
+  lastOwnerLoginAt(accountId: string): number {
+    const row = this.db.prepare(`SELECT MAX(ts) AS ts FROM (
+      SELECT ts FROM lineage_log WHERE provider = ? AND account_id = ? AND cause = 'add'
+      UNION ALL SELECT ts FROM relogin_events WHERE provider = ? AND account_id = ? AND kind = 'identity-replaced')`)
+      .get(ANTHROPIC_PROVIDER, accountId, ANTHROPIC_PROVIDER, accountId) as { ts: number | null };
+    return row.ts ?? 0;
   }
 
   listSlots(): ClaudeSlot[] {
-    return (this.db.prepare(`SELECT account_id, slot_num, email, alias, org_uuid, config_json,
-      fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
-      added_at, last_active_at, source, archived_at FROM claude_slots ORDER BY slot_num, account_id`).all() as Record<string, unknown>[]).map((row) => this.toSlot(row));
+    return readClaudeSlots(this.db);
   }
 
   async withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T> {
@@ -648,20 +723,6 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       row.ts, row.provider, row.accountId, row.fromFp, row.toFp, row.cause, row.by, row.evidence ?? null,
     );
   }
-
-  private toSlot(row: Record<string, unknown>): ClaudeSlot {
-    return {
-      accountId: String(row.account_id), slotNum: row.slot_num as number | null,
-      email: row.email as string | null, alias: row.alias as string | null,
-      orgUuid: row.org_uuid as string | null, configJson: String(row.config_json),
-      fingerprint: row.fingerprint as string | null, prevFingerprint: row.prev_fingerprint as string | null,
-      threshold: row.threshold as number | null, dead: Number(row.dead) !== 0,
-      deadReason: row.dead_reason as string | null, deadAt: row.dead_at as number | null,
-      healedAt: row.healed_at as number | null, addedAt: Number(row.added_at),
-      lastActiveAt: row.last_active_at as number | null, source: row.source as string | null,
-      archivedAt: row.archived_at as number | null,
-    };
-  }
 }
 
 export interface UnclaimedRecord {
@@ -712,6 +773,7 @@ export interface ClaudeSlotsOptions {
   afterStashReservation?: () => void | Promise<void>;
   /** Serializes externally-visible slot writers with the consume gate. */
   withSwitchLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  onDeadStrike?: (accountId: string, reason: ClaudeSlotStrike['reason']) => void;
 }
 
 export interface ReadSlotOptions {
@@ -832,11 +894,23 @@ export class ClaudeSlots {
     return this.options.repository.getSlot(accountId);
   }
 
+  lineageProven(accountId: string, fingerprint: string): boolean {
+    return this.options.repository.lineageProven(accountId, fingerprint);
+  }
+
+  identityAdopted(accountId: string, fingerprint: string): boolean {
+    return this.options.repository.identityAdopted(accountId, fingerprint);
+  }
+
   async strikeDead(accountId: string, strike: ClaudeSlotStrike): Promise<'struck' | 'already-dead' | 'lineage-moved'> {
     assertSlotId(accountId);
-    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+    const outcome = await this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
       this.options.repository.strikeDead(accountId, strike),
     ));
+    if (outcome === 'struck') {
+      try { this.options.onDeadStrike?.(accountId, strike.reason); } catch { /* the strike is already durable */ }
+    }
+    return outcome;
   }
 
   async createSlot(input: CreateClaudeSlotInput): Promise<ClaudeSlot> {
@@ -1189,11 +1263,51 @@ export class ClaudeSlots {
     });
   }
 
-  /** Restores an S36 record only when it was issued from the destination account's lineage. */
+  /** Restores an S36 record issued from the destination account's lineage, or an unused one proven to be its own once the slot is dead. */
   async restoreUnclaimed(timestamp: string, accountId: string): Promise<RestoreUnclaimedResult> {
+    return this.switchLock(() => this.restoreStash(timestamp, accountId, async (slot) => slot.dead === true));
+  }
+
+  async newestUnusedIdentityStash(accountId: string): Promise<{ stashId: string; credential: string } | null> {
+    assertSlotId(accountId);
+    for (const entry of (await this.unclaimedEntries()).reverse()) {
+      if (entry.accountId != null && entry.accountId !== accountId) continue;
+      let record: UnclaimedRecord;
+      try {
+        record = await this.readUnclaimed(entry.stashId);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'unclaimed credential not found') continue;
+        throw new Error('unclaimed credential unavailable');
+      }
+      if (this.unusedIdentityStash(record, entry.createdAt, accountId)) return { stashId: entry.stashId, credential: record.credential };
+    }
+    return null;
+  }
+
+  /** The caller holds the consume and switch locks. */
+  async adoptIdentityStash(stashId: string, accountId: string, deadFp: string): Promise<void> {
+    await this.restoreStash(stashId, accountId, async () => {
+      const current = await this.readExistingCredential(accountId);
+      return current != null && this.fingerprint(current) === deadFp;
+    });
+  }
+
+  /** Only a switch that proved the owner by profile tags an account without a consumed lineage. */
+  private unusedIdentityStash(record: UnclaimedRecord, createdAt: number, accountId: string): boolean {
+    return record.accountId === accountId && !record.consumedFp
+      && createdAt >= this.options.repository.lastOwnerLoginAt(accountId)
+      && buildRefreshRequest(record.credential).kind === 'request'
+      && !this.options.repository.lineageUsed(accountId, this.fingerprint(record.credential));
+  }
+
+  private async restoreStash(
+    timestamp: string,
+    accountId: string,
+    acceptsIdentity: (slot: ClaudeSlot) => Promise<boolean>,
+  ): Promise<RestoreUnclaimedResult> {
     this.assertExistingTimestamp(timestamp);
     assertSlotId(accountId);
-    return this.switchLock(async () => this.withSlotWrite(accountId, async () => {
+    return this.withSlotWrite(accountId, async () => {
       await this.options.repository.withWriteTransaction(async (onRollback) => {
         const record = await this.readUnclaimed(timestamp);
         if (record.accountId != null && record.accountId !== accountId) {
@@ -1205,8 +1319,11 @@ export class ClaudeSlots {
         }
         const slot = this.options.repository.getSlot(accountId);
         if (!slot) throw new Error('Claude slot not found');
-        if (!record.consumedFp || record.consumedFp !== slot.fingerprint) throw new Error('unclaimed lineage mismatch');
-        await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence: 'lineage' }, onRollback);
+        const successor = Boolean(record.consumedFp) && record.consumedFp === slot.fingerprint;
+        if (!successor && (!entry || !this.unusedIdentityStash(record, entry.createdAt, accountId) || !await acceptsIdentity(slot))) {
+          throw new Error('unclaimed lineage mismatch');
+        }
+        await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence: successor ? 'lineage' : 'identity' }, onRollback);
       });
       try {
         // The safety copy is only disposable after its slot metadata commit.
@@ -1217,7 +1334,7 @@ export class ClaudeSlots {
         // The restore is durable, but callers must disclose the retained copy.
         return { cleanupPending: true };
       }
-    }));
+    });
   }
 
   private async unclaimedEntries(): Promise<UnclaimedIndexEntry[]> {

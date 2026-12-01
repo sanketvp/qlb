@@ -953,6 +953,25 @@ describe('qlb doctor', () => {
     assert.deepEqual(listHealthLog(config.dbPath), []);
   });
 
+  it('doctorQlb warns about a Pi session started in the deployment second and passes one second later', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-doctor-pi-stale-'));
+    const config = defaultConfig(home);
+    const store = openStore(config.dbPath);
+    store.setConfig('pi.deployedAt', String(Date.parse('Sat Oct 25 12:00:00 2025') / 1_000));
+    store.close();
+    const row = async (startedAt: string) => {
+      const report = await doctorQlb(config, {
+        command: () => 'ok', hostCommand: () => '', hostPlatform: 'linux', piProcessList: () => `  101 ${startedAt} pi\n`,
+      });
+      return report.checks.find((entry) => entry.name === 'pi:stale-sessions');
+    };
+
+    const warned = await row('Sat Oct 25 12:00:00 2025');
+    assert.equal(warned?.level, 'WARN');
+    assert.deepEqual(warned?.detail, [{ pid: 101, startedAt: 'Sat Oct 25 12:00:00 2025' }]);
+    assert.equal((await row('Sat Oct 25 12:00:01 2025'))?.level, 'PASS');
+  });
+
   it('doctor stdout and --json redact a token-shaped check message', () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-doctor-cli-redact-'));
     const token = 'sk-abcdefghijklmnopqr';
