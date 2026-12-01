@@ -345,6 +345,29 @@ export async function processLstart(pid: number, options: CodexSessionsOptions =
   }
 }
 
+export type ProcessLiveness = 'alive' | 'dead' | 'unknown';
+
+const LSTART = /^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
+
+/**
+ * stillTheSameProcess is also false when `ps` gives no answer. Here `dead` needs
+ * evidence: the kernel knows no such pid, or the pid has another start time.
+ */
+export async function processLiveness(
+  recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
+  options: CodexSessionsOptions = {},
+): Promise<ProcessLiveness> {
+  try {
+    process.kill(recorded.pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return 'dead';
+  }
+  let lstart: string | null;
+  try { lstart = await processLstart(recorded.pid, options); } catch { return 'unknown'; }
+  if (lstart === null || !LSTART.test(lstart) || !LSTART.test(recorded.lstart)) return 'unknown';
+  return lstart === recorded.lstart ? 'alive' : 'dead';
+}
+
 function notPublished(row: CodexSwitchLogRow): boolean {
   return row.outcome === 'failed' && row.detail === 'not-published' && row.publishedAt === null;
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ import {
   holderEras,
   holderSets,
   list,
+  processLiveness,
   readCodexSwitchHistory,
   renewers,
   stillTheSameProcess,
@@ -541,6 +543,21 @@ describe('Codex session process list and holder eras', () => {
       }),
       /ps unavailable/,
     );
+  });
+
+  it('calls a process dead only on evidence, and unknown when ps gives no start time', async () => {
+    const exits = (code: number | string) => async () => { throw Object.assign(new Error('ps failed'), { code }); };
+    const live = (runPs: () => Promise<string>, lstart = lstarts.before) => processLiveness({ pid: process.pid, lstart }, { runPs });
+
+    assert.equal(await live(async () => `${lstarts.before}\n`), 'alive');
+    assert.equal(await live(async () => lstarts.afterThird), 'dead');
+    for (const runPs of [async () => '', async () => 'unavailable', async () => lstarts.afterThird.slice(0, -5), exits(1), exits(2), exits('EACCES')]) {
+      assert.equal(await live(runPs), 'unknown');
+    }
+    assert.equal(await live(async () => lstarts.afterThird, 'not a start time'), 'unknown');
+
+    const gone = spawnSync(process.execPath, ['--version']);
+    assert.equal(await processLiveness({ pid: gone.pid, lstart: lstarts.before }, { runPs: exits(2) }), 'dead');
   });
 
   it('retains ordinary ok-era ordering for diagnostics', () => {

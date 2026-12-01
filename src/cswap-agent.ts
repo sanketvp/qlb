@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import { listCswapProcessesAsync, listCswapProcessesToSignalAsync } from './cswap-processes';
@@ -455,9 +455,9 @@ export function launchctlCswapAgent(deps: LaunchctlCswapAgentDependencies): Cswa
     // launchctl bootout can return before launchd has finished tearing the job down.
     bootout: async () => {
       const requested = operation(deps, ['bootout', `${domain()}/${CSWAP_AGENT_LABEL}`], true);
-      if (!requested.ok) return requested;
       for (let poll = 0; poll < BOOTOUT_POLLS; poll += 1) {
         if (inspectCswapAgent(deps) === 'not-loaded') return { ok: true };
+        if (!requested.ok) return requested;
         await deps.sleep(POLL_MS);
       }
       return { ok: false, code: 'cswap-bootout-timeout' };
@@ -748,7 +748,8 @@ export function productionLaunchctlCswapAgent(
   return makeAgent({
     exec: (file, args) => String(execFileSync(file, [...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })),
     fs: {
-      exists: existsSync,
+      // existsSync is also false for a path that cannot be looked up.
+      exists: (path) => statSync(path, { throwIfNoEntry: false }) !== undefined,
       mkdir: (path) => mkdirSync(path, { recursive: true, mode: 0o700 }),
       readFile: (path) => readFileSync(path, 'utf8'),
       rename: renameSync,

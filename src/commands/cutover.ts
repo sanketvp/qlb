@@ -1,20 +1,20 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { uptime } from 'node:os';
 import { join } from 'node:path';
 
-import { processLstart, stillTheSameProcess } from '../codex-sessions';
+import { processLiveness, processLstart } from '../codex-sessions';
 import { productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
 import { runUndoCswapCommand, type UndoCswapCommandDependencies } from './undo-cswap';
 import {
   abortCutoverBegin,
   assertAdmitted,
-  claimCutoverBegin,
   completeCutoverBegin,
   commitCutover,
   CUTOVER_BEGIN_IN_PROGRESS,
   phase,
   phaseForConnection,
-  readCutoverBeginOwner,
+  readCutoverBeginRecord,
+  replaceCutoverBeginRecord,
   startCutoverBegin,
   type CutoverBeginOwner,
   type LifecycleRow,
@@ -88,32 +88,64 @@ async function compensateBegin(
   };
 }
 
-/** A marker without a readable owner can only be judged by the boot it was written in. */
-async function beginIsDead(row: LifecycleRow, owner: CutoverBeginOwner | null): Promise<boolean> {
-  if (owner) return !(await stillTheSameProcess(owner));
-  return row.beganAt < Date.now() - uptime() * 1000;
+/**
+ * Only a successful bootout proves that launchd no longer lists C-swap. Until
+ * then restorePlist would take a dying job for a running one, so the begin keeps
+ * its marker and owner for `cutover abort` to retry.
+ */
+async function stopCswap(agent: CswapAgent, row: LifecycleRow): Promise<CutoverBeginResult | null> {
+  let stopped: CswapAgentResult;
+  try { stopped = await agent.bootout(); } catch (err) { stopped = { ok: false, code: err instanceof Error ? err.message : String(err) }; }
+  if (stopped.ok) return null;
+  return {
+    ok: false, code: stopped.code ?? 'cswap-agent-failed', state: row.state,
+    nextStep: 'C-swap may still be stopping. Run: qlb cutover abort',
+  };
 }
 
-async function recoverInterruptedBegin(store: Store, row: LifecycleRow, agent: CswapAgent): Promise<CutoverBeginResult> {
-  const refused = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
-  const { raw, owner } = readCutoverBeginOwner(store, row.id);
-  if (!(await beginIsDead(row, owner))) return refused;
+/** macOS adjusts kern.boottime when the clock is set. The boot session id never changes within a boot. */
+function readBootSession(): string | null {
+  try {
+    const id = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return id === '' ? null : id;
+  } catch { return null; }
+}
+
+async function recoverInterruptedBegin(
+  store: Store, row: LifecycleRow, agent: CswapAgent, bootSession: () => string | null,
+): Promise<CutoverBeginResult> {
+  const refused: CutoverBeginResult = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
+  const { raw, record } = readCutoverBeginRecord(store, row.id);
+  if (record !== null && 'pid' in record) {
+    const owner = await processLiveness(record);
+    if (owner === 'unknown') {
+      return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, then run: qlb cutover abort` };
+    }
+    if (owner === 'alive') return refused;
+  } else {
+    const boot = bootSession();
+    if (boot === null) return { ...refused, nextStep: 'QLB cannot read kern.bootsessionuuid with sysctl. Fix that, then run: qlb cutover abort' };
+    if (record === null) replaceCutoverBeginRecord(store, row.id, raw, { bootSession: boot });
+    if (record === null || record.bootSession === boot) {
+      return { ...refused, nextStep: 'This marker does not name its process. Restart the Mac, then run: qlb cutover abort' };
+    }
+  }
   const self = await ownProcess();
-  if (!claimCutoverBegin(store, row.id, raw, self)) return refused;
-  // The dead begin's bootout may still be tearing the job down, and restorePlist
-  // does not bootstrap a job that launchd still lists.
-  const bootout = await agent.bootout();
-  if (!bootout.ok) return { ok: false, code: bootout.code ?? 'cswap-agent-failed', state: row.state };
+  if (!replaceCutoverBeginRecord(store, row.id, raw, self)) return refused;
+  const unresolved = await stopCswap(agent, row);
+  if (unresolved) return unresolved;
   const result = await compensateBegin(store, row.id, self, agent, 'cutover-begin-interrupted');
   return result.state === 'aborted' ? { ...result, nextStep: `qlb lifecycle close ${row.id} --note <why>` } : result;
 }
 
 /** Exported for AC49's injected C-swap-agent fake. */
-export async function cutoverBegin(storePath: string, agent: CswapAgent = unavailableCswapAgent): Promise<CutoverBeginResult> {
+export async function cutoverBegin(
+  storePath: string, agent: CswapAgent = unavailableCswapAgent, bootSession: () => string | null = readBootSession,
+): Promise<CutoverBeginResult> {
   const store = openStore(storePath);
   try {
     const admission = assertAdmitted(store, 'cutover-begin');
-    if (admission.code === CUTOVER_BEGIN_IN_PROGRESS) return await recoverInterruptedBegin(store, admission.row!, agent);
+    if (admission.code === CUTOVER_BEGIN_IN_PROGRESS) return await recoverInterruptedBegin(store, admission.row!, agent, bootSession);
     if (!admission.ok) return { ok: false, code: admission.code, state: admission.row!.state };
 
     const owner = await ownProcess();
@@ -128,9 +160,12 @@ export async function cutoverBegin(storePath: string, agent: CswapAgent = unavai
       return { ok: false, code: `phase=${current.state}`, state: current.state };
     }
 
+    const unresolved = await stopCswap(agent, row);
+    if (unresolved) return unresolved;
+
     let failureCode: string | undefined;
     try {
-      for (const operation of [agent.bootout, agent.disable, agent.movePlist]) {
+      for (const operation of [agent.disable, agent.movePlist]) {
         const result = await operation.call(agent);
         if (result.ok) continue;
         failureCode = result.code ?? 'cswap-agent-failed';
@@ -157,6 +192,7 @@ export async function cutoverBegin(storePath: string, agent: CswapAgent = unavai
 export interface CutoverCommandDeps {
   /** Tests replace the S57 C-swap agent before the command begins its transaction. */
   makeAgent?: (ctx: CommandContext) => CswapAgent;
+  bootSession?: () => string | null;
   /** G18's hand-back seams; tests inject every process and plist effect. */
   undoCswap?: UndoCswapCommandDependencies;
 }
@@ -175,7 +211,7 @@ function printFollowUp(ctx: CommandContext, { warning, nextStep }: CutoverBeginR
 function reportRecoveryAbort(ctx: CommandContext, result: CutoverBeginResult, asJson: boolean): number {
   const { code, state, warning, nextStep } = result;
   const aborted = state === 'aborted';
-  if (asJson) json(ctx, aborted ? { ok: true, state, warning, nextStep } : { ok: false, code });
+  if (asJson) json(ctx, aborted ? { ok: true, state, warning, nextStep } : { ok: false, code, nextStep });
   else {
     ctx.stderr(aborted ? `cutover aborted: ${code}` : `cutover abort refused: ${code}`);
     printFollowUp(ctx, result);
@@ -211,7 +247,7 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
       else ctx.stderr(result.ok ? 'cutover begin dry-run: preconditions pending later slices' : `cutover begin refused: phase=${current.state}`);
       return result.ok ? 0 : 3;
     }
-    const result = await cutoverBegin(ctx.config.dbPath, makeAgent(ctx));
+    const result = await cutoverBegin(ctx.config.dbPath, makeAgent(ctx), deps.bootSession);
     if (beginArgs.json) json(ctx, result);
     else {
       ctx.stderr(result.ok ? 'cutover begin admitted' : `cutover begin refused: ${result.code}`);
@@ -239,7 +275,7 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
     try {
       const admission = assertAdmitted(store, 'cutover-abort');
       if (admission.code === CUTOVER_BEGIN_IN_PROGRESS) {
-        const result = await recoverInterruptedBegin(store, admission.row!, makeAgent(ctx));
+        const result = await recoverInterruptedBegin(store, admission.row!, makeAgent(ctx), deps.bootSession ?? readBootSession);
         return reportRecoveryAbort(ctx, result, rest[0] === '--json');
       }
       if (!admission.ok) {

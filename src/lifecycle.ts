@@ -432,12 +432,17 @@ export async function withRetirementMutationLock<T>(
 }
 
 export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'>;
+/** For a marker that names no process: the boot in which QLB first saw it. */
+export interface CutoverBeginSighting { bootSession: string }
+export type CutoverBeginRecord = CutoverBeginOwner | CutoverBeginSighting;
 
-function ownerValue(lifecycleId: number, owner: CutoverBeginOwner): string {
-  return JSON.stringify({ lifecycleId, pid: owner.pid, lstart: owner.lstart });
+function recordValue(lifecycleId: number, record: CutoverBeginRecord): string {
+  return JSON.stringify('pid' in record
+    ? { lifecycleId, pid: record.pid, lstart: record.lstart }
+    : { lifecycleId, bootSession: record.bootSession });
 }
 
-function writeOwner(db: DatabaseSync, value: string): void {
+function writeRecord(db: DatabaseSync, value: string): void {
   db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     .run(CUTOVER_BEGIN_OWNER_KEY, value);
 }
@@ -446,28 +451,31 @@ export function startCutoverBegin(store: Store, owner: CutoverBeginOwner, now: n
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const row = insertCuttingOver(db, now, CUTOVER_BEGIN_IN_PROGRESS);
-    writeOwner(db, ownerValue(row.id, owner));
+    writeRecord(db, recordValue(row.id, owner));
     return row;
   });
 }
 
-export function readCutoverBeginOwner(store: Store, id: number): { raw: string | null; owner: CutoverBeginOwner | null } {
-  const raw = withDb(store, (db) => configValue(db, CUTOVER_BEGIN_OWNER_KEY));
-  if (raw === null) return { raw, owner: null };
-  let value: Partial<CutoverBeginOwner & { lifecycleId: number }> | null;
-  try { value = JSON.parse(raw); } catch { return { raw, owner: null }; }
-  if (value?.lifecycleId !== id || !Number.isSafeInteger(value.pid) || value.pid! <= 0
-    || typeof value.lstart !== 'string' || value.lstart === '') return { raw, owner: null };
-  return { raw, owner: { pid: value.pid!, lstart: value.lstart } };
+function parseRecord(raw: string | null, id: number): CutoverBeginRecord | null {
+  let value: Partial<CutoverBeginOwner & CutoverBeginSighting & { lifecycleId: number }> | null;
+  try { value = JSON.parse(raw ?? 'null'); } catch { return null; }
+  if (value?.lifecycleId !== id) return null;
+  if (Number.isSafeInteger(value.pid) && value.pid! > 0 && typeof value.lstart === 'string') return { pid: value.pid!, lstart: value.lstart };
+  return typeof value.bootSession === 'string' ? { bootSession: value.bootSession } : null;
 }
 
-export function claimCutoverBegin(store: Store, id: number, previousRaw: string | null, owner: CutoverBeginOwner): boolean {
+export function readCutoverBeginRecord(store: Store, id: number): { raw: string | null; record: CutoverBeginRecord | null } {
+  const raw = withDb(store, (db) => configValue(db, CUTOVER_BEGIN_OWNER_KEY));
+  return { raw, record: parseRecord(raw, id) };
+}
+
+export function replaceCutoverBeginRecord(store: Store, id: number, previousRaw: string | null, record: CutoverBeginRecord): boolean {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const current = phaseForConnection(db);
     if (current.id !== id || current.state !== 'cutting-over' || current.note !== CUTOVER_BEGIN_IN_PROGRESS) return false;
     if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== previousRaw) return false;
-    writeOwner(db, ownerValue(id, owner));
+    writeRecord(db, recordValue(id, record));
     return true;
   });
 }
@@ -475,7 +483,7 @@ export function claimCutoverBegin(store: Store, id: number, previousRaw: string 
 function endCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, update: (db: DatabaseSync) => number | bigint): boolean {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
-    if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== ownerValue(id, owner) || update(db) !== 1) return false;
+    if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== recordValue(id, owner) || update(db) !== 1) return false;
     db.prepare('DELETE FROM config WHERE key = ?').run(CUTOVER_BEGIN_OWNER_KEY);
     return true;
   });
