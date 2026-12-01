@@ -576,8 +576,10 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     }
 
     it('heals the dead slot and removes the stash', async () => {
-      const { slots, stashDir } = await tagged({ dead: true });
+      const { slots, stashDir, repository } = await tagged({ dead: true });
       assert.deepEqual(await slots.restoreUnclaimed(ID, 'account-a'), { cleanupPending: false });
+      const restored = repository.transitions.at(-1);
+      assert.deepEqual([restored?.cause, restored?.evidence], ['stash-adopt', 'identity']);
       assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('issued'));
       assert.equal(slots.getSlot('account-a')?.dead, false);
       assert.deepEqual(await listStashes(stashDir, 'anthropic'), []);
@@ -661,13 +663,30 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
         }));
       }
 
+      for (const { cause, evidence, proven } of [
+        { cause: 'post', evidence: 'post', proven: true },
+        { cause: 'adopt', evidence: 'oracle', proven: true },
+        { cause: 'replace', evidence: 'identity', proven: true },
+        { cause: 'import', evidence: 'import', proven: true },
+        { cause: 'stash-adopt', evidence: 'lineage', proven: true },
+        { cause: 'adopt', evidence: 'lineage', proven: false },
+      ] as const) {
+        it(`${proven ? 'proves' : 'does not prove'} the owner of a token by ${cause} with ${evidence} evidence, and only that owner`, () => withSlots(async (slots) => {
+          await slots.writeSlot('account-a', credential('kept'), { cause, evidence });
+          const lineage = (await slots.readSlot('account-a')).fingerprint;
+          await slots.writeSlot('account-a', credential('after'), { cause: 'post', evidence: 'post' });
+          assert.equal(slots.lineageProven('account-a', lineage), proven);
+          assert.equal(slots.lineageProven('account-b', lineage), false);
+        }));
+      }
+
       it('passes over a stash with nothing to refresh, another account\'s stash and a known successor', () => withSlots(async (slots) => {
-        await slots.stashUnclaimed('usable', credential('kept'), undefined, 'account-a');
-        await slots.stashUnclaimed('successor', credential('issued'), 'sha256:consumed', 'account-a');
-        await slots.stashUnclaimed('foreign', credential('foreign'), undefined, 'account-b');
-        await slots.stashUnclaimed('untagged', credential('untagged'));
-        await slots.stashUnclaimed('access-only', JSON.stringify({ claudeAiOauth: { accessToken: 'access-only', expiresAt: 1 } }), undefined, 'account-a');
-        assert.equal((await slots.newestIdentityStash('account-a'))?.stashId, 'usable');
+        await slots.stashUnclaimed('1-usable', credential('kept'), undefined, 'account-a');
+        await slots.stashUnclaimed('2-successor', credential('issued'), 'sha256:consumed', 'account-a');
+        await slots.stashUnclaimed('3-foreign', credential('foreign'), undefined, 'account-b');
+        await slots.stashUnclaimed('4-untagged', credential('untagged'));
+        await slots.stashUnclaimed('5-access-only', JSON.stringify({ claudeAiOauth: { accessToken: 'access-only', expiresAt: 1 } }), undefined, 'account-a');
+        assert.equal((await slots.newestIdentityStash('account-a'))?.stashId, '1-usable');
       }));
     });
   }
