@@ -5,10 +5,10 @@ import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { ClaudeCodeLockTimeout, withCodexAuthLock } from '../src/cc-locks';
+import { ClaudeCodeLockTimeout, withCodexAuthLock, withProperLockfile } from '../src/cc-locks';
 import { addCodexAccount, CodexAddError, productionCodexAddDeps } from '../src/codex-add';
 import { codexFingerprint, type CodexAuthStableResult } from '../src/codex-auth';
-import { withCodexConsumeThenSwitchLocks } from '../src/codex-consume';
+import { CODEX_SWITCH_LOCK_STALE_MS, codexLockPaths, withCodexSwitchLock } from '../src/codex-consume';
 import { classifyCodexSlotItem } from '../src/codex-repair';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
@@ -165,6 +165,30 @@ describe('qlb codex repair', () => {
     }
   });
 
+  it('--check and repair use the login in CODEX_HOME, never an older default auth.json', async () => {
+    const h = harness();
+    try {
+      h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+      writeFileSync(h.authPath, JSON.stringify(codexDocument('s', 'stale')));
+      const codexHome = h.ctx.env.CODEX_HOME = join(h.root, 'codex');
+      mkdirSync(codexHome);
+      writeFileSync(join(codexHome, 'auth.json'), JSON.stringify(codexDocument('b', 'head')));
+      const before = snapshot(h);
+      assert.equal(await h.run(['--check']), 3);
+      assert.deepEqual(h.stdout, [`${S} missing → log in to Codex as this account first (codex login), then run qlb codex repair ${S}`]);
+      assert.equal(await h.run([S]), 3);
+      assert.match(h.stderr.join('\n'), /^codex repair refused: live-not-slot;/);
+      assert.deepEqual(h.keychain.writes, []);
+      assert.equal(snapshot(h), before);
+
+      const current = codexDocument('s', 'current');
+      writeFileSync(join(codexHome, 'auth.json'), JSON.stringify(current));
+      assert.equal(await h.run([S]), 0);
+      assert.deepEqual(JSON.parse(h.keychain.getSync(item(), QLB_KEYCHAIN_ACCOUNT)), current);
+      assert.equal(slotRow(h)!.fingerprint, codexFingerprint(current));
+    } finally { h.close(); }
+  });
+
   it('refuses with zero writes for every state and live login it cannot repair from (T4-T8)', async () => {
     const other = codexDocument('other', 'head');
     const cases: Array<{ name: string; setup: (h: Harness) => void; readLive?: () => Promise<CodexAuthStableResult>; exit: number; refusal: string }> = [
@@ -217,9 +241,11 @@ describe('qlb codex repair', () => {
       const held = new Promise<void>((resolve) => { release = resolve; });
       const repair = h.run([S], async () => { entered(); await held; return { status: 'ok', doc: h.head }; });
       await inside;
-      await assert.rejects(withCodexConsumeThenSwitchLocks(h.dbPath, S, () => undefined, { timeoutMs: 50 }), ClaudeCodeLockTimeout);
-      await assert.rejects(withCodexAuthLock({ home: h.home, env: h.ctx.env, timeoutMs: 50, retryMinMs: 1, retryJitterMs: 1 }, () => undefined),
-        ClaudeCodeLockTimeout);
+      const quick = { timeoutMs: 50, retryMinMs: 1, retryJitterMs: 1 };
+      await assert.rejects(withProperLockfile(codexLockPaths(h.dbPath, S).consume, { ...quick, stalenessMs: CODEX_SWITCH_LOCK_STALE_MS }, () => undefined),
+        ClaudeCodeLockTimeout, 'consume');
+      await assert.rejects(withCodexSwitchLock(h.dbPath, () => undefined, quick), ClaudeCodeLockTimeout, 'switch');
+      await assert.rejects(withCodexAuthLock({ home: h.home, env: h.ctx.env, ...quick }, () => undefined), ClaudeCodeLockTimeout, 'auth');
       release();
       assert.equal(await repair, 0);
     } finally { h.close(); }
@@ -284,6 +310,10 @@ describe('qlb codex repair', () => {
       assert.equal(await h.run(['--check'], onM), 3);
       h.sql("DELETE FROM codex_slots WHERE account_id <> ?", S);
       assert.equal(await h.run(['--check'], onM), 0);
+      h.sql("UPDATE config SET value = NULL WHERE key = 'codex.recoveryFence'");
+      h.stdout.length = 0;
+      assert.equal(await h.run(['--check', '--json'], onM), 0);
+      assert.equal(JSON.parse(h.stdout[0]!).fence, 'switch-recovery-malformed');
       assert.deepEqual(h.keychain.writes, []);
 
       h.stdout.length = 0;
