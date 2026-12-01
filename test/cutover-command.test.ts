@@ -155,6 +155,7 @@ test('commit records release_sha', async () => {
 
 const DEPLOYED = { 'pi.deployedAt': String(Date.parse('Sat Oct 25 12:00:00 2025') / 1_000) };
 const PI_STARTED_BEFORE_DEPLOY = '  101 Sat Oct 25 11:59:59 2025 pi\n';
+const PI_STARTED_IN_DEPLOY_SECOND = '  103 Sat Oct 25 12:00:00 2025 pi\n';
 const PI_STARTED_AFTER_DEPLOY = '  102 Sat Oct 25 12:00:01 2025 pi\n';
 
 function preparePiCommit(dbPath: string, config: Record<string, string>, targetProvider = 'anthropic'): void {
@@ -190,6 +191,7 @@ for (const route of [['--pi-deferred'], []]) {
   test(`${label} with a shared Pi target refuses while a stale Pi session is alive or cannot be ruled out`, async () => {
     const cases: Array<{ name: string; list: () => string; code: string; config?: Record<string, string> }> = [
       { name: 'stale session', list: () => PI_STARTED_BEFORE_DEPLOY + PI_STARTED_AFTER_DEPLOY, code: 'pi-stale-sessions-shared' },
+      { name: 'start in the deployment second', list: () => PI_STARTED_IN_DEPLOY_SECOND, code: 'pi-stale-sessions-shared' },
       { name: 'stored counts are ignored', list: () => PI_STARTED_BEFORE_DEPLOY, code: 'pi-stale-sessions-shared',
         config: { ...DEPLOYED, 'pi.staleSessionCount': '0', 'pi.staleSessions': 'false' } },
       { name: 'unreadable ps output', list: () => 'not a ps record', code: 'pi-stale-sessions-unknown' },
@@ -219,7 +221,7 @@ for (const route of [['--pi-deferred'], []]) {
   });
 }
 
-test('commit reads the process table in any locale and past 1 MiB', async () => {
+test('commit finds a stale session in any locale and past 1 MiB of process table', async () => {
   const f = fixture();
   const saved = { QLB_TEST_MODE: process.env.QLB_TEST_MODE, PATH: process.env.PATH, LC_ALL: process.env.LC_ALL };
   try {
@@ -229,8 +231,8 @@ test('commit reads the process table in any locale and past 1 MiB', async () => 
     writeFileSync(join(bin, 'ps'), [
       '#!/bin/sh',
       'if [ "$LC_ALL" = C ]; then date="Sat Oct 25"; else date="Sat 25 Oct"; fi',
-      'echo "  102 $date 12:00:01 2025 pi"',
       'awk -v d="$date" \'BEGIN { p = sprintf("%1000s", ""); gsub(/ /, "x", p); for (i = 0; i < 1100; i++) print "  " 1000 + i " " d " 12:00:01 2025 node " p }\'',
+      'echo "  101 $date 11:59:59 2025 pi"',
       '',
     ].join('\n'));
     chmodSync(join(bin, 'ps'), 0o755);
@@ -238,7 +240,8 @@ test('commit reads the process table in any locale and past 1 MiB', async () => 
     process.env.PATH = `${bin}:${saved.PATH}`;
     process.env.LC_ALL = 'en_GB.UTF-8';
 
-    assert.equal(await createCutoverCommand().execute!(['commit', '--pi-deferred', '--json'], f.context), 0, f.output.join('\n'));
+    assert.equal(await createCutoverCommand().execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.equal(JSON.parse(f.output[0]!).code, 'pi-stale-sessions-shared');
   } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
