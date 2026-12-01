@@ -445,6 +445,25 @@ describe('release install (AC45)', () => {
     }
   });
 
+  it('installs over a database file whose only transaction was killed before it committed', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-killed-creation-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const killed = spawnSync(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA cache_size = 1; BEGIN IMMEDIATE; CREATE TABLE rows (value TEXT); INSERT INTO rows VALUES (hex(zeroblob(100000)))');
+      process.kill(process.pid, 'SIGKILL');
+    `, dbPath]);
+    assert.equal(killed.signal, 'SIGKILL');
+    assert.equal(existsSync(`${dbPath}-journal`), true);
+    assert.ok(lstatSync(dbPath).size > 0);
+
+    const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+    assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+  });
+
   it('ships a present Keychain helper byte-for-byte, executable, and attested', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-release-helper-'));
     const sourceDir = sourceBuild(root, 'helper-sha');

@@ -324,6 +324,33 @@ describe('Store constructor contention and cleanup', () => {
     }
   });
 
+  it('waits 5 s in all when a writer on a rollback-journal database turns exclusive', { timeout: 20_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-total-wait-'));
+    const dbPath = join(dir, 'qlb.db');
+    const holder = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA cache_size = 1; BEGIN IMMEDIATE; CREATE TABLE rows (value TEXT)');
+      process.stdout.write('held');
+      setTimeout(() => db.exec('INSERT INTO rows VALUES (hex(zeroblob(100000)))'), 3000);
+      setTimeout(() => {}, 30_000);
+    `, dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const holderExit = new Promise<void>((resolve) => { holder.once('exit', () => resolve()); });
+    try {
+      await new Promise<void>((resolve) => { holder.stdout.once('data', () => resolve()); });
+
+      const started = Date.now();
+      assert.equal(rawError(() => openStore(dbPath)).errcode, 5);
+
+      const elapsedMs = Date.now() - started;
+      assert.ok(elapsedMs >= 4500 && elapsedMs < 7000, `waited ${elapsedMs}ms`);
+    } finally {
+      holder.kill('SIGKILL');
+      await holderExit;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   for (const fixture of [
     { name: 'early schema-version failure', initKind: 'early', mutate: 'PRAGMA user_version = 99' },
     { name: 'late prepare failure', initKind: 'late', mutate: 'DROP TABLE leases' },
