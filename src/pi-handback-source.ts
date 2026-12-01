@@ -161,12 +161,6 @@ function asTrustedGrant(value: unknown, storeGeneration: number): Grant | null {
   return grant;
 }
 
-function isPlaceholder(entry: Record<string, unknown>): boolean {
-  return entry.access === 'qlb-managed'
-    && entry.refresh === ''
-    && entry.type === 'oauth';
-}
-
 interface ValidPiOAuthEntry {
   type: 'oauth';
   access: string;
@@ -176,7 +170,6 @@ interface ValidPiOAuthEntry {
 
 export function isValidEntry(entry: unknown): entry is ValidPiOAuthEntry {
   return isRecord(entry)
-    && !isPlaceholder(entry)
     && entry.type === 'oauth'
     && typeof entry.access === 'string'
     && entry.access.length > 0
