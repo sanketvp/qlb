@@ -157,9 +157,9 @@ Claude has two refresh paths, one for inactive slots and one for the active logi
 The two Claude paths protect the write in different ways:
 
 - **Inactive slot.** `consumeClaudeSlot` takes the switch lock to adopt a stash, takes it again to read the slot, and releases it before the POST, so a switch can run during the POST. After a successful POST it takes the switch lock a third time and reads the slot again. If the bytes are unchanged, it writes the successor. If the bytes changed but still hold the spent refresh token, it puts the new tokens into the changed credential. If the slot holds another refresh token, it keeps that credential and stashes the successor. It also stashes the successor when it cannot take the lock, read the slot, or write the slot. `qlb auto` and the target refresh in `src/cc-switch.ts` call it.
-- **Active login.** `refreshActiveLogin` takes the consume, switch, and Claude Code credential locks in that order. It releases them after it writes the slot and the live credential, so no switch runs during the POST. After a successful POST it does not read either credential again. It stashes the successor only when both writes fail. `qlb gate` and `fetchActiveUsage` call it.
+- **Active login.** `refreshActiveLogin` takes the consume, switch, and Claude Code credential locks in that order. It releases them after it writes the slot and the live credential, so no switch runs during the POST. After a successful POST it does not check that either stored credential is still the one it spent. `writeSlot` in `src/cc-slots.ts` reads the slot again, but only to skip an identical write or to keep the old value as the previous credential. `refreshActiveLogin` stashes the successor only when both writes fail. `qlb gate` and `fetchActiveUsage` call it.
 
-Each of these locks is a directory that its holder touches every 3 s. Another process may remove a lock that was not touched for 60 s. Neither Claude path checks for that removal before it writes. A process that pauses for longer than 60 s can therefore lose its locks. The inactive path still compares the slot. The active path compares nothing, so it can overwrite a newer credential.
+Each of these locks is a directory that its holder touches every 3 s. Another process may remove a lock that was not touched for 60 s. Neither Claude path checks for that removal before it writes. A process that pauses for longer than 60 s can therefore lose its locks. The inactive path still compares the slot. The active path has no such check, so it can overwrite a newer credential in the slot and in the live login. Only the slot keeps a copy of the overwritten value.
 
 If a POST succeeds but its result cannot be written, QLB stashes the issued successor (`src/cc-slots.ts`, `src/single-stash.ts`, `src/codex-slots.ts`). A later consume adopts the stash while the stored credential still holds the spent refresh token. If another writer replaced that credential, its newer lineage stays and the stash is not adopted.
 
@@ -168,10 +168,16 @@ An xAI or Kimi item is generic-owned when its `qlb migrate` journal is `QLB_OWNE
 - **The generation CAS and the lease holder check prevent a stale write.** `genericWrite` in `src/single-consume.ts` runs inside one `BEGIN IMMEDIATE`. It checks that the item is still generic-owned and that `grant_generation` and the Keychain bytes are unchanged since the read. For the result of a POST, it also checks that the lease row still names this caller. It writes the Keychain item with the next generation stamped in the payload, and then it increments `grant_generation`. A refresh computed from generation `g0` cannot land after another process committed `g1`.
 - **The refresh lease prevents a second POST while it is live.** It is a row in `leases` that lasts 15 s and is renewed every 5 s (`acquireRefreshLease` and `heartbeatRefreshLease` in `src/store.ts`). A caller that finds another holder's live lease waits for it (`waitForRefreshLease` in `src/refresh-lease.ts`). The caller reads again when the generation advances, or when the lease is released or lapses. After 30 s with neither, it fails with `credential-unavailable`.
 
-The lease deadline does not fence a write. `acquireRefreshLease`, `waitForRefreshLease`, and rollback in `src/migration.ts` compare it with the clock. `heartbeatRefreshLease` and `genericWrite` do not. A refresher that pauses past the deadline, and resumes before either event below, can renew the lease and can still write:
+The lease deadline does not fence a write. `acquireRefreshLease`, `waitForRefreshLease`, and rollback in `src/migration.ts` compare it with the clock. `heartbeatRefreshLease` and `genericWrite` do not. A refresher that pauses past the deadline can renew the lease when it resumes. It can still write unless one of these events came first:
 
-- Another caller takes the lapsed lease. The row then names that caller, or is gone once that caller finishes. The next heartbeat aborts the paused caller's POST, and `genericWrite` refuses its result.
-- The generation moves. Another caller commits, or rollback fences the generation. Rollback waits up to 30 s for a live lease before it fences, but a lapsed lease does not hold it back.
+- Another caller took the lapsed lease. The row then names that caller, or is gone once that caller finishes.
+- The generation moved, because another caller committed or rollback fenced it.
+- The stored bytes changed.
+- Rollback started. Its journaled intent makes `genericWrite` refuse the item before rollback fences the generation.
+
+Rollback waits up to 30 s for a live lease to end and then refuses with `refresh-in-progress`. It does not wait for a lapsed lease.
+
+`genericWrite` applies only while the item is generic-owned. If the item has stopped being generic-owned when the POST returns, `consumeSingleCredential` still refuses when the stored bytes changed or a heartbeat found the lease lost. Otherwise it writes the Keychain without the transaction, the generation check, or the lease row check.
 
 `src/single-consume.ts` handles each crash point for a generic-owned item:
 
