@@ -194,6 +194,14 @@ describe('runExecutingCommand survives hostile thrown values (TC-14)', () => {
     assert.equal(await runExecutingCommand({ command: throwingCommand(() => thrown), args: [] }, commandContext(stderr)), 3);
     assert.deepEqual(stderr, ['qlb tc14-throw: dual-ownership']);
   });
+
+  it('a thrown function with an own exitCode 3 exits 1 (generic failure)', async () => {
+    const stderr: string[] = [];
+    const thrown = Object.assign(() => undefined, { exitCode: 3 });
+    assert.equal(await runExecutingCommand({ command: throwingCommand(() => thrown), args: [] }, commandContext(stderr)), 1);
+    assert.equal(stderr.length, 1);
+    assert.ok(stderr[0]!.startsWith('qlb tc14-throw: '), stderr[0]);
+  });
 });
 
 describe('the auto tick survives hostile thrown values (TC-14)', () => {

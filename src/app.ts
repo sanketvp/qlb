@@ -2279,7 +2279,8 @@ export async function dispatchCommand(
 export function exitCodeForError(err: unknown): number {
   // Bounded reads: a thrown proxy must not hang or crash classification (TC-14).
   if (isInstanceOf(err, MigratePathError)) return 2;
-  return dataProperty(err, 'exitCode') === 3 ? 3 : 1;
+  // Only non-null objects carry the exit-3 contract; functions and primitives exit 1.
+  return typeof err === 'object' && err !== null && dataProperty(err, 'exitCode') === 3 ? 3 : 1;
 }
 
 function readOnlyLifecycleOperation(operation: LifecycleOperation): boolean {
