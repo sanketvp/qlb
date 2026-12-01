@@ -11,7 +11,7 @@ import {
   holderEras,
   holderSets,
   list,
-  processLiveness,
+  provenLiveness,
   readCodexSwitchHistory,
   renewers,
   stillTheSameProcess,
@@ -547,7 +547,7 @@ describe('Codex session process list and holder eras', () => {
 
   it('calls a process dead only on evidence, and unknown when ps gives no start time', async () => {
     const exits = (code: number | string) => async () => { throw Object.assign(new Error('ps failed'), { code }); };
-    const live = (runPs: () => Promise<string>, lstart = lstarts.before) => processLiveness({ pid: process.pid, lstart }, { runPs });
+    const live = (runPs: () => Promise<string>, lstart = lstarts.before) => provenLiveness({ pid: process.pid, lstart }, { runPs });
 
     assert.equal(await live(async () => `${lstarts.before}\n`), 'alive');
     assert.equal(await live(async () => lstarts.afterThird), 'dead');
@@ -556,10 +556,10 @@ describe('Codex session process list and holder eras', () => {
     }
     assert.equal(await live(async () => lstarts.afterThird, 'not a start time'), 'unknown');
 
-    assert.equal(await processLiveness({ pid: 1, lstart: lstarts.before }, { runPs: async () => lstarts.before }), 'alive');
+    assert.equal(await provenLiveness({ pid: 1, lstart: lstarts.before }, { runPs: async () => lstarts.before }), 'alive');
 
     const gone = spawnSync(process.execPath, ['--version']);
-    assert.equal(await processLiveness({ pid: gone.pid, lstart: lstarts.before }, { runPs: exits(2) }), 'dead');
+    assert.equal(await provenLiveness({ pid: gone.pid, lstart: lstarts.before }, { runPs: exits(2) }), 'dead');
   });
 
   it('retains ordinary ok-era ordering for diagnostics', () => {

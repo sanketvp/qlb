@@ -23,6 +23,7 @@ type Behaviors = Partial<Record<Step, 'die' | 'hang' | CswapAgentResult>>;
 
 const CHILD = join(__dirname, '..', '..', 'test', 'support', 'cutover-child.cjs');
 const OWNER_KEY = 'cutover.beginOwner';
+const OTHER_START = 'Sat Oct 25 12:00:00 2025';
 
 describe('interrupted cutover begin (SAN-237)', () => {
   let root: string;
@@ -108,7 +109,6 @@ describe('interrupted cutover begin (SAN-237)', () => {
     return `${bin}:${process.env.PATH}`;
   }
 
-  /** The production adapter over a launchd whose bootout returns at once and finishes later. */
   function simulatedLaunchd(teardownMs: number): { agent: CswapAgent; bootstraps(): number; loaded(): boolean; wait(ms: number): void } {
     const plist = join(root, 'Library', 'LaunchAgents', 'com.cswap.auto.plist');
     mkdirSync(join(root, 'Library', 'LaunchAgents'), { recursive: true });
@@ -146,9 +146,8 @@ describe('interrupted cutover begin (SAN-237)', () => {
     sql('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', OWNER_KEY, value);
   }
 
-  /** This process ran the command, so its pid is alive. Another start time stands for its exit. */
-  function ownerDies(): void {
-    setOwner(JSON.stringify({ lifecycleId: current().id, pid: process.pid, lstart: 'Sat Oct 25 12:00:00 2025' }));
+  function recycleOwnerPid(): void {
+    setOwner(JSON.stringify({ lifecycleId: current().id, pid: process.pid, lstart: OTHER_START }));
   }
 
   function ownerRows(): unknown[] {
@@ -245,7 +244,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
       'cutover abort refused: cswap-bootout-timeout',
       'next: C-swap may still be stopping. Run: qlb cutover abort',
     ]);
-    ownerDies();
+    recycleOwnerPid();
 
     const abort = await run(['abort'], { restorePlist: { ok: false, code: 'cswap-plist-missing' } });
     assert.deepEqual(abort.output.split('\n'), [
@@ -265,7 +264,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
 
   it('treats a recycled pid as a dead owner', async () => {
     crashBegin();
-    ownerDies();
+    recycleOwnerPid();
 
     await assertAbortRecovers();
   });
@@ -327,7 +326,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
     assert.deepEqual(JSON.parse(ownerAlive.output), { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS });
 
     for (const command of ['abort', 'begin']) {
-      ownerDies();
+      recycleOwnerPid();
       const retry = await runWith(launchd.agent, [command, '--json']);
       assert.equal(retry.code, 3);
       assert.deepEqual(JSON.parse(retry.output), command === 'begin' ? { ...unresolved, state: 'cutting-over' } : unresolved);
@@ -336,7 +335,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
       assert.equal(launchd.bootstraps(), 0);
     }
 
-    ownerDies();
+    recycleOwnerPid();
     assert.equal((await runWith(launchd.agent, ['abort', '--json'])).code, 0);
     assert.equal(current().state, 'aborted');
     assert.equal(launchd.bootstraps(), 1);
@@ -358,7 +357,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
         assert.equal(unresolved.code, 3);
         assert.equal(JSON.parse(unresolved.output).code, 'cswap-agent-error');
         assertFenced();
-        ownerDies();
+        recycleOwnerPid();
       }
       assert.deepEqual(steps, []);
 
@@ -369,7 +368,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
   for (const [name, value, recover] of [
     ['missing', null, 'abort'],
     ['unreadable', '{', 'begin'],
-    ['for another lifecycle row', JSON.stringify({ lifecycleId: 99, pid: 2 ** 22, lstart: 'Sat Oct 25 12:00:00 2025' }), 'abort'],
+    ['for another lifecycle row', JSON.stringify({ lifecycleId: 99, pid: 2 ** 22, lstart: OTHER_START }), 'abort'],
   ] as const) {
     it(`a marker whose owner is ${name} is recovered only in a later boot than the one it was first seen in`, async () => {
       crashBegin();
@@ -391,7 +390,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
       boot = 'boot-1';
       for (const command of ['begin', 'abort', 'begin']) {
         assert.match(await refusal(command), /Restart the Mac, then run the same command again/);
-        assert.deepEqual(ownerRows(), [JSON.stringify({ lifecycleId: 1, bootSession: 'boot-1' })]);
+        assert.deepEqual(ownerRows(), [JSON.stringify({ lifecycleId: 1, seenInBoot: 'boot-1' })]);
       }
       boot = null;
       assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
@@ -421,7 +420,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
     sql('DELETE FROM config WHERE key = ?', OWNER_KEY);
     await run(['abort', '--json']);
     const seen = ownerRows();
-    assert.match(String(seen[0]), /"bootSession":"[0-9A-F-]{36}"/);
+    assert.match(String(seen[0]), /"seenInBoot":"[0-9A-F-]{36}"/);
 
     const now = Date.now;
     Date.now = () => now() + 10 * 365 * 24 * 60 * 60 * 1000;

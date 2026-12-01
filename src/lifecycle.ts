@@ -432,14 +432,13 @@ export async function withRetirementMutationLock<T>(
 }
 
 export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'>;
-/** For a marker that names no process: the boot in which QLB first saw it. */
-export interface CutoverBeginSighting { bootSession: string }
+export interface CutoverBeginSighting { seenInBoot: string }
 export type CutoverBeginRecord = CutoverBeginOwner | CutoverBeginSighting;
 
 function recordValue(lifecycleId: number, record: CutoverBeginRecord): string {
   return JSON.stringify('pid' in record
     ? { lifecycleId, pid: record.pid, lstart: record.lstart }
-    : { lifecycleId, bootSession: record.bootSession });
+    : { lifecycleId, seenInBoot: record.seenInBoot });
 }
 
 function writeRecord(db: DatabaseSync, value: string): void {
@@ -461,7 +460,7 @@ function parseRecord(raw: string | null, id: number): CutoverBeginRecord | null 
   try { value = JSON.parse(raw ?? 'null'); } catch { return null; }
   if (value?.lifecycleId !== id) return null;
   if (Number.isSafeInteger(value.pid) && value.pid! > 0 && typeof value.lstart === 'string') return { pid: value.pid!, lstart: value.lstart };
-  return typeof value.bootSession === 'string' ? { bootSession: value.bootSession } : null;
+  return typeof value.seenInBoot === 'string' ? { seenInBoot: value.seenInBoot } : null;
 }
 
 export function readCutoverBeginRecord(store: Store, id: number): { raw: string | null; record: CutoverBeginRecord | null } {

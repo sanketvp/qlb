@@ -349,11 +349,7 @@ export type ProcessLiveness = 'alive' | 'dead' | 'unknown';
 
 const LSTART = /^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
 
-/**
- * stillTheSameProcess is also false when `ps` gives no answer. Here `dead` needs
- * evidence: the kernel knows no such pid, or the pid has another start time.
- */
-export async function processLiveness(
+export async function provenLiveness(
   recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
   options: CodexSessionsOptions = {},
 ): Promise<ProcessLiveness> {

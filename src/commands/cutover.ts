@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { processLiveness, processLstart } from '../codex-sessions';
+import { processLstart, provenLiveness } from '../codex-sessions';
 import { productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
 import { runUndoCswapCommand, type UndoCswapCommandDependencies } from './undo-cswap';
 import {
@@ -88,11 +88,6 @@ async function compensateBegin(
   };
 }
 
-/**
- * Only a successful bootout proves that launchd no longer lists C-swap. Until
- * then restorePlist would take a dying job for a running one, so the begin keeps
- * its marker and owner for `cutover abort` to retry.
- */
 async function stopCswap(agent: CswapAgent, row: LifecycleRow): Promise<CutoverBeginResult | null> {
   let stopped: CswapAgentResult;
   try { stopped = await agent.bootout(); } catch (err) { stopped = { ok: false, code: err instanceof Error ? err.message : String(err) }; }
@@ -117,17 +112,17 @@ async function recoverInterruptedBegin(
   const refused: CutoverBeginResult = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
   const { raw, record } = readCutoverBeginRecord(store, row.id);
   if (record !== null && 'pid' in record) {
-    const owner = await processLiveness(record);
+    const owner = await provenLiveness(record);
     if (owner === 'unknown') {
-      return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, then run: qlb cutover abort` };
+      return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, then run the same command again.` };
     }
     if (owner === 'alive') return refused;
   } else {
     const boot = bootSession();
-    if (boot === null) return { ...refused, nextStep: 'QLB cannot read kern.bootsessionuuid with sysctl. Fix that, then run: qlb cutover abort' };
-    if (record === null) replaceCutoverBeginRecord(store, row.id, raw, { bootSession: boot });
-    if (record === null || record.bootSession === boot) {
-      return { ...refused, nextStep: 'This marker does not name its process. Restart the Mac, then run: qlb cutover abort' };
+    if (boot === null) return { ...refused, nextStep: 'QLB cannot read kern.bootsessionuuid with sysctl. Fix that, then run the same command again.' };
+    if (record === null && !replaceCutoverBeginRecord(store, row.id, raw, { seenInBoot: boot })) return refused;
+    if (record === null || record.seenInBoot === boot) {
+      return { ...refused, nextStep: 'This marker does not name its process. Restart the Mac, then run the same command again.' };
     }
   }
   const self = await ownProcess();
@@ -192,9 +187,9 @@ export async function cutoverBegin(
 export interface CutoverCommandDeps {
   /** Tests replace the S57 C-swap agent before the command begins its transaction. */
   makeAgent?: (ctx: CommandContext) => CswapAgent;
-  bootSession?: () => string | null;
   /** G18's hand-back seams; tests inject every process and plist effect. */
   undoCswap?: UndoCswapCommandDependencies;
+  bootSession?: () => string | null;
 }
 
 function defaultMakeAgent(ctx: CommandContext): CswapAgent {
