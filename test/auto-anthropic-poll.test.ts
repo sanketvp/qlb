@@ -411,6 +411,53 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(await f.stashes(), ['shared']);
     });
 
+    it('never goes back to a token its slot already moved on from', async () => {
+      const f = await rejectedSlot(['refresh-inactive']);
+      await f.stash('synced-stash', 'inactive', 'inactive');
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.slot()?.dead, true);
+      assert.equal(await f.slotToken(), 'refresh-rt1');
+      assert.deepEqual(await f.stashes(), []);
+    });
+
+    for (const deletesFail of [false, true]) {
+      it(`posts each token once when a spent stash leads back to the rejected one${deletesFail ? ' and stashes cannot be deleted' : ''}`, async () => {
+        const f = await rejectedSlot();
+        await f.stash('spent', 's', 'inactive');
+        await f.stash('successor', 'rt1', 'inactive', credentialLineage(credential('s', EXPIRED))!, EXPIRED + 500);
+        const remove = f.backend.delete.bind(f.backend);
+        f.backend.delete = async (service, account) => {
+          if (deletesFail && service.includes(':unclaimed:')) throw new Error('fixture keychain locked');
+          return remove(service, account);
+        };
+        await f.poll(() => { assert.ok(f.posted.length < 10, 'the poll must end'); return undefined; });
+        assert.deepEqual(f.posted, ['refresh-rt1']);
+        assert.equal(f.slot()?.dead, true);
+      });
+    }
+
+    it('holds a stash while Claude Code is logged in with a token no slot explains', async () => {
+      const f = await rejectedSlot(['refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive');
+      await f.backend.set(f.paths.keychainService, 'fixture', credential('rotated-from-rt2'));
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.slot()?.dead, false);
+      assert.equal(await f.slotToken(), 'refresh-rt1');
+      assert.equal(f.status(), 'consume-busy');
+      assert.deepEqual(await f.stashes(), ['foreign-stash']);
+    });
+
+    it('spends a stash while Claude Code is logged in as the active account', async () => {
+      const f = await rejectedSlot(['refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive');
+      await f.backend.set(f.paths.keychainService, 'fixture', credential('active'));
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
+      assert.equal(await f.slotToken(), 'next-refresh-rt2');
+    });
+
     it('tries the newest tagged stash first and then the older one', async () => {
       const f = await rejectedSlot(['refresh-older']);
       await f.stash('stash-b-older', 'older', 'inactive');

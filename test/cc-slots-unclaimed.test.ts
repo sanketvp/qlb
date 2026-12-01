@@ -583,6 +583,23 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
       assert.deepEqual(await listStashes(stashDir, 'anthropic'), []);
     });
 
+    it('refuses a token the slot already spent, so a dead slot is not shown as healed', async () => {
+      const { slots, stashDir } = await tagged({ dead: false, tag: 'one' });
+      await slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+      await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp: (await slots.readSlot('account-a')).fingerprint, ts: 1_000 });
+      await assert.rejects(slots.restoreUnclaimed(ID, 'account-a'), /lineage mismatch/);
+      assert.equal(slots.getSlot('account-a')?.dead, true);
+      assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('two'));
+      assert.equal((await listStashes(stashDir, 'anthropic')).length, 1);
+    });
+
+    it('refuses a token another slot holds', async () => {
+      const { slots } = await tagged({ dead: true });
+      await slots.createSlot({ accountId: 'account-b', credential: credential('issued'), source: 'cswap-import' });
+      await assert.rejects(slots.restoreUnclaimed(ID, 'account-a'), /lineage mismatch/);
+      assert.equal(slots.getSlot('account-a')?.dead, true);
+    });
+
     for (const [name, options, refusal] of [
       ['a slot that is not dead', { dead: false }, /lineage mismatch/],
       ['the same rejected lineage', { dead: true, tag: 'one' }, /lineage mismatch/],

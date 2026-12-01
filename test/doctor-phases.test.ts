@@ -198,11 +198,19 @@ describe('claude:unclaimed doctor check', () => {
   it('WARNs for a young stash whose account slot is dead', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-dead-'));
     await stash(root, NOW - 1);
-    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Set(['slot-1'])), {
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
       name: 'claude:unclaimed', level: 'WARN',
       message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1`,
     });
-    assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Set(['slot-2']))).level, 'INFO');
+    for (const [accountId, deadLineage] of [['slot-2', 'fixture-lineage'], ['slot-1', 'a lineage this stash did not come from']] as const) {
+      assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([[accountId, deadLineage]]))).level, 'INFO');
+    }
+  });
+
+  it('WARNs for a dead slot\'s stash that a switch tagged without a consumed lineage', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-tagged-'));
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId, consumedFp: '', location: 'keychain', createdAt: NOW - 1 });
+    assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'dead-lineage']]))).level, 'WARN');
   });
 
   it('names both a dead slot stash and an unrelated old stash', async () => {
@@ -211,7 +219,7 @@ describe('claude:unclaimed doctor check', () => {
     await recordStash(root, {
       provider: 'anthropic', accountId: 'slot-2', stashId: 'old-stash', consumedFp: '', location: 'keychain', createdAt: 1,
     });
-    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Set(['slot-1'])), {
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
       name: 'claude:unclaimed', level: 'WARN',
       message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1; `
         + '1 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed old-stash slot-2',
@@ -292,7 +300,7 @@ describe('claude:unclaimed doctor check', () => {
 
     const strike = new DatabaseSync(config.dbPath);
     try {
-      strike.prepare("INSERT INTO claude_slots (account_id, config_json, dead, dead_reason, added_at) VALUES ('slot-1', '{}', 1, 'invalid_grant', 1)").run();
+      strike.prepare("INSERT INTO claude_slots (account_id, config_json, fingerprint, dead, dead_reason, added_at) VALUES ('slot-1', '{}', 'fixture-lineage', 1, 'invalid_grant', 1)").run();
     } finally {
       strike.close();
     }
