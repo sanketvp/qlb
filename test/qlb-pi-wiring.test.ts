@@ -85,6 +85,7 @@ const pi = {
   unregisterProvider(name) { calls.push('unregister:' + name); providers.delete(name); },
   registerProvider(name, config) {
     const id = typeof name === 'string' ? name : name.id;
+    if (typeof name === 'string' && config.streamSimple && !config.api) throw new Error('Provider ' + id + ': "api" is required when registering streamSimple.');
     // Pi's name/config registration merges omitted fields from the built-in,
     // and its oauth replaces the built-in handler; a native Provider object
     // replaces the built-in wholesale.
@@ -553,6 +554,12 @@ describe('qlb-pi provider wiring', { skip: piAvailable ? false : 'global Pi inst
     }), false, false, undefined, false, false, false, undefined, false, 0, { resolveOAuth }).oauth;
     assert.deepEqual(run(resolveOAuth), { resolve: 0, refresh: 0 });
     assert.deepEqual(run(['openrouter']), { resolve: 3, refresh: 3 }, 'control: not owned');
+  });
+
+  it('leaves Pi\'s Anthropic OAuth alone in a rehearsal, where QLB owns nothing (SAN-230)', () => {
+    const result = load(undefined, false, false, undefined, false, false, false, undefined, true, 0, { resolveOAuth: ['anthropic'] });
+    assert.equal(result.replaced.anthropic, true);
+    assert.deepEqual(result.oauth, { resolve: 1, refresh: 1 });
   });
 
   it('errors instead of leaving native Anthropic when Pi\'s transport cannot be loaded (SAN-230)', () => {

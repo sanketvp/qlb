@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -58,6 +58,10 @@ interface PiRunOptions {
   defaultModel?: boolean;
   /** Load a second extension that adds a header to `provider` at session start. */
   headerExtension?: boolean;
+}
+
+function removeHome(home: string): void {
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 function lines(path: string): string[] {
@@ -178,6 +182,7 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
     };
   } finally {
     server.close();
+    removeHome(home);
   }
 }
 
@@ -211,7 +216,7 @@ describe('TB-A1b: real Pi 1.6.0 request path for QLB-owned providers', { skip: p
   }
 });
 
-/** Pi's own login for one provider, through the session runtime Pi's `/login` uses. */
+/** Pi's own login for one provider, and the auth it resolves, through the session runtime Pi's `/login` uses. */
 const LOGIN = String.raw`
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -225,12 +230,14 @@ await resourceLoader.reload();
 const { session } = await pi.createAgentSession({ cwd: process.cwd(), agentDir, modelRuntime, resourceLoader, settingsManager, sessionManager: pi.SessionManager.inMemory() });
 await session.bindExtensions({});
 const native = () => { throw new Error('native login started'); };
+let login = 'logged in';
 try {
   await modelRuntime.login(provider, 'oauth', { prompt: native, notify: native, select: native, signal: AbortSignal.timeout(10_000) });
-  console.log(JSON.stringify('logged in'));
 } catch (error) {
-  console.log(JSON.stringify(String(error?.cause?.message ?? error?.message)));
+  login = String(error?.cause?.message ?? error?.message);
 }
+const apiKey = (await modelRuntime.getAuth(provider))?.auth.apiKey;
+console.log(JSON.stringify({ login, apiKey, subscription: modelRuntime.isUsingSubscription(provider) }));
 process.exit(0);
 `;
 
@@ -262,18 +269,26 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
       assert.deepEqual(run.gateCalls, [], run.output);
     });
 
-    it(`${provider} owned: Pi's OAuth /login is refused and auth.json keeps its bytes`, async () => {
-      const { agentDir, extensionDir, blockedLog, env } = fixtureHome([provider]);
-      const before = readFileSync(join(agentDir, 'auth.json'));
-      const child = spawn(process.execPath, [
-        '--input-type=module', '-e', LOGIN, PI_ROOT, join(extensionDir, 'index.ts'), provider,
-      ], { env, stdio: ['ignore', 'pipe', 'inherit'] });
-      let output = '';
-      child.stdout.on('data', (chunk: Buffer) => { output += chunk.toString('utf8'); });
-      await new Promise((resolve) => child.on('exit', resolve));
-      assert.match(output, new RegExp(`QLB owns ${provider} in Pi`));
-      assert.deepEqual(lines(blockedLog), []);
-      assert.deepEqual(readFileSync(join(agentDir, 'auth.json')), before);
+    it(`${provider} owned: Pi refuses its OAuth /login, never hands out the stored login, and auth.json keeps its bytes`, async () => {
+      const { home, agentDir, extensionDir, blockedLog, env } = fixtureHome([provider], { [provider]: nativeEntry(provider) });
+      try {
+        const before = readFileSync(join(agentDir, 'auth.json'));
+        const child = spawn(process.execPath, [
+          '--input-type=module', '-e', LOGIN, PI_ROOT, join(extensionDir, 'index.ts'), provider,
+        ], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+        let output = '';
+        child.stdout.on('data', (chunk: Buffer) => { output += chunk.toString('utf8'); });
+        await new Promise((resolve) => child.on('close', resolve));
+        assert.deepEqual(JSON.parse(output.trim().split('\n').pop() ?? ''), {
+          login: `QLB owns ${provider} in Pi. To log in natively, start pi --no-extensions, or restart Pi if QLB no longer owns it.`,
+          apiKey: 'qlb-managed',
+          subscription: true,
+        });
+        assert.deepEqual(lines(blockedLog), []);
+        assert.deepEqual(readFileSync(join(agentDir, 'auth.json')), before);
+      } finally {
+        removeHome(home);
+      }
     });
   }
 });
