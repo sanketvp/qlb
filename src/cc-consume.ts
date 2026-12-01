@@ -68,8 +68,7 @@ export interface ConsumeClaudeSlotInput {
   accountId: string;
   /** Credential read by the caller before it entered the consume gate. */
   snapshot: string;
-  /** Lineages this caller already saw rejected; they are dead without another POST. */
-  rejected?: ReadonlySet<string>;
+  rejectedLineages?: ReadonlySet<string>;
 }
 
 function slotMissing(error: unknown): boolean {
@@ -144,7 +143,7 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       const request = buildRefreshRequest(reread.credential);
       if (request.kind === 'no_refresh_token') return { kind: 'dead', consumedFp, deadReason: 'no_refresh_token' };
       if (request.kind !== 'request') return { kind: 'transient', consumedFp };
-      if (input.rejected?.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
+      if (input.rejectedLineages?.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
 
       let response: RefreshHttpResponse;
       // Keep a pre-POST clock fallback so a faulty injected clock cannot
@@ -254,35 +253,30 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
   }
 }
 
-/** Whether a stash may replace a rejected token now, on a later attempt, or not without the owner. */
-export type StashAdoption = 'now' | 'later' | 'never';
+export type StashAdoption = 'now' | 'later' | 'needs-owner';
 
-/**
- * Spend the slot's token and, each time the server rejects one, the newest
- * unused stash proven to be this account's. `dead` means none is left to spend.
- */
 export async function consumeClaudeSlotOrStash(
   deps: ConsumeGateDeps & { stashAdoption: (credential: string) => Promise<StashAdoption> },
-  input: Omit<ConsumeClaudeSlotInput, 'rejected'>,
+  input: Omit<ConsumeClaudeSlotInput, 'rejectedLineages'>,
 ): Promise<ConsumeGateResult> {
   const consumeLock = deps.withConsumeLock ?? ((fn) => withClaudeConsumeLock(input.accountId, fn));
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
-  const rejected = new Set<string>();
+  const rejectedLineages = new Set<string>();
   for (;;) {
-    const result = await consumeClaudeSlot(deps, { ...input, rejected });
-    const rejectedFp = result.consumedFp;
-    if (result.kind !== 'dead' || !rejectedFp) return result;
-    rejected.add(rejectedFp);
+    const result = await consumeClaudeSlot(deps, { ...input, rejectedLineages });
+    const deadFp = result.consumedFp;
+    if (result.kind !== 'dead' || !deadFp) return result;
+    rejectedLineages.add(deadFp);
     try {
-      const stash = await deps.slots.newestIdentityStash(input.accountId);
+      const stash = await deps.slots.newestUnusedIdentityStash(input.accountId);
       if (stash === null) return result;
       const adoption = await deps.stashAdoption(stash.credential);
-      if (adoption === 'never') return result;
-      if (adoption === 'later') return { kind: 'busy', consumedFp: rejectedFp };
-      await consumeLock(() => switchLock(() => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, rejectedFp)));
+      if (adoption === 'needs-owner') return result;
+      if (adoption === 'later') return { kind: 'busy', consumedFp: deadFp };
+      await consumeLock(() => switchLock(() => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp)));
     } catch (error) {
       const unreadable = error instanceof Error && /unclaimed credential unavailable/.test(error.message);
-      return { kind: unreadable ? 'stash-unreadable' : 'transient', consumedFp: rejectedFp };
+      return { kind: unreadable ? 'stash-unreadable' : 'transient', consumedFp: deadFp };
     }
   }
 }

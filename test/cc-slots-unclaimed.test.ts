@@ -653,7 +653,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
           await prepare(slots);
           await slots.stashUnclaimed('tagged', credential('kept'), undefined, 'account-a');
           await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp: (await slots.readSlot('account-a')).fingerprint, ts: 1_000 });
-          assert.equal((await slots.newestIdentityStash('account-a'))?.stashId, usable ? 'tagged' : undefined);
+          assert.equal((await slots.newestUnusedIdentityStash('account-a'))?.stashId, usable ? 'tagged' : undefined);
           if (usable) {
             await slots.restoreUnclaimed('tagged', 'account-a');
             assert.equal((await slots.readSlot('account-a')).credential, credential('kept'));
@@ -686,7 +686,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
         await slots.stashUnclaimed('3-foreign', credential('foreign'), undefined, 'account-b');
         await slots.stashUnclaimed('4-untagged', credential('untagged'));
         await slots.stashUnclaimed('5-access-only', JSON.stringify({ claudeAiOauth: { accessToken: 'access-only', expiresAt: 1 } }), undefined, 'account-a');
-        assert.equal((await slots.newestIdentityStash('account-a'))?.stashId, '1-usable');
+        assert.equal((await slots.newestUnusedIdentityStash('account-a'))?.stashId, '1-usable');
       }));
     });
   }

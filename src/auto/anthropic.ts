@@ -233,7 +233,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     }
   };
 
-  /** Never spend a grant of the login Claude Code is using, which may have rotated since the stash was taken. */
+  /** Claude Code rotates its refresh token, so a login of another lineage can still be the stash's own grant. */
   const stashAdoption = async (accountId: string, stash: string): Promise<StashAdoption> => {
     const login = await otherActiveLogin(accountId);
     if (login === null) return 'later';
@@ -250,7 +250,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     ).catch(() => null);
     if (own !== null) return own ? 'later' : 'now';
     if (!isOAuthTokenExpired(blob?.oauth?.expiresAt, nowS * 1000)) return 'later';
-    return deps.slots.lineageProven(activeNow, lineage) ? 'now' : 'never';
+    return deps.slots.lineageProven(activeNow, lineage) ? 'now' : 'needs-owner';
   };
 
   const active = activeId === null ? null : slots.find((slot) => slot.accountId === activeId) ?? null;

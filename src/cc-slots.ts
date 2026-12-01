@@ -136,9 +136,8 @@ export interface ClaudeSlotRepository {
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
   strikeDead(accountId: string, strike: ClaudeSlotStrike): 'struck' | 'already-dead' | 'lineage-moved';
   listSlots(): ClaudeSlot[];
-  /** Some slot holds this lineage, or the log shows it exchanged, rejected, or followed by this account's own proven next one. */
+  /** Evidence `lineage` proves nothing here: `writeSlot` records it when its caller gave none. */
   lineageUsed(accountId: string, fingerprint: string): boolean;
-  /** The log shows this lineage was issued to this account or matched to it by identity. */
   lineageProven(accountId: string, fingerprint: string): boolean;
   createSlot(slot: ClaudeSlot): void;
   /** Holds SQLite's write lock across the credential and metadata effects. */
@@ -741,7 +740,6 @@ export interface ClaudeSlotsOptions {
   afterStashReservation?: () => void | Promise<void>;
   /** Serializes externally-visible slot writers with the consume gate. */
   withSwitchLock?: <T>(fn: () => Promise<T>) => Promise<T>;
-  /** Called once when a slot is newly marked dead. */
   onDeadStrike?: (accountId: string, reason: ClaudeSlotStrike['reason']) => void;
 }
 
@@ -1233,8 +1231,7 @@ export class ClaudeSlots {
     return this.switchLock(() => this.restoreStash(timestamp, accountId, async (slot) => slot.dead === true));
   }
 
-  /** The newest unused stash proven to be this account's. */
-  async newestIdentityStash(accountId: string): Promise<{ stashId: string; credential: string } | null> {
+  async newestUnusedIdentityStash(accountId: string): Promise<{ stashId: string; credential: string } | null> {
     assertSlotId(accountId);
     for (const entry of (await this.unclaimedEntries()).reverse()) {
       if (entry.accountId != null && entry.accountId !== accountId) continue;
@@ -1250,11 +1247,11 @@ export class ClaudeSlots {
     return null;
   }
 
-  /** Moves the slot off a lineage the OAuth server rejected. The caller holds the consume and switch locks. */
-  async adoptIdentityStash(stashId: string, accountId: string, rejectedFp: string): Promise<void> {
+  /** The caller holds the consume and switch locks. */
+  async adoptIdentityStash(stashId: string, accountId: string, deadFp: string): Promise<void> {
     await this.restoreStash(stashId, accountId, async () => {
       const current = await this.readExistingCredential(accountId);
-      return current != null && this.fingerprint(current) === rejectedFp;
+      return current != null && this.fingerprint(current) === deadFp;
     });
   }
 

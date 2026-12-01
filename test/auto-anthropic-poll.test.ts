@@ -347,7 +347,6 @@ describe('auto anthropic poll (G8)', () => {
   describe('a rejected inactive slot with stashes (SAN-232)', () => {
     const EXPIRED = (NOW - 1) * 1000;
 
-    /** `inactive` holds an expired rt1. The server accepts `accepted` and rejects every other token. */
     async function rejectedSlot(accepted: readonly string[] = []) {
       const f = await fixture();
       await f.slots.writeSlot('inactive', credential('rt1', EXPIRED), { cause: 'fixture' });
