@@ -540,7 +540,6 @@ describe('release install (AC45)', () => {
     const helper = join(sourceDir, 'native', 'keychain-helper', 'build', 'qlb-keychain-helper');
     const appDir = join(root, 'app');
     const dbPath = join(root, 'qlb.db');
-    const lockPath = join(root, 'lock-migrator');
     const readyPath = join(root, 'migrator-ready');
     const releasePath = join(root, 'release-migrator');
     mkdirSync(dirname(helper), { recursive: true });
@@ -552,47 +551,40 @@ describe('release install (AC45)', () => {
     const migrator = spawn(process.execPath, ['-e', `
       const { existsSync, writeFileSync } = require('node:fs');
       const { DatabaseSync } = require('node:sqlite');
-      const [dbPath, lockPath, readyPath, releasePath] = process.argv.slice(1);
-      let db;
+      const [dbPath, readyPath, releasePath] = process.argv.slice(1);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000');
+      db.exec('BEGIN IMMEDIATE');
+      writeFileSync(readyPath, 'ready');
       const timer = setInterval(() => {
-        if (!db && existsSync(lockPath)) {
-          db = new DatabaseSync(dbPath);
-          db.exec('PRAGMA busy_timeout = 5000');
-          db.exec('BEGIN IMMEDIATE');
-          writeFileSync(readyPath, 'ready');
-        }
-        if (!db || !existsSync(releasePath)) return;
+        if (!existsSync(releasePath)) return;
         clearInterval(timer);
         db.exec('PRAGMA user_version = 7; COMMIT');
         db.close();
       }, 5);
-    `, dbPath, lockPath, readyPath, releasePath], {
+    `, dbPath, readyPath, releasePath], {
       env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
     });
     const migratorExit = new Promise<void>((resolve, reject) => {
       migrator.once('error', reject);
       migrator.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`migrator exited ${code}`)));
     });
-    const waitArray = new Int32Array(new SharedArrayBuffer(4));
-    const letMigratorLockAfterBackup = (): void => {
-      writeFileSync(lockPath, 'go');
-      for (let attempts = 0; !existsSync(readyPath); attempts += 1) {
-        assert.ok(attempts < 500, 'migrator did not acquire its write lock');
-        Atomics.wait(waitArray, 0, 0, 10);
-      }
-    };
+    for (let attempts = 0; !existsSync(readyPath); attempts += 1) {
+      assert.ok(attempts < 500, 'migrator did not acquire its write lock');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
     const originalExec = DatabaseSync.prototype.exec;
     let releasedMigrator = false;
     DatabaseSync.prototype.exec = function releaseMigratorBeforePin(sql: string): void {
       // Before the fix, CREATE TABLE is the first write after the version read.
       // After it, BEGIN IMMEDIATE is first, so the migrator commits before the
       // guarded read. Both schedules deterministically exercise the old gap.
-      if (!releasedMigrator && existsSync(readyPath) && (sql.includes('BEGIN IMMEDIATE') || sql.includes('CREATE TABLE IF NOT EXISTS config'))) {
+      if (!releasedMigrator && (sql.includes('BEGIN IMMEDIATE') || sql.includes('CREATE TABLE IF NOT EXISTS config'))) {
         releasedMigrator = true;
         writeFileSync(releasePath, 'go');
       }
       originalExec.call(this, sql);
-      if (sql === 'ROLLBACK' && !existsSync(lockPath)) letMigratorLockAfterBackup();
     };
     try {
       const installRejection = assert.rejects(
@@ -606,8 +598,6 @@ describe('release install (AC45)', () => {
       await Promise.race([installRejection, migratorFailure]);
     } finally {
       DatabaseSync.prototype.exec = originalExec;
-      writeFileSync(lockPath, 'go');
-      writeFileSync(releasePath, 'go');
     }
     await migratorExit;
 

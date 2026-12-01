@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
-import { backupBeforeMigrateSync, verifyBackup } from '../src/store';
+import { backupBeforeMigrate, verifyBackup } from '../src/store';
 
 describe('store backup before migration (AC45)', () => {
-  it('backs up committed WAL rows and the copy has equal table row counts', () => {
+  it('backs up committed WAL rows and the copy has equal table row counts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-backup-wal-'));
     const path = join(dir, 'qlb.db');
     const source = new DatabaseSync(path);
     source.exec('PRAGMA journal_mode = WAL; CREATE TABLE rows (id INTEGER); INSERT INTO rows VALUES (1), (2)');
-    const written = backupBeforeMigrateSync(path, source);
-    const restored = new DatabaseSync(written, { readOnly: true });
+    const target = join(dir, 'backup.sqlite');
+    const written = await backupBeforeMigrate(path, target);
+    assert.equal(written, target);
+    const restored = new DatabaseSync(target, { readOnly: true });
     try {
       assert.equal((restored.prepare('SELECT count(*) AS n FROM rows').get() as { n: number }).n, 2);
     } finally { restored.close(); source.close(); }
@@ -70,17 +72,22 @@ describe('store backup before migration (AC45)', () => {
     } finally { copy.close(); source.close(); }
   });
 
-  it('aborts on backup verification failure and leaves the source untouched', () => {
+  it('aborts on backup verification failure and leaves the source untouched', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-backup-fail-'));
     const path = join(dir, 'qlb.db');
     const source = new DatabaseSync(path);
     source.exec('CREATE TABLE rows (id INTEGER); INSERT INTO rows VALUES (1); PRAGMA user_version = 4');
-    // The copy holds committed state only, so this connection's open change makes the two differ.
-    source.exec('BEGIN IMMEDIATE; CREATE INDEX rows_id ON rows(id)');
-    assert.throws(() => backupBeforeMigrateSync(path, source), /backup verification failed/);
-    source.exec('ROLLBACK');
     source.close();
-    assert.deepEqual(readdirSync(join(dir, 'backups')), []);
+    const target = join(dir, 'backup.sqlite');
+    await assert.rejects(() => backupBeforeMigrate(path, target, (backupSource, copy) => {
+      backupSource.exec('BEGIN; CREATE INDEX rows_id ON rows(id)');
+      try {
+        return verifyBackup(backupSource, copy);
+      } finally {
+        backupSource.exec('ROLLBACK');
+      }
+    }), /backup verification failed/);
+    assert.ok(!existsSync(target));
     const check = new DatabaseSync(path, { readOnly: true });
     try {
       assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4);

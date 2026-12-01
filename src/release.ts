@@ -24,7 +24,7 @@ import {
   type HelperSigningState,
 } from './diagnostics';
 import { SCHEMA_VERSION } from './schema-version';
-import { backupBeforeMigrateSync } from './store';
+import { backupBeforeMigrate } from './store';
 
 const BUILD_STAMP = '.build-sha';
 const RELEASE_MANIFEST = 'release.json';
@@ -37,6 +37,7 @@ export interface ReleaseInstallOptions {
   appDir: string;
   sha: string;
   dbPath: string;
+  backup?: typeof backupBeforeMigrate;
   /** Verifies the native helper before it can enter an immutable release. */
   verifyHelperSigning?: (path: string) => HelperSigningState | null;
   /** Reads the leaf identity pin recorded by a passing helper matrix. */
@@ -364,19 +365,6 @@ function recordHelperIdentityHash(dbPath: string, identityHash: string): void {
   }
 }
 
-function backupDatabaseUnderWriteLock(dbPath: string): string {
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec('PRAGMA busy_timeout = 5000');
-    db.exec('BEGIN IMMEDIATE');
-    const backupPath = backupBeforeMigrateSync(dbPath, db);
-    db.exec('ROLLBACK');
-    return backupPath;
-  } finally {
-    db.close();
-  }
-}
-
 function digestTree(root: string, paths: string[]): string {
   const hash = createHash('sha256');
   for (const path of paths.sort()) {
@@ -496,7 +484,7 @@ export async function installRelease(options: ReleaseInstallOptions): Promise<Re
 
     let backupPath: string | undefined;
     if (existsSync(options.dbPath)) {
-      backupPath = backupDatabaseUnderWriteLock(options.dbPath);
+      backupPath = await (options.backup ?? backupBeforeMigrate)(options.dbPath);
     }
     if (!existsSync(releaseDir)) {
       writeFileSync(join(stagingDir, RELEASE_MANIFEST), `${JSON.stringify({ sha: options.sha, digest: sourceDigest })}\n`, { mode: 0o644 });
