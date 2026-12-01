@@ -42,9 +42,7 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
-  /** Also report a content sync the filesystem does not support, and a temporary file that could not be removed. */
-  strict?: boolean;
-  /** Runs when only the rename is left; throwing leaves the destination untouched. */
+  reportEveryFailure?: boolean;
   beforeRename?: () => void;
 };
 
@@ -182,7 +180,7 @@ function writeAll(fd: number, data: Uint8Array): void {
  * the directory's business and is not promised.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true, strict = false, beforeRename } = options;
+  const { mode = 0o600, followSymlinks = true, reportEveryFailure = false, beforeRename } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
@@ -193,7 +191,7 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     try {
       fsyncSync(fd);
     } catch (error) {
-      if (strict || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
+      if (reportEveryFailure || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
     }
     const inode = fstatSync(fd).ino;
     closeSync(fd);
@@ -213,7 +211,7 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
       unlinkSync(temp.path);
     } catch (cleanup) {
       // It may already have been removed by a failed or successful rename.
-      if (strict && errno(cleanup) !== 'ENOENT') {
+      if (reportEveryFailure && errno(cleanup) !== 'ENOENT') {
         throw new Error(`${(error as Error).message}; its temporary file is left at ${temp.path}`, { cause: error });
       }
     }
@@ -223,15 +221,12 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
 
 /**
  * Request durability for prior directory-entry updates. Call this after an
- * atomic rename when recovery depends on its ordering. Every error is thrown.
- * On macOS this is best effort rather than a power-loss guarantee because Node
- * exposes no F_FULLFSYNC.
+ * atomic rename when recovery depends on its ordering.
  */
 export function fsyncDirSync(dir: string): void {
   syncDir(dir, () => false);
 }
 
-/** For callers that accept no durability where directories cannot be synced. */
 export function fsyncDirIfSupported(dir: string): void {
   syncDir(dir, isUnsupportedDirectoryFsync);
 }

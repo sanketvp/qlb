@@ -8,7 +8,7 @@ import { qlbHomeDir } from './home';
 import { keepReplacedPiAuth } from './pi-auth-backup';
 import { readPiPlaceholder } from './pi-gate';
 import { defaultPiMigratePaths, underAuthLock, withPiAuthLock, type AuthLockTiming } from './pi-migrate';
-import { locatePiAuth, piPlaceholder, type PiPlaceholderRefusal, type PiPlaceholderVerdict, type RepairablePiFault } from './pi-placeholder';
+import { piPlaceholder, resolvePiAuthLockPaths, type PiPlaceholderRefusal, type PiPlaceholderVerdict, type RepairablePiFault } from './pi-placeholder';
 
 export const PI_REPAIR_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
 export type PiRepairProvider = (typeof PI_REPAIR_PROVIDERS)[number];
@@ -29,7 +29,6 @@ export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider
   }
 }
 
-/** The next step for a placeholder that is not there. */
 export function piPlaceholderFix(verdict: Exclude<PiPlaceholderVerdict, { kind: 'present' }>, provider: PiRepairProvider): string {
   return verdict.kind === 'refused' ? piRepairAdvice(verdict.code, provider) : `qlb pi repair ${provider}`;
 }
@@ -49,8 +48,8 @@ function holdsBytes(path: string, bytes: Buffer): boolean {
 }
 
 /**
- * Pi 1.4.0 locks the auth.json path and later versions lock its link target, so
- * a symlinked file needs both. Pi treats its own lock as live for 30 s.
+ * Pi before 1.5.1 locks the auth.json path and later versions lock its link
+ * target, so a symlinked file needs both. Pi treats its own lock as live for 30 s.
  */
 function withPiAuthLocks<T>(authPath: string, target: string, fn: (refresh: () => void) => T, timing: AuthLockTiming): T {
   const held = { staleMs: 35_000, ...timing };
@@ -74,17 +73,17 @@ export function repairPiPlaceholder(
   db: DatabaseSync, provider: PiRepairProvider, paths: PiRepairPaths, timing: AuthLockTiming = {},
 ): PiRepairResult {
   const authPath = join(paths.agentDir, 'auth.json');
-  const location = locatePiAuth(authPath);
-  if (location === null) {
+  const lockPaths = resolvePiAuthLockPaths(authPath);
+  if (lockPaths === null) {
     const { verdict } = readPiPlaceholder(db, provider, paths.agentDir, paths.journalDir);
     return verdict.kind === 'repairable' ? { state: 'refused', code: 'auth-json-changed' } : withoutRepair(verdict);
   }
-  const { link, target } = location;
-  const unmoved = () => isDeepStrictEqual(locatePiAuth(authPath), location);
+  const { path, target } = lockPaths;
+  const unmoved = () => isDeepStrictEqual(resolvePiAuthLockPaths(authPath), lockPaths);
 
-  return underAuthLock((path, fn) => withPiAuthLocks(path, target, fn, timing), link, (refresh) => {
+  return underAuthLock((locked, fn) => withPiAuthLocks(locked, target, fn, timing), path, (refresh) => {
     if (!unmoved()) return { state: 'refused', code: 'auth-json-changed' };
-    const { verdict, key, auth, bytes } = readPiPlaceholder(db, provider, dirname(link), paths.journalDir, target);
+    const { verdict, key, auth, bytes } = readPiPlaceholder(db, provider, dirname(path), paths.journalDir, target);
     if (verdict.kind !== 'repairable') return withoutRepair(verdict);
 
     let keptAt: string | undefined;
@@ -96,7 +95,7 @@ export function repairPiPlaceholder(
     const unchanged = () => unmoved() && (verdict.code === 'auth-json-missing' ? isAbsent(target) : holdsBytes(target, bytes));
     try {
       atomicWriteText(target, `${JSON.stringify({ ...auth, [key]: piPlaceholder() }, null, 2)}\n`, {
-        mode: 0o600, followSymlinks: false, strict: true,
+        mode: 0o600, followSymlinks: false, reportEveryFailure: true,
         beforeRename: () => {
           refresh();
           if (!unchanged()) throw new AuthJsonChanged('auth-json-changed');

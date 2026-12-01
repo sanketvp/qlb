@@ -147,7 +147,6 @@ function symlinkAuthJson(): string {
   return target;
 }
 
-/** Runs `act` each time repair opens the temporary file it would rename over auth.json. */
 function onAuthTempOpened(t: TestContext, act: () => void): void {
   const { openSync } = fs;
   t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
@@ -157,7 +156,6 @@ function onAuthTempOpened(t: TestContext, act: () => void): void {
   }) as typeof openSync);
 }
 
-/** Files stay readable through `matches`, but the first `times` attempts to resolve it fail. */
 function failToResolve(t: TestContext, matches: (path: string) => boolean, times = Infinity): void {
   const { native } = fs.realpathSync;
   t.mock.method(fs.realpathSync, 'native', ((path: string) => {
@@ -658,7 +656,6 @@ describe('qlb pi repair', () => {
   });
 
   describe('the Pi auth lock', () => {
-    // Pi treats its lock as live for 30 s.
     const PI_LOCK_LIVE_MS = 30_000;
     const REPAIR_WAIT_MS = 5_000;
     const HELD_TO_PI_LIMIT_MS = PI_LOCK_LIVE_MS - REPAIR_WAIT_MS + 1_000;
@@ -699,10 +696,9 @@ describe('qlb pi repair', () => {
       assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
     });
 
-    /** Exit codes of the repairs that lose `lock` at each clock reading they make while they hold it. */
-    function exitsWhenLosing(arrange: () => string): unknown[] {
+    function exitsWhenLockIsLostAtEachReading(arrange: () => string): unknown[] {
       const exits = new Set<unknown>();
-      for (let nth = 1; ; nth += 1) {
+      for (let lostAt = 1; ; lostAt += 1) {
         rmSync(keptDir(), { recursive: true, force: true });
         rmSync(fx.authJsonPath);
         writeFileSync(fx.authJsonPath, '{}');
@@ -712,7 +708,7 @@ describe('qlb pi repair', () => {
         const before = readFileSync(fx.authJsonPath, 'utf8');
         let held = 0;
         const now = () => {
-          if (existsSync(owner) && (held += 1) === nth) writeFileSync(owner, '{"pid":1,"nonce":"another-run"}');
+          if (existsSync(owner) && (held += 1) === lostAt) writeFileSync(owner, '{"pid":1,"nonce":"another-run"}');
           return Date.now();
         };
         const db = openStoreConnection(fx.dbPath, true);
@@ -721,7 +717,7 @@ describe('qlb pi repair', () => {
           return [...exits].sort();
         } catch (error) {
           const { code, exitCode } = error as { code?: unknown; exitCode?: unknown };
-          assert.deepEqual([code, exitCode], ['pi-auth-lock-lost', keptFiles().length > 0 ? 1 : 3], `reading ${nth}`);
+          assert.deepEqual([code, exitCode], ['pi-auth-lock-lost', keptFiles().length > 0 ? 1 : 3], `reading ${lostAt}`);
           assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
           exits.add(exitCode);
         } finally {
@@ -732,19 +728,19 @@ describe('qlb pi repair', () => {
     }
 
     it('a lost lock exits 3 when nothing was written and 1 when the replaced entry was kept, with auth.json unchanged', () => {
-      assert.deepEqual(exitsWhenLosing(() => `${fx.authJsonPath}.lock`), [1, 3]);
-      assert.deepEqual(exitsWhenLosing(() => {
+      assert.deepEqual(exitsWhenLockIsLostAtEachReading(() => `${fx.authJsonPath}.lock`), [1, 3]);
+      assert.deepEqual(exitsWhenLockIsLostAtEachReading(() => {
         writeAuthEntry(fx, 'xai', undefined);
         return `${fx.authJsonPath}.lock`;
       }), [3]);
     });
 
     it('losing the lock on either path of a symlinked auth.json stops the repair', () => {
-      assert.deepEqual(exitsWhenLosing(() => {
+      assert.deepEqual(exitsWhenLockIsLostAtEachReading(() => {
         symlinkAuthJson();
         return `${fx.authJsonPath}.lock`;
       }), [1, 3]);
-      assert.deepEqual(exitsWhenLosing(() => `${symlinkAuthJson()}.lock`), [1, 3]);
+      assert.deepEqual(exitsWhenLockIsLostAtEachReading(() => `${symlinkAuthJson()}.lock`), [1, 3]);
     });
 
     it('a symlinked auth.json is locked at the link and at its target, then written through', async () => {
@@ -767,8 +763,8 @@ describe('qlb pi repair', () => {
     const repoint = (name: string, target: string) => { rmSync(inAgent(name), { force: true }); symlinkSync(target, inAgent(name)); };
     const heldByPi = (name: string) => { file(name, 'held'); mkdirSync(inAgent(`${name}.lock`)); };
 
-    /** Arranges auth.json, and returns what another process does to it while repair runs. */
-    const moves: Array<[string, () => () => void]> = [
+    type Interference = () => void;
+    const moves: Array<[name: string, arrange: () => Interference]> = [
       ['a link is repointed at a file Pi holds', () => {
         file('a.json', 'a');
         heldByPi('b.json');
@@ -801,7 +797,7 @@ describe('qlb pi repair', () => {
         return () => { rmSync(fx.authJsonPath); file('auth.json', 'new'); };
       }],
     ];
-    const writes: Array<[string, () => void]> = [
+    const writes: Array<[name: string, Interference]> = [
       ['writes it in place', () => file('auth.json', 'replacing')],
       ['replaces it', () => { file('new.json', 'replacing'); renameSync(inAgent('new.json'), fx.authJsonPath); }],
       ['truncates it', () => writeFileSync(fx.authJsonPath, '')],
@@ -879,9 +875,9 @@ describe('qlb pi repair', () => {
         writeFileSync(fx.authJsonPath, JSON.stringify(auth));
       }, false],
     ];
-    const others: Array<[string, () => () => void]> = [
+    const others: Array<[name: string, arrange: () => Interference]> = [
       ...moves,
-      ...writes.map(([name, write]): [string, () => () => void] => [`a writer that ignores the lock ${name}`, () => write]),
+      ...writes.map(([name, write]): [string, () => Interference] => [`a writer that ignores the lock ${name}`, () => write]),
     ];
     for (const [state, prepare, kept] of states) {
       for (const [name, arrange] of others) {

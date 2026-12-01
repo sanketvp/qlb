@@ -102,7 +102,7 @@ export function keepReplacedPiAuth(key: string, bytes: Buffer, home = qlbHomeDir
   const dir = replacedPiAuthDir(home);
   const path = join(dir, `${encodeURIComponent(key)}.${digest}.json`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const inode = atomicWriteBytes(path, bytes, { mode: 0o600, followSymlinks: false, strict: true });
+  const inode = atomicWriteBytes(path, bytes, { mode: 0o600, followSymlinks: false, reportEveryFailure: true });
   for (const synced of [dir, dirname(dir), join(home, '.qlb'), home]) fsyncDirSync(synced);
   if (lstatSync(path).ino !== inode || !readFileSync(path).equals(bytes)) throw new Error('replaced Pi auth.json was not kept');
   return path;

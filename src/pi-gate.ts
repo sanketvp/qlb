@@ -105,7 +105,6 @@ export interface PiGateDeps {
   store?: Pick<Store, 'recordLineage' | 'recordRelogin'>;
   /** Command dispatch supplies the configured Pi agent directory. */
   piAgentDir?: string;
-  /** Command dispatch supplies the home that holds `.qlb`. */
   qlbHome?: string;
   /** Non-secret access fingerprint supplied by `gate --retry-after-401`. */
   retryAfter401Fp?: string;
@@ -200,7 +199,6 @@ export interface PiPlaceholderReading {
   bytes: Buffer;
 }
 
-/** The one reading of a provider's placeholder: the gate, doctor and repair all act on its verdict. */
 export function readPiPlaceholder(
   db: DatabaseSync, provider: PiGateProvider, agentDir: string, journalDir: string, authPath = join(agentDir, 'auth.json'),
 ): PiPlaceholderReading {
