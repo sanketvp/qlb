@@ -45,6 +45,7 @@ import {
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/codex-consume';
 import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, readCodexAuthStableWithStat, writeCodexAuthAtomic, type CodexAuthDocument } from '../src/codex-auth';
+import { repairCodexSlot } from '../src/codex-repair';
 import { CodexStashUnverifiable, importActiveCodexSlot } from '../src/codex-slots';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { holderSets, readCodexSwitchHistory, stillTheSameProcess, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
@@ -1419,7 +1420,7 @@ describe('Codex recovery fence state — C6-12', () => {
       assert.equal(state.state, 'fenced');
       if (state.state !== 'fenced') return;
       assert.equal(state.reason, 'slot-split');
-      assert.equal(state.message, 'Codex switch recovery needs you (slot-split): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.');
+      assert.equal(state.message, "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery.");
       assert.deepEqual((state.accounts === '*' ? [] : [...state.accounts]).sort(), [
         'fence-from:account', 'fence-third:account', 'fence-to:account', 'from:account', 'journal-third:account', 'to:account',
       ]);
@@ -2466,7 +2467,9 @@ function recoveryJournal(h: ReturnType<typeof switchHarness>, attemptId = 'recov
 }
 
 type SwitchHarness = ReturnType<typeof switchHarness>;
-const recoveryMessage = (reason: string) => `Codex switch recovery needs you (${reason}): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.`;
+const recoveryMessage = (reason: string) => reason === 'slot-split'
+  ? "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery."
+  : `Codex switch recovery needs you (${reason}): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.`;
 /** Codex's own save: new bytes at a new inode. */
 const codexWrites = (h: SwitchHarness, doc: CodexAuthDocument) => {
   const temp = `${h.authPath}.codex-save`;
@@ -3457,6 +3460,91 @@ describe('reconcileCodexRecovery — C6-20', () => {
       assert.deepEqual(await h.recover(), { state: 'clear' });
       assert.deepEqual(lastRow(h), viaJournal(j, 'failed', 'target-changed'));
       assert.equal(onDisk(h).state, 'absent');
+    } finally { close(h); }
+  });
+
+  const repairSlot = (h: Harness, slotId: string) => repairCodexSlot(slotId, { dbPath: h.store.dbPath, keychain: h.keychain,
+    readLive: () => readCodexAuthStable(h.authPath, { intervalMs: 0 }), withLocks: (_slotId, fn) => fn(() => undefined), now: () => 9 });
+  const missingB = (h: Harness) => h.keychain.deleteSync(qlbKeychainService('openai-codex', 'b:account'), QLB_KEYCHAIN_ACCOUNT);
+  const splitFence = (accounts: string[]) => ({ state: 'fenced', reason: 'slot-split', message: recoveryMessage('slot-split'), accounts });
+
+  const journalSplit = async (h: Harness) => {
+    const j = install(h);
+    codexWrites(h, observedDocument('a', 'a-external'));
+    missingB(h);
+    assert.deepEqual(fenced(await h.recover()), splitFence(['a:account', 'b:account']));
+    return j;
+  };
+
+  it('a journal slot-split on a missing B clears after repair from B at its head: the journal resolves ok (T15 row 1)', async () => {
+    const h = switchHarness();
+    try {
+      const j = await journalSplit(h);
+      codexWrites(h, h.b);
+      assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
+      assert.deepEqual(await h.recover(), { state: 'clear' });
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null));
+      assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
+    } finally { close(h); }
+  });
+
+  it('a journal slot-split on a missing B clears after repair from a later B login: target-changed, resolved (T15 row 2)', async () => {
+    const h = switchHarness();
+    try {
+      const j = await journalSplit(h);
+      const bLater = observedDocument('b', 'b-later');
+      codexWrites(h, bLater);
+      assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
+      assert.deepEqual(await h.recover(), { state: 'clear' });
+      assert.deepEqual(lastRow(h), viaJournal(j, 'failed', 'target-changed'));
+      assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
+    } finally { close(h); }
+  });
+
+  it('a watch fence slot-split on a missing B clears after repair from B at its head (T15 row 3)', async () => {
+    const h = switchHarness();
+    try {
+      const switchId = h.store.recordSwitch({ ts: 1_700_000_000_400, provider: 'openai-codex', fromAccount: 'a:account', toAccount: 'b:account',
+        trigger: 'manual', outcome: 'ok', detail: null, stepsJson: JSON.stringify({ attempt: 'watched-switch', via: 'switch' }),
+        openSessionsJson: '[]', publishedAt: 1_700_000_000_500, committedAt: 1_700_000_000_600 });
+      h.store.setRecoveryFence({ v: 1, switchId, attempt: 'watch-fence', from: 'a:account', to: 'b:account', publishedAt: 1_700_000_000_500,
+        reason: 'slot-split', involvedAccounts: ['a:account', 'b:account'], since: 7 });
+      codexWrites(h, h.b);
+      missingB(h);
+      assert.deepEqual(fenced(await h.recover()), splitFence(['a:account', 'b:account']));
+      assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
+      assert.deepEqual(await h.recover(), { state: 'clear' });
+      assert.equal(h.store.hasConfig('codex.recoveryFence'), false);
+      assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
+    } finally { close(h); }
+  });
+
+  it('with Codex on another account, repair refuses live-not-slot; after codex login as B, repair, and codex login back, the fence clears (T15 row 4)', async () => {
+    const h = switchHarness();
+    try {
+      await journalSplit(h);
+      assert.deepEqual(await repairSlot(h, 'b:account'), { ok: false, refusal: 'live-not-slot' });
+      codexWrites(h, observedDocument('b', 'b-login'));
+      assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
+      codexWrites(h, observedDocument('a', 'a-again'));
+      assert.deepEqual(await h.recover(), { state: 'clear' });
+      assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
+    } finally { close(h); }
+  });
+
+  it('a split foreign slot C whose item is diverged is not repaired: repair refuses slot-diverged and leaves the item (T15 row 5)', async () => {
+    const h = switchHarness();
+    try {
+      importActiveCodexSlot(observedDocument('c', 'c0'), { store: h.store, keychain: h.keychain, now: () => 2 });
+      h.store.setActiveLogin('openai-codex', 'a:account', 'import', 3);
+      install(h);
+      const cService = qlbKeychainService('openai-codex', 'c:account');
+      h.keychain.setSync(cService, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(observedDocument('c', 'c-killed')));
+      writeFileSync(h.authPath, JSON.stringify(observedDocument('c', 'c-live')));
+      assert.deepEqual(fenced(await h.recover()), splitFence(['a:account', 'b:account', 'c:account']));
+      const before = h.keychain.getSync(cService, QLB_KEYCHAIN_ACCOUNT);
+      assert.deepEqual(await repairSlot(h, 'c:account'), { ok: false, refusal: 'slot-diverged' });
+      assert.equal(h.keychain.getSync(cService, QLB_KEYCHAIN_ACCOUNT), before);
     } finally { close(h); }
   });
 });

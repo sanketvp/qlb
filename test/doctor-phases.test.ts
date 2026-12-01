@@ -195,6 +195,50 @@ describe('claude:unclaimed doctor check', () => {
     });
   });
 
+  it('WARNs for a young stash whose account slot is dead', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-dead-'));
+    await stash(root, NOW - 1);
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: qlb claude restore-unclaimed ${stashId} slot-1`,
+    });
+    for (const [accountId, deadLineage] of [['slot-2', 'fixture-lineage'], ['slot-1', 'a lineage this stash did not come from']] as const) {
+      assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([[accountId, deadLineage]]))).level, 'INFO');
+    }
+  });
+
+  it('WARNs for a dead slot\'s stash that a switch tagged without a consumed lineage', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-tagged-'));
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId, consumedFp: '', location: 'keychain', createdAt: NOW - 1 });
+    assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'dead-lineage']]))).level, 'WARN');
+  });
+
+  for (const consumedFp of ['fixture-lineage', '']) {
+    it(`names a dead slot's stash ${consumedFp ? 'issued from its lineage' : 'tagged by a switch'} as old too once it is past 30 days`, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-old-dead-'));
+      await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId, consumedFp, location: 'keychain', createdAt: NOW - 31 * 24 * 60 * 60 * 1_000 });
+      const restore = `qlb claude restore-unclaimed ${stashId} slot-1`;
+      assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
+        name: 'claude:unclaimed', level: 'WARN',
+        message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restore}; `
+          + `1 unclaimed Claude stash(es) older than 30 days: ${restore}`,
+      });
+    });
+  }
+
+  it('names both a dead slot stash and an unrelated old stash', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-both-'));
+    await stash(root, NOW - 1);
+    await recordStash(root, {
+      provider: 'anthropic', accountId: 'slot-2', stashId: 'old-stash', consumedFp: '', location: 'keychain', createdAt: 1,
+    });
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: qlb claude restore-unclaimed ${stashId} slot-1; `
+        + '1 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed old-stash slot-2',
+    });
+  });
+
   it('PASSes when no stashes exist', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-none-'));
     assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW), {
@@ -265,6 +309,20 @@ describe('claude:unclaimed doctor check', () => {
     });
     assert.deepEqual(seamReport.checks.find((row) => row.name === 'claude:unclaimed'), {
       name: 'claude:unclaimed', level: 'INFO', message: '1 unclaimed Claude stash(es) younger than 30 days',
+    });
+
+    const strike = new DatabaseSync(config.dbPath);
+    try {
+      strike.prepare("INSERT INTO claude_slots (account_id, config_json, fingerprint, dead, dead_reason, added_at) VALUES ('slot-1', '{}', 'fixture-lineage', 1, 'invalid_grant', 1)").run();
+    } finally {
+      strike.close();
+    }
+    const deadReport = await doctorQlb(config, {
+      command: () => '', hostCommand: () => '', now: () => NOW, claudeUnclaimedStashDir: seamRoot,
+    });
+    assert.deepEqual(deadReport.checks.find((row) => row.name === 'claude:unclaimed'), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: qlb claude restore-unclaimed ${stashId} slot-1`,
     });
   });
 });

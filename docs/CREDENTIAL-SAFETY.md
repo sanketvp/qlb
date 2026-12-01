@@ -67,7 +67,7 @@ Providers differ in how their credentials are stored, and QLB adapts rather than
 
 For the shadow-retain providers (**xai, kimi-coding, openai-codex, openrouter** — and for any provider whose migration is only partially rolled out), QLB's owned credential is a *copy* of a credential that still exists natively and may still be used by native tooling. If anything else on the machine refreshes the same underlying account independently — a native extension, another CLI, a scheduled job — the provider may rotate the access token on each refresh, and each rotation silently invalidates QLB's frozen copy. The symptom is an authentication error (for example, `401 ... token has been revoked` or `401 token expired`) on a QLB-owned account, with QLB's own refresh machinery showing no involvement.
 
-This is a known, **structural property of sharing credentials with native tooling**, not a bug to be fully eliminated. QLB's refresh fencing (generation CAS, heartbeat lease) coordinates QLB's own processes; it cannot coordinate with a refresher that doesn't know QLB exists. The risk is mitigated, not removed:
+This is a known, **structural property of sharing credentials with native tooling**, not a bug to be fully eliminated. QLB's refresh locks and pre-write checks coordinate QLB's own processes; they cannot coordinate with a refresher that doesn't know QLB exists. The risk is mitigated, not removed:
 
 - **Detection and auto-resync (shipped).** When an authentication failure occurs on a QLB-owned credential (for example a `401` in the proxy path), QLB compares its owned copy against the provider's current native credential — a SHA-256 fingerprint of the access token, never the token material itself. If the fingerprints **differ**, the native store refreshed independently: QLB overwrites its Keychain copy with native's current credential and retries the request **exactly once**. If the fingerprints are **identical**, the credential was genuinely revoked externally: QLB does **not** retry and surfaces the real error, because a retry would fail identically — the fix is re-authenticating the account through the **native tool's own login flow**. Each resync attempt (recovered or genuine-revocation) is written to the audit trail so the two cases stay distinguishable after the fact. The same compare-and-resync can be triggered manually at any time with `qlb native-resync --provider <p> --account <id>` (see [CLI.md](CLI.md#qlb-native-resync)).
 - **`qlb doctor` surfaces drift proactively (shipped).** Doctor compares owned vs. native fingerprints for every QLB-owned account before anything fails, so drift is visible as a warning rather than discovered as an auth error:
@@ -93,12 +93,15 @@ If you run both QLB-owned and native consumers against the same accounts simulta
 
 ## Concurrent refreshes: fenced, not hopeful
 
-Once QLB owns a grant, several processes may need to refresh it at once (a token is single-use under rotation, so only one refresher may talk to the provider). Two mechanisms protect this (`src/refresh-lease.ts`):
+Once QLB owns a grant, several processes may need to refresh it at once. A refresh token is single-use under rotation, so only one refresher may spend it. Each refresh path takes a cross-process lock, and reads the credential again under it. Before the write, the paths differ:
 
-- **Generation CAS (correctness).** Every grant has a monotonically increasing generation number, journaled in SQLite *and* stored inside the Keychain payload itself. A refreshed grant is written only if a compare-and-swap on the generation succeeds inside the same SQLite transaction that writes the Keychain. A refresher that was frozen mid-flight comes back to find the generation moved and discards its result — it can never overwrite a newer grant with an older one.
-- **Heartbeat lease (de-duplication only).** A bounded, heartbeat-renewed lease stops N processes from each making the same refresh call. Losing the lease aborts the in-flight HTTP call. If the lease mechanism itself fails, correctness is unaffected — the CAS catches it.
+- **Claude** (`src/cc-consume.ts`, `src/cc-resync.ts`). An inactive slot holds its consume lock across the POST and releases the switch lock for it. It then takes the switch lock again and compares the stored bytes with the spent bytes by fingerprint before it writes. The active login takes the consume, switch, and Claude Code credential locks (`src/cc-locks.ts`) before the read and keeps them until the write. It does not compare the stored credential after the POST.
+- **xAI and Kimi Coding** (`src/single-consume.ts`). The consume lock is held across the POST, and the stored bytes are compared by fingerprint before the write. For an item owned through `qlb migrate`, a generation CAS inside the SQLite transaction that writes the Keychain rejects a stale result. A heartbeat lease (`src/refresh-lease.ts`, `src/store.ts`) prevents a second POST while it is live, and the same transaction rejects a result when the lease row no longer names the caller. An expired lease does not reject a write on its own.
+- **Codex** (`src/codex-consume.ts`). The consume and switch locks are held, and a slot fingerprint CAS inside the SQLite transaction that writes the Keychain rejects a stale result.
 
-Every crash point in the refresh protocol has a named resolution: crash before the refresh call (lease lapses, next caller takes over), crash after the provider consumed a rotated token but before persisting (surfaced loudly as `auth_revoked` — re-login required, a residual window of roughly one HTTP round-trip that is documented rather than hidden), crash after the Keychain write but before commit (repaired automatically on next read: the Keychain is ahead of the journal, and the journal catches up without another network call), crash after commit (done).
+When a check rejects a result that the provider already issued, QLB stashes that successor. A later consume adopts the stash while the stored credential still holds the spent refresh token.
+
+One window remains: after the provider spent the token and before QLB stored or stashed the successor, roughly one HTTP round-trip. A hard kill, a power loss, or a response that never arrives in that window loses the grant, and so does a failure of both the write and the stash. The next refresh then reports a dead grant, and the account needs a new login. [ARCHITECTURE.md](ARCHITECTURE.md#credential-ownership-and-the-fenced-refresh) lists the crash points.
 
 ## Proxies fail closed, too
 
@@ -116,7 +119,7 @@ Anthropic OAuth rotates the access token on refresh. Two refreshers on the same 
 
 ## Pi calls fail closed (S30)
 
-`qlb gate` and `qlb token` print a live credential only for a verified Pi parent. `tokenCallAllowed` (`src/commands/token.ts`) is the predicate. `runPiGate` (`src/pi-gate.ts`) evaluates it before the store opens and before any grant is read.
+`qlb gate` prints a live credential only for a verified Pi parent. `tokenCallAllowed` (`src/token-guard.ts`) is the predicate. `runPiGate` (`src/pi-gate.ts`) evaluates it before the store opens and before any grant is read.
 
 An unauthorized call fails closed:
 
@@ -125,7 +128,7 @@ $ QLB_PI_TOKEN_CALL=1 qlb gate anthropic --json --no-refresh
 token-call-refused
 ```
 
-The process exits `3`. Stdout is empty. The token, account id, and parent command line are absent from both streams. The stderr line is the fixed cause `token-call-refused`. `--json` does not turn the refusal into a JSON document, and `--no-refresh` is never applied because credential resolution does not start. The same predicate covers `qlb token` for `xai`, `kimi-coding`, and `openrouter`: a refused parent exits `3` with empty stdout. The cause string is written on the gate path.
+The process exits `3`. Stdout is empty. The token, account id, and parent command line are absent from both streams. The stderr line is the fixed cause `token-call-refused`. `--json` does not turn the refusal into a JSON document, and `--no-refresh` is never applied because credential resolution does not start.
 
 `extensions/qlb-pi/active-access.ts` allowlists `token-call-refused` in `FIXED_CAUSE_CODES`. When Pi surfaces the refusal, `qlbUnavailable` keeps that code:
 
@@ -142,7 +145,7 @@ What counts as a verified parent, from `tokenCallAllowed` and `piRpcCallAllowed`
 - Interactive Pi sets `process.title` to `pi`. On macOS, libuv overwrites the argv buffer `ps` prints, so `ps comm` and `ps command` are both `pi` while `ps ucomm` stays `node`. The guard accepts that parent only when `ucomm` (macOS `ps ucomm`, or the Linux `/proc/<pid>/exe` basename) is `node`, `nodejs`, or `node.exe`, and `locatePi` resolves `@earendil-works/pi-coding-agent`. A snapshot whose `ucomm` is the title, with Node attested only by a separate executable field, is refused. An argv that still looks like a command line is accepted only when it is Node running a script inside that package's `dist`, with no code-injecting option (`-e`, `-r`, `--require`, `--eval`, `--import`, `--loader`, including those shapes in `NODE_OPTIONS`).
 - Pi RPC sets `process.title` to `pi-rpc`. The title alone is a refusal. `piRpcCallAllowed` requires `comm` and `command` exactly `pi-rpc`, `ucomm` of `node` or `nodejs`, exactly one ELF or Mach-O Node text executable from `lsof -a -p <pid> -d txt -Fn`, `PI_CODING_AGENT=true`, `AI_AGENT=pi`, and `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js` inside the package root. `tokenCallAllowed` calls that function after the marker and TTY checks. Production does not pass the interactive parent snapshot into it, because that snapshot has no `lsof` text executable and would refuse a real RPC parent. The RPC module reads no credentials and writes no logs.
 
-`test/token-guard-process-title.test.ts` (PR #440) is the regression suite for the macOS overwrite. It sets `process.title` to `pi` and to `pi-rpc`, records that `ps` argv becomes the title while the text executable stays `node`, and on macOS records that `ps ucomm` stays `node`. A live `pi-rpc` title whose `ucomm` is the title and whose text executable is absent stays refused. The interactive acceptance landed in `src/commands/token.ts` (PR #439), the RPC verifier is the standalone module `src/pi-rpc-guard.ts` (PR #442), and `tokenCallAllowed` calls `piRpcCallAllowed` (PR #443). PR #441 put `token-call-refused` on the extension allowlist so the gate's exit-3 cause survives into the Pi error event.
+`test/token-guard-process-title.test.ts` (PR #440) is the regression suite for the macOS overwrite. It sets `process.title` to `pi` and to `pi-rpc`, records that `ps` argv becomes the title while the text executable stays `node`, and on macOS records that `ps ucomm` stays `node`. A live `pi-rpc` title whose `ucomm` is the title and whose text executable is absent stays refused. The interactive acceptance is in `src/token-guard.ts` (PR #439), the RPC verifier is the standalone module `src/pi-rpc-guard.ts` (PR #442), and `tokenCallAllowed` calls `piRpcCallAllowed` (PR #443). PR #441 put `token-call-refused` on the extension allowlist so the gate's exit-3 cause survives into the Pi error event.
 
 ## Retiring a native store comes last
 
@@ -158,11 +161,11 @@ Even after QLB owns your credentials, the original native stores for harnesses l
 | Trying before committing | `stage` (reversible) → `rehearse` (live proof, no refresh) → `commit` |
 | Crash during cutover | Single atomic rename as commit point; 11 enumerated crash points each resolve to "native works" or "QLB works"; `resume` converges |
 | Changing your mind | `rollback` restores native from current grants, verified, before the owner file is removed |
-| Concurrent refreshes | Generation CAS inside the write transaction; heartbeat lease for de-duplication only |
+| Concurrent refreshes | One consume lock per account, then a check that the stored credential is the one that was spent or locks held to the write, and a stash for an issued successor that cannot be written. See [Concurrent refreshes](#concurrent-refreshes-fenced-not-hopeful) |
 | Stale backups | Never trusted: rollback re-exports QLB's *current* grants; backups are used only with a fingerprint proving they were never rotated |
 | Proxy credential access | Fails closed unless the journal says `QLB_OWNED`/`RETIRED` |
 | Two Anthropic refreshers | `pi-pool` `QLB_OWNED` and `cswap-anthropic` `NATIVE` are mutually exclusive; `qlb consume enable` and forward `qlb migrate` exit 1 with `DUAL_OWNERSHIP_REFUSED`, and `decidePiMode` enters `conflict` if both are claimed. See [One Anthropic refresher](#one-anthropic-refresher) |
-| `qlb gate` / `qlb token` from an unverified parent | Exit `3`, stderr `token-call-refused` on the gate path, empty stdout, no credential. See [Pi calls fail closed (S30)](#pi-calls-fail-closed-s30) |
+| `qlb gate` from an unverified parent | Exit `3`, stderr `token-call-refused`, empty stdout, no credential. See [Pi calls fail closed (S30)](#pi-calls-fail-closed-s30) |
 | Native store removal | Last step, gated on a 7-day / 20-clean-decision soak plus an explicit flag |
 | Native refresh invalidating QLB's copy (shadow-retain providers) | Structural risk of shared credentials, mitigated not eliminated; see [Native credential drift](#native-credential-drift-the-shadow-retain-tradeoff) — drift is fingerprint-detected and auto-resynced (one retry) on the next 401, surfaced proactively by `qlb doctor`, and manually triggerable via `qlb native-resync`; a fingerprint-identical (genuinely revoked) credential still requires native re-auth |
 | `native-sync` on non-member Anthropic rows | Current doctor check walks every Anthropic `accounts` row once `pi-pool` is owned and reports a missing Keychain item as unreadable. A read-only follow-up scopes `inspectOwnedNativeDrift` to owned `pi-pool` members and separates "not found" from "unreadable". No database rows or credentials are modified |

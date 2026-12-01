@@ -5,6 +5,7 @@ import { CodexSlots } from '../codex-slots';
 import {
   CODEX_SWITCH_COMMAND_ENABLED,
   codexOldAccountLine,
+  codexRecoveryFenceMessage,
   codexSwitchJournalDir,
   listCodexOldAccountSessions,
   switchCodex,
@@ -69,10 +70,8 @@ function safeReason(reason: string | undefined): string | undefined {
 
 function safeMessage(message: string | undefined): string | undefined {
   // Engine messages are fixed operator guidance. Do not print arbitrary error text.
-  const prefix = 'Codex switch recovery needs you (';
-  const suffix = '): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.';
-  if (message === undefined || !message.startsWith(prefix) || !message.endsWith(suffix)) return undefined;
-  return safeReason(message.slice(prefix.length, -suffix.length)) === undefined ? undefined : message;
+  const reason = safeReason(/^Codex switch recovery needs you \(([^)]*)\)/.exec(message ?? '')?.[1]);
+  return reason !== undefined && message === codexRecoveryFenceMessage(reason) ? message : undefined;
 }
 
 /** A stop's evidence pointer as the sweep (`<table>:<id>`) or the doctor gate writes it; anything else is not printed. */
@@ -122,8 +121,7 @@ function recoveryFenceMessage(result: CodexSwitchResult): string | undefined {
   const message = safeMessage(result.message);
   if (message !== undefined) return message;
   const reason = result.watch?.state === 'unresolved' ? safeReason(result.watch.reason) : undefined;
-  return reason === undefined ? undefined
-    : `Codex switch recovery needs you (${reason}): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.`;
+  return reason === undefined ? undefined : codexRecoveryFenceMessage(reason);
 }
 
 function exitCode(result: CodexSwitchResult, fenced: boolean): 0 | 1 | 3 {

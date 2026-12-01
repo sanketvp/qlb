@@ -95,6 +95,7 @@ function resources(deps: AnthropicGateDeps, context: GateContext): GateResources
     repository: repository!,
     stashDir: join(dirname(context.dbPath), 'unclaimed'),
     now: deps.now,
+    onDeadStrike: (accountId, reason) => (deps.autoLog ?? context.autoLog)(`auto: slot-dead(${accountId},${reason})`),
   });
   return {
     store,

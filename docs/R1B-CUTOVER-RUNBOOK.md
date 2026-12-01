@@ -71,7 +71,7 @@ The JSON fields are `store`, `state`, `ownerFile` (`present`), `piAtNextLaunch` 
 
 Gate 6 is PRs [#439](https://github.com/sanketvp/qlb/pull/439), [#441](https://github.com/sanketvp/qlb/pull/441), [#442](https://github.com/sanketvp/qlb/pull/442), [#443](https://github.com/sanketvp/qlb/pull/443), and [#440](https://github.com/sanketvp/qlb/pull/440):
 
-- #439 accepts interactive Pi after `process.title = "pi"` hides argv (`INTERACTIVE_PI_PROCESS_TITLE` in `src/commands/token.ts`). On macOS, `ps` `comm` and `command` become `pi` while `ucomm` stays `node`.
+- #439 accepts interactive Pi after `process.title = "pi"` hides argv (`INTERACTIVE_PI_PROCESS_TITLE` in `src/token-guard.ts`). On macOS, `ps` `comm` and `command` become `pi` while `ucomm` stays `node`.
 - #442 adds `src/pi-rpc-guard.ts`. `piRpcCallAllowed` accepts a parent titled `pi-rpc` only when `QLB_PI_TOKEN_CALL` is `1`, stdio is not a TTY, and the kernel comm, Node text executable, Pi env signals, and an RPC entry under the located Pi package agree.
 - #443 calls `piRpcCallAllowed` from `tokenCallAllowed` before the interactive-title checks.
 - #441 keeps `token-call-refused` on the fixed cause list in `extensions/qlb-pi/active-access.ts`, so the extension shows that cause instead of `unknown`.
@@ -116,7 +116,7 @@ grep -qx 'token-call-refused' "$stderr"
 rm -f "$stdout" "$stderr"
 ```
 
-`tokenCallAllowed` returns false when stdio is a TTY or the parent is not Pi (`src/commands/token.ts`). `runPiGate` (`src/pi-gate.ts`) writes `token-call-refused` to stderr and returns 3 before it opens the store or reads a credential. `--json` is accepted and does not change that refusal. `--no-refresh` is valid only for `anthropic`. Stdout stays empty because `deliverSecret` runs only after the guard passes. The stderr line is the fixed cause code, so the check prints no secret.
+`tokenCallAllowed` returns false when stdio is a TTY or the parent is not Pi (`src/token-guard.ts`). `runPiGate` (`src/pi-gate.ts`) writes `token-call-refused` to stderr and returns 3 before it opens the store or reads a credential. `--json` is accepted and does not change that refusal. `--no-refresh` is valid only for `anthropic`. Stdout stays empty because `deliverSecret` runs only after the guard passes. The stderr line is the fixed cause code, so the check prints no secret.
 
 ## Gate 7 (`com.modus.qlb-auto` activation)
 
@@ -131,7 +131,7 @@ launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.modus.qlb-auto.plist
 
 Confirm the agent:
 
-- `~/.qlb/auto.log` grows with lines `auto: stay(…)`, `auto: switch(…)`, or `auto: parked(…)`.
+- `~/.qlb/auto.log` grows with lines `auto: stay(…)`, `auto: switch(…)`, or `auto: parked(…)`. An `auto: slot-dead(…)` line means that Claude account needs a new login.
 - In lifecycle phase `cutover` or `retired`, `qlb doctor` includes `[PASS] auto:agent: automatic agent heartbeat is current`. The check reads config key `auto.heartbeatAt`. It fails when that value is missing, more than 60 seconds in the future, or older than 5 minutes (`src/checks/auto-agent.ts`).
 - `qlb consume status --provider anthropic` prints `cswap-anthropic: NATIVE`.
 - `qlb doctor` exits 0. Exit 1 means overall is `FAIL` (`src/app.ts`). `WARN` still exits 0.

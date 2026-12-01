@@ -21,19 +21,19 @@ import {
 } from '../src/app';
 
 describe('registries', () => {
-  it('loads source modules when discovery is explicitly given the ts-node extension', () => {
+  it('loads only compiled .js modules by default', () => {
     const directory = mkdtempSync(join(tmpdir(), 'qlb-registry-ts-'));
     writeFileSync(join(directory, 'source-check.ts'), 'export default null\n');
     writeFileSync(join(directory, 'compiled-check.js'), 'module.exports = null\n');
     const loaded: string[] = [];
 
-    const checks = discoverChecks(directory, ['.ts'], (path) => {
+    const checks = discoverChecks(directory, undefined, (path) => {
       loaded.push(path);
-      return { default: { name: 'source:check' } };
+      return { default: { name: 'compiled:check' } };
     });
 
-    assert.deepEqual(checks, [{ name: 'source:check' }]);
-    assert.deepEqual(loaded, [join(directory, 'source-check.ts')]);
+    assert.deepEqual(checks, [{ name: 'compiled:check' }]);
+    assert.deepEqual(loaded, [join(directory, 'compiled-check.js')]);
   });
 
   it('refuses invalid provider stub names before path construction or require', () => {

@@ -37,7 +37,7 @@ const CLOSURE_ROOTS = [...CONSUME_ROOTS, ...RUNTIME_ROOTS];
 
 const WRITERS = [
   join(SRC, 'refresh.ts'),
-  join(SRC, 'refresh-lease.ts'),
+  join(SRC, 'single-consume.ts'),
   join(SRC, 'native-resync.ts'),
   join(SRC, 'keychain.ts'),
   join(SRC, 'migration.ts'),

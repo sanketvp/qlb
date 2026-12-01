@@ -12,7 +12,7 @@ import { switchCodex, type CodexSwitchDeps, type CodexSwitchResult } from '../sr
 import { discoverCommands, type CommandContext } from '../src/registry';
 
 const DISABLED = "qlb switch openai-codex is not enabled yet: it turns on together with QLB's background checks (C8).";
-const FENCE = 'Codex switch recovery needs you (slot-split): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.';
+const FENCE = "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery.";
 
 function context(): { ctx: CommandContext; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
@@ -97,6 +97,18 @@ describe('qlb switch openai-codex command (C6-24)', () => {
     assert.equal(await subject({ switchCodex: async () => result({ outcome: 'failed', reason: 'slot-split', message: FENCE }) })
       .execute!(['b:account'], run.ctx), 3);
     assert.deepEqual(run.stderr, [FENCE]);
+  });
+
+  it('enabled: an engine message that is not the exact recovery text for its reason is not printed', async () => {
+    const OLD_SPLIT = 'Codex switch recovery needs you (slot-split): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.';
+    const OTHER = 'Codex switch recovery needs you (target-ancestor): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.';
+    for (const [message, printed] of [[OLD_SPLIT, false], [`${FENCE} extra`, false], [FENCE.replace('slot-split', 'secret-token'), false], [OTHER, true]] as const) {
+      const run = context();
+      const reason = printed ? 'target-ancestor' : 'slot-split';
+      assert.equal(await subject({ switchCodex: async () => result({ outcome: 'refused', reason, message }) })
+        .execute!(['b:account', '--json'], run.ctx), 3);
+      assert.equal(JSON.parse(run.stdout[0]!).message, printed ? message : undefined, message);
+    }
   });
 
   it('enabled: an unresolved foreground tick exits 3 with the recovery message', async () => {

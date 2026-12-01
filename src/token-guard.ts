@@ -2,13 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 
-import { locatePi } from '../pi-integration';
-import { piRpcCallAllowed } from '../pi-rpc-guard';
-import { loadTokenResolver } from '../token';
-import type { TokenResolution } from '../token/xai';
-import type { CommandContext, CommandDefinition } from '../registry';
-
-const TOKEN_PROVIDERS = new Set(['xai', 'kimi-coding', 'openrouter']);
+import { locatePi } from './pi-integration';
+import { piRpcCallAllowed } from './pi-rpc-guard';
 
 /**
  * Interactive Pi (`process.title = "pi"`) replaces argv. On macOS, `ps comm`
@@ -20,7 +15,7 @@ export const INTERACTIVE_PI_PROCESS_TITLE = 'pi';
 const RETITLE_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const NODE_EXECUTABLE = /^node(?:js)?(?:\.exe)?$/i;
 
-/** Direct parent of a `qlb token` / `qlb gate` process. Never log `command`. */
+/** Direct parent of a `qlb gate` process. Never log `command`. */
 export interface ParentProcess {
   /** `ps comm` / `/proc/pid/comm`. Pi's process title replaces this. */
   comm: string;
@@ -33,8 +28,6 @@ export interface ParentProcess {
   ucomm?: string;
 }
 
-type Resolver = { resolve(): TokenResolution };
-
 export interface TokenCallGuardDeps {
   parent?: () => ParentProcess | null;
   piPackageRoot?: (env: NodeJS.ProcessEnv) => string | null;
@@ -45,11 +38,6 @@ export interface TokenCallGuardDeps {
    * The RPC guard passes `pi-rpc` here; it does not replace the interactive title.
    */
   retitledProcessTitles?: readonly string[];
-}
-
-export interface TokenCommandDeps {
-  guard?: (env: NodeJS.ProcessEnv) => boolean;
-  resolve?: (provider: string) => TokenResolution;
 }
 
 function psField(pid: number, field: 'comm' | 'ucomm' | 'command'): string | null {
@@ -195,35 +183,3 @@ export function tokenCallAllowed(
   if (scriptIsInsidePiDist(parent.command, root)) return true;
   return retitleNames(deps.retitledProcessTitles).some((title) => isNodeProcessTitle(parent, title));
 }
-
-function resolveToken(provider: string): TokenResolution {
-  const module = loadTokenResolver(provider) as Partial<Resolver>;
-  if (typeof module.resolve !== 'function') throw new Error('credential unavailable');
-  return module.resolve();
-}
-
-/** Prints a credential only to the verified Pi extension-host parent (S30). */
-export async function executeToken(
-  args: string[],
-  ctx: CommandContext,
-  deps: TokenCommandDeps = {},
-): Promise<number> {
-  const provider = args.length === 1 ? args[0] : undefined;
-  if (!provider || !TOKEN_PROVIDERS.has(provider) || !(deps.guard ?? tokenCallAllowed)(ctx.env)) return 3;
-
-  let resolved: TokenResolution;
-  try {
-    resolved = (deps.resolve ?? resolveToken)(provider);
-  } catch {
-    return 1;
-  }
-  ctx.deliverSecret(resolved.token);
-  return 0;
-}
-
-const command: CommandDefinition = {
-  name: 'token',
-  execute: executeToken,
-};
-
-export default command;

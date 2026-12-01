@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { tokenCallAllowed } from '../src/commands/token';
+import { tokenCallAllowed } from '../src/token-guard';
 
 const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0, 1]);
 const MARKER = { QLB_PI_TOKEN_CALL: '1' };
