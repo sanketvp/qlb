@@ -71,6 +71,7 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
     ctx.stdout(json ? JSON.stringify({ slots: [], fence: null }) : 'no managed Codex slots');
     return 0;
   }
+  const live = await readLive();
   const db = openStoreConnection(ctx.config.dbPath, true);
   let rows: Array<{ slotId: string; fingerprint: string | null }>;
   let fence: CodexRecoveryFenceState;
@@ -88,7 +89,6 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
   } finally {
     db.close();
   }
-  const live = await readLive();
   const liveId = live.status === 'ok' ? codexIdentity(live.doc) : null;
   const slots = rows.map(({ slotId, fingerprint }) => {
     const state = classifyCodexSlotItem(slotId, { fingerprint }, readCodexSlotItem(keychain, slotId));
