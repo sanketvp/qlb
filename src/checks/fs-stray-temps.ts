@@ -45,10 +45,11 @@ export function strayTempDirectories(home = qlbHomeDir()): string[] {
 
 function listUnpublishedStashes(root: string): string[] {
   const newest = Date.now() - UNPUBLISHED_STASH_MIN_AGE_MS;
-  return readdirSync(root)
-    .filter((name) => UNPUBLISHED_STASH.test(name))
-    .map((name) => join(root, name))
-    .filter((path) => (lstatSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) <= newest);
+  return readdirSync(root).filter((name) => UNPUBLISHED_STASH.test(name)).map((name) => join(root, name)).filter((path) => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    // A second link means the body was published.
+    return stat !== undefined && stat.size > 0 && stat.nlink === 1 && stat.mtimeMs <= newest;
+  });
 }
 
 /** Lists abandoned QLB atomic-write temps without reading their contents or mutating the filesystem. */
@@ -74,7 +75,7 @@ export function strayTempsCheck(options: StrayTempsCheckOptions = {}) {
   }
   const findings = [
     paths.length > 0 ? `${paths.length} stray temporary ${paths.length === 1 ? 'file' : 'files'} found: ${paths.join(', ')}` : '',
-    unpublishedStashes.length > 0 ? `${unpublishedStashes.length} unpublished credential ${unpublishedStashes.length === 1 ? 'stash' : 'stashes'} found, possibly the only copy of a login (do not delete): ${unpublishedStashes.join(', ')}` : '',
+    unpublishedStashes.length > 0 ? `${unpublishedStashes.length} unpublished credential ${unpublishedStashes.length === 1 ? 'stash' : 'stashes'} found, possibly the only copy of a login (do not delete until that login works again): ${unpublishedStashes.join(', ')}` : '',
     unreadableDirectories.length > 0 ? `unable to inspect stray temporary files in ${unreadableDirectories.join(', ')}` : '',
   ].filter(Boolean).join('; ');
   return {

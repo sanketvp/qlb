@@ -321,7 +321,7 @@ export class CodexSlots {
       // An unknown-login stash (C6-7) is a safety copy of a document, never a
       // successor; the refresh fingerprint alone cannot tell them apart.
       if (isUnknownLoginStashId(entry.stashId)) continue;
-      let stashed: ReadUnclaimedCodexSlot;
+      let stashed: DurableUnclaimedCodexSlot;
       try {
         stashed = await this.readUnclaimedDurable(entry.stashId);
       } catch (error) {
@@ -339,6 +339,7 @@ export class CodexSlots {
         throw error;
       }
       if (!stashed.consumedFp || stashed.consumedFp !== consumedFp) continue;
+      if (stashed.location === 'file') await this.resyncPublishedBody(entry.stashId);
       return { stashId: entry.stashId, document: stashed.document, consumedFp: stashed.consumedFp };
     }
     return null;
@@ -454,7 +455,6 @@ export class CodexSlots {
       try {
         await handle.writeFile(contents, 'utf8');
         bodyWritten = true;
-        await handle.chmod(0o600);
         await handle.sync();
       } finally {
         await handle.close();
