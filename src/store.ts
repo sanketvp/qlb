@@ -1406,6 +1406,7 @@ function lifecycleOneOpenIndexMatches(db: DatabaseSync): boolean {
   return Boolean(index?.sql && normalizedSql(index.sql) === normalizedSql(LIFECYCLE_ONE_OPEN_INDEX_SQL));
 }
 
+/** Synchronous bridge for Store's established synchronous constructor. Caller holds BEGIN IMMEDIATE. */
 function latestExistingBackupPath(dbPath: string): string {
   if (dbPath === ':memory:') return 'none taken';
   const backupsDir = join(dirname(dbPath), 'backups');
@@ -1423,7 +1424,6 @@ function latestExistingBackupPath(dbPath: string): string {
   return candidates[0]?.path ?? 'none taken';
 }
 
-/** Copies and verifies the committed database. Caller holds BEGIN IMMEDIATE. */
 export function backupBeforeMigrateSync(dbPath: string, source: DatabaseSync): string {
   const backupPath = join(dirname(dbPath), 'backups', `db-${Date.now()}-${process.pid}.sqlite`);
   mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });

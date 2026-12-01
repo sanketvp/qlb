@@ -364,8 +364,7 @@ function recordHelperIdentityHash(dbPath: string, identityHash: string): void {
   }
 }
 
-/** Backs up the database under the write lock so no other writer can change it before verification. */
-function backupDatabase(dbPath: string): string {
+function backupDatabaseUnderWriteLock(dbPath: string): string {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec('PRAGMA busy_timeout = 5000');
@@ -497,7 +496,7 @@ export async function installRelease(options: ReleaseInstallOptions): Promise<Re
 
     let backupPath: string | undefined;
     if (existsSync(options.dbPath)) {
-      backupPath = backupDatabase(options.dbPath);
+      backupPath = backupDatabaseUnderWriteLock(options.dbPath);
     }
     if (!existsSync(releaseDir)) {
       writeFileSync(join(stagingDir, RELEASE_MANIFEST), `${JSON.stringify({ sha: options.sha, digest: sourceDigest })}\n`, { mode: 0o644 });

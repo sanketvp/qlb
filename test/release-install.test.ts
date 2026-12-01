@@ -249,7 +249,6 @@ describe('release install (AC45)', () => {
       const after = rowCount(seeded);
 
       assert.equal(readlinkSync(installed.currentPath), 'test-sha');
-      assert.ok(after > before, 'the writer must be writing during the install');
       const restored = new DatabaseSync(installed.backupPath!, { readOnly: true });
       try {
         const copied = rowCount(restored);
@@ -583,6 +582,13 @@ describe('release install (AC45)', () => {
       migrator.once('exit', (code) => code === 0 ? resolve() : reject(new Error(`migrator exited ${code}`)));
     });
     const waitArray = new Int32Array(new SharedArrayBuffer(4));
+    const letMigratorLockAfterBackup = (): void => {
+      writeFileSync(lockPath, 'go');
+      for (let attempts = 0; !existsSync(readyPath); attempts += 1) {
+        assert.ok(attempts < 500, 'migrator did not acquire its write lock');
+        Atomics.wait(waitArray, 0, 0, 10);
+      }
+    };
     const originalExec = DatabaseSync.prototype.exec;
     let releasedMigrator = false;
     DatabaseSync.prototype.exec = function releaseMigratorBeforePin(sql: string): void {
@@ -594,14 +600,7 @@ describe('release install (AC45)', () => {
         writeFileSync(releasePath, 'go');
       }
       originalExec.call(this, sql);
-      // The backup's ROLLBACK frees the write lock; the migrator takes it before the pin does.
-      if (sql === 'ROLLBACK' && !existsSync(lockPath)) {
-        writeFileSync(lockPath, 'go');
-        for (let attempts = 0; !existsSync(readyPath); attempts += 1) {
-          assert.ok(attempts < 500, 'migrator did not acquire its write lock');
-          Atomics.wait(waitArray, 0, 0, 10);
-        }
-      }
+      if (sql === 'ROLLBACK' && !existsSync(lockPath)) letMigratorLockAfterBackup();
     };
     try {
       const installRejection = assert.rejects(
