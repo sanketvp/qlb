@@ -342,6 +342,29 @@ describe('auto anthropic poll (G8)', () => {
     assert.equal(deadPosts, 1);
   });
 
+  it('recovers a rejected inactive slot from the stash a switch tagged with its account', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', credential('rt1', (NOW - 1) * 1000), { cause: 'fixture' });
+    await f.slots.stashUnclaimed('foreign-stash', credential('rt2', (NOW - 1) * 1000), undefined, 'inactive');
+    skipActive(f);
+    const deps = f.deps();
+    const posted: string[] = [];
+    deps.consumeDeps.postRefresh = async (request?: { body?: string }) => {
+      const token = (JSON.parse(request?.body ?? '{}') as { refresh_token: string }).refresh_token;
+      posted.push(token);
+      return token === 'refresh-rt2'
+        ? { status: 200, body: JSON.stringify({ access_token: 'access-rt3', refresh_token: 'refresh-rt3', expires_in: 3600 }) }
+        : { status: 400, body: '{"error":"invalid_grant"}' };
+    };
+
+    await pollAnthropic(deps);
+
+    assert.deepEqual(posted, ['refresh-rt1', 'refresh-rt2']);
+    assert.equal(f.slots.getSlot('inactive')?.dead, false);
+    assert.equal(JSON.parse((await f.slots.readSlot('inactive')).credential).claudeAiOauth.refreshToken, 'refresh-rt3');
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'ok');
+  });
+
   it('a lineage-moved dead strike does not quarantine an inactive slot', async () => {
     const f = await fixture();
     await f.slots.writeSlot('inactive', credential('expired', (NOW - 1) * 1000), { cause: 'fixture' });
