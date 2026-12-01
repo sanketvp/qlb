@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { processLstart, provenLiveness } from '../codex-sessions';
+import { processLstart, provenLiveness, startTime } from '../codex-sessions';
 import { productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
 import { runUndoCswapCommand, type UndoCswapCommandDependencies } from './undo-cswap';
 import {
@@ -11,6 +11,7 @@ import {
   completeCutoverBegin,
   commitCutover,
   CUTOVER_BEGIN_IN_PROGRESS,
+  isBootSession,
   phase,
   phaseForConnection,
   readCutoverBeginRecord,
@@ -62,7 +63,7 @@ interface CutoverBeginResult {
 
 async function ownProcess(): Promise<CutoverBeginOwner> {
   const lstart = await processLstart(process.pid);
-  if (!lstart) throw new Error('cutover-begin-owner-unreadable');
+  if (lstart === null || startTime(lstart) === null) throw new Error('cutover-begin-owner-unreadable');
   return { pid: process.pid, lstart };
 }
 
@@ -101,8 +102,7 @@ async function stopCswap(agent: CswapAgent, row: LifecycleRow): Promise<CutoverB
 /** macOS adjusts kern.boottime when the clock is set. The boot session id never changes within a boot. */
 function readBootSession(): string | null {
   try {
-    const id = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    return id === '' ? null : id;
+    return execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
   } catch { return null; }
 }
 
@@ -114,12 +114,12 @@ async function recoverInterruptedBegin(
   if (record !== null && 'pid' in record) {
     const owner = await provenLiveness(record);
     if (owner === 'unknown') {
-      return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, then run the same command again.` };
+      return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, or restart the Mac, then run the same command again.` };
     }
     if (owner === 'alive') return refused;
   } else {
     const boot = bootSession();
-    if (boot === null) return { ...refused, nextStep: 'QLB cannot read kern.bootsessionuuid with sysctl. Fix that, then run the same command again.' };
+    if (!isBootSession(boot)) return { ...refused, nextStep: 'QLB cannot read kern.bootsessionuuid with sysctl. Fix that, then run the same command again.' };
     if (record === null && !replaceCutoverBeginRecord(store, row.id, raw, { seenInBoot: boot })) return refused;
     if (record === null || record.seenInBoot === boot) {
       return { ...refused, nextStep: 'This marker does not name its process. Restart the Mac, then run the same command again.' };

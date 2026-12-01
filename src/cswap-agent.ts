@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { lstatSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import { listCswapProcessesAsync, listCswapProcessesToSignalAsync } from './cswap-processes';
@@ -380,14 +380,8 @@ export interface CswapAgentStatusDependencies {
   uid(): number;
 }
 
-function missingAgent(error: unknown): boolean {
-  const code = errorCode(error);
-  const status = typeof (error as { status?: unknown })?.status === 'number'
-    ? (error as { status: number }).status
-    : undefined;
-  const message = error instanceof Error ? error.message : '';
-  return code === 'ESRCH' || status === 113 || /(?:not found|could not find service|no such process)/i.test(message);
-}
+/** launchctl's exit status for "Could not find service". Its exit status is documented, its text is "NOT API" (man launchctl). */
+const NO_SUCH_SERVICE = 113;
 
 /**
  * Read the C-swap LaunchAgent state without changing it. Unknown command
@@ -397,11 +391,14 @@ function missingAgent(error: unknown): boolean {
 export function inspectCswapAgent(
   deps: CswapAgentStatusDependencies,
 ): CswapAgentStatus {
+  const uid = deps.uid();
+  // sudo keeps HOME, but root's launchd domain is not the one C-swap runs in.
+  if (uid === 0) return 'unknown';
   try {
-    deps.exec('/bin/launchctl', ['print', `gui/${deps.uid()}/${CSWAP_AGENT_LABEL}`]);
+    deps.exec('/bin/launchctl', ['print', `gui/${uid}/${CSWAP_AGENT_LABEL}`]);
     return 'loaded';
   } catch (error) {
-    return missingAgent(error) ? 'not-loaded' : 'unknown';
+    return (error as { status?: unknown } | null)?.status === NO_SUCH_SERVICE ? 'not-loaded' : 'unknown';
   }
 }
 
@@ -488,7 +485,7 @@ export function launchctlCswapAgent(deps: LaunchctlCswapAgentDependencies): Cswa
       } catch (error) {
         return { ok: false, code: commandErrorCode(error) };
       }
-      const enable = operation(deps, ['enable', `${domain()}/${CSWAP_AGENT_LABEL}`], true);
+      const enable = operation(deps, ['enable', `${domain()}/${CSWAP_AGENT_LABEL}`]);
       if (!enable.ok) return enable;
       // bootstrap reports an opaque EIO when an already-loaded job is supplied.
       // Ask launchd directly instead of interpreting its error text.
@@ -737,6 +734,16 @@ export function productionTryAcquireLock(path: string, startHelper: FlockHelperS
   });
 }
 
+/** existsSync is also false for a path that cannot be looked up and for a moved relative symlink. */
+function entryExists(path: string): boolean {
+  if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) return true;
+  // A directory link that cannot be followed hides its entries. statSync throws for one.
+  let directory = dirname(path);
+  while (lstatSync(directory, { throwIfNoEntry: false }) === undefined) directory = dirname(directory);
+  statSync(directory);
+  return false;
+}
+
 /** The live adapter's platform calls remain behind the factory seams above. */
 export function productionLaunchctlCswapAgent(
   home: string,
@@ -748,8 +755,7 @@ export function productionLaunchctlCswapAgent(
   return makeAgent({
     exec: (file, args) => String(execFileSync(file, [...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })),
     fs: {
-      // existsSync is also false for a path that cannot be looked up and for a moved relative symlink.
-      exists: (path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined,
+      exists: entryExists,
       mkdir: (path) => mkdirSync(path, { recursive: true, mode: 0o700 }),
       readFile: (path) => readFileSync(path, 'utf8'),
       rename: renameSync,

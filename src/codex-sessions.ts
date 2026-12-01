@@ -347,7 +347,16 @@ export async function processLstart(pid: number, options: CodexSessionsOptions =
 
 export type ProcessLiveness = 'alive' | 'dead' | 'unknown';
 
-const LSTART = /^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/;
+/** The moment an `lstart` from processLstart names, or null if it names none. */
+export function startTime(lstart: string): number | null {
+  const match = /^(\w{3}) (\w{3}) (\d{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(lstart);
+  if (!match) return null;
+  const [, weekday, month, day, time, year] = match;
+  const utc = `${weekday}, ${day.padStart(2, '0')} ${month} ${year} ${time} GMT`;
+  const moment = Date.parse(utc);
+  // Date.parse accepts a wrong weekday and 30 February. The epoch is an unset start time.
+  return moment > 0 && new Date(moment).toUTCString() === utc ? moment : null;
+}
 
 export async function provenLiveness(
   recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
@@ -356,12 +365,18 @@ export async function provenLiveness(
   try {
     process.kill(recorded.pid, 0);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return 'dead';
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ESRCH') return 'dead';
+    if (code !== 'EPERM') return 'unknown';
   }
   let lstart: string | null;
   try { lstart = await processLstart(recorded.pid, options); } catch { return 'unknown'; }
-  if (lstart === null || !LSTART.test(lstart) || !LSTART.test(recorded.lstart)) return 'unknown';
-  return lstart === recorded.lstart ? 'alive' : 'dead';
+  const holder = startTime(lstart ?? '');
+  const owner = startTime(recorded.lstart);
+  if (holder === null || owner === null) return 'unknown';
+  if (holder === owner) return 'alive';
+  // A pid is reused only after its holder ended, so the next holder started later.
+  return owner < holder && holder <= Date.now() ? 'dead' : 'unknown';
 }
 
 function notPublished(row: CodexSwitchLogRow): boolean {

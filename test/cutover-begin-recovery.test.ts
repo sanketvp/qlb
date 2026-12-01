@@ -295,7 +295,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
           assert.deepEqual(refused.steps, [], refused.output);
           assert.equal(refused.code, 3, refused.output);
           assert.equal(JSON.parse(refused.output).code, CUTOVER_BEGIN_IN_PROGRESS);
-          assert.match(JSON.parse(refused.output).nextStep, new RegExp(`cannot tell whether process ${begin.pid} is still running.*run the same command again`));
+          assert.match(JSON.parse(refused.output).nextStep, new RegExp(`cannot tell whether process ${begin.pid} is still running.*or restart the Mac, then run the same command again`));
         }
         assertFenced();
       } finally { await kill(begin); }
