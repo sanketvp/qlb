@@ -385,6 +385,32 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(await f.stashes(), []);
     });
 
+    it('tries a stash whose access token expired before the slot\'s did', async () => {
+      const f = await rejectedSlot(['refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive', undefined, EXPIRED - 3 * 3600_000);
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
+      assert.equal(await f.slotToken(), 'next-refresh-rt2');
+    });
+
+    it('drops a stash that holds the rejected token itself, so nothing is left to restore', async () => {
+      const f = await rejectedSlot();
+      await f.slots.stashUnclaimed('synced-stash', claudeCredential('rt1', { accessToken: 'access-rt1-newer', expiresAt: EXPIRED }), undefined, 'inactive');
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.slot()?.dead, true);
+      assert.deepEqual(await f.stashes(), []);
+    });
+
+    it('leaves a stash alone while another slot holds its token', async () => {
+      const f = await rejectedSlot(['refresh-active']);
+      await f.stash('shared', 'active', 'inactive');
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(await f.slotToken(), 'refresh-rt1');
+      assert.deepEqual(await f.stashes(), ['shared']);
+    });
+
     it('tries the newest tagged stash first and then the older one', async () => {
       const f = await rejectedSlot(['refresh-older']);
       await f.stash('stash-b-older', 'older', 'inactive');
