@@ -234,7 +234,6 @@ function readOnlyStore(db: DatabaseSync, dbPath: string): Store {
       return {
         threshold,
         weeklyThreshold: weekly == null || weekly.trim() === '' ? null : configNumber(db, 'autoswitch.weeklyThreshold', threshold, 50, 99.9),
-        intervalSeconds: configNumber(db, 'autoswitch.intervalSeconds', 60, 15, 3600),
         cooldownSeconds: configNumber(db, 'autoswitch.cooldownSeconds', 300, 0, 86400),
         hysteresisPct: configNumber(db, 'autoswitch.hysteresisPct', 10, 0, 50),
         unhealthyTicks: configNumber(db, 'autoswitch.unhealthyTicks', 3, 1, 100, true),

@@ -230,7 +230,6 @@ export function refreshLeaseName(accountId: string): string {
 export interface AutoswitchSettings {
   threshold: number;
   weeklyThreshold: number | null;
-  intervalSeconds: number;
   cooldownSeconds: number;
   hysteresisPct: number;
   unhealthyTicks: number;
@@ -2930,8 +2929,6 @@ export class Store {
     // settings.py:128-134: threshold and weeklyThreshold are 50..99.9.
     const threshold = clampedConfigNumber(this.getConfig('autoswitch.threshold'), 90, 50, 99.9);
     const weeklyRaw = this.getConfig('autoswitch.weeklyThreshold');
-    // settings.py:137-139: intervalSeconds is 15..3600 seconds.
-    const intervalSeconds = clampedConfigNumber(this.getConfig('autoswitch.intervalSeconds'), 60, 15, 3600);
     // settings.py:141-143: cooldownSeconds is 0..86400 seconds.
     const cooldownSeconds = clampedConfigNumber(this.getConfig('autoswitch.cooldownSeconds'), 300, 0, 86400);
     // settings.py:145-147: hysteresisPct is 0..50.
@@ -2942,7 +2939,6 @@ export class Store {
     return {
       threshold,
       weeklyThreshold: weeklyRaw == null || weeklyRaw.trim() === '' ? null : clampedConfigNumber(weeklyRaw, threshold, 50, 99.9),
-      intervalSeconds,
       cooldownSeconds,
       hysteresisPct,
       unhealthyTicks,
