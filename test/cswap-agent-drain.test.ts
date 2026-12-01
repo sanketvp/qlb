@@ -935,7 +935,10 @@ test('launchctlCswapAgent issues bootout, disable and plist move with the exact 
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   let plistMoved = false;
   const agent = launchctlCswapAgent({
-    exec: (file, args) => { calls.push({ file, args }); },
+    exec: (file, args) => {
+      calls.push({ file, args });
+      if (args[0] === 'print') throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+    },
     fs: {
       exists: (path) => path === `${root}/Library/LaunchAgents/com.cswap.auto.plist` ? !plistMoved : plistMoved,
       mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }),
@@ -949,8 +952,36 @@ test('launchctlCswapAgent issues bootout, disable and plist move with the exact 
   assert.deepEqual(await agent.movePlist(), { ok: true });
   assert.deepEqual(calls, [
     { file: '/bin/launchctl', args: ['bootout', 'gui/501/com.cswap.auto'] },
+    { file: '/bin/launchctl', args: ['print', 'gui/501/com.cswap.auto'] },
     { file: '/bin/launchctl', args: ['disable', 'gui/501/com.cswap.auto'] },
   ]);
+});
+
+function tearingDownAgent(print: (poll: number) => void): { agent: CswapAgent; polls: () => number } {
+  let polls = 0;
+  const agent = launchctlCswapAgent({
+    exec: (_file, args) => { if (args[0] === 'print') print(++polls); },
+    fs: { exists: () => true, mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }), rename: () => {} },
+    uid: () => 501, home: () => '/fixture-home', qlbHome: () => '/fixture-home',
+    tryAcquireLock: () => () => {}, kill: () => {}, now: () => 0, sleep: async () => {},
+  });
+  return { agent, polls: () => polls };
+}
+
+test('bootout waits until launchd has finished tearing the job down', async () => {
+  const { agent, polls } = tearingDownAgent((poll) => {
+    if (poll === 2) throw new Error('print failed once');
+    if (poll === 4) throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+  });
+
+  assert.deepEqual(await agent.bootout(), { ok: true });
+  assert.equal(polls(), 4);
+});
+
+test('bootout fails when the job never goes away', async () => {
+  const { agent } = tearingDownAgent(() => {});
+
+  assert.deepEqual(await agent.bootout(), { ok: false, code: 'cswap-bootout-timeout' });
 });
 
 test('restorePlist accepts a bootstrap EIO only when launchd reports the service loaded', async () => {
