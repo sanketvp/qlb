@@ -2781,26 +2781,6 @@ export class Store {
     this.deleteLeaseByHolderStmt.run(name, holderId);
   }
 
-  /**
-   * Step 4 `invalid_grant` handler. Returns true if this is a lost race
-   * (generation moved — not revocation). Otherwise marks the account
-   * `auth_revoked` and returns false.
-   */
-  handleAuthRevoked(
-    accountId: string,
-    holderId: string,
-    expectedGen: number,
-  ): boolean {
-    const name = refreshLeaseName(accountId);
-    return this.runImmediate(() => {
-      const gen = this.getGrantGeneration(accountId);
-      this.deleteLeaseByHolderStmt.run(name, holderId);
-      if (gen !== expectedGen) return true;
-      this.setStatusStmt.run('auth_revoked', accountId);
-      return false;
-    });
-  }
-
   /** Fault injection for T-CONC-6 (`lease:steal`). Not used in production paths. */
   stealLease(name: string, newHolderId: string): void {
     this.stealLeaseStmt.run(newHolderId, name);
