@@ -97,7 +97,6 @@ interface StoredCredential { credential: OAuthCredential; bytes: string; }
 
 const GATE_FRESHEN_MS = 60_000;
 const PROCESS_UUID = randomUUID();
-/** A lost race inside the POST window: discard this pass and re-read, as RefreshLease's goto 1. */
 const RELOOP = Symbol('reloop');
 
 function credentialService(provider: SingleConsumeProvider): string {
@@ -243,11 +242,6 @@ function sharedItemOwner(provider: SingleConsumeProvider, deps: Pick<SingleConsu
 /** The generic item as read outside the write transaction: its G and its exact bytes. */
 interface GenericBaseline { generation: number; bytes: string; }
 
-/**
- * RefreshLease step 1 for the generic-held item: a Keychain stamp ahead of G
- * is a crash after the Keychain write (C3) and is repaired on read; a stamp
- * behind G is a restored item and is refused before anything is spent.
- */
 function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: SingleConsumeStore): GenericBaseline {
   const accountId = ADAPTER_ACCOUNT_IDS[provider];
   const generation = store.getGrantGeneration(accountId);
@@ -262,7 +256,7 @@ function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: 
 }
 
 /**
- * W1 as RefreshLease step 5: inside one BEGIN IMMEDIATE, the journal still
+ * W1: inside one BEGIN IMMEDIATE, the journal still
  * holds the item, and G and the item are still the baseline read before the
  * POST (equal bytes imply the stamp equals G); then CAS G -> G+1 and stamp.
  */

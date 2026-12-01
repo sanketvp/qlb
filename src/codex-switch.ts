@@ -804,7 +804,10 @@ export type CodexRecoveryFenceState = { state: 'none' } | {
   message: string;
 };
 
-function codexRecoveryFenceMessage(reason: string): string {
+export function codexRecoveryFenceMessage(reason: string): string {
+  if (reason === 'slot-split') {
+    return "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery.";
+  }
   return `Codex switch recovery needs you (${reason}): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.`;
 }
 

@@ -588,6 +588,21 @@ describe('Claude slots (K2)', () => {
       assert.deepEqual(repository.relogins, []);
     });
 
+    it('reports a death once, and keeps the strike when the report fails', async () => {
+      const reports: string[] = [];
+      const slots = new ClaudeSlots({
+        backend: new CountingBackend(), repository: new InMemoryClaudeSlotRepository(), stashDir: join(mkdtempSync(join(tmpdir(), 'qlb-cc-slots-strike-')), 'unclaimed'),
+        onDeadStrike: (accountId, reason) => { reports.push(`${accountId} ${reason}`); throw new Error('fixture log unavailable'); },
+      });
+      await slots.createSlot({ accountId: 'account-a', credential: credential('one'), source: 'cswap-import' });
+      const struckFp = (await slots.readSlot('account-a')).fingerprint;
+      assert.equal(await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp: 'another lineage', ts: 1 }), 'lineage-moved');
+      assert.deepEqual(reports, []);
+      assert.equal(await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp, ts: 1 }), 'struck');
+      assert.equal(await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp, ts: 2 }), 'already-dead');
+      assert.deepEqual(reports, ['account-a invalid_grant']);
+    });
+
     it('exposes getSlot and strikeDead through ClaudeSlots', async () => {
       const { slots, repo } = fixture();
       await slots.createSlot({ accountId: 'account-a', credential: credential('one'), source: 'cswap-import' });

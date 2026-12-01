@@ -15,15 +15,18 @@ export interface PiProcess {
 
 export interface PiStaleSessionsOptions {
   dbPath: string;
-  /** Injectable so checks never inspect the real process table in tests. */
   list?: () => string;
 }
 
 function listProcesses(): string {
+  if (process.env.QLB_TEST_MODE === '1') throw new Error('Pi process listing requires an injected fixture in test mode');
   return execFileSync('ps', ['-axo', 'pid=,lstart=,command='], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 5_000,
+    maxBuffer: 64 * 1024 * 1024,
+    // Some locales print lstart in an order parseProcesses rejects. TZ stays local, as Date.parse reads it.
+    env: { ...process.env, LC_ALL: 'C' },
   });
 }
 
@@ -103,7 +106,8 @@ export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorChe
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: process list contained unparseable data' };
   }
 
-  const stale = parsed.processes.filter((process) => process.startedAtMs < threshold);
+  // ps and pi.deployedAt are both floored to the second, so an equal start may predate the deployment.
+  const stale = parsed.processes.filter((process) => process.startedAtMs <= threshold);
   if (stale.length === 0) {
     return { name: 'pi:stale-sessions', level: 'PASS', message: 'no stale Pi sessions found' };
   }

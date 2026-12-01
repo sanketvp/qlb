@@ -187,6 +187,7 @@ export async function cutoverBegin(
 export interface CutoverCommandDeps {
   /** Tests replace the S57 C-swap agent before the command begins its transaction. */
   makeAgent?: (ctx: CommandContext) => CswapAgent;
+  piProcessList?: () => string;
   /** G18's hand-back seams; tests inject every process and plist effect. */
   undoCswap?: UndoCswapCommandDependencies;
   bootSession?: () => string | null;
@@ -257,6 +258,7 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
       const result = commitCutover(store, {
         piDeferred: commitArgs.piDeferred,
         releaseSha: currentReleaseManifestSha(ctx),
+        piProcessList: deps.piProcessList,
       });
       if (commitArgs.json) json(ctx, { ...result, state: phase(store).state });
       else ctx.stderr(result.ok ? 'cutover committed' : `cutover commit refused: ${result.code}`);

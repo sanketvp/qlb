@@ -358,7 +358,7 @@ function importedSettings(options: CswapImportOptions): Record<string, string> {
     const out: Record<string, string> = {};
     for (const [from, to] of [
       ['threshold', 'autoswitch.threshold'], ['weeklyThreshold', 'autoswitch.weeklyThreshold'],
-      ['intervalSeconds', 'autoswitch.intervalSeconds'], ['cooldownSeconds', 'autoswitch.cooldownSeconds'],
+      ['cooldownSeconds', 'autoswitch.cooldownSeconds'],
       ['hysteresisPct', 'autoswitch.hysteresisPct'], ['unhealthyTicks', 'autoswitch.unhealthyTicks'],
       ['strategy', 'autoswitch.strategy'],
     ]) {

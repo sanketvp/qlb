@@ -23,6 +23,7 @@ export const CONFIG_STALENESS_MS = 10_000;
 export const TOUCH_INTERVAL_MS = 3_000;
 /** Maximum time spent waiting for each individual lock directory. */
 export const DEFAULT_TIMEOUT_MS = 9_000;
+export const CLAUDE_LOCKED_POST_TIMEOUT_MS = 6_000;
 const RETRY_MIN_MS = 250;
 const RETRY_JITTER_MS = 250;
 /** Sibling directory suffix used to serialize stale-lock takeovers. */

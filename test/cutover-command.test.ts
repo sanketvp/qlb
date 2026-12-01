@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,7 +11,7 @@ import { credentialFingerprint } from '../src/anthropic-oauth';
 import { createCutoverCommand } from '../src/commands/cutover';
 import { runExecutingCommand } from '../src/app';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from '../src/cswap-consume';
-import { CUTOVER_BEGIN_IN_PROGRESS, beginCutover, phase } from '../src/lifecycle';
+import { CUTOVER_BEGIN_IN_PROGRESS, PI_PROVIDERS, beginCutover, phase } from '../src/lifecycle';
 import type { CswapAgent } from '../src/cswap-agent';
 import type { CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
@@ -151,6 +151,114 @@ test('commit records release_sha', async () => {
   } finally {
     f.cleanup();
   }
+});
+
+const DEPLOYED = { 'pi.deployedAt': String(Date.parse('Sat Oct 25 12:00:00 2025') / 1_000) };
+const PI_STARTED_BEFORE_DEPLOY = '  101 Sat Oct 25 11:59:59 2025 pi\n';
+const PI_STARTED_IN_DEPLOY_SECOND = '  103 Sat Oct 25 12:00:00 2025 pi\n';
+const PI_STARTED_AFTER_DEPLOY = '  102 Sat Oct 25 12:00:01 2025 pi\n';
+
+function preparePiCommit(dbPath: string, config: Record<string, string>, targetProvider = 'anthropic'): void {
+  prepareDeferredCommit(dbPath);
+  const store = openStore(dbPath);
+  try {
+    for (const provider of PI_PROVIDERS) store.setConfig(`pi.${provider}.state`, 'migrated');
+    for (const [key, value] of Object.entries(config)) store.setConfig(key, value);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare('INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at) VALUES (?, ?, ?, ?, ?)')
+        .run(targetProvider, 'pool', 'claude-a', 'fp', 1);
+    } finally { db.close(); }
+  } finally { store.close(); }
+}
+
+for (const route of [['--pi-deferred'], []]) {
+  const label = route.length > 0 ? 'commit --pi-deferred' : 'commit';
+
+  test(`${label} with a shared Pi target commits once no stale Pi session is alive`, async () => {
+    const f = fixture();
+    try {
+      preparePiCommit(f.dbPath, DEPLOYED);
+      const command = createCutoverCommand({ piProcessList: () => PI_STARTED_AFTER_DEPLOY });
+
+      assert.equal(await command.execute!(['commit', ...route, '--json'], f.context), 0);
+      const result = JSON.parse(f.output[0]!) as { ok: boolean; state: string };
+      assert.equal(result.ok, true);
+      assert.equal(result.state, 'cutover');
+    } finally { f.cleanup(); }
+  });
+
+  test(`${label} with a shared Pi target refuses while a stale Pi session is alive or cannot be ruled out`, async () => {
+    const cases: Array<{ name: string; list: () => string; code: string; config?: Record<string, string> }> = [
+      { name: 'stale session', list: () => PI_STARTED_BEFORE_DEPLOY + PI_STARTED_AFTER_DEPLOY, code: 'pi-stale-sessions-shared' },
+      { name: 'start in the deployment second', list: () => PI_STARTED_IN_DEPLOY_SECOND, code: 'pi-stale-sessions-shared' },
+      { name: 'stored counts are ignored', list: () => PI_STARTED_BEFORE_DEPLOY, code: 'pi-stale-sessions-shared',
+        config: { ...DEPLOYED, 'pi.staleSessionCount': '0', 'pi.staleSessions': 'false' } },
+      { name: 'unreadable ps output', list: () => 'not a ps record', code: 'pi-stale-sessions-unknown' },
+      { name: 'ps failure', list: () => { throw new Error('ps failed'); }, code: 'pi-stale-sessions-unknown' },
+      { name: 'no deployment time', list: () => PI_STARTED_AFTER_DEPLOY, code: 'pi-stale-sessions-unknown', config: {} },
+    ];
+    for (const item of cases) {
+      const f = fixture();
+      try {
+        preparePiCommit(f.dbPath, item.config ?? DEPLOYED);
+        const command = createCutoverCommand({ piProcessList: item.list });
+
+        assert.equal(await command.execute!(['commit', ...route, '--json'], f.context), 3, item.name);
+        assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: item.code, state: 'cutting-over' }, item.name);
+      } finally { f.cleanup(); }
+    }
+  });
+
+  test(`${label} without a shared Anthropic target does not depend on Pi sessions`, async () => {
+    const f = fixture();
+    try {
+      preparePiCommit(f.dbPath, DEPLOYED, 'openai-codex');
+      const command = createCutoverCommand({ piProcessList: () => PI_STARTED_BEFORE_DEPLOY });
+
+      assert.equal(await command.execute!(['commit', ...route, '--json'], f.context), 0);
+    } finally { f.cleanup(); }
+  });
+}
+
+test('commit finds a stale session in any locale and past 1 MiB of process table', async () => {
+  const f = fixture();
+  const saved = { QLB_TEST_MODE: process.env.QLB_TEST_MODE, PATH: process.env.PATH, LC_ALL: process.env.LC_ALL };
+  try {
+    preparePiCommit(f.dbPath, DEPLOYED);
+    const bin = join(f.root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ps'), [
+      '#!/bin/sh',
+      'if [ "$LC_ALL" = C ]; then date="Sat Oct 25"; else date="Sat 25 Oct"; fi',
+      'awk -v d="$date" \'BEGIN { p = sprintf("%1000s", ""); gsub(/ /, "x", p); for (i = 0; i < 1100; i++) print "  " 1000 + i " " d " 12:00:01 2025 node " p }\'',
+      'echo "  101 $date 11:59:59 2025 pi"',
+      '',
+    ].join('\n'));
+    chmodSync(join(bin, 'ps'), 0o755);
+    delete process.env.QLB_TEST_MODE;
+    process.env.PATH = `${bin}:${saved.PATH}`;
+    process.env.LC_ALL = 'en_GB.UTF-8';
+
+    assert.equal(await createCutoverCommand().execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.equal(JSON.parse(f.output[0]!).code, 'pi-stale-sessions-shared');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    f.cleanup();
+  }
+});
+
+test('commit never reads the real process table in test mode', async () => {
+  const f = fixture();
+  try {
+    preparePiCommit(f.dbPath, DEPLOYED);
+
+    assert.equal(await createCutoverCommand().execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.equal(JSON.parse(f.output[0]!).code, 'pi-stale-sessions-unknown');
+  } finally { f.cleanup(); }
 });
 
 test('a test process stays guarded when the command context lacks the flag', async () => {

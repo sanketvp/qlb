@@ -610,30 +610,6 @@ describe('lifecycle (AC49)', () => {
     } finally { store.close(); }
   });
 
-  it('fails closed for missing or stale Pi session evidence only when a shared target exists', () => {
-    const store = fixtureStore();
-    try {
-      beginCutover(store, 10);
-      insertClaudeImport(store);
-      store.recordSwitch({ provider: 'anthropic', fromAccount: 'a', toAccount: 'b', trigger: 'manual', outcome: 'ok' });
-      store.recordSwitch({ provider: 'anthropic', fromAccount: 'b', toAccount: 'a', trigger: 'manual', outcome: 'ok' });
-      store.setConfig('keychain.liveItemsAuthorizedAt', '1');
-      for (const provider of ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter']) store.setConfig(`pi.${provider}.state`, 'migrated');
-      const db = new DatabaseSync(store.dbPath);
-      try { db.prepare('INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at) VALUES (?, ?, ?, ?, ?)')
-        .run('anthropic', 'pool', 'a', 'fp', 1); } finally { db.close(); }
-      assert.equal(commitCutover(store).code, 'pi-stale-sessions-unknown');
-      for (const malformed of ['', 'abc', '-1', '01', 'tru']) {
-        store.setConfig('pi.staleSessionCount', malformed);
-        assert.equal(commitCutover(store).code, 'pi-stale-sessions-unknown', malformed);
-      }
-      store.setConfig('pi.staleSessionCount', '1');
-      assert.equal(commitCutover(store).code, 'pi-stale-sessions-shared');
-      store.setConfig('pi.staleSessionCount', '0');
-      assert.equal(commitCutover(store).ok, true);
-    } finally { store.close(); }
-  });
-
   it('emits lifecycle window and drill WARNs through qlb doctor', async () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-lifecycle-doctor-'));
     const config = defaultConfig(home);

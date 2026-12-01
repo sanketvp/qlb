@@ -5,7 +5,7 @@ import { buildProfileRequest, buildUsageRequest, parseProfileResponse, type Http
 import { bootstrap, type BootstrapHooks } from '../bootstrap';
 import { readClaudeConfig } from '../cc-credentials';
 import { claudePaths } from '../cc-paths';
-import { ProbeVerdictMemo, fetchActiveUsage, type RefreshHttpResponse } from '../cc-resync';
+import { ProbeVerdictMemo, defaultAutoLog, fetchActiveUsage, type RefreshHttpResponse } from '../cc-resync';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../cc-slots';
 import { AdmissionRefused, switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { processLstart } from '../codex-sessions';
@@ -125,6 +125,7 @@ export function makeProductionSwitchDeps(commandDeps: Pick<SwitchAnthropicComman
     backend: platformKeychain,
     repository,
     stashDir: join(qlbHomeDir(ctx.env), '.qlb', 'unclaimed'),
+    onDeadStrike: (accountId, reason) => defaultAutoLog(store, `auto: slot-dead(${accountId},${reason})`),
   });
   const fetchFn = commandDeps.fetchFn ?? (fetch as unknown as FetchLike);
   const send = (description: HttpRequestDescription) => request(fetchFn, description);

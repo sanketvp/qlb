@@ -451,9 +451,8 @@ function readOwnedCredentialRawFromKeychain(
   strict = false,
 ): string | null | typeof UNREADABLE {
   const service = qlbKeychainService(provider, accountId);
-  // Migration copies are stored under the label, then the id — the same
-  // coordinates keychainCoords and refresh-lease write. Account name `qlb`
-  // is the Claude Code slot and shared-item name, not this copy.
+  // Migration copies are stored under the label, then the id. Account name
+  // `qlb` is the Claude Code slot and shared-item name, not this copy.
   const names = [label, accountId].filter((n) => typeof n === 'string' && n.length > 0);
   const tried = new Set<string>();
   for (const account of names) {

@@ -175,7 +175,7 @@ describe('Codex go-live runbook (U15)', () => {
       assert.ok(resolveCommand(words, registry) !== null || words[0] === 'doctor', `not a qlb command: ${line}`);
     }
     for (const name of ['codex import-active', 'codex latch clear', 'codex latch clear --through', 'codex latch clear --initialize',
-      'codex stage report', 'codex stage start', 'codex stage close', 'codex add']) {
+      'codex stage report', 'codex stage start', 'codex stage close', 'codex add', 'codex repair --check', 'codex repair']) {
       assert.ok(commands.some((line) => line.startsWith(`qlb ${name}`)), `runbook does not name qlb ${name}`);
     }
   });
@@ -186,6 +186,13 @@ describe('Codex go-live runbook (U15)', () => {
       const steps = runbookCommands(section(text, heading)).join('\n');
       assert.doesNotMatch(steps, /^qlb (switch|codex refresh|codex stage start)\b/m, heading);
     }
+  });
+
+  it('the repair steps use only commands the retired phase admits, and never import-active', () => {
+    const repair = runbookCommands(section(text, "A Codex slot's Keychain copy is missing or malformed"));
+    assert.deepEqual(repair, ['qlb codex repair --check', 'qlb codex repair <slot-id>', 'qlb codex latch clear']);
+    for (const operation of ['codex-repair', 'codex-latch-clear'] as const) assert.equal(PHASE_RULES.retired.has(operation), true, operation);
+    assert.match(section(text, 'Back to dark in the retired phase'), /does not admit `qlb codex import-active`/);
   });
 
   it('states the R16 rule: a Stage 2 stop whose fix touches switch, watch or refresh code restarts at Stage 1', () => {
