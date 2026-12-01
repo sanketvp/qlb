@@ -2963,7 +2963,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
         () => h.mig.rollback(),
         (error: unknown) => {
           const refusal = error as { message?: unknown; exitCode?: unknown };
-          assert.match(String(refusal.message), /^no-restore-source: log in to Pi natively, then run `qlb migrate resume --provider xai`$/);
+          assert.match(String(refusal.message), /^no-restore-source: log in to Pi natively \(pi --no-extensions, then \/login with a subscription; an API key is not enough\), then run `qlb migrate resume --provider xai`$/);
           assert.equal(refusal.exitCode, 3);
           return true;
         },

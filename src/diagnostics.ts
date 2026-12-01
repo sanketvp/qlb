@@ -934,6 +934,7 @@ export async function doctorQlb(
         dirname(config.piAuthJsonPath),
         dirname(config.anthropicPoolPath),
       ],
+      stashRoot: stashRootFor(qlbHomeDir()),
     }),
     autoBreakerCheck(config.dbPath, 'anthropic', lifecycle),
     autoParkedCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),

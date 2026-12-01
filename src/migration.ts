@@ -3555,7 +3555,7 @@ export class Migration {
       } catch (error) {
         if (error instanceof NoSingleGrantRestoreSourceError) {
           throw Object.assign(
-            new Error(`no-restore-source: log in to Pi natively, then run \`qlb migrate resume --provider ${this.provider}\``),
+            new Error(`no-restore-source: log in to Pi natively (pi --no-extensions, then /login with a subscription; an API key is not enough), then run \`qlb migrate resume --provider ${this.provider}\``),
             { exitCode: 3 },
           );
         }
