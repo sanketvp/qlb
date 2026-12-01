@@ -195,6 +195,29 @@ describe('claude:unclaimed doctor check', () => {
     });
   });
 
+  it('WARNs for a young stash whose account slot is dead', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-dead-'));
+    await stash(root, NOW - 1);
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Set(['slot-1'])), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1`,
+    });
+    assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Set(['slot-2']))).level, 'INFO');
+  });
+
+  it('names both a dead slot stash and an unrelated old stash', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-both-'));
+    await stash(root, NOW - 1);
+    await recordStash(root, {
+      provider: 'anthropic', accountId: 'slot-2', stashId: 'old-stash', consumedFp: '', location: 'keychain', createdAt: 1,
+    });
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Set(['slot-1'])), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1; `
+        + '1 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed old-stash slot-2',
+    });
+  });
+
   it('PASSes when no stashes exist', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-none-'));
     assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW), {
@@ -265,6 +288,20 @@ describe('claude:unclaimed doctor check', () => {
     });
     assert.deepEqual(seamReport.checks.find((row) => row.name === 'claude:unclaimed'), {
       name: 'claude:unclaimed', level: 'INFO', message: '1 unclaimed Claude stash(es) younger than 30 days',
+    });
+
+    const strike = new DatabaseSync(config.dbPath);
+    try {
+      strike.prepare("INSERT INTO claude_slots (account_id, config_json, dead, dead_reason, added_at) VALUES ('slot-1', '{}', 1, 'invalid_grant', 1)").run();
+    } finally {
+      strike.close();
+    }
+    const deadReport = await doctorQlb(config, {
+      command: () => '', hostCommand: () => '', now: () => NOW, claudeUnclaimedStashDir: seamRoot,
+    });
+    assert.deepEqual(deadReport.checks.find((row) => row.name === 'claude:unclaimed'), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1`,
     });
   });
 });

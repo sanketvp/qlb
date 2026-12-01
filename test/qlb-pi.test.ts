@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { defaultConfig } from '../src/config';
@@ -30,6 +31,7 @@ import {
   formatUsage,
   parseDoctorJson,
   pickBuckets,
+  readAccountFooterData,
   shortLabel,
 } from '../extensions/qlb-pi/footer';
 
@@ -314,6 +316,75 @@ describe('qlb-pi footer helpers', () => {
     assert.match(mid[1], /5h 12%/);
     assert.match(mid[1], /1 drift/);
     assert.equal(mid[1].includes('8 accts'), false);
+  });
+
+  it('shows the number of dead Claude slots, and drops it when none are left', () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-pi-dead-slots-'));
+    const dbPath = join(home, 'qlb.db');
+    const prior = process.env.QLB_DB_PATH;
+    const store = openStore(dbPath);
+    store.upsertAccount('claude-1', 'anthropic', 'one');
+    store.close();
+    const db = new DatabaseSync(dbPath);
+    const line2 = () => {
+      const identity = (text: string) => text;
+      return buildFooterLines({
+        width: 120,
+        account: readAccountFooterData({ lastDecision: { accountId: 'claude-1', model: 'fixture-model' } }),
+        health: EMPTY_HEALTH,
+        model: 'fixture-model',
+        paintAccount: identity,
+        paintDim: identity,
+        paintWarn: (text) => `!${text}!`,
+        paintAccent: identity,
+        truncate: (text, width) => text.slice(0, width),
+        visible: (text) => text.length,
+      })[1];
+    };
+    try {
+      process.env.QLB_DB_PATH = dbPath;
+      const slot = db.prepare("INSERT INTO claude_slots (account_id, config_json, dead, added_at, archived_at) VALUES (?, '{}', ?, 1, ?)");
+      slot.run('live', 0, null);
+      slot.run('archived', 1, 1);
+      assert.equal(line2(), '★ one · cache display · 0 owned · 0 accts');
+
+      slot.run('dead-1', 1, null);
+      assert.equal(line2(), '★ one · !1 dead slot! · cache display · 0 owned · 0 accts');
+      slot.run('dead-2', 1, null);
+      assert.match(line2(), /!2 dead slots!/);
+
+      db.exec('UPDATE claude_slots SET dead = 0');
+      assert.equal(line2().includes('dead slot'), false);
+
+      db.exec('DROP TABLE claude_slots');
+      assert.match(line2(), /^★ one · /);
+    } finally {
+      db.close();
+      if (prior === undefined) delete process.env.QLB_DB_PATH;
+      else process.env.QLB_DB_PATH = prior;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the dead slot count on line 2 ahead of usage when width is tight', () => {
+    const identity = (text: string) => text;
+    const [, line2] = buildFooterLines({
+      width: 24,
+      account: {
+        accountId: 'claude-1', label: 'one', model: 'fixture-model', index: 0,
+        buckets: [{ key: '5h', usedPct: 12 }, { key: '7d', usedPct: 33 }],
+        deadClaudeSlots: 1,
+      },
+      health: EMPTY_HEALTH,
+      model: 'fixture-model',
+      paintAccount: identity,
+      paintDim: identity,
+      paintWarn: identity,
+      paintAccent: identity,
+      truncate: (text, width) => text.slice(0, width),
+      visible: (text) => text.length,
+    });
+    assert.equal(line2, '★ one · 1 dead slot');
   });
 
   it('keeps per-account native-sync drift from doctor JSON', () => {
