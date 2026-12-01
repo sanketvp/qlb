@@ -741,6 +741,8 @@ export interface ClaudeSlotsOptions {
   afterStashReservation?: () => void | Promise<void>;
   /** Serializes externally-visible slot writers with the consume gate. */
   withSwitchLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Called once when a slot is newly marked dead. */
+  onDeadStrike?: (accountId: string, reason: ClaudeSlotStrike['reason']) => void;
 }
 
 export interface ReadSlotOptions {
@@ -867,9 +869,13 @@ export class ClaudeSlots {
 
   async strikeDead(accountId: string, strike: ClaudeSlotStrike): Promise<'struck' | 'already-dead' | 'lineage-moved'> {
     assertSlotId(accountId);
-    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+    const outcome = await this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
       this.options.repository.strikeDead(accountId, strike),
     ));
+    if (outcome === 'struck') {
+      try { this.options.onDeadStrike?.(accountId, strike.reason); } catch { /* the strike is already durable */ }
+    }
+    return outcome;
   }
 
   async createSlot(input: CreateClaudeSlotInput): Promise<ClaudeSlot> {

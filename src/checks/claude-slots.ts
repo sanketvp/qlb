@@ -18,6 +18,24 @@ const SLOT_APPLICABLE_PHASES = new Set<string>(LIFECYCLE_STATES.filter((phase) =
   phase === 'cutting-over' || phase === 'cutover' || phase === 'retired'
 )));
 
+export interface DeadClaudeSlot {
+  accountId: string;
+  reason: string | null;
+  fingerprint: string | null;
+}
+
+export function deadClaudeSlots(dbPath: string): DeadClaudeSlot[] {
+  const db = openStoreConnection(dbPath, true);
+  try {
+    return (db.prepare(`
+      SELECT account_id AS accountId, dead_reason AS reason, fingerprint
+      FROM claude_slots WHERE dead = 1 AND archived_at IS NULL ORDER BY account_id
+    `).all() as unknown as DeadClaudeSlot[]);
+  } finally {
+    db.close();
+  }
+}
+
 export function claudeSlotsCheck(dbPath: string, phase: string): HealthCheck {
   return guardCheck('claude:slots', () => {
     if (phase === 'unknown') {
@@ -29,18 +47,9 @@ export function claudeSlotsCheck(dbPath: string, phase: string): HealthCheck {
     if (!SLOT_APPLICABLE_PHASES.has(phase)) {
       return { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
     }
-    const db = openStoreConnection(dbPath, true);
-    try {
-      const dead = (db.prepare(`
-        SELECT account_id AS accountId, dead_reason AS reason
-        FROM claude_slots WHERE dead = 1 AND archived_at IS NULL ORDER BY account_id
-      `).all() as Array<{ accountId: string; reason: string | null }>)
-        .map(({ accountId, reason }) => ({ accountId, reason }));
-      return dead.length === 0
-        ? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' }
-        : { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login`, detail: dead };
-    } finally {
-      db.close();
-    }
+    const dead = deadClaudeSlots(dbPath).map(({ accountId, reason }) => ({ accountId, reason }));
+    return dead.length === 0
+      ? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' }
+      : { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login`, detail: dead };
   });
 }

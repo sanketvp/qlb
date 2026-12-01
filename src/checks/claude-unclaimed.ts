@@ -12,11 +12,13 @@ const STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1_000;
  * Read-only visibility for retained Claude successor stashes. The index holds
  * metadata only; this check never opens a Keychain item or fallback body. An
  * unavailable or malformed index deliberately blocks S64 retirement.
+ * `deadSlots` maps each dead account to the lineage it died on.
  */
 export async function claudeUnclaimedCheck(
   stashDir: string,
   phase: string,
   now = Date.now(),
+  deadSlots: ReadonlyMap<string, string | null> = new Map(),
 ): Promise<HealthCheck> {
   if (phase === 'unknown') {
     return { name: 'claude:unclaimed', level: 'WARN', message: 'lifecycle phase unavailable; unclaimed Claude stashes cannot be evaluated' };
@@ -38,15 +40,14 @@ export async function claudeUnclaimedCheck(
     return { name: 'claude:unclaimed', level: 'FAIL', message };
   }
 
-  const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS);
-  if (stale.length > 0) {
-    const restore = stale.map((entry) =>
-      `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
-    return {
-      name: 'claude:unclaimed', level: 'WARN',
-      message: `${stale.length} unclaimed Claude stash(es) older than 30 days: ${restore}`,
-    };
-  }
+  const forDeadSlot = entries.filter((entry) => entry.accountId !== null && deadSlots.has(entry.accountId)
+    && (entry.consumedFp === '' || entry.consumedFp === deadSlots.get(entry.accountId)));
+  const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS && !forDeadSlot.includes(entry));
+  const warnings = ([[forDeadSlot, 'for a dead slot'], [stale, 'older than 30 days']] as const)
+    .filter(([stashes]) => stashes.length > 0)
+    .map(([stashes, why]) => `${stashes.length} unclaimed Claude stash(es) ${why}: ${stashes.map((entry) =>
+      `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ')}`);
+  if (warnings.length > 0) return { name: 'claude:unclaimed', level: 'WARN', message: warnings.join('; ') };
   if (entries.length > 0) {
     return { name: 'claude:unclaimed', level: 'INFO', message: `${entries.length} unclaimed Claude stash(es) younger than 30 days` };
   }
