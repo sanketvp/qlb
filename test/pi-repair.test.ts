@@ -192,9 +192,63 @@ describe('qlb pi repair', () => {
       assert.doesNotMatch(repaired.out + repaired.err, /replacing-/);
       assert.equal(statSync(path).mode & 0o777, 0o600);
       assert.equal(statSync(keptDir()).mode & 0o777, 0o700);
-      const kept = readJson(path);
-      assert.deepEqual([kept.authPath, kept.key, kept.entry], [fx.authJsonPath, 'xai', entry]);
+      assert.deepEqual(readJson(path).xai, entry);
     }
+  });
+
+  it('keeps the bytes of the auth.json it replaces, not a rewritten copy', async () => {
+    own('xai');
+    const original = Buffer.concat([
+      Buffer.from('{ "xai": {"type":"api_key","key":"first-of-two"},\n\t"xai": {"key":"\\u0041", "type":"api_key", "at":1764547200000.0},"note":"'),
+      Buffer.from([0xff]), Buffer.from('"}\n\n'),
+    ]);
+    writeFileSync(fx.authJsonPath, original);
+    const repaired = await qlb('pi', 'repair', 'xai');
+    assert.equal(repaired.code, 0, repaired.err);
+    assert.deepEqual(readFileSync(join(keptDir(), keptFiles()[0]!)), original);
+  });
+
+  it('syncs the kept file and every directory above it before it touches auth.json', async (t) => {
+    own('xai', LOGIN);
+    const opened = new Map<number, string>();
+    const calls: string[] = [];
+    const { openSync, fsyncSync, renameSync } = fs;
+    t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+      const fd = openSync(...args);
+      opened.set(fd, String(args[0]));
+      return fd;
+    }) as typeof openSync);
+    t.mock.method(fs, 'fsyncSync', (fd: number) => { calls.push(`sync ${opened.get(fd)}`); fsyncSync(fd); });
+    t.mock.method(fs, 'renameSync', (from: string, to: string) => { calls.push(`rename ${from} ${to}`); renameSync(from, to); });
+
+    for (const parents of ['new', 'left by a run that crashed before it synced them']) {
+      calls.length = 0;
+      const repaired = await qlb('pi', 'repair', 'xai');
+      assert.equal(repaired.code, 0, repaired.err);
+      const kept = join(keptDir(), keptFiles()[0]!);
+      const keptAt = calls.findIndex((call) => call.startsWith('rename ') && call.endsWith(` ${kept}`));
+      const publishedAt = calls.findIndex((call) => call.startsWith('rename ') && call.endsWith(` ${fx.authJsonPath}`));
+      assert.ok(keptAt >= 0 && publishedAt >= 0, calls.join('\n'));
+      assert.ok(calls.slice(0, keptAt).includes(`sync ${calls[keptAt]!.split(' ')[1]}`), calls.join('\n'));
+      const synced = calls.slice(keptAt + 1, publishedAt);
+      for (const dir of [keptDir(), join(home, '.qlb', 'backups'), join(home, '.qlb'), home]) {
+        assert.ok(synced.includes(`sync ${dir}`), `${parents}: ${dir} is not synced before auth.json is replaced:\n${calls.join('\n')}`);
+      }
+      rmSync(kept);
+      setEntry('xai', LOGIN);
+    }
+  });
+
+  it('a directory that cannot be synced stops the repair with auth.json unchanged', async (t) => {
+    own('xai', LOGIN);
+    const before = readFileSync(fx.authJsonPath, 'utf8');
+    const { openSync } = fs;
+    t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+      if (args[0] === keptDir()) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return openSync(...args);
+    }) as typeof openSync);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 1);
+    assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
   });
 
   it('--json reports the repair and the refusal', async () => {
@@ -214,14 +268,13 @@ describe('qlb pi repair', () => {
     assert.deepEqual((({ ok, provider, code }) => ({ ok, provider, code }))(JSON.parse(locked.out)), { ok: false, provider: 'xai', code: 'pi-auth-locked' });
   });
 
-  it('stops before it writes when the replaced entry cannot be kept exactly', async () => {
+  it('a number that is written differently but keeps its value does not stop the repair', async () => {
     own('xai');
-    writeFileSync(fx.authJsonPath, '{"xai":{"type":"oauth","access":"replacing-access","expires":1e999}}');
-    const before = readFileSync(fx.authJsonPath, 'utf8');
-    const failed = await qlb('pi', 'repair', 'xai');
-    assert.equal(failed.code, 1);
-    assert.match(failed.err, /was not kept/);
-    assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+    const numbers = '[1.0,-0,0.0,1e3,1E+2,0.5e-3,1764547200000.0,9007199254740992,1e21,123456789012345680000,5e-324]';
+    writeFileSync(fx.authJsonPath, `{"other":{"type":"api_key","key":"1e999","n":${numbers}}}`);
+    const repaired = await qlb('pi', 'repair', 'xai');
+    assert.equal(repaired.code, 0, repaired.err);
+    assert.deepEqual(readJson<Record<string, { n: number[] }>>(fx.authJsonPath).other!.n.map(String), JSON.parse(numbers).map(String));
   });
 
   it('prints none of auth.json when a writer that ignores the lock changes it', async (t) => {
@@ -257,7 +310,7 @@ describe('qlb pi repair', () => {
     setEntry('grok', LOGIN);
     assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
     assert.equal(await gateCode('xai'), 'served');
-    assert.equal(readJson<{ key: string }>(join(keptDir(), keptFiles()[0]!)).key, 'grok');
+    assert.match(keptFiles()[0]!, /^grok\./);
   });
 
   it('usage errors exit 2', async () => {
@@ -316,6 +369,35 @@ describe('qlb pi repair', () => {
       rmSync(fx.authJsonPath);
       mkdirSync(fx.authJsonPath);
       assert.match(await refusal('xai'), /refused: auth-json-malformed/);
+    });
+
+    it('when auth.json is a link that cannot be resolved', async () => {
+      for (const target of ['auth.json', '../agent/auth.json', 'owner.json/auth.json']) {
+        own('xai');
+        writeFileSync(join(fx.agentDir, 'owner.json'), '{}');
+        rmSync(fx.authJsonPath);
+        symlinkSync(target, fx.authJsonPath);
+        assert.equal(await gateCode('xai'), 'auth-json-malformed', target);
+        const row = await placeholderRow('xai');
+        assert.equal(row.code, 'auth-json-malformed', target);
+        const message = await refusal('xai');
+        assert.ok(message.includes(`refused: auth-json-malformed: ${row.detail?.fix}`), `${target}: ${message}`);
+        rmSync(fx.authJsonPath);
+        writeFileSync(fx.authJsonPath, '{}');
+      }
+    });
+
+    it('when rewriting auth.json would change a number in it', async () => {
+      for (const number of ['1e999', '-1e999', '9007199254740993', '-9007199254740993', '1e-400', '0.10000000000000000001', '1764547200000.00000001']) {
+        for (const text of [`{"xai":{"type":"oauth","expires":${number}}}`, `{"other":{"a":[{"n":${number}}]}}`]) {
+          own('xai');
+          writeFileSync(fx.authJsonPath, text);
+          const row = await placeholderRow('xai');
+          assert.equal(await gateCode('xai'), row.code, text);
+          const message = await refusal('xai');
+          assert.ok(message.includes(`refused: auth-json-number-inexact: ${row.detail?.fix}`), `${text}: ${message}`);
+        }
+      }
     });
 
     it('when the journal directory cannot be read', async () => {
@@ -495,26 +577,29 @@ describe('qlb pi repair', () => {
 });
 
 describe('the repair decision', () => {
-  it('covers every owner, settled and fault combination', () => {
+  it('covers every owner, settled, fault and exact combination', () => {
     const written = { 'auth-json-missing': 'write', 'placeholder-missing': 'write', 'placeholder-replaced': 'write' } as const;
+    const faults = [null, 'auth-json-missing', 'auth-json-malformed', 'placeholder-missing', 'placeholder-replaced'] as const;
+    const faultFacts = faults.flatMap((fault) => [[fault, true], [fault, false]] as const);
     let rows = 0;
     for (const owner of ['malformed', 'none', 'v1', 'v2'] as const) {
       for (const settled of [true, false]) {
-        for (const fault of [null, 'auth-json-missing', 'auth-json-malformed', 'placeholder-missing', 'placeholder-replaced'] as const) {
+        for (const [fault, exact] of faultFacts) {
           rows += 1;
-          const decision = decidePiRepair({ owner, settled, fault });
+          const decision = decidePiRepair({ owner, settled, fault, exact });
           const actual = decision.kind === 'refuse' ? decision.code : decision.kind;
           const expected = owner === 'malformed' ? 'owner-file-malformed'
             : owner === 'none' ? 'owner-entry-missing'
               : owner === 'v1' ? 'owner-file-legacy-v1'
                 : fault === null ? 'present'
                   : fault === 'auth-json-malformed' ? 'auth-json-malformed'
-                    : settled ? written[fault] : 'migration-unfinished';
-          assert.equal(actual, expected, `${owner} ${settled} ${fault}`);
+                    : !settled ? 'migration-unfinished'
+                      : exact ? written[fault] : 'auth-json-number-inexact';
+          assert.equal(actual, expected, `${owner} ${settled} ${fault} ${exact}`);
         }
       }
     }
-    assert.equal(rows, 40);
+    assert.equal(rows, 80);
   });
 
   it('is admitted in exactly the phases that admit the gate', () => {
