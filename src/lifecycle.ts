@@ -12,7 +12,7 @@ export type LifecycleOperation =
   | 'gate' | 'switch:manual' | 'switch:auto' | 'auto' | 'auto:dry-run' | 'auto:resume' | 'auto:drill-begin'
   | 'import-cswap' | 'import-cswap:reconcile' | 'import-cswap:reconcile-preview'
   | 'undo-cswap' | 'undo-cswap:resume' | 'undo-cswap:dry-run-record' | 'retire-cswap' | 'retire-cswap:resume'
-  | 'pi-migrate' | 'pi-inventory-record' | 'pi-rollback' | 'codex-import-active' | 'codex-add' | 'claude-add'
+  | 'pi-migrate' | 'pi-inventory-record' | 'pi-rollback' | 'codex-import-active' | 'codex-add' | 'codex-repair' | 'claude-add'
   | 'cutover-begin' | 'cutover-commit' | 'cutover-abort' | 'keychain-authorize-cswap'
   | 'keychain-check-launchd-live' | 'verify-l13' | 'report-cutover' | 'doctor' | 'status'
   | 'lifecycle-close' | 'lifecycle-drill-done' | 'lifecycle-sentinels-record' | 'claude-journal-resolve'
@@ -74,14 +74,14 @@ export const PHASE_RULES: Record<LifecycleState, Set<LifecycleOperation>> = {
   'pre-cutover': rules('doctor', 'status', 'lifecycle-sentinels-record', 'cutover-begin'),
   'cutting-over': rules(
     'doctor', 'status', 'import-cswap', 'import-cswap:reconcile', 'import-cswap:reconcile-preview',
-    'codex-import-active', 'codex-add', 'claude-add', 'claude-journal-resolve',
+    'codex-import-active', 'codex-add', 'codex-repair', 'claude-add', 'claude-journal-resolve',
     'pi-migrate', 'pi-inventory-record', 'pi-rollback', 'switch:manual', 'gate', 'auto:dry-run', 'cutover-commit',
     'cutover-abort', 'keychain-authorize-cswap', 'keychain-check-launchd-live', 'lifecycle-sentinels-record', 'codex-latch-clear',
   ),
   cutover: rules(
     'doctor', 'status', 'switch:manual', 'switch:auto', 'auto', 'auto:dry-run', 'auto:resume', 'auto:drill-begin', 'gate',
     'import-cswap:reconcile', 'import-cswap:reconcile-preview',
-    'codex-import-active', 'codex-add', 'claude-add', 'claude-journal-resolve', 'pi-migrate', 'pi-inventory-record', 'pi-rollback',
+    'codex-import-active', 'codex-add', 'codex-repair', 'claude-add', 'claude-journal-resolve', 'pi-migrate', 'pi-inventory-record', 'pi-rollback',
     'verify-l13', 'report-cutover', 'undo-cswap', 'undo-cswap:dry-run-record', 'retire-cswap', 'retire-cswap:resume', 'lifecycle-drill-done', 'lifecycle-sentinels-record',
     'codex-stage-start', 'codex-stage-close', 'codex-latch-clear',
   ),
@@ -89,7 +89,7 @@ export const PHASE_RULES: Record<LifecycleState, Set<LifecycleOperation>> = {
   'rolled-back': rules('doctor', 'status', 'lifecycle-sentinels-record', 'report-cutover', 'undo-cswap:resume', 'pi-rollback', 'lifecycle-close'),
   retired: rules(
     'doctor', 'status', 'gate', 'switch:manual', 'switch:auto', 'auto', 'auto:dry-run', 'auto:resume',
-    'claude-add', 'codex-add', 'claude-journal-resolve', 'report-cutover', 'retire-cswap:resume', 'pi-inventory-record', 'lifecycle-close', 'lifecycle-sentinels-record',
+    'claude-add', 'codex-add', 'codex-repair', 'claude-journal-resolve', 'report-cutover', 'retire-cswap:resume', 'pi-inventory-record', 'lifecycle-close', 'lifecycle-sentinels-record',
     'codex-latch-clear',
   ),
   aborted: rules('doctor', 'status', 'lifecycle-sentinels-record', 'report-cutover', 'undo-cswap:resume', 'pi-rollback', 'lifecycle-close'),
