@@ -8,7 +8,7 @@ import { anthropicBreakerRowsDrill, anthropicTick, pollAnthropic, type Anthropic
 import { injectionDetail, type BreakerRowsInjection, type UsageInjection } from './fault-injection';
 import { claudePaths } from './cc-paths';
 import { claudeSwitchJournalPath } from './cc-switch-journal';
-import { ClaudeSlots, SqliteClaudeSlotRepository, type ClaudeSlot } from './cc-slots';
+import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { makeProductionSwitchDeps } from './commands/switch-anthropic';
@@ -20,8 +20,10 @@ import { platformKeychain } from './keychain';
 import { assertAdmitted, assertAdmittedInConnection, drillActive, type LifecycleResult } from './lifecycle';
 import { loadProviderStub } from './provider-loader';
 import { isInstanceOf, redactError, redactSecrets } from './redact';
-import { listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, Store, type AutoswitchSettings, type UsagePollRow } from './store';
-import type { BucketReading } from './types';
+import {
+  listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
+  readConfig, readLatestCommittedAnthropicAutoswitchAt, readUsagePolls, Store,
+} from './store';
 
 const INTERVAL_MS = 60_000;
 export const AUTO_BINDINGS = ['anthropic'] as const;
@@ -211,71 +213,21 @@ function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'ho
   };
 }
 
-function configNumber(db: DatabaseSync, key: string, fallback: number, min: number, max: number, integer = false): number {
-  const raw = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value?: string | null } | undefined;
-  const parsed = raw?.value == null || raw.value.trim() === '' ? NaN : Number(raw.value);
-  const bounded = Math.min(max, Math.max(min, Number.isFinite(parsed) ? parsed : fallback));
-  return integer ? Math.trunc(bounded) : bounded;
-}
-
 /* A deliberately small read-only Store facade. anthropicTick's dry path calls
  * only these readers before returning, so this connection cannot persist state. */
 function readOnlyStore(db: DatabaseSync, dbPath: string): Store {
-  const getConfig = (key: string): string | null => {
-    const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value?: string } | undefined;
-    return typeof row?.value === 'string' ? row.value : null;
-  };
-  const store = {
+  const store: Pick<Store, 'dbPath' | 'getConfig' | 'getAutoswitchSettings' | 'getActiveLogin' | 'getAllSnapshots'
+    | 'listUsagePolls' | 'latestCommittedAnthropicAutoswitchAt' | 'listAnthropicAutoswitchBreakerRows'> = {
     dbPath,
-    getConfig,
-    getAutoswitchSettings: (): AutoswitchSettings => {
-      const threshold = configNumber(db, 'autoswitch.threshold', 90, 50, 99.9);
-      const weekly = getConfig('autoswitch.weeklyThreshold');
-      return {
-        threshold,
-        weeklyThreshold: weekly == null || weekly.trim() === '' ? null : configNumber(db, 'autoswitch.weeklyThreshold', threshold, 50, 99.9),
-        intervalSeconds: configNumber(db, 'autoswitch.intervalSeconds', 60, 15, 3600),
-        cooldownSeconds: configNumber(db, 'autoswitch.cooldownSeconds', 300, 0, 86400),
-        hysteresisPct: configNumber(db, 'autoswitch.hysteresisPct', 10, 0, 50),
-        unhealthyTicks: configNumber(db, 'autoswitch.unhealthyTicks', 3, 1, 100, true),
-        strategy: getConfig('autoswitch.strategy') === 'consume-first' ? 'consume-first' : 'best',
-      };
-    },
-    getActiveLogin: (provider: string) => {
-      const row = db.prepare('SELECT provider, account_id, since, set_by FROM active_login WHERE provider = ?').get(provider) as Record<string, unknown> | undefined;
-      return row ? { provider: String(row.provider), accountId: row.account_id as string | null, since: Number(row.since), setBy: String(row.set_by) } : null;
-    },
-    getAllSnapshots: (accountId: string): Record<string, BucketReading> => {
-      const rows = db.prepare('SELECT bucket, used_pct, used, limit_val, remaining, reset_at, fetched_at, source, confidence FROM snapshots WHERE account_id = ?').all(accountId) as Array<Record<string, unknown>>;
-      return Object.fromEntries(rows.map((row) => [String(row.bucket), {
-        usedPct: row.used_pct as number, ...(typeof row.used === 'number' ? { used: row.used } : {}),
-        ...(typeof row.limit_val === 'number' ? { limit: row.limit_val } : {}), ...(typeof row.remaining === 'number' ? { remaining: row.remaining } : {}),
-        ...(typeof row.reset_at === 'number' ? { resetAt: row.reset_at } : {}), fetchedAt: typeof row.fetched_at === 'number' ? row.fetched_at : 0,
-        source: (row.source as BucketReading['source']) || 'poll', confidence: (row.confidence as BucketReading['confidence']) || 'unknown',
-      }]));
-    },
-    listUsagePolls: (provider: string): Record<string, UsagePollRow> => {
-      const rows = db.prepare('SELECT account_id, last_fetch_at, last_attempt_at, next_due_at, poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until FROM usage_polls WHERE provider = ?').all(provider) as Array<Record<string, unknown>>;
-      const value = (row: Record<string, unknown>, key: string): number | null => typeof row[key] === 'number' ? row[key] : null;
-      return Object.fromEntries(rows.map((row) => [String(row.account_id), {
-        accountId: String(row.account_id), lastFetchAt: value(row, 'last_fetch_at'), lastAttemptAt: value(row, 'last_attempt_at'), nextDueAt: value(row, 'next_due_at'), pollIntervalS: value(row, 'poll_interval_s'), lastStatus: typeof row.last_status === 'string' ? row.last_status : null, consecutiveFailures: Number(row.consecutive_failures ?? 0), backoffUntil: value(row, 'backoff_until'), last429At: value(row, 'last_429_at'), heldUntil: value(row, 'held_until'),
-      }]));
-    },
-    latestCommittedAnthropicAutoswitchAt: (): number | undefined => {
-      const row = db.prepare("SELECT committed_at FROM switch_log WHERE provider = 'anthropic' AND trigger != 'manual' AND outcome = 'ok' AND committed_at IS NOT NULL AND (detail IS NULL OR detail <> 'fault-injection:breaker-rows:seed') ORDER BY committed_at DESC LIMIT 1").get() as { committed_at?: number } | undefined;
-      return row?.committed_at;
-    },
+    getConfig: (key) => readConfig(db, key),
+    getAutoswitchSettings: () => readAutoswitchSettings(db),
+    getActiveLogin: (provider) => readActiveLogin(db, provider),
+    getAllSnapshots: (accountId) => readAllSnapshots(db, accountId),
+    listUsagePolls: (provider) => readUsagePolls(db, provider),
+    latestCommittedAnthropicAutoswitchAt: () => readLatestCommittedAnthropicAutoswitchAt(db),
     listAnthropicAutoswitchBreakerRows: () => listAnthropicAutoswitchBreakerRows(db),
   };
-  return store as unknown as Store;
-}
-
-function readOnlySlots(db: DatabaseSync): Pick<ClaudeSlots, 'listSlots'> {
-  return {
-    listSlots: (): ClaudeSlot[] => (db.prepare('SELECT account_id, slot_num, email, alias, org_uuid, config_json, fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at, added_at, last_active_at, source, archived_at FROM claude_slots ORDER BY slot_num, account_id').all() as Array<Record<string, unknown>>).map((row) => ({
-      accountId: String(row.account_id), slotNum: row.slot_num as number | null, email: row.email as string | null, alias: row.alias as string | null, orgUuid: row.org_uuid as string | null, configJson: row.config_json as string, fingerprint: row.fingerprint as string | null, prevFingerprint: row.prev_fingerprint as string | null, threshold: row.threshold as number | null, dead: Boolean(row.dead), deadReason: row.dead_reason as string | null, deadAt: row.dead_at as number | null, healedAt: row.healed_at as number | null, addedAt: Number(row.added_at), lastActiveAt: row.last_active_at as number | null, source: row.source as string | null, archivedAt: row.archived_at as number | null,
-    })),
-  } as Pick<ClaudeSlots, 'listSlots'>;
+  return store as Store;
 }
 
 /** A dry run is read-only: a missing store is refused rather than created or reported as an open failure. */
@@ -298,7 +250,7 @@ function productionDryBinding(config: QlbConfig, now: () => number): DryBinding 
     : `${pathToFileURL(config.dbPath).href}?immutable=1`;
   const db = openStoreConnection(connectionPath, true);
   const store = readOnlyStore(db, config.dbPath);
-  const slots = readOnlySlots(db);
+  const slots: Pick<ClaudeSlots, 'listSlots'> = { listSlots: () => readClaudeSlots(db) };
   const models = anthropicModelScope(store);
   return {
     close: () => db.close(),
