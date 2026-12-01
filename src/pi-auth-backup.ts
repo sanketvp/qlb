@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 
-import { atomicWriteText } from './fsutil';
+import { atomicWriteBytes, atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import { withPiAuthLock } from './pi-migrate';
 
@@ -98,12 +97,14 @@ export function replacedPiAuthDir(home = qlbHomeDir()): string {
   return join(home, '.qlb', 'backups', 'pi-replaced');
 }
 
-export function keepReplacedPiAuthEntry(authPath: string, key: string, entry: unknown, home = qlbHomeDir()): string {
-  const digest = createHash('sha256').update(JSON.stringify(entry), 'utf8').digest('hex').slice(0, 16);
-  const path = join(replacedPiAuthDir(home), `${key}.${digest}.json`);
-  const record: PiAuthBackup = { version: 1, authPath: resolve(authPath), key, cycleId: 'pi-repair', filePresent: true, entryPresent: true, entry };
-  writeJson(path, record);
-  if (!isDeepStrictEqual(JSON.parse(readFileSync(path, 'utf8')), record)) throw new Error('replaced Pi auth entry was not kept');
+export function keepReplacedPiAuth(key: string, bytes: Buffer, home = qlbHomeDir()): string {
+  const digest = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+  const dir = replacedPiAuthDir(home);
+  const path = join(dir, `${key}.${digest}.json`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  atomicWriteBytes(path, bytes, { mode: 0o600 });
+  if (!readFileSync(path).equals(bytes)) throw new Error('replaced Pi auth.json was not kept');
+  for (const synced of [dir, dirname(dir), join(home, '.qlb'), home]) fsyncDirSync(synced);
   return path;
 }
 

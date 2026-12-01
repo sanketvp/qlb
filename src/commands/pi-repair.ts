@@ -34,7 +34,7 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
   else if (result.state === 'present') ctx.stdout(`${provider}: placeholder already in auth.json; nothing changed`);
   else {
     ctx.stdout(`${provider}: placeholder restored (${result.fault})`);
-    if (result.keptAt !== undefined) ctx.stdout(`The login it replaced is kept at ${result.keptAt}; delete that file when you no longer need it.`);
+    if (result.keptAt !== undefined) ctx.stdout(`The auth.json it changed is kept whole, logins included, at ${result.keptAt}; delete that file when you no longer need it.`);
   }
   return 0;
 }

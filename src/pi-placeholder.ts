@@ -17,16 +17,20 @@ export function isPiPlaceholder(entry: unknown): boolean {
 export interface PiAuthState {
   fault: PiPlaceholderFault | null;
   auth: Record<string, unknown>;
+  bytes: Buffer;
 }
 
 export function readPiAuthState(authPath: string, key: string): PiAuthState {
+  const unreadable = { auth: {}, bytes: Buffer.alloc(0) };
+  let bytes: Buffer;
   let auth: unknown;
   try {
-    auth = JSON.parse(readFileSync(authPath, 'utf8'));
+    bytes = readFileSync(authPath);
+    auth = JSON.parse(bytes.toString('utf8'));
   } catch (error) {
-    return { fault: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'auth-json-missing' : 'auth-json-malformed', auth: {} };
+    return { fault: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'auth-json-missing' : 'auth-json-malformed', ...unreadable };
   }
-  if (!isObject(auth)) return { fault: 'auth-json-malformed', auth: {} };
-  if (!Object.prototype.hasOwnProperty.call(auth, key)) return { fault: 'placeholder-missing', auth };
-  return { fault: isPiPlaceholder(auth[key]) ? null : 'placeholder-replaced', auth };
+  if (!isObject(auth)) return { fault: 'auth-json-malformed', ...unreadable };
+  if (!Object.prototype.hasOwnProperty.call(auth, key)) return { fault: 'placeholder-missing', auth, bytes };
+  return { fault: isPiPlaceholder(auth[key]) ? null : 'placeholder-replaced', auth, bytes };
 }

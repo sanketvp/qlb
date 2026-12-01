@@ -1118,10 +1118,12 @@ qlb pi repair anthropic|openai-codex|xai|kimi-coding [--json]
 ```console
 $ qlb pi repair xai
 xai: placeholder restored (placeholder-replaced)
-The login it replaced is kept at ~/.qlb/backups/pi-replaced/xai.<digest>.json; delete that file when you no longer need it.
+The auth.json it changed is kept whole, logins included, at ~/.qlb/backups/pi-replaced/xai.<digest>.json; delete that file when you no longer need it.
 ```
 
-The command works under Pi's auth lock. It changes only that provider's entry, reads no Keychain item and starts no login. A replaced entry is first written to a mode-0600 file and read back; that file can hold a live login. Nothing reads it later. A second run changes nothing. `--json` prints `{ "ok", "provider", "state", "fault", "keptAt" }` with `state` `repaired` or `present`, or `{ "ok": false, "provider", "code", "message" }` for a refusal in the table below.
+The command works under Pi's auth lock. It changes only that provider's entry, reads no Keychain item and starts no login. Before it replaces an entry it copies the whole `auth.json`, byte for byte, to a mode-0600 file, reads the copy back, and syncs the file and its directories to disk. The copy can hold live logins, those of other providers included. Nothing reads it later.
+
+The command parses `auth.json` and writes it back with two-space indentation, as Pi itself does for every login, refresh and logout. Formatting can change, of two entries with one name only the last remains, and bytes that are not UTF-8 are replaced. A number that JavaScript cannot keep, such as `1e999` or `9007199254740993`, stops the repair instead. A second run changes nothing. `--json` prints `{ "ok", "provider", "state", "fault", "keptAt" }` with `state` `repaired` or `present`, or `{ "ok": false, "provider", "code", "message" }` for a refusal in the table below.
 
 A later `qlb migrate rollback` or `qlb pi rollback` restores what it would have restored without the overwrite. The exception: if `qlb native-resync` copied the replacing login into QLB's Keychain item before the repair, a later rollback may restore the login from commit time, or the replacing login's own lineage if QLB has refreshed it since. The replacing login stays in the kept file.
 
@@ -1134,6 +1136,7 @@ Exit `0` repaired or already present, `2` usage, `3` refused with nothing writte
 | `owner-file-legacy-v1` | A v1 owner claim has no placeholder. For `shadow-login-missing`, run `pi --no-extensions`, then `/login`. |
 | `auth-json-malformed` | Restore a valid `auth.json`, then run the command again. |
 | `migration-unfinished` | A migration or rollback of the provider is part way. Finish it first. |
+| `auth-json-number-inexact` | A rewrite would change a number in `auth.json`. Correct that number, then run the command again. |
 | `pi-auth-locked` | Pi or another QLB run holds the auth lock. Try again. |
 
 A lifecycle phase that does not admit `qlb gate` does not admit this command. That refusal comes before the command runs, so it is text on stderr even with `--json`.

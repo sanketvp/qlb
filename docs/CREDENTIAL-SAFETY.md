@@ -63,7 +63,7 @@ Providers differ in how their credentials are stored, and QLB adapts rather than
 - **Shared `auth.json` entries** (xai, kimi-coding, openai-codex live as keys in one file used by other providers too): QLB **never deletes or renames that shared file**. The native entry is shadow-retained on disk; ownership is recorded in a per-provider owner file and the migration journal, and QLB's consumers prefer the Keychain copy for that provider.
 - **OpenRouter's static API key**: lives in your Keychain under its original service name. QLB reads it and never writes that service at all.
 
-`qlb pi repair` replaces one `auth.json` entry: the placeholder of a provider QLB owns, after a login or a removal took its place. It keeps a replaced entry in `~/.qlb/backups/pi-replaced/` (directory mode 0700, file mode 0600) before it writes. Such a file can hold a live login in plain text. QLB never reads it back and never deletes it, and `qlb retire cswap` leaves it, so delete it when you no longer need it. See [`qlb pi repair`](CLI.md#qlb-pi-repair).
+`qlb pi repair` replaces one `auth.json` entry: the placeholder of a provider QLB owns, after a login or a removal took its place. Before it replaces an entry it keeps a byte-for-byte copy of the whole `auth.json` in `~/.qlb/backups/pi-replaced/` (directory mode 0700, file mode 0600) and syncs the copy and its directories to disk. Such a file can hold live logins in plain text, those of other providers included. QLB never reads it back and never deletes it, and `qlb retire cswap` leaves it, so delete it when you no longer need it. See [`qlb pi repair`](CLI.md#qlb-pi-repair).
 
 ## Native credential drift: the shadow-retain tradeoff
 
