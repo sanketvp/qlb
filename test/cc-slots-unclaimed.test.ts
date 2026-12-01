@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend, type ClaudeSlotFileOps } from '../src/cc-slots';
 import { runClaudeRestoreUnclaimedCommand } from '../src/commands/claude-restore-unclaimed';
 import { MockKeychain, qlbKeychainService } from '../src/keychain';
+import { beginCutover } from '../src/lifecycle';
 import { listStashes, recordStash } from '../src/unclaimed-index';
 import { openStore } from '../src/store';
 import type { CommandContext } from '../src/registry';
@@ -623,10 +624,13 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
       async function withSlots(run: (slots: ClaudeSlots) => Promise<void>): Promise<void> {
         const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-choose-'));
         const dbPath = join(root, 'qlb.db');
-        openStore(dbPath).close();
+        const store = openStore(dbPath);
+        beginCutover(store);
+        store.close();
         const repository = storage === 'SQLite' ? SqliteClaudeSlotRepository.open(dbPath) : new InMemoryClaudeSlotRepository();
+        let clock = 1_000;
         try {
-          const slots = new ClaudeSlots({ backend: new StashFailingBackend(), repository, stashDir: join(root, 'unclaimed'), now: () => 1_000 });
+          const slots = new ClaudeSlots({ backend: new StashFailingBackend(), repository, stashDir: join(root, 'unclaimed'), now: () => clock++ });
           await slots.createSlot({ accountId: 'account-a', credential: credential('a-one'), source: 'cswap-import' });
           await slots.createSlot({ accountId: 'account-b', credential: credential('b-one'), source: 'cswap-import' });
           await run(slots);
@@ -662,6 +666,29 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
           }
         }));
       }
+
+      for (const replaced of ['account-a', 'account-b']) {
+        it(`${replaced === 'account-a' ? 'passes over and refuses' : 'offers and restores'} a stash older than the owner's last login of ${replaced}`, () => withSlots(async (slots) => {
+          await slots.stashUnclaimed('old-login', credential('kept'), undefined, 'account-a');
+          await slots.applyAdd({ accountId: replaced, credential: credential('new-login'), email: null, alias: null, orgUuid: 'another-org', configJson: '{}', replace: true });
+          await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp: (await slots.readSlot('account-a')).fingerprint, ts: 1_000 });
+          if (replaced === 'account-a') {
+            assert.equal(await slots.newestUnusedIdentityStash('account-a'), null);
+            await assert.rejects(slots.restoreUnclaimed('old-login', 'account-a'), /unclaimed lineage mismatch/);
+          } else {
+            assert.equal((await slots.newestUnusedIdentityStash('account-a'))?.stashId, 'old-login');
+            await slots.restoreUnclaimed('old-login', 'account-a');
+          }
+        }));
+      }
+
+      it('passes over a stash older than the last C-swap import of its account', () => withSlots(async (slots) => {
+        await slots.stashUnclaimed('old-login', credential('kept'), undefined, 'account-c');
+        await slots.createSlot({ accountId: 'account-c', credential: credential('imported'), source: 'cswap-import' });
+        assert.equal(await slots.newestUnusedIdentityStash('account-c'), null);
+        await slots.stashUnclaimed('newer', credential('newer'), undefined, 'account-c');
+        assert.equal((await slots.newestUnusedIdentityStash('account-c'))?.stashId, 'newer');
+      }));
 
       for (const { cause, evidence, proven } of [
         { cause: 'post', evidence: 'post', proven: true },

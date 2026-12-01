@@ -200,7 +200,7 @@ describe('claude:unclaimed doctor check', () => {
     await stash(root, NOW - 1);
     assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
       name: 'claude:unclaimed', level: 'WARN',
-      message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1`,
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: qlb claude restore-unclaimed ${stashId} slot-1`,
     });
     for (const [accountId, deadLineage] of [['slot-2', 'fixture-lineage'], ['slot-1', 'a lineage this stash did not come from']] as const) {
       assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([[accountId, deadLineage]]))).level, 'INFO');
@@ -221,7 +221,7 @@ describe('claude:unclaimed doctor check', () => {
     });
     assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
       name: 'claude:unclaimed', level: 'WARN',
-      message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1; `
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: qlb claude restore-unclaimed ${stashId} slot-1; `
         + '1 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed old-stash slot-2',
     });
   });
@@ -309,7 +309,7 @@ describe('claude:unclaimed doctor check', () => {
     });
     assert.deepEqual(deadReport.checks.find((row) => row.name === 'claude:unclaimed'), {
       name: 'claude:unclaimed', level: 'WARN',
-      message: `1 unclaimed Claude stash(es) for a dead slot: qlb claude restore-unclaimed ${stashId} slot-1`,
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: qlb claude restore-unclaimed ${stashId} slot-1`,
     });
   });
 });
