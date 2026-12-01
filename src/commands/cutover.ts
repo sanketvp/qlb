@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { processLstart, provenLiveness, startTime } from '../codex-sessions';
-import { productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
+import { CSWAP_AGENT_ROOT, productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
 import { runUndoCswapCommand, type UndoCswapCommandDependencies } from './undo-cswap';
 import {
   abortCutoverBegin,
@@ -61,10 +61,15 @@ interface CutoverBeginResult {
   nextStep?: string;
 }
 
-async function ownProcess(): Promise<CutoverBeginOwner> {
-  const lstart = await processLstart(process.pid);
-  if (lstart === null || startTime(lstart) === null) throw new Error('cutover-begin-owner-unreadable');
-  return { pid: process.pid, lstart };
+const OWNER_UNREADABLE = {
+  ok: false, code: 'cutover-begin-owner-unreadable',
+  nextStep: 'QLB cannot read its own start time with ps. Fix that, then run the same command again.',
+};
+
+async function ownProcess(boot: string | null): Promise<CutoverBeginOwner | null> {
+  const lstart = await processLstart(process.pid).catch(() => null);
+  if (lstart === null || startTime(lstart) === null) return null;
+  return { pid: process.pid, lstart, seenInBoot: isBootSession(boot) ? boot : undefined };
 }
 
 /**
@@ -95,7 +100,9 @@ async function stopCswap(agent: CswapAgent, row: LifecycleRow): Promise<CutoverB
   if (stopped.ok) return null;
   return {
     ok: false, code: stopped.code ?? 'cswap-agent-failed', state: row.state,
-    nextStep: 'C-swap may still be stopping. Run: qlb cutover abort',
+    nextStep: stopped.code === CSWAP_AGENT_ROOT
+      ? 'C-swap runs in your own login session. Run without sudo: qlb cutover abort'
+      : 'C-swap may still be stopping. Run: qlb cutover abort',
   };
 }
 
@@ -111,21 +118,22 @@ async function recoverInterruptedBegin(
 ): Promise<CutoverBeginResult> {
   const refused: CutoverBeginResult = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
   const { raw, record } = readCutoverBeginRecord(store, row.id);
+  const boot = bootSession();
+  // No process outlives the boot it ran in.
+  const bootEnded = isBootSession(boot) && record?.seenInBoot !== undefined && record.seenInBoot !== boot;
   if (record !== null && 'pid' in record) {
     const owner = await provenLiveness(record);
-    if (owner === 'unknown') {
+    if (owner === 'alive') return refused;
+    if (owner === 'unknown' && !bootEnded) {
       return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, or restart the Mac, then run the same command again.` };
     }
-    if (owner === 'alive') return refused;
-  } else {
-    const boot = bootSession();
+  } else if (!bootEnded) {
     if (!isBootSession(boot)) return { ...refused, nextStep: 'QLB cannot read kern.bootsessionuuid with sysctl. Fix that, then run the same command again.' };
     if (record === null && !replaceCutoverBeginRecord(store, row.id, raw, { seenInBoot: boot })) return refused;
-    if (record === null || record.seenInBoot === boot) {
-      return { ...refused, nextStep: 'This marker does not name its process. Restart the Mac, then run the same command again.' };
-    }
+    return { ...refused, nextStep: 'This marker does not name its process. Restart the Mac, then run the same command again.' };
   }
-  const self = await ownProcess();
+  const self = await ownProcess(boot);
+  if (self === null) return { ...OWNER_UNREADABLE, state: row.state };
   if (!replaceCutoverBeginRecord(store, row.id, raw, self)) return refused;
   const unresolved = await stopCswap(agent, row);
   if (unresolved) return unresolved;
@@ -143,7 +151,8 @@ export async function cutoverBegin(
     if (admission.code === CUTOVER_BEGIN_IN_PROGRESS) return await recoverInterruptedBegin(store, admission.row!, agent, bootSession);
     if (!admission.ok) return { ok: false, code: admission.code, state: admission.row!.state };
 
-    const owner = await ownProcess();
+    const owner = await ownProcess(bootSession());
+    if (owner === null) return { ...OWNER_UNREADABLE, state: admission.row!.state };
     let row;
     try {
       row = startCutoverBegin(store, owner);

@@ -429,8 +429,8 @@ export async function withRetirementMutationLock<T>(
   }
 }
 
-export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'>;
 export interface CutoverBeginSighting { seenInBoot: string }
+export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'> & Partial<CutoverBeginSighting>;
 export type CutoverBeginRecord = CutoverBeginOwner | CutoverBeginSighting;
 
 export function isBootSession(value: unknown): value is string {
@@ -439,7 +439,7 @@ export function isBootSession(value: unknown): value is string {
 
 function recordValue(lifecycleId: number, record: CutoverBeginRecord): string {
   return JSON.stringify('pid' in record
-    ? { lifecycleId, pid: record.pid, lstart: record.lstart }
+    ? { lifecycleId, pid: record.pid, lstart: record.lstart, seenInBoot: record.seenInBoot }
     : { lifecycleId, seenInBoot: record.seenInBoot });
 }
 
@@ -461,8 +461,9 @@ function parseRecord(raw: string | null, id: number): CutoverBeginRecord | null 
   let value: Partial<CutoverBeginOwner & CutoverBeginSighting & { lifecycleId: number }> | null;
   try { value = JSON.parse(raw ?? 'null'); } catch { return null; }
   if (value?.lifecycleId !== id) return null;
-  if (Number.isSafeInteger(value.pid) && value.pid! > 0 && typeof value.lstart === 'string') return { pid: value.pid!, lstart: value.lstart };
-  return isBootSession(value.seenInBoot) ? { seenInBoot: value.seenInBoot } : null;
+  const seen = isBootSession(value.seenInBoot) ? { seenInBoot: value.seenInBoot } : null;
+  if (Number.isSafeInteger(value.pid) && value.pid! > 0 && typeof value.lstart === 'string') return { pid: value.pid!, lstart: value.lstart, ...seen };
+  return seen;
 }
 
 export function readCutoverBeginRecord(store: Store, id: number): { raw: string | null; record: CutoverBeginRecord | null } {

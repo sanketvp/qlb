@@ -372,6 +372,8 @@ export interface LaunchctlCswapAgentDependencies {
 export const CSWAP_AGENT_LABEL = 'com.cswap.auto';
 const CSWAP_PLIST = `${CSWAP_AGENT_LABEL}.plist`;
 
+export const CSWAP_AGENT_ROOT = 'cswap-agent-root';
+
 export type CswapAgentStatus = 'loaded' | 'not-loaded' | 'unknown';
 
 export interface CswapAgentStatusDependencies {
@@ -451,6 +453,7 @@ export function launchctlCswapAgent(deps: LaunchctlCswapAgentDependencies): Cswa
   return {
     // launchctl bootout can return before launchd has finished tearing the job down.
     bootout: async () => {
+      if (deps.uid() === 0) return { ok: false, code: CSWAP_AGENT_ROOT };
       const requested = operation(deps, ['bootout', `${domain()}/${CSWAP_AGENT_LABEL}`], true);
       for (let poll = 0; poll < BOOTOUT_POLLS; poll += 1) {
         if (inspectCswapAgent(deps) === 'not-loaded') return { ok: true };
