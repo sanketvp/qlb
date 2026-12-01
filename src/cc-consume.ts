@@ -268,29 +268,38 @@ export async function consumeClaudeSlotOrStash(
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
   const alreadyHeld: GateLock = (fn) => fn();
   const rejectedLineages = new Set<string>();
-  let result = await consumeClaudeSlot(deps, { ...input, rejectedLineages });
-  for (;;) {
-    const deadFp = result.consumedFp;
-    if (result.kind !== 'dead' || !deadFp) return result;
-    rejectedLineages.add(deadFp);
-    try {
+  const spendWhile = (loginUnchanged: () => Promise<boolean>, adopt?: () => Promise<void>): Promise<ConsumeGateResult> =>
+    consumeLock(() => switchLock(() => deps.withCredentialLocks(async () => {
+      if (!await loginUnchanged()) return { kind: 'busy' };
+      await adopt?.();
+      return consumeClaudeSlot(
+        { ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld },
+        { ...input, rejectedLineages, loginUnchanged },
+      );
+    })));
+  const heldFp = credentialFingerprint(input.snapshot);
+  try {
+    let result: ConsumeGateResult;
+    if (heldFp && deps.slots.identityAdopted(input.accountId, heldFp)) {
+      const adoption = await deps.stashAdoption(input.snapshot);
+      if (adoption.kind !== 'now') return { kind: 'busy' };
+      result = await spendWhile(adoption.loginUnchanged);
+    } else {
+      result = await consumeClaudeSlot(deps, { ...input, rejectedLineages });
+    }
+    for (;;) {
+      const deadFp = result.consumedFp;
+      if (result.kind !== 'dead' || !deadFp) return result;
+      rejectedLineages.add(deadFp);
       const stash = await deps.slots.newestUnusedIdentityStash(input.accountId);
       if (stash === null) return result;
       const adoption = await deps.stashAdoption(stash.credential);
       if (adoption.kind === 'needs-owner') return result;
-      if (adoption.kind !== 'now') return { kind: 'busy', consumedFp: deadFp };
-      const { loginUnchanged } = adoption;
-      result = await consumeLock(() => switchLock(() => deps.withCredentialLocks(async () => {
-        if (!await loginUnchanged()) return { kind: 'busy', consumedFp: deadFp };
-        await deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp);
-        return consumeClaudeSlot(
-          { ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld },
-          { ...input, rejectedLineages, loginUnchanged },
-        );
-      })));
-    } catch (error) {
-      const unreadable = error instanceof Error && /unclaimed credential unavailable/.test(error.message);
-      return { kind: unreadable ? 'stash-unreadable' : 'transient', consumedFp: deadFp };
+      if (adoption.kind !== 'now') return { kind: 'busy' };
+      result = await spendWhile(adoption.loginUnchanged, () => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp));
     }
+  } catch (error) {
+    const unreadable = error instanceof Error && /unclaimed credential unavailable/.test(error.message);
+    return { kind: unreadable ? 'stash-unreadable' : 'transient' };
   }
 }

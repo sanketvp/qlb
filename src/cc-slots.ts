@@ -139,6 +139,7 @@ export interface ClaudeSlotRepository {
   /** Evidence `lineage` proves nothing here: `writeSlot` records it when its caller gave none. */
   lineageUsed(accountId: string, fingerprint: string): boolean;
   lineageProven(accountId: string, fingerprint: string): boolean;
+  identityAdopted(accountId: string, fingerprint: string): boolean;
   /** When the owner last gave this account its login, or 0. A later one may belong to another organization. */
   lastOwnerLoginAt(accountId: string): number;
   createSlot(slot: ClaudeSlot): void;
@@ -194,6 +195,11 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   lineageProven(accountId: string, fingerprint: string): boolean {
     return this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint
       && (row.cause === 'stash-adopt' || row.evidence === 'post' || row.evidence === 'oracle' || row.evidence === 'identity' || row.evidence === 'import'));
+  }
+
+  identityAdopted(accountId: string, fingerprint: string): boolean {
+    return this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint
+      && row.cause === 'stash-adopt' && row.evidence === 'identity');
   }
 
   lastOwnerLoginAt(accountId: string): number {
@@ -413,6 +419,12 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   lineageProven(accountId: string, fingerprint: string): boolean {
     return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ?
       AND (cause = 'stash-adopt' OR evidence IN ('post', 'oracle', 'identity', 'import')) LIMIT 1`)
+      .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+  }
+
+  identityAdopted(accountId: string, fingerprint: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ?
+      AND cause = 'stash-adopt' AND evidence = 'identity' LIMIT 1`)
       .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
   }
 
@@ -880,6 +892,10 @@ export class ClaudeSlots {
 
   lineageProven(accountId: string, fingerprint: string): boolean {
     return this.options.repository.lineageProven(accountId, fingerprint);
+  }
+
+  identityAdopted(accountId: string, fingerprint: string): boolean {
+    return this.options.repository.identityAdopted(accountId, fingerprint);
   }
 
   async strikeDead(accountId: string, strike: ClaudeSlotStrike): Promise<'struck' | 'already-dead' | 'lineage-moved'> {
