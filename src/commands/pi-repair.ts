@@ -12,24 +12,24 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
     return 2;
   }
 
+  const refuse = (code: string, message: string): number => {
+    if (json) ctx.stdout(JSON.stringify({ ok: false, provider, code, message }));
+    else ctx.stderr(`qlb pi repair: refused: ${code}: ${message}`);
+    return 3;
+  };
+
   let result: PiRepairResult;
   const db = openStoreConnection(ctx.config.dbPath, true);
   try {
     result = repairPiPlaceholder(db, provider, piRepairPaths(ctx.config.piAuthJsonPath, qlbHomeDir(ctx.env)));
   } catch (error) {
     if ((error as { code?: unknown }).code !== 'pi-auth-locked') throw error;
-    ctx.stderr('pi-auth-locked');
-    return 3;
+    return refuse('pi-auth-locked', 'Pi or another QLB run holds the auth lock; try again');
   } finally {
     db.close();
   }
 
-  if (result.state === 'refused') {
-    const message = piRepairAdvice(result.code, provider);
-    if (json) ctx.stdout(JSON.stringify({ ok: false, provider, code: result.code, message }));
-    else ctx.stderr(`qlb pi repair: refused: ${result.code}: ${message}`);
-    return 3;
-  }
+  if (result.state === 'refused') return refuse(result.code, piRepairAdvice(result.code, provider));
   if (json) ctx.stdout(JSON.stringify({ ok: true, provider, ...result }));
   else if (result.state === 'present') ctx.stdout(`${provider}: placeholder already in auth.json; nothing changed`);
   else {

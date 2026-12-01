@@ -9,7 +9,7 @@ import type { CswapProcess } from './cswap-processes';
 import { loadGate } from './gate';
 import { assertAdmittedInConnection } from './lifecycle';
 import { genericAuthJsonKey } from './migration';
-import { piPlaceholderFault } from './pi-placeholder';
+import { readPiAuthState } from './pi-placeholder';
 import {
   isPiQlbOwnerEntry,
   PI_GATE_PROVIDERS,
@@ -203,7 +203,7 @@ function defaultPrerequisites(provider: PiGateProvider, db: DatabaseSync, dbPath
 
   const authPath = join(agentDir, 'auth.json');
   if (formats.includes('v2')) {
-    const fault = piPlaceholderFault(authPath, piGateAuthKey(db, provider));
+    const { fault } = readPiAuthState(authPath, piGateAuthKey(db, provider));
     if (fault === null) return;
     if (!formats.includes('v1')) throw new GateFailure(fault);
   }

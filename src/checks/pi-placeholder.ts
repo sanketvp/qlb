@@ -1,6 +1,6 @@
 import { PHASE_RULES, type LifecycleState } from '../lifecycle';
 import {
-  decidePiRepair, PI_REPAIR_PROVIDERS, piRepairAdvice, readPiRepairFacts,
+  decidePiRepair, PI_REPAIR_PROVIDERS, piRepairAdvice, readPiRepairState,
   type PiRepairFacts, type PiRepairPaths, type PiRepairProvider,
 } from '../pi-repair';
 import { openStoreConnection } from '../store';
@@ -19,7 +19,7 @@ export function piPlaceholderChecks(dbPath: string, phase: string, paths: PiRepa
   const summary = guardCheck(NAME, () => {
     const db = openStoreConnection(dbPath, true);
     try {
-      rows = PI_REPAIR_PROVIDERS.flatMap((provider) => placeholderRow(provider, readPiRepairFacts(db, provider, paths)));
+      rows = PI_REPAIR_PROVIDERS.flatMap((provider) => placeholderRow(provider, readPiRepairState(db, provider, paths)));
     } finally {
       db.close();
     }
@@ -39,6 +39,6 @@ function placeholderRow(provider: PiRepairProvider, facts: PiRepairFacts): Healt
   if (facts.fault === null) return [{ name, level: 'PASS', message: 'Pi auth.json holds the QLB placeholder' }];
   return [{
     name, level: 'FAIL', code: facts.fault, detail: { fix },
-    message: `Pi auth.json does not hold the QLB placeholder (${facts.fault}); Pi requests to ${provider} fail`,
+    message: `Pi auth.json does not hold the QLB placeholder (${facts.fault}), so Pi requests to ${provider} fail; next: ${fix}`,
   }];
 }

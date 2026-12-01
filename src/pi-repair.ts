@@ -1,17 +1,16 @@
 // `qlb pi repair` puts back the auth.json placeholder of a provider QLB owns in
 // Pi. The doctor row reads the same facts and the same decision.
 
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { isDeepStrictEqual } from 'node:util';
 
 import { atomicWriteText, errno, publishTarget } from './fsutil';
 import { qlbHomeDir } from './home';
 import { keepReplacedPiAuthEntry } from './pi-auth-backup';
 import { piGateAuthKey, piOwnerFormats } from './pi-gate';
 import { defaultPiMigratePaths, underAuthLock, withPiAuthLock, type AuthLockTiming } from './pi-migrate';
-import { piPlaceholder, piPlaceholderFault, type PiPlaceholderFault } from './pi-placeholder';
+import { piPlaceholder, readPiAuthState, type PiAuthState, type PiPlaceholderFault } from './pi-placeholder';
 
 export const PI_REPAIR_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
 export type PiRepairProvider = (typeof PI_REPAIR_PROVIDERS)[number];
@@ -94,11 +93,16 @@ export function piOwnershipSettled(db: DatabaseSync, provider: PiRepairProvider,
   }
 }
 
-export function readPiRepairFacts(db: DatabaseSync, provider: PiRepairProvider, paths: PiRepairPaths): PiRepairFacts {
+/** Reads auth.json once, so a repair writes back exactly what it judged. */
+export function readPiRepairState(
+  db: DatabaseSync, provider: PiRepairProvider, paths: PiRepairPaths,
+): PiRepairFacts & PiAuthState & { key: string } {
+  const key = piGateAuthKey(db, provider);
   return {
     owner: ownerClaim(paths.agentDir, provider),
     settled: piOwnershipSettled(db, provider, paths.journalDir),
-    fault: piPlaceholderFault(paths.authPath, piGateAuthKey(db, provider)),
+    key,
+    ...readPiAuthState(paths.authPath, key),
   };
 }
 
@@ -125,19 +129,18 @@ export function repairPiPlaceholder(
   // Without an owner file Pi's agent directory may not exist, and then neither can the lock.
   if (ownerClaim(paths.agentDir, provider) === 'none') return { state: 'refused', code: 'owner-entry-missing' };
   return underAuthLock((path, fn) => withPiAuthLocks(path, fn, timing), paths.authPath, (refresh) => {
-    const decision = decidePiRepair(readPiRepairFacts(db, provider, paths));
+    const { key, auth, ...facts } = readPiRepairState(db, provider, paths);
+    const decision = decidePiRepair(facts);
     if (decision.kind === 'refuse') return { state: 'refused', code: decision.code };
     if (decision.kind === 'present') return { state: 'present' };
 
-    const { fault } = decision;
-    const key = piGateAuthKey(db, provider);
-    const auth = fault === 'auth-json-missing' ? {} : JSON.parse(readFileSync(paths.authPath, 'utf8')) as Record<string, unknown>;
-    const repaired = { ...auth, [key]: piPlaceholder() };
+    let keptAt: string | undefined;
+    if (decision.fault === 'placeholder-replaced') {
+      refresh();
+      keptAt = keepReplacedPiAuthEntry(paths.authPath, key, auth[key], paths.home);
+    }
     refresh();
-    const keptAt = fault === 'placeholder-replaced' ? keepReplacedPiAuthEntry(paths.authPath, key, auth[key], paths.home) : undefined;
-    refresh();
-    atomicWriteText(paths.authPath, `${JSON.stringify(repaired, null, 2)}\n`, { mode: 0o600 });
-    if (!isDeepStrictEqual(JSON.parse(readFileSync(paths.authPath, 'utf8')), repaired)) throw new Error('pi-repair-unverified: auth.json changed during the repair; run it again');
-    return { state: 'repaired', fault, ...(keptAt === undefined ? {} : { keptAt }) };
+    atomicWriteText(paths.authPath, `${JSON.stringify({ ...auth, [key]: piPlaceholder() }, null, 2)}\n`, { mode: 0o600 });
+    return { state: 'repaired', fault: decision.fault, ...(keptAt === undefined ? {} : { keptAt }) };
   });
 }

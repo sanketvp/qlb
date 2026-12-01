@@ -17,15 +17,21 @@ export function isPiPlaceholder(entry: unknown): boolean {
   return isObject(entry) && entry.access === 'qlb-managed' && entry.refresh === '' && entry.type === 'oauth';
 }
 
-/** Why auth.json does not hold the placeholder under `key`, or null when it does. */
-export function piPlaceholderFault(authPath: string, key: string): PiPlaceholderFault | null {
+export interface PiAuthState {
+  /** Why auth.json does not hold the placeholder under the key, or null when it does. */
+  fault: PiPlaceholderFault | null;
+  /** The parsed file; empty when it is missing or malformed. */
+  auth: Record<string, unknown>;
+}
+
+export function readPiAuthState(authPath: string, key: string): PiAuthState {
   let auth: unknown;
   try {
     auth = JSON.parse(readFileSync(authPath, 'utf8'));
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'auth-json-missing' : 'auth-json-malformed';
+    return { fault: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'auth-json-missing' : 'auth-json-malformed', auth: {} };
   }
-  if (!isObject(auth)) return 'auth-json-malformed';
-  if (!Object.prototype.hasOwnProperty.call(auth, key)) return 'placeholder-missing';
-  return isPiPlaceholder(auth[key]) ? null : 'placeholder-replaced';
+  if (!isObject(auth)) return { fault: 'auth-json-malformed', auth: {} };
+  if (!Object.prototype.hasOwnProperty.call(auth, key)) return { fault: 'placeholder-missing', auth };
+  return { fault: isPiPlaceholder(auth[key]) ? null : 'placeholder-replaced', auth };
 }

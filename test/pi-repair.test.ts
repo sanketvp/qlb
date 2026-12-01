@@ -379,7 +379,8 @@ describe('qlb pi repair', () => {
       const at = new Date(Date.now() - ageMs);
       utimesSync(lock, at, at);
       const refused = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
-      assert.deepEqual([refused.code, refused.err], [3, 'pi-auth-locked']);
+      assert.equal(refused.code, 3);
+      assert.match(refused.err, /refused: pi-auth-locked/);
       rmSync(lock, { recursive: true });
     }
 
