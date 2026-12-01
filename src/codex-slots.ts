@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { chmod, link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { codexFingerprint, codexIdentity, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
 import { isCredentialNotFound } from './credential-backends';
@@ -58,6 +58,10 @@ export class CodexStashUnverifiable extends Error {
     super('unclaimed credential unverifiable');
     this.name = 'CodexStashUnverifiable';
   }
+}
+
+interface DurableUnclaimedCodexSlot extends ReadUnclaimedCodexSlot {
+  location: UnclaimedIndexEntry['location'];
 }
 
 interface UnclaimedRecord {
@@ -240,7 +244,7 @@ export class CodexSlots {
       throw error;
     }
     if (entry) {
-      let stashed: ReadUnclaimedCodexSlot;
+      let stashed: DurableUnclaimedCodexSlot;
       try {
         stashed = await this.readUnclaimedDurable(entry.stashId);
       } catch (error) {
@@ -260,6 +264,7 @@ export class CodexSlots {
         && codexIdentity(stashed.document) === identity
         && stashed.fingerprint === fingerprint
       ) {
+        if (stashed.location === 'file') await this.syncUnclaimedFile(entry.stashId);
         return { stashId: entry.stashId, created: false };
       }
       throw new CodexStashUnverifiable();
@@ -443,8 +448,8 @@ export class CodexSlots {
     // Keep temps outside the final *.json orphan-discovery pattern.
     const temporary = join(root, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
     let bodySyncFailure: { error: unknown } | undefined;
+    const handle = await open(temporary, 'wx', 0o600);
     try {
-      const handle = await open(temporary, 'wx', 0o600);
       try {
         await handle.writeFile(contents, 'utf8');
         await handle.chmod(0o600);
@@ -457,10 +462,32 @@ export class CodexSlots {
       await link(temporary, path);
       await rm(temporary, { force: true });
       if (bodySyncFailure) throw bodySyncFailure.error;
-      await fsyncDirectory(root);
+      await this.syncStashDirectory();
     } finally {
       await rm(temporary, { force: true });
     }
+  }
+
+  /** Makes a body that an earlier, possibly failed, write published durable. */
+  private async syncUnclaimedFile(stashId: string): Promise<void> {
+    try {
+      // Windows refuses to flush a read-only handle.
+      const handle = await open(this.unclaimedFile(stashId), 'r+');
+      try { await handle.sync(); } finally { await handle.close(); }
+      await this.syncStashDirectory();
+    } catch {
+      throw new Error('unable to persist unclaimed credential');
+    }
+  }
+
+  /**
+   * The parent is synced on every call: the index row or an earlier failed
+   * write may have created the stash directory without syncing its entry.
+   */
+  private async syncStashDirectory(): Promise<void> {
+    const root = this.stashRoot();
+    await fsyncDirectory(root);
+    await fsyncDirectory(dirname(root));
   }
 
   private slotService(accountId: string): string {
@@ -484,11 +511,14 @@ export class CodexSlots {
     return join(this.stashRoot(), `${stashId}.json`);
   }
 
-  async readUnclaimedDurable(stashId: string): Promise<ReadUnclaimedCodexSlot> {
-    try { return this.readUnclaimed(stashId, { fresh: true }); } catch (keychainError) {
+  async readUnclaimedDurable(stashId: string): Promise<DurableUnclaimedCodexSlot> {
+    try { return { ...this.readUnclaimed(stashId, { fresh: true }), location: 'keychain' }; } catch (keychainError) {
       try {
         const record = parseUnclaimed(await readFile(this.unclaimedFile(stashId), 'utf8'));
-        return { document: record.credential, fingerprint: codexFingerprint(record.credential), consumedFp: record.consumedFp };
+        return {
+          document: record.credential, fingerprint: codexFingerprint(record.credential), consumedFp: record.consumedFp,
+          location: 'file',
+        };
       } catch (fileError) {
         if (isCredentialNotFound(keychainError) && (fileError as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
           throw new CodexStashNotFound();
