@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import type { CodexProcess } from './codex-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import type { Store } from './store';
+import type { CodexProcess } from './codex-sessions';
 
 export type LifecycleState = 'pre-cutover' | 'cutting-over' | 'cutover' | 'undoing' | 'rolled-back' | 'retired' | 'aborted';
 export type LifecycleOperation =
