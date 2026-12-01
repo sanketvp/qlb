@@ -1,4 +1,5 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) — tests/test_backup_read_pacing.py
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';

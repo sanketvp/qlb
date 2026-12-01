@@ -1,3 +1,4 @@
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';

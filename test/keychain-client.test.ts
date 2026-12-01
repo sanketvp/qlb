@@ -1,3 +1,4 @@
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
 import { execFileSync, spawn, spawnSync } from 'node:child_process';

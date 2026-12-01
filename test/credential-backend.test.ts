@@ -1,3 +1,4 @@
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import childProcess = require('node:child_process');

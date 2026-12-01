@@ -1,5 +1,6 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) —
 // tests/test_switcher.py::{TestProvenanceGuard,TestSelfSwitchProvenance,TestUuidConflictClassification,TestDegradedReadProvenance}
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 

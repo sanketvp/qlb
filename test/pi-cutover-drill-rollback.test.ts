@@ -3,6 +3,7 @@
 // migration, owner map and gate code on its own fixture (see
 // test/support/pi-rollback-scenarios.ts) and asserts the runbook-visible state.
 
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { afterEach, beforeEach, describe, it } from 'node:test';

@@ -1,4 +1,5 @@
 // Ported from claude-swap 0.28.0 (MIT) — TestAddAccount*, TestDuplicateAccountDetection, test_add_account_identity.py
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

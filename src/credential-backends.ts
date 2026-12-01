@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { qlbHomeDir } from './home';
+import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
   inspectHelperSigning,
@@ -80,6 +80,7 @@ export function execFileUtf8(
   args: readonly string[],
   options: ExecFileSyncOptions = {},
 ): string {
+  if (KEYCHAIN_CLIS.includes(file) && (isQlbTestMode() || isSandboxedTestProcess())) throw new NativeKeychainDisabled();
   return execFileSync(file, [...args], { ...options, encoding: 'utf8' }) as string;
 }
 
@@ -245,6 +246,7 @@ abstract class SyncCredentialBackend implements CredentialBackend {
 // --- macOS Keychain (`security` CLI) ---------------------------------------
 
 export const MACOS_SECURITY_BIN = '/usr/bin/security';
+const KEYCHAIN_CLIS: readonly string[] = [MACOS_SECURITY_BIN, 'secret-tool'];
 /** Bound every macOS Keychain spawn so a locked Keychain cannot hang the CLI. */
 export const MACOS_SECURITY_TIMEOUT_MS = 5_000;
 /** Location of the signed helper in both source and compiled executions. */

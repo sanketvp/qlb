@@ -9,6 +9,7 @@
  * `AI_AGENT=pi`, `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js`, `ucomm` of
  * node/nodejs, and a real `textExecutable`. `ucomm: "pi-rpc"` is refused.
  */
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';

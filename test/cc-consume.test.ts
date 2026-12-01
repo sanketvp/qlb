@@ -1,4 +1,5 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:9826-10386.
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

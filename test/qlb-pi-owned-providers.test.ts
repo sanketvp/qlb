@@ -6,6 +6,7 @@
 // composer, auth resolution and request runtime, which the jiti fixture in
 // qlb-pi-default-export.test.ts bypasses. Skipped when Pi is not installed.
 
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';

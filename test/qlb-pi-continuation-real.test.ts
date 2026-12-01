@@ -6,6 +6,7 @@
 //
 // Needs Pi >= 1.6: older Pi has no message-thread code, and the control case
 // below fails there. CI's Pi 1.4.0 leg excludes this file by name, not by skip.
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';

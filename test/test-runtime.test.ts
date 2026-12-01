@@ -1,8 +1,9 @@
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, parse, relative } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const ROOT = join(__dirname, '..', '..');
@@ -41,7 +42,6 @@ function guarded(body: string): string {
   return `require(${JSON.stringify(GUARD)});\n${body}`;
 }
 
-/** A child with none of this process's QLB or test-runner environment, and a throwaway HOME. */
 function launch(args: string[], env: Record<string, string> = {}): { status: number | null; output: string } {
   const child = spawnSync(process.execPath, args, {
     cwd: dir,
@@ -67,28 +67,36 @@ describe('test runtime guard', () => {
 
       const result = launch([...flags, fixture(guarded(CANARY_BODY))]);
       assert.notEqual(result.status, 0, result.output);
-      assert.match(result.output, /QLB_TEST_MODE=1/);
+      assert.match(result.output, /refuse to run: QLB_TEST_MODE=1 is not set/);
       assert.deepEqual(readdirSync(fakeHome), []);
     });
   }
 
+  it('refuses an isolated QLB_HOME without test mode', () => {
+    const result = launch(['--test', fixture(guarded(CANARY_BODY))], { QLB_HOME: isolatedHome() });
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, /refuse to run: QLB_TEST_MODE=1 is not set/);
+  });
+
   it('refuses test mode without an isolated QLB_HOME', () => {
     const file = fixture(guarded(CANARY_BODY));
-    for (const home of [undefined, '', ROOT, tmpdir(), join(dir, 'absent')]) {
+    for (const home of [undefined, '', parse(ROOT).root, tmpdir(), join(dir, 'absent')]) {
       const result = launch(['--test', file], { QLB_TEST_MODE: '1', ...(home === undefined ? {} : { QLB_HOME: home }) });
       assert.notEqual(result.status, 0, `QLB_HOME=${home}`);
-      assert.match(result.output, /QLB_HOME/);
+      assert.match(result.output, /refuse to run: QLB_HOME is not/);
     }
     assert.deepEqual(readdirSync(fakeHome), []);
   });
 
   it('refuses a state directory of the real home even when TMPDIR makes it look temporary', () => {
+    const stateDir = join(fakeHome, '.qlb');
+    mkdirSync(stateDir);
     const result = launch([
       '-e',
       `const os = require('node:os'); os.userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} }); require(${JSON.stringify(GUARD)});`,
-    ], { QLB_TEST_MODE: '1', QLB_HOME: (mkdirSync(join(fakeHome, '.qlb')), join(fakeHome, '.qlb')) });
+    ], { QLB_TEST_MODE: '1', QLB_HOME: stateDir });
     assert.notEqual(result.status, 0, result.output);
-    assert.match(result.output, /QLB_HOME/);
+    assert.match(result.output, /refuse to run: QLB_HOME is inside the account's real state/);
   });
 
   it('gives an accepted run a home below QLB_HOME and no inherited paths to real state', () => {
@@ -121,7 +129,7 @@ describe('source refusal in a test process', () => {
   const realHome = userInfo().homedir;
 
   it('never returns the real home to a test file that skipped the guard', () => {
-    const launches: Record<string, string>[] = [{ HOME: realHome }, { HOME: realHome, QLB_TEST_MODE: '1', QLB_HOME: realHome }];
+    const launches: Record<string, string>[] = [{ HOME: realHome }, { HOME: `${realHome}/.` }, { HOME: realHome, QLB_TEST_MODE: '1', QLB_HOME: realHome }];
     for (const env of launches) {
       const result = launch(['--test', fixture(homeProbe)], env);
       assert.notEqual(result.status, 0, result.output);
@@ -144,6 +152,18 @@ describe('source refusal in a test process', () => {
     assert.match(refused.output, /EQLBKEYCHAINDISABLED/);
     assert.equal(launch(['--test', probe], { QLB_REAL_KEYCHAIN_TESTS: '1' }).status, 0);
     assert.equal(launch([probe]).status, 0);
+  });
+});
+
+describe('direct Keychain CLI calls', () => {
+  it('are refused in test mode and in a test process that skipped the guard', () => {
+    const probe = fixture(
+      `require(${JSON.stringify(join(ROOT, 'dist', 'credential-backends.js'))}).execFileUtf8('/usr/bin/security', ['help']);`,
+    );
+    for (const result of [launch(['--test', probe]), launch([probe], { QLB_TEST_MODE: '1', QLB_HOME: isolatedHome() })]) {
+      assert.notEqual(result.status, 0, result.output);
+      assert.match(result.output, /NATIVE_KEYCHAIN_DISABLED/);
+    }
   });
 });
 

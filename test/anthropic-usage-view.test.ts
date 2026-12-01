@@ -1,3 +1,4 @@
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';

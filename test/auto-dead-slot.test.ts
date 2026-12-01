@@ -1,3 +1,4 @@
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,8 +17,6 @@ import { beginCutover, transition } from '../src/lifecycle';
 import { recordTransition } from '../src/lineage-log';
 import { openStore } from '../src/store';
 import { credential } from './support/claude-fixtures';
-
-assert.equal(platformKeychain.kind, 'test-memory', 'these tests write Claude Code\'s login item, so run them with QLB_TEST_MODE=1');
 
 const ACTIVE = '11111111-1111-4111-8111-111111111111';
 const INACTIVE = '22222222-2222-4222-8222-222222222222';

@@ -1,4 +1,5 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:2039-3513
+import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
