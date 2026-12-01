@@ -13,16 +13,14 @@ export function qlbOwnedAuth(provider: PiProvider) {
     apiKey: QLB_RUNTIME_AUTH_SENTINEL,
     oauth: {
       name: "QLB",
-      isSubscription: true,
       async login(): Promise<never> {
         throw new Error(
           `QLB owns ${provider} in Pi. To log in natively, start pi --no-extensions, or restart Pi if QLB no longer owns it.`,
         );
       },
-      // Pi stores what this returns. Throwing would hide the gate's cause behind
-      // "OAuth refresh failed".
-      async refreshToken<Credential>(credential: Credential): Promise<Credential> {
-        return credential;
+      // Pi rewrites auth.json with whatever this returns.
+      async refreshToken(): Promise<never> {
+        throw new Error(`QLB owns ${provider} in Pi and never refreshes its auth.json entry. Run qlb doctor.`);
       },
       getApiKey: () => QLB_RUNTIME_AUTH_SENTINEL,
     },

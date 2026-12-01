@@ -224,7 +224,7 @@ function qlbRequestOptions(options: Record<string, unknown> | undefined, token: 
   return { ...options, apiKey: token, headers: { ...headers, Authorization: `Bearer ${token}` } };
 }
 
-/** Installs a fail-closed Kimi source without ever consulting Pi's stored OAuth grant. */
+/** Installs a fail-closed Kimi source, when QLB owns it, without ever consulting Pi's stored OAuth grant. */
 export function registerKimiCodingProvider(
   pi: {
     unregisterProvider(name: string): void;
@@ -234,9 +234,9 @@ export function registerKimiCodingProvider(
     }): void;
   },
   deps: KimiCodingProviderDeps = {},
-): void {
+): boolean {
   const owned = deps.owned ?? qlbOwnsKimiCoding;
-  if (!owned()) return;
+  if (!owned()) return false;
   const source = createKimiCodingSource(deps);
   const createStream = deps.createStream ?? fallbackStream;
   const builtin = deps.builtin;
@@ -274,4 +274,5 @@ export function registerKimiCodingProvider(
       return output;
     },
   });
+  return true;
 }
