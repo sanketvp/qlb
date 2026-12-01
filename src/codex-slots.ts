@@ -264,7 +264,7 @@ export class CodexSlots {
         && codexIdentity(stashed.document) === identity
         && stashed.fingerprint === fingerprint
       ) {
-        if (stashed.location === 'file') await this.syncUnclaimedFile(entry.stashId);
+        if (stashed.location === 'file') await this.resyncPublishedBody(entry.stashId);
         return { stashId: entry.stashId, created: false };
       }
       throw new CodexStashUnverifiable();
@@ -462,29 +462,24 @@ export class CodexSlots {
       await link(temporary, path);
       await rm(temporary, { force: true });
       if (bodySyncFailure) throw bodySyncFailure.error;
-      await this.syncStashDirectory();
+      await this.syncStashDirectoryAndParent();
     } finally {
       await rm(temporary, { force: true });
     }
   }
 
-  /** Makes a body that an earlier, possibly failed, write published durable. */
-  private async syncUnclaimedFile(stashId: string): Promise<void> {
+  private async resyncPublishedBody(stashId: string): Promise<void> {
     try {
       // Windows refuses to flush a read-only handle.
       const handle = await open(this.unclaimedFile(stashId), 'r+');
       try { await handle.sync(); } finally { await handle.close(); }
-      await this.syncStashDirectory();
+      await this.syncStashDirectoryAndParent();
     } catch {
       throw new Error('unable to persist unclaimed credential');
     }
   }
 
-  /**
-   * The parent is synced on every call: the index row or an earlier failed
-   * write may have created the stash directory without syncing its entry.
-   */
-  private async syncStashDirectory(): Promise<void> {
+  private async syncStashDirectoryAndParent(): Promise<void> {
     const root = this.stashRoot();
     await fsyncDirectory(root);
     await fsyncDirectory(dirname(root));

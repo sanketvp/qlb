@@ -940,7 +940,7 @@ describe('Codex stash file fallback durability', () => {
       reserve: async (root: string) => {
         await recordStash(root, {
           provider: 'openai-codex', accountId, stashId: 'reserved-stash-unknown', consumedFp: successorFp,
-          location: 'file', createdAt: 1,
+          location: 'keychain', createdAt: 1,
         });
       },
       write: (slots: CodexSlots) => slots.ensureUnclaimedStash(successor, 2),
@@ -1068,7 +1068,7 @@ describe('Codex stash file fallback durability', () => {
       const name = `${reserved ? 'a reserved' : 'a new'} stash left by a failed ${target.name} sync`;
 
       it(`${name} is not reported stashed on retry until that sync succeeds`, async (t) => {
-        await withRefusingKeychain(async ({ home, root, slots }) => {
+        await withRefusingKeychain(async ({ home, root, keychain, slots }) => {
           if (reserved) await fallbackWriters[1].reserve(root);
           let failing = true;
           let synced = false;
@@ -1079,9 +1079,10 @@ describe('Codex stash file fallback durability', () => {
           });
 
           await assert.rejects(slots.ensureUnclaimedStash(successor, 2));
-          await assert.rejects(slots.ensureUnclaimedStash(successor, 3), /unable to persist unclaimed credential/);
+          const later = new CodexSlots({ keychain, stashDir: root });
+          await assert.rejects(later.ensureUnclaimedStash(successor, 3), /unable to persist unclaimed credential/);
           failing = false;
-          const retried = await slots.ensureUnclaimedStash(successor, 4);
+          const retried = await later.ensureUnclaimedStash(successor, 4);
 
           assert.equal(retried.created, false);
           assert.equal(synced, true);
