@@ -249,8 +249,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       { accountId, email: slot?.email ?? '', orgUuid: slot?.orgUuid ?? '', creds: live },
     ).catch(() => null);
     if (own !== null) return own ? 'later' : 'now';
-    if (!isOAuthTokenExpired(blob?.oauth?.expiresAt, nowS * 1000)) return 'later';
-    return deps.slots.lineageProven(activeNow, lineage) ? 'now' : 'needs-owner';
+    if (deps.slots.lineageProven(activeNow, lineage)) return 'now';
+    return isOAuthTokenExpired(blob?.oauth?.expiresAt, nowS * 1000) ? 'needs-owner' : 'later';
   };
 
   const active = activeId === null ? null : slots.find((slot) => slot.accountId === activeId) ?? null;

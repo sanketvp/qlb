@@ -139,6 +139,8 @@ export interface ClaudeSlotRepository {
   /** Evidence `lineage` proves nothing here: `writeSlot` records it when its caller gave none. */
   lineageUsed(accountId: string, fingerprint: string): boolean;
   lineageProven(accountId: string, fingerprint: string): boolean;
+  /** When the owner last gave this account its login, or 0. A later one may belong to another organization. */
+  lastOwnerLoginAt(accountId: string): number;
   createSlot(slot: ClaudeSlot): void;
   /** Holds SQLite's write lock across the credential and metadata effects. */
   withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T>;
@@ -191,6 +193,12 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   lineageProven(accountId: string, fingerprint: string): boolean {
     return this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint
       && (row.cause === 'stash-adopt' || row.evidence === 'post' || row.evidence === 'oracle' || row.evidence === 'identity' || row.evidence === 'import'));
+  }
+
+  lastOwnerLoginAt(accountId: string): number {
+    return Math.max(0, ...this.transitions
+      .filter((row) => row.accountId === accountId && (row.cause === 'add' || row.cause === 'replace' || row.cause === 'import'))
+      .map((row) => row.ts));
   }
 
   async withWriteTransaction<T>(fn: (onRollback: RegisterRollback) => Promise<T>): Promise<T> {
@@ -405,6 +413,13 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ?
       AND (cause = 'stash-adopt' OR evidence IN ('post', 'oracle', 'identity', 'import')) LIMIT 1`)
       .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+  }
+
+  lastOwnerLoginAt(accountId: string): number {
+    const row = this.db.prepare(`SELECT MAX(ts) AS ts FROM lineage_log
+      WHERE provider = ? AND account_id = ? AND cause IN ('add', 'replace', 'import')`)
+      .get(ANTHROPIC_PROVIDER, accountId) as { ts: number | null };
+    return row.ts ?? 0;
   }
 
   listSlots(): ClaudeSlot[] {
@@ -1242,7 +1257,7 @@ export class ClaudeSlots {
         if (error instanceof Error && error.message === 'unclaimed credential not found') continue;
         throw new Error('unclaimed credential unavailable');
       }
-      if (this.unusedIdentityStash(record, accountId)) return { stashId: entry.stashId, credential: record.credential };
+      if (this.unusedIdentityStash(record, entry.createdAt, accountId)) return { stashId: entry.stashId, credential: record.credential };
     }
     return null;
   }
@@ -1256,8 +1271,9 @@ export class ClaudeSlots {
   }
 
   /** Only a switch that proved the owner by profile tags an account without a consumed lineage. */
-  private unusedIdentityStash(record: UnclaimedRecord, accountId: string): boolean {
+  private unusedIdentityStash(record: UnclaimedRecord, createdAt: number, accountId: string): boolean {
     return record.accountId === accountId && !record.consumedFp
+      && createdAt >= this.options.repository.lastOwnerLoginAt(accountId)
       && buildRefreshRequest(record.credential).kind === 'request'
       && !this.options.repository.lineageUsed(accountId, this.fingerprint(record.credential));
   }
@@ -1282,8 +1298,11 @@ export class ClaudeSlots {
         const slot = this.options.repository.getSlot(accountId);
         if (!slot) throw new Error('Claude slot not found');
         const successor = Boolean(record.consumedFp) && record.consumedFp === slot.fingerprint;
-        if (!successor && !(this.unusedIdentityStash(record, accountId) && await acceptsIdentity(slot))) {
-          throw new Error('unclaimed lineage mismatch');
+        if (!successor) {
+          const entry = (await this.unclaimedEntries()).find(({ stashId }) => stashId === timestamp);
+          if (!entry || !this.unusedIdentityStash(record, entry.createdAt, accountId) || !await acceptsIdentity(slot)) {
+            throw new Error('unclaimed lineage mismatch');
+          }
         }
         await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence: successor ? 'lineage' : 'identity' }, onRollback);
       });

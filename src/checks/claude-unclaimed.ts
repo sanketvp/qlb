@@ -45,7 +45,7 @@ export async function claudeUnclaimedCheck(
   const restore = (stashes: typeof entries): string => stashes.map((entry) =>
     `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
   const warnings: string[] = [];
-  if (forDeadSlot.length > 0) warnings.push(`${forDeadSlot.length} unclaimed Claude stash(es) for a dead slot: ${restore(forDeadSlot)}`);
+  if (forDeadSlot.length > 0) warnings.push(`${forDeadSlot.length} unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restore(forDeadSlot)}`);
   if (stale.length > 0) warnings.push(`${stale.length} unclaimed Claude stash(es) older than 30 days: ${restore(stale)}`);
   if (warnings.length > 0) return { name: 'claude:unclaimed', level: 'WARN', message: warnings.join('; ') };
   if (entries.length > 0) {
