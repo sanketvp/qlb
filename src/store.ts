@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { assertStoredReloginFields, isReloginEvidenceClass, reloginDetailFingerprint, reloginDetailValue } from './relogin-fields';
 import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite';
 import { inspectAccountSafety, safetyRefusalMessage } from './accounts-prune';
 import { config } from './config';
@@ -424,7 +425,7 @@ export function openDecisionsReader(path: string): DecisionsReader | null {
 }
 
 function switchToWal(db: DatabaseSync): void {
-  const deadline = Date.now() + 5000;
+  const deadline = performance.now() + 5000;
   for (;;) {
     try {
       db.exec('PRAGMA journal_mode = WAL');
@@ -432,10 +433,10 @@ function switchToWal(db: DatabaseSync): void {
       return;
     } catch (error) {
       // SQLite skips the busy handler while another process writes to a rollback-journal database.
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       if ((error as { errcode?: number }).errcode !== 5 || remaining <= 0) throw error;
-      db.exec(`PRAGMA busy_timeout = ${remaining}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, remaining));
+      db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(deadline - performance.now()))}`);
     }
   }
 }
