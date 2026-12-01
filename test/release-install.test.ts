@@ -204,6 +204,67 @@ describe('release install (AC45)', () => {
     }
   });
 
+  it('installs while another process keeps writing to the database', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-live-writer-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const startedPath = join(root, 'writer-started');
+    const stopPath = join(root, 'stop-writer');
+    const seeded = new DatabaseSync(dbPath);
+    seeded.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE rows (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+      INSERT INTO rows (value) SELECT hex(zeroblob(100)) FROM n`);
+
+    const writer = spawn(process.execPath, ['-e', `
+      const { existsSync, writeFileSync } = require('node:fs');
+      const { DatabaseSync } = require('node:sqlite');
+      const [dbPath, startedPath, stopPath] = process.argv.slice(1);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000');
+      const insert = db.prepare("INSERT INTO rows (value) VALUES ('live')");
+      const timer = setInterval(() => {
+        insert.run();
+        if (!existsSync(startedPath)) writeFileSync(startedPath, 'started');
+        if (!existsSync(stopPath)) return;
+        clearInterval(timer);
+        db.close();
+      }, 1);
+    `, dbPath, startedPath, stopPath], {
+      env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+    });
+    const writerExit = new Promise<number | null>((resolve, reject) => {
+      writer.once('error', reject);
+      writer.once('exit', resolve);
+    });
+    const rowCount = (db: DatabaseSync): number =>
+      (db.prepare('SELECT count(*) AS n FROM rows').get() as { n: number }).n;
+    try {
+      for (let attempts = 0; !existsSync(startedPath); attempts += 1) {
+        assert.ok(attempts < 500, 'writer did not start');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const before = rowCount(seeded);
+      const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+      const after = rowCount(seeded);
+
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      assert.ok(after > before, 'the writer must be writing during the install');
+      const restored = new DatabaseSync(installed.backupPath!, { readOnly: true });
+      try {
+        const copied = rowCount(restored);
+        assert.ok(copied >= before && copied <= after, `${copied} copied rows outside ${before}..${after}`);
+        assert.equal((restored.prepare('SELECT max(id) AS id FROM rows').get() as { id: number }).id, copied);
+      } finally {
+        restored.close();
+      }
+    } finally {
+      seeded.close();
+      writeFileSync(stopPath, 'stop');
+    }
+    assert.equal(await writerExit, 0, 'no writer may fail because install holds the lock');
+  });
+
   it('ships a present Keychain helper byte-for-byte, executable, and attested', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-release-helper-'));
     const sourceDir = sourceBuild(root, 'helper-sha');
