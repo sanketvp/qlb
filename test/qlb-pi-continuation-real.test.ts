@@ -96,7 +96,7 @@ const pi = {
 };
 const factory = await jiti.import(process.env.QLB_PI_EXTENSION, { default: true });
 await factory(pi);
-const lifecycleContext = { ui: { setStatus() {} }, modelRegistry: { runtime: {
+const lifecycleContext = { ui: { setStatus() {} }, modelRegistry: { getProviderAuthStatus: () => ({ configured: true }), runtime: {
   async setRuntimeApiKey() {}, async removeRuntimeApiKey() {},
 } } };
 for (const handler of listeners.get('session_start') || []) await handler({}, lifecycleContext);
