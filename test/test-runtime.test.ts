@@ -191,6 +191,23 @@ describe('source refusal in a test process', () => {
     assert.deepEqual(launch([probe(join(installed, 'home.js'))]), resolved);
   });
 
+  it('names the cause and the way to run QLB normally', () => {
+    const account = join(dir, 'account.cjs');
+    writeFileSync(account, `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} });`);
+    const cli = ['--no-warnings', '--require', account, join(ROOT, 'dist', 'cli.js')];
+    for (const command of [['why'], ['export', '--cache-only', '--json']]) {
+      const refused = launch([...cli, ...command], { NODE_TEST_CONTEXT: 'child-v8' });
+      assert.equal(refused.status, 2, refused.output);
+      assert.match(refused.output, /^qlb: refusing the real home: NODE_TEST_CONTEXT is set, .*env -u NODE_TEST_CONTEXT qlb/);
+    }
+    assert.deepEqual(readdirSync(fakeHome), []);
+
+    const compiled = fixture(homeProbe.replace(JSON.stringify(HOME_MODULE), JSON.stringify(join(ROOT, 'dist-test', 'src', 'home.js'))), 'compiled.js');
+    const compiledRefusal = launch(['--require', account, compiled]).output;
+    assert.match(compiledRefusal, /refusing the real home: this code was compiled for tests \(dist-test\/src\)/);
+    assert.doesNotMatch(compiledRefusal, /NODE_TEST_CONTEXT/);
+  });
+
   it('refuses the real Keychain client without test mode unless the suite opts in', () => {
     const probe = fixture(
       `require(${JSON.stringify(KEYCHAIN_CLIENT_MODULE)}).assertKeychainClientAllowed('/usr/bin/security', 'security');`,
@@ -242,19 +259,22 @@ describe('test runtime wiring', () => {
     assert.deepEqual(discovered.filter((file) => !loadsGuardFirst(ROOT, file)), []);
   });
 
-  it('covers every name Node discovers', () => {
-    const names = ['test.mjs', 'test-a.cjs', 'a-test.js', 'a_test.js', 'a.test.js', 'sub/a.test.ts', 'test/a.ts',
-      'test/support/a.js', 'test/fixtures/a.test.cjs', 'dist-test/test/a.test.js', 'node_modules/a.test.js'];
-    for (const name of names) {
+  it('covers exactly the files Node executes, whatever they contain', () => {
+    const executable = ['test.mjs', 'test-a.cjs', 'a-test.js', 'a_test.js', 'a.test.js', 'sub/a.test.ts', 'test/a.ts',
+      'test/support/probe.test.cjs', 'test/support/plain.cjs', 'test/fixtures/plain.cjs', 'dist-test/test/a.test.js',
+      'dist-test/test/support/plain.js', 'test-support/probe.test.cjs'];
+    const ignored = ['node_modules/a.test.js', 'test-support/plain.cjs', 'test-support/fixtures/plain.js', 'dist-test/test-support/plain.js'];
+    for (const name of [...executable, ...ignored]) {
       mkdirSync(dirname(join(dir, name)), { recursive: true });
-      writeFileSync(join(dir, name), "import('node:test').then(({ test }) => test('runs', () => {}));\n");
+      writeFileSync(join(dir, name), "import('node:fs').then(({ appendFileSync }) => appendFileSync(process.env.EXECUTED, `${process.argv[1]}\n`));\n");
     }
-    const run = launch(['--test', '--test-reporter=tap']);
+    const log = join(dir, 'executed.log');
+    const run = launch(['--test'], { EXECUTED: log });
     assert.equal(run.status, 0, run.output);
-    const discoverable = names.slice(0, -1);
-    const runnable = discoverable.filter((name) => process.features.typescript || !name.endsWith('.ts'));
-    assert.match(run.output, new RegExp(`^# tests ${runnable.length}$`, 'm'));
-    assert.deepEqual(discoverTestFiles(dir).filter((file) => !loadsGuardFirst(dir, file)).sort(), discoverable.sort());
+    const executed = readFileSync(log, 'utf8').trim().split('\n').map((file) => relative(realpathSync(dir), realpathSync(file)).split(sep).join('/'));
+    const runnable = executable.filter((name) => process.features.typescript || !name.endsWith('.ts'));
+    assert.deepEqual(executed.sort(), runnable.sort());
+    assert.deepEqual(discoverTestFiles(dir).filter((file) => !loadsGuardFirst(dir, file)).sort(), executable.sort());
   });
 
   it('keeps tests from looking up the account home, which ignores the pinned HOME', () => {
