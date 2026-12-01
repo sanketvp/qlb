@@ -20,7 +20,7 @@ if (args[0] === 'gate' && args.length === 3 && args[2] === '--json') {
   process.exit(0);
 }
 if (args[0] === 'consume' && args[1] === 'status') {
-  process.stdout.write(JSON.stringify({ state: 'NATIVE' }));
+  process.stdout.write(JSON.stringify({ state: process.env.OWNED_CONSUME_STATE ?? 'NATIVE' }));
   process.exit(0);
 }
 process.exit(3);
