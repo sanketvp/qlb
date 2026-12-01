@@ -376,7 +376,7 @@ function defaultDeferSignals<T>(fn: () => Promise<T>): Promise<T> {
   });
 }
 
-function defaultAutoLog(store: Store, line: string): void {
+export function defaultAutoLog(store: Store, line: string): void {
   try {
     const directory = dirname(store.dbPath);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
