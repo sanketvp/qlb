@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs, {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync,
   utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -973,6 +973,138 @@ describe('qlb pi repair', () => {
     });
   });
 
+  describe('never writes into the directory that holds the kept copies', () => {
+    const CODE = 'auth-json-in-backup-dir';
+    const elsewhere = (): string => mkdtempSync(join(tmpdir(), 'qlb-pi-repair-elsewhere-'));
+    const keptName = (): string => `xai.${createHash('sha256').update(readFileSync(fx.authJsonPath)).digest('hex').slice(0, 16)}.json`;
+    const makeKeptDir = (): string => { mkdirSync(keptDir(), { recursive: true, mode: 0o700 }); return keptDir(); };
+    const moveAuthJsonTo = (file: string, link = file): string => {
+      renameSync(fx.authJsonPath, file);
+      symlinkSync(link, fx.authJsonPath);
+      return file;
+    };
+
+    const places: Array<[name: string, place: () => void]> = [
+      ['at the name of the copy repair would make', () => { moveAuthJsonTo(join(makeKeptDir(), keptName())); }],
+      ['at another name', () => { moveAuthJsonTo(join(makeKeptDir(), 'real.json')); }],
+      ['in a subdirectory', () => {
+        mkdirSync(join(makeKeptDir(), 'sub'));
+        moveAuthJsonTo(join(keptDir(), 'sub', 'real.json'));
+      }],
+      ['through a second link', () => {
+        symlinkSync(join(makeKeptDir(), keptName()), join(fx.agentDir, 'middle.json'));
+        moveAuthJsonTo(join(keptDir(), keptName()), 'middle.json');
+      }],
+      ['where the backup directory is a link to the directory of the file', () => {
+        const real = elsewhere();
+        mkdirSync(join(home, '.qlb', 'backups'), { recursive: true });
+        symlinkSync(real, keptDir());
+        moveAuthJsonTo(join(real, keptName()));
+      }],
+      ['where the agent directory is the backup directory', () => {
+        rmSync(keptDir(), { recursive: true, force: true });
+        mkdirSync(join(home, '.qlb', 'backups'), { recursive: true });
+        renameSync(fx.agentDir, keptDir());
+        symlinkSync(keptDir(), fx.agentDir);
+      }],
+    ];
+    const dataVolume = `/System/Volumes/Data${realpathSync.native(tmpdir())}`;
+    if (existsSync(dataVolume)) {
+      places.push(['through the other name macOS has for the same directory', () => {
+        const file = join(makeKeptDir(), keptName());
+        moveAuthJsonTo(file, join(dataVolume, relative(tmpdir(), file)));
+      }]);
+    }
+
+    async function assertRefusedByAll(): Promise<void> {
+      const refused = await assertChangesNothing(() => qlb('pi', 'repair', 'xai', '--json'));
+      const { ok, code, keptAt } = JSON.parse(refused.out) as { ok: boolean; code: string; keptAt?: string };
+      assert.deepEqual([refused.code, ok, code, keptAt], [3, false, CODE, undefined]);
+      const row = await placeholderRow('xai');
+      assert.deepEqual([row.level, row.code], ['FAIL', CODE]);
+      assert.match(row.detail?.fix ?? '', /outside .*pi-replaced.*then run qlb pi repair xai/);
+      assert.equal(await gateCode('xai'), CODE);
+    }
+
+    for (const [name, place] of places) {
+      it(`auth.json is ${name}`, async () => {
+        own('xai', LOGIN);
+        place();
+        await assertRefusedByAll();
+      });
+    }
+
+    it('when the entry, or the whole file, is missing', async () => {
+      own('xai');
+      writeAuthEntry(fx, 'xai', undefined);
+      places.find(([name]) => name.startsWith('where the agent'))![1]();
+      await assertRefusedByAll();
+      rmSync(fx.authJsonPath);
+      await assertRefusedByAll();
+    });
+
+    it('takes no lock there, whatever it refuses with', async () => {
+      own('xai', LOGIN);
+      moveAuthJsonTo(join(makeKeptDir(), keptName()));
+      const refusesWith = async (code: string) => {
+        chmodSync(keptDir(), 0o500);
+        try {
+          const refused = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
+          assert.equal(refused.code, 3, refused.err);
+          assert.ok(refused.err.includes(`refused: ${code}:`), refused.err);
+        } finally {
+          chmodSync(keptDir(), 0o700);
+        }
+      };
+      await refusesWith(CODE);
+      fx.store.upsertMigration('pi-xai', 'QLB_OWNED', '{"intent":"rollback"}');
+      await refusesWith('migration-unfinished');
+      fx.store.upsertMigration('pi-xai', 'QLB_OWNED', '{}');
+      own('xai');
+      const present = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
+      assert.deepEqual([present.code, await gateCode('xai')], [0, 'served']);
+    });
+
+    it('while it takes the lock: the backup directory becomes a link to the directory of the file', () => {
+      own('xai', LOGIN);
+      const real = elsewhere();
+      const file = moveAuthJsonTo(join(real, keptName()));
+      const before = readFileSync(file);
+      mkdirSync(join(home, '.qlb', 'backups'), { recursive: true });
+      const now = () => { if (!existsSync(keptDir())) symlinkSync(real, keptDir()); return Date.now(); };
+      const db = openStoreConnection(fx.dbPath, true);
+      try {
+        assert.deepEqual(repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }), { state: 'refused', code: CODE });
+      } finally {
+        db.close();
+      }
+      assert.deepEqual([readdirSync(real), readFileSync(file)], [[basename(file)], before]);
+    });
+
+    it('just before it keeps the copy: the backup directory becomes a link to the directory of the file', async (t) => {
+      own('xai', LOGIN);
+      const real = elsewhere();
+      const file = moveAuthJsonTo(join(real, keptName()));
+      const before = readFileSync(file);
+      const { mkdirSync: mkdir } = fs;
+      t.mock.method(fs, 'mkdirSync', ((...args: Parameters<typeof mkdir>) => {
+        if (args[0] === keptDir()) { mkdir(join(home, '.qlb', 'backups'), { recursive: true }); symlinkSync(real, keptDir()); }
+        return mkdir(...args);
+      }) as typeof mkdir);
+      const refused = await qlb('pi', 'repair', 'xai');
+      assert.equal(refused.code, 1, refused.out);
+      assert.match(refused.err, /refused: auth-json-changed/);
+      assert.deepEqual([readdirSync(real), readFileSync(file)], [[basename(file)], before]);
+    });
+
+    it('when the backup directory cannot be told apart from where auth.json leads', async () => {
+      own('xai', LOGIN);
+      mkdirSync(join(home, '.qlb', 'backups'), { recursive: true });
+      symlinkSync('pi-replaced', keptDir());
+      await assertRefusedByAll();
+    });
+  });
+
   it('keeps the copy in its own directory whatever the auth key is', async () => {
     own('xai');
     fx.store.upsertMigration('pi-xai', 'QLB_OWNED', '{"authJsonKey":"../../grok"}');
@@ -1026,7 +1158,7 @@ describe('qlb pi repair', () => {
 
 describe('the placeholder verdict', () => {
   it('covers every owner, settled and fault combination', () => {
-    const faults = [null, 'auth-json-missing', 'auth-json-malformed', 'auth-json-number-inexact', 'placeholder-missing', 'placeholder-replaced'] as const;
+    const faults = [null, 'auth-json-missing', 'auth-json-malformed', 'auth-json-in-backup-dir', 'auth-json-number-inexact', 'placeholder-missing', 'placeholder-replaced'] as const;
     let rows = 0;
     for (const owner of ['malformed', 'none', 'v1', 'v2'] as const) {
       for (const settled of [true, false]) {
@@ -1040,13 +1172,13 @@ describe('the placeholder verdict', () => {
                 : fault === null ? 'present'
                   : fault === 'auth-json-malformed' ? 'refused auth-json-malformed'
                     : !settled ? 'refused migration-unfinished'
-                      : fault === 'auth-json-number-inexact' ? 'refused auth-json-number-inexact'
+                      : fault === 'auth-json-in-backup-dir' || fault === 'auth-json-number-inexact' ? `refused ${fault}`
                         : `repairable ${fault}`;
           assert.equal(actual, expected, `${owner} ${settled} ${fault}`);
         }
       }
     }
-    assert.equal(rows, 48);
+    assert.equal(rows, 56);
   });
 
   it('is admitted in exactly the phases that admit the gate', () => {
