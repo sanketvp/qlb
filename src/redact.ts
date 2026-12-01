@@ -407,9 +407,9 @@ interface PrototypeWalk {
 }
 
 /**
- * Walks at most MAX_PROTOTYPE_STEPS objects, starting at the value itself,
- * until `stop` or the end of the chain. Returns undefined when the value is
- * opaque: a cycle, a throwing trap, or a chain longer than the bound.
+ * Counts the value itself as the first step. Returns undefined on a cycle,
+ * a throwing prototype trap, or exhaustion of the step budget before the
+ * loop observes `stop` or null.
  */
 function boundedChain(value: object, stop?: object): PrototypeWalk | undefined {
   const chain: object[] = [];
@@ -429,10 +429,8 @@ function boundedChain(value: object, stop?: object): PrototypeWalk | undefined {
 }
 
 /**
- * Walks at most MAX_PROTOTYPE_STEPS prototypes in place of `instanceof Error`.
- * Returns the chain from the value up to Error.prototype, null when the chain
- * ends without reaching it, or undefined when the value is opaque: a cycle, a
- * throwing trap, or a chain longer than the bound.
+ * Returns the chain through Error.prototype, null for a known non-Error,
+ * or undefined when boundedChain cannot classify the value.
  */
 function errorChain(value: object): object[] | null | undefined {
   const walk = boundedChain(value, ERROR_PROTOTYPE);
@@ -445,10 +443,9 @@ function isObjectLike(value: unknown): value is object {
 }
 
 /**
- * Bounded `value instanceof ctor` for classifying thrown values. It never runs
- * a getter, `Symbol.hasInstance` or an unbounded walk, and never throws: an
- * opaque value (a cycle, a throwing trap, or a chain longer than
- * MAX_PROTOTYPE_STEPS) is not an instance.
+ * Classifies a thrown value against a trusted constructor with a readable
+ * prototype. Checks prototype identity without calling Symbol.hasInstance.
+ * If the bounded walk cannot establish a match, returns false.
  */
 export function isInstanceOf(value: unknown, ctor: abstract new (...args: never[]) => unknown): boolean {
   if (!isObjectLike(value)) return false;
@@ -460,10 +457,9 @@ export function isInstanceOf(value: unknown, ctor: abstract new (...args: never[
 }
 
 /**
- * Bounded property read for classifying thrown values: the value of the first
- * data descriptor for `key` on the value's bounded prototype chain. It never
- * runs a getter or throws; an accessor, an opaque value or a missing key reads
- * as undefined.
+ * Reads the nearest descriptor for `key` only after boundedChain reaches
+ * the end of the chain. An accessor shadows inherited data without being
+ * invoked. A missing key, an accessor, or failed inspection yields undefined.
  */
 export function dataProperty(value: unknown, key: PropertyKey): unknown {
   if (!isObjectLike(value)) return undefined;
