@@ -1,9 +1,9 @@
 import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { join, parse, relative } from 'node:path';
+import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const ROOT = join(__dirname, '..', '..');
@@ -115,6 +115,26 @@ describe('test runtime guard', () => {
     assert.match(relative(home, pinned), /^[^.]/);
   });
 
+  it('cannot be redirected by symlinks planted below QLB_HOME', () => {
+    const home = isolatedHome();
+    const names = ['os-home', '.qlb', '.pi', '.claude', '.codex'];
+    for (const name of names) symlinkSync(fakeHome, join(home, name), 'dir');
+    const result = launch(['--test', fixture(guarded(`
+      const { mkdirSync, writeFileSync } = require('node:fs');
+      const { join } = require('node:path');
+      require('node:test')('writes into every state directory it was given', () => {
+        for (const root of [require('node:os').homedir(), process.env.QLB_HOME]) {
+          for (const name of ['.qlb', '.pi', '.claude', '.codex']) {
+            mkdirSync(join(root, name), { recursive: true });
+            writeFileSync(join(root, name, 'canary'), 'x');
+          }
+        }
+      });
+    `))], { QLB_TEST_MODE: '1', QLB_HOME: home });
+    assert.equal(result.status, 0, result.output);
+    assert.deepEqual(readdirSync(fakeHome), []);
+  });
+
   it('exempts only the opted-in real-Keychain suite', () => {
     const body = guarded("process.stdout.write(require('node:os').homedir());");
     const optIn = { QLB_REAL_KEYCHAIN_TESTS: '1' };
@@ -143,6 +163,21 @@ describe('source refusal in a test process', () => {
     assert.deepEqual(launch([fixture(homeProbe, 'probe.js')], { HOME: realHome }), { status: 0, output: realHome });
   });
 
+  it('needs a marker that Node sets for a test process', () => {
+    const probe = (module: string): string => fixture(
+      `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} });\n${homeProbe.replace(JSON.stringify(HOME_MODULE), JSON.stringify(module))}`,
+      'probe.js',
+    );
+    const resolved = { status: 0, output: fakeHome };
+    assert.deepEqual(launch([probe(HOME_MODULE)], { NODE_TEST_CONTEXT: '' }), resolved);
+    assert.match(launch([probe(HOME_MODULE)], { NODE_TEST_CONTEXT: 'child-v8' }).output, /REAL_HOME_IN_TEST/);
+
+    const installed = join(dir, 'dist-test', 'dist');
+    mkdirSync(installed, { recursive: true });
+    copyFileSync(HOME_MODULE, join(installed, 'home.js'));
+    assert.deepEqual(launch([probe(join(installed, 'home.js'))]), resolved);
+  });
+
   it('refuses the real Keychain client without test mode unless the suite opts in', () => {
     const probe = fixture(
       `require(${JSON.stringify(KEYCHAIN_CLIENT_MODULE)}).assertKeychainClientAllowed('/usr/bin/security', 'security');`,
@@ -167,23 +202,48 @@ describe('direct Keychain CLI calls', () => {
   });
 });
 
-describe('test runtime wiring', () => {
-  const testFiles = readdirSync(join(ROOT, 'test'), { recursive: true, encoding: 'utf8' })
-    .filter((file) => /\.test\.[cm]?[jt]s$/.test(file) && !file.startsWith('fixtures'));
+// What a bare `node --test` runs: kDefaultPattern in Node 22's lib/internal/test_runner/utils.js, type stripping on.
+// https://nodejs.org/docs/latest-v22.x/api/test.html#running-tests-from-the-command-line
+const NODE_TEST_PATTERN = '**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}';
+const HELPER = /^(?:dist-test\/)?test\/(?:support|fixtures)\//;
 
-  it('loads the guard as the first statement of every test file', () => {
-    assert.ok(testFiles.length > 200);
-    const unguarded = testFiles.filter((file) => {
-      const source = readFileSync(join(ROOT, 'test', file), 'utf8');
-      const firstStatement = source.replace(/^(?:\s+|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '');
-      return !firstStatement.startsWith("import './support/test-runtime';");
-    });
+function discoverUnguarded(root: string): { discovered: string[]; unguarded: string[] } {
+  const discovered = globSync(NODE_TEST_PATTERN, { cwd: root, exclude: (name) => name === 'node_modules' })
+    .map((file) => file.split(sep).join('/'));
+  const unguarded = discovered.filter((file) => {
+    const source = readFileSync(join(root, file), 'utf8');
+    if (HELPER.test(file) && !/['"](?:node:)?test['"]/.test(source)) return false;
+    const testRoot = file.startsWith('dist-test/') ? 'dist-test/test' : 'test';
+    const guard = `${relative(dirname(file), `${testRoot}/support/test-runtime`).split(sep).join('/')}`.replace(/^(?!\.)/, './');
+    if (file.startsWith('dist-test/')) return /\brequire\("([^"]+)"\)/.exec(source)?.[1] !== guard;
+    return !source.replace(/^(?:\s+|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '').startsWith(`import '${guard}';`);
+  });
+  return { discovered, unguarded };
+}
+
+describe('test runtime wiring', () => {
+  it('loads the guard first in every file a bare `node --test` would run as a test', () => {
+    const { discovered, unguarded } = discoverUnguarded(ROOT);
+    assert.ok(discovered.filter((file) => file.startsWith('dist-test/test/')).length > 200);
     assert.deepEqual(unguarded, []);
   });
 
+  it('covers every name Node discovers', () => {
+    const names = ['test.mjs', 'test-a.cjs', 'a-test.js', 'a_test.js', 'a.test.js', 'sub/a.test.ts', 'test/a.ts',
+      'test/support/a.js', 'test/fixtures/a.test.cjs', 'dist-test/test/a.test.js', 'node_modules/a.test.js'];
+    for (const name of names) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), "import('node:test').then(({ test }) => test('runs', () => {}));\n");
+    }
+    const run = launch(['--test', '--test-reporter=tap']);
+    assert.equal(run.status, 0, run.output);
+    assert.match(run.output, new RegExp(`^# tests ${names.length - 1}$`, 'm'));
+    assert.equal(discoverUnguarded(dir).unguarded.length, names.length - 1);
+  });
+
   it('keeps tests from looking up the account home, which ignores the pinned HOME', () => {
-    const lookups = testFiles.filter((file) => file !== 'test-runtime.test.ts'
-      && /userInfo\(\)\s*\.homedir/.test(readFileSync(join(ROOT, 'test', file), 'utf8')));
+    const lookups = globSync('test/**/*.test.ts', { cwd: ROOT }).filter((file) => file !== join('test', 'test-runtime.test.ts')
+      && /userInfo\(\)\s*\.homedir/.test(readFileSync(join(ROOT, file), 'utf8')));
     assert.deepEqual(lookups, []);
   });
 });
