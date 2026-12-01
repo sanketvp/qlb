@@ -244,11 +244,11 @@ describe('qlb token', () => {
     assert.deepEqual(errors, []);
   });
 
-  it('limits the unredacted delivery channel to verified Pi credential commands', () => {
+  it('limits the unredacted delivery channel to the gate command', () => {
     const commandsDir = join(process.cwd(), 'src', 'commands');
     const users = readdirSync(commandsDir)
       .filter((file) => file.endsWith('.ts'))
       .filter((file) => /\bdeliverSecret\(/.test(readFileSync(join(commandsDir, file), 'utf8')));
-    assert.deepEqual(users, ['gate.ts', 'token.ts']);
+    assert.deepEqual(users, ['gate.ts']);
   });
 });
