@@ -564,6 +564,41 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     assert.equal((await slots.readSlot('account-a')).credential, credential('one'));
   });
 
+  describe('restoring a stash tagged with its account and no consumed lineage (SAN-232)', () => {
+    const ID = '2026-10-25T12-03-00Z';
+    async function tagged(options: { dead: boolean; tag?: string; accountId?: string }) {
+      const f = fixture();
+      await f.slots.createSlot({ accountId: 'account-a', credential: credential('one'), source: 'cswap-import' });
+      const struckFp = (await f.slots.readSlot('account-a')).fingerprint;
+      if (options.dead) assert.equal(await f.slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp, ts: 1_000 }), 'struck');
+      await f.slots.stashUnclaimed(ID, credential(options.tag ?? 'issued'), undefined, 'accountId' in options ? options.accountId : 'account-a');
+      return f;
+    }
+
+    it('heals the dead slot and removes the stash', async () => {
+      const { slots, stashDir } = await tagged({ dead: true });
+      assert.deepEqual(await slots.restoreUnclaimed(ID, 'account-a'), { cleanupPending: false });
+      assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('issued'));
+      assert.equal(slots.getSlot('account-a')?.dead, false);
+      assert.deepEqual(await listStashes(stashDir, 'anthropic'), []);
+    });
+
+    for (const [name, options, refusal] of [
+      ['a slot that is not dead', { dead: false }, /lineage mismatch/],
+      ['the same rejected lineage', { dead: true, tag: 'one' }, /lineage mismatch/],
+      ['an untagged stash', { dead: true, accountId: undefined }, /lineage mismatch/],
+      ['another account\'s stash', { dead: true, accountId: 'account-b' }, /belongs to a different account/],
+    ] as const) {
+      it(`refuses ${name} and keeps slot and stash as they were`, async () => {
+        const { slots, stashDir } = await tagged(options);
+        await assert.rejects(slots.restoreUnclaimed(ID, 'account-a'), refusal);
+        assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('one'));
+        assert.equal(slots.getSlot('account-a')?.dead, options.dead);
+        assert.deepEqual((await listStashes(stashDir, 'anthropic')).map((entry) => entry.stashId), [ID]);
+      });
+    }
+  });
+
   it('restore CLI accepts a legacy colon id with strict argument handling and no credential output', async () => {
     const output: string[] = [];
     const seen: Array<[string, string]> = [];
