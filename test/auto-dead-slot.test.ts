@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { runAuto } from '../src/auto';
+import { claudePaths } from '../src/cc-paths';
 import { credentialLineage } from '../src/cc-resync';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
+import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
 import { platformKeychain } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
@@ -99,5 +101,37 @@ describe('qlb auto and dead Claude slots (SAN-232, SAN-233)', () => {
     });
     assert.deepEqual(tick.spent, ['refresh-spent-rt1']);
     assert.equal(tick.slot?.dead, true);
+  });
+
+  it('logs a death found by the usage check after a switch', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-switch-dead-'));
+    const testVars = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home, USER: macosKeychainAccountName() };
+    const dbPath = join(home, 'qlb.db');
+    const paths = claudePaths({ home, env: testVars });
+    const live = credential('switched-to', { expiresAt: Date.now() + 3_600_000 });
+    const store = openStore(dbPath);
+    const resources = await makeProductionSwitchDeps({
+      processLstart: async () => '',
+      fetchFn: async (url) => /token/.test(new URL(url).pathname)
+        ? { status: 400, text: async () => '{"error":"invalid_grant"}' }
+        : { status: 401, text: async () => '{"error":"unauthorized"}' },
+    }, { env: testVars, home, config: { ...defaultConfig(home), dbPath } } as never, store, () => {}, 'qlb-auto');
+    const { slots, afterSwitch } = resources.deps;
+    try {
+      store.setActiveLogin('anthropic', ACTIVE, 'fixture', 1);
+      await slots.createSlot({ accountId: ACTIVE, credential: live, email: 'active@example.test', orgUuid: 'org', slotNum: 1, source: 'fixture' });
+      mkdirSync(paths.configHome, { recursive: true });
+      writeFileSync(paths.globalConfigPath, JSON.stringify({ oauthAccount: { accountUuid: ACTIVE, emailAddress: 'active@example.test', organizationUuid: 'org' } }));
+      await platformKeychain.set(paths.keychainService, macosKeychainAccountName(testVars), live);
+      await assert.rejects(async () => afterSwitch?.(ACTIVE));
+      assert.equal(slots.getSlot(ACTIVE)?.dead, true);
+      assert.equal(readFileSync(join(home, 'auto.log'), 'utf8'), `auto: slot-dead(${ACTIVE},invalid_grant)\n`);
+    } finally {
+      await slots.deleteSlot(ACTIVE);
+      await platformKeychain.delete(paths.keychainService, macosKeychainAccountName(testVars));
+      resources.close?.();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
