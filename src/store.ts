@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { assertStoredReloginFields, isReloginEvidenceClass, reloginDetailFingerprint, reloginDetailValue } from './relogin-fields';
 import { dirname, join } from 'node:path';
-import { backup, DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { inspectAccountSafety, safetyRefusalMessage } from './accounts-prune';
 import { config } from './config';
 import { redactJson, redactKeyValueText, redactSecrets } from './redact';
@@ -449,8 +449,6 @@ function ensurePrivateDir(dir: string): void {
   }
 }
 
-type BackupVerifier = (source: DatabaseSync, copy: DatabaseSync) => boolean;
-
 const LIFECYCLE_ONE_OPEN_INDEX_SQL = `CREATE UNIQUE INDEX lifecycle_one_open ON lifecycle ((1))
   WHERE state IN ('cutting-over','cutover','undoing','rolled-back','retired','aborted')`;
 
@@ -605,36 +603,6 @@ export function verifyBackup(source: DatabaseSync, copy: DatabaseSync): boolean 
     if (copyCounts.get(table) !== count || tableContentDigest(source, table) !== tableContentDigest(copy, table)) return false;
   }
   return true;
-}
-
-/**
- * Creates an online SQLite backup before migration and verifies the copy before
- * the caller changes the source. `verify` exists solely to make the abort path
- * testable without corrupting a fixture.
- */
-export async function backupBeforeMigrate(
-  dbPath: string,
-  backupPath: string = join(dirname(dbPath), 'backups', `db-${Date.now()}.sqlite`),
-  verify: BackupVerifier = verifyBackup,
-): Promise<string> {
-  mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
-  const source = new DatabaseSync(dbPath);
-  try {
-    await backup(source, backupPath);
-    const copy = new DatabaseSync(backupPath, { readOnly: true });
-    try {
-      if (!verify(source, copy)) throw new Error('backup verification failed; migration aborted');
-    } finally {
-      copy.close();
-    }
-    try { chmodSync(backupPath, 0o600); } catch { /* best effort */ }
-    return backupPath;
-  } catch (err) {
-    try { rmSync(backupPath, { force: true }); } catch { /* preserve original error */ }
-    throw err;
-  } finally {
-    source.close();
-  }
 }
 
 function quoteIdentifier(name: string): string {
@@ -1438,7 +1406,6 @@ function lifecycleOneOpenIndexMatches(db: DatabaseSync): boolean {
   return Boolean(index?.sql && normalizedSql(index.sql) === normalizedSql(LIFECYCLE_ONE_OPEN_INDEX_SQL));
 }
 
-/** Synchronous bridge for Store's established synchronous constructor. Caller holds BEGIN IMMEDIATE. */
 function latestExistingBackupPath(dbPath: string): string {
   if (dbPath === ':memory:') return 'none taken';
   const backupsDir = join(dirname(dbPath), 'backups');
@@ -1456,6 +1423,7 @@ function latestExistingBackupPath(dbPath: string): string {
   return candidates[0]?.path ?? 'none taken';
 }
 
+/** Copies and verifies the committed database. Caller holds BEGIN IMMEDIATE. */
 export function backupBeforeMigrateSync(dbPath: string, source: DatabaseSync): string {
   const backupPath = join(dirname(dbPath), 'backups', `db-${Date.now()}-${process.pid}.sqlite`);
   mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
