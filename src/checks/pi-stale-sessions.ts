@@ -106,7 +106,8 @@ export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorChe
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: process list contained unparseable data' };
   }
 
-  const stale = parsed.processes.filter((process) => process.startedAtMs < threshold);
+  // ps and pi.deployedAt are both floored to the second, so an equal start may predate the deployment.
+  const stale = parsed.processes.filter((process) => process.startedAtMs <= threshold);
   if (stale.length === 0) {
     return { name: 'pi:stale-sessions', level: 'PASS', message: 'no stale Pi sessions found' };
   }
