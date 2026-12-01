@@ -12,6 +12,7 @@ import { DEFAULT_HEARTBEAT_MS } from '../src/refresh-lease';
 import {
   consumeSingleCredential,
   createInMemorySingleConsumeLock,
+  SingleConsumeFailure,
   type OAuthCredential,
   type SingleConsumeStore,
 } from '../src/single-consume';
@@ -577,6 +578,7 @@ describe('single-account consume gate', () => {
             assert.ok(lease, 'P13 holds a live refresh lease during its POST');
             assert.match(lease.holder_id, /:/);
             assert.equal(lease.generation, 0);
+            assert.ok(lease.until - Date.now() > DEFAULT_HEARTBEAT_MS, 'the lease outlasts the heartbeat interval');
             return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
           },
         });
@@ -655,11 +657,41 @@ describe('single-account consume gate', () => {
             return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
           },
         });
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        await new Promise((resolve) => setTimeout(resolve, 250));
         assert.equal(posts, 0);
         store.releaseRefreshLease(accountId, 'other-holder');
         await pending;
         assert.equal(posts, 1);
+      } finally { store.close(); await rm(home, { recursive: true, force: true }); }
+    });
+
+    it(`P13 returns the lease holder's committed grant without waiting for the lease to lapse [${provider}]`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      const keychain = new MockKeychain();
+      const store = new Store(':memory:');
+      const accountId = ADAPTER_ACCOUNT_IDS[provider];
+      const service = qlbKeychainService(provider, 'default');
+      store.upsertAccount(accountId, provider, provider);
+      store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 }));
+      assert.equal(store.acquireRefreshLease(accountId, 'other-holder', process.pid, 0, 15_000), 'acquired');
+      let posts = 0;
+      try {
+        const pending = consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            posts += 1;
+            return { kind: 'success', credential: oauthCredential('spent-twice', 'refresh-spent-twice', NOW + 3_600_000) };
+          },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('winner', 'refresh-winner', NOW + 3_600_000), generation: 1 }));
+        assert.equal(store.bumpGrantGeneration(accountId, 0), 1);
+        const result = await pending;
+        assert.ok((store.getLease(refreshLeaseName(accountId))?.until ?? 0) > Date.now(), 'the waiter returns while the lease is still live');
+        assert.equal(result.outcome, 'winner');
+        assert.equal(result.credential.access, 'winner');
+        assert.equal(posts, 0);
       } finally { store.close(); await rm(home, { recursive: true, force: true }); }
     });
 
@@ -963,6 +995,51 @@ describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {
           assert.equal(store.getLease(refreshLeaseName(accountId))?.holder_id, 'other-holder');
         } finally { await cleanup(); }
       }
+    }
+  });
+
+  it('P13 gives up after 30 s when another holder keeps renewing without advancing the generation', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: NOW });
+    for (const provider of PROVIDERS) {
+      const { home, keychain, store, accountId, service, before, cleanup } = await genericHeld(provider);
+      assert.equal(store.acquireRefreshLease(accountId, 'other-holder', process.pid, 0, 15_000), 'acquired');
+      const acquire = store.acquireRefreshLease.bind(store);
+      const waiting = new Promise<void>((resolve) => {
+        store.acquireRefreshLease = (...args) => {
+          const acquired = acquire(...args);
+          if (acquired === 'busy') resolve();
+          return acquired;
+        };
+      });
+      let posts = 0;
+      const outcomes: unknown[] = [];
+      const advance = async (ms: number): Promise<void> => {
+        for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+          t.mock.timers.tick(100);
+          assert.equal(store.heartbeatRefreshLease(accountId, 'other-holder', 0, 15_000), true);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      };
+      try {
+        void consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            posts += 1;
+            return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+          },
+        }).then((result) => outcomes.push(result), (error: unknown) => outcomes.push(error));
+        await waiting;
+        await advance(29_900);
+        assert.equal(outcomes.at(0), undefined);
+        await advance(100);
+        const failure = outcomes.at(0);
+        assert.ok(failure instanceof SingleConsumeFailure, 'the wait ends at 30 s');
+        assert.equal(failure.code, 'credential-unavailable');
+        assert.equal(posts, 0);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+        assert.equal(store.getLease(refreshLeaseName(accountId))?.holder_id, 'other-holder');
+      } finally { await cleanup(); }
     }
   });
 

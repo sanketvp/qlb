@@ -8,6 +8,7 @@ import { withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } 
 import { attributeLiveDocument } from '../codex-attribution';
 import { importActiveCodexSlot, planImportActiveCodex } from '../codex-slots';
 import { CodexAdmissionRefused, codexAdmission, ensureCodexSlotAccount, rekeyCodexAccounts, type RekeySummary } from '../codex-rekey';
+import { codexSlotRepairHint } from '../codex-repair';
 import { recordRestoreBaseline } from '../codex-restore-baseline';
 import { parseCodexAuth, readCodexAuthStable, writeCodexAuthAtomic } from '../codex-auth';
 import { QLB_KEYCHAIN_ACCOUNT, platformKeychain, qlbKeychainService, type KeychainBackend } from '../keychain';
@@ -170,6 +171,11 @@ export async function runCodexImportActiveCommand(
         return 3;
       }
 
+      const repairHint = withReadOnlyDatabase(store, (db) => codexSlotRepairHint(db, keychain, ownSlot.accountId));
+      if (repairHint) {
+        ctx.stderr(`codex import-active refused: ${repairHint}`);
+        return 3;
+      }
       const activeSlotId = store.getCodexActiveLogin();
       const stored = parseCodexAuth(keychain.getSync(
         qlbKeychainService('openai-codex', ownSlot.accountId), QLB_KEYCHAIN_ACCOUNT,

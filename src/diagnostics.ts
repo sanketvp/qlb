@@ -73,7 +73,7 @@ import type { CswapProcess } from './cswap-processes';
 import { claudeActiveCheck } from './checks/claude-active';
 import { claudeLoginExpiryCheck } from './checks/claude-login-expiry';
 import { claudeOauthClientCheck } from './checks/claude-oauth-client';
-import { claudeSlotsCheck } from './checks/claude-slots';
+import { claudeSlotsCheck, deadClaudeSlots } from './checks/claude-slots';
 import { claudeSwitchJournalCheck } from './checks/claude-switch-journal';
 import { journalInProgressCheck } from './checks/journal-in-progress';
 import { journalOrphanedCheck } from './checks/journal-orphaned';
@@ -910,10 +910,13 @@ export async function doctorQlb(
   checks.push(await claudeSwitchJournalCheck(config.dbPath, phase));
   checks.push(await journalInProgressCheck(config.dbPath, phase));
   checks.push(journalOrphanedCheck(config.dbPath, phase));
+  let deadSlots: ReturnType<typeof deadClaudeSlots> = [];
+  try { deadSlots = deadClaudeSlots(config.dbPath); } catch { /* claude:slots reports the same failed read */ }
   checks.push(await claudeUnclaimedCheck(
     options.claudeUnclaimedStashDir ?? stashRootFor(qlbHomeDir()),
     phase,
     options.now?.() ?? Date.now(),
+    new Map(deadSlots.map((slot) => [slot.accountId, slot.fingerprint])),
   ));
   checks.push(claudeUnpersistedTokenCheck(config.dbPath, phase));
   checks.push(claudeVersionDriftCheck(
@@ -1026,13 +1029,7 @@ export async function doctorQlb(
     appDir: piReleaseAppDir(piHome),
     dbPath: config.dbPath,
   }));
-  checks.push(piStaleSessionsCheck({
-    dbPath: config.dbPath,
-    // Tests must provide a fixture rather than observe the developer's process table.
-    list: options.piProcessList ?? (process.env.QLB_TEST_MODE === '1'
-      ? () => { throw new Error('Pi process listing requires an injected fixture in test mode'); }
-      : undefined),
-  }));
+  checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
   checks.push(piEvidenceGapCheck(config.dbPath));
   checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));
 

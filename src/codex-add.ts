@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { CodexAuthLockCompromised, withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } from './cc-locks';
 import { codexFingerprint, parseCodexAuth, readCodexAuthStable, type CodexAuthDocument, type CodexAuthStableResult } from './codex-auth';
 import { isCredentialNotFound } from './credential-backends';
+import { codexSlotRepairHint } from './codex-repair';
 import { planImportActiveCodex } from './codex-slots';
 import { codexAdmission, ensureCodexSlotAccount, rekeyCodexAccounts, type RekeySummary } from './codex-rekey';
 import { recordRestoreBaseline } from './codex-restore-baseline';
@@ -146,6 +147,8 @@ function persist(
         if (input.replace !== undefined && (!existing || input.replace !== identity.slotId)) {
           throw new CodexAddError('Codex replacement identity differs; add as a new account and delete the old slot', 3);
         }
+        const repairHint = existing ? codexSlotRepairHint(db, deps.keychain, identity.slotId) : null;
+        if (repairHint) throw new CodexAddError(repairHint, 3);
         const refusal = codexAdmission(db, { slotId: identity.slotId, bareAccountId: identity.accountId });
         if (refusal) throw new CodexAddError(refusal.message, 3);
         const now = deps.now();

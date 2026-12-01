@@ -6,14 +6,16 @@ import {
   type CodexConsumeResult,
   type CodexRefreshResponse,
 } from '../codex-consume';
-import { codexIdentity } from '../codex-auth';
+import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
+import { codexRepairHint, readCodexSlotRow } from '../codex-repair';
+import { isCredentialNotFound } from '../credential-backends';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { codexIdentityParts, list, readCodexSwitchHistory, renewers } from '../codex-sessions';
-import { CodexSlots } from '../codex-slots';
+import { CodexSlots, isMalformedCodexSlot } from '../codex-slots';
 import { codexRecoveryFenceState, codexSwitchJournalDir } from '../codex-switch';
 import { ClaudeCodeLockTimeout } from '../cc-locks';
 import { platformKeychain } from '../keychain';
-import { openStore, type Store } from '../store';
+import { openStore, openStoreConnection, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 interface Parsed {
@@ -97,6 +99,10 @@ export async function runCodexRefreshCommand(args: string[], deps: CodexRefreshC
     error(result.message ?? 'codex refresh refused: switch-in-flight');
     return 3;
   }
+  if (result.status === 'slot-removed' && result.message) {
+    error(result.message);
+    return 3;
+  }
   if (result.status === 'stop-latched') {
     // No request was sent. Not retried: only an owner clear lifts the latch.
     const why = result.latchCheck === 'unknown' ? ' (latch state unknown)' : result.latchCheck === 'check-failed' ? ' (latch check failed; retry)' : '';
@@ -130,6 +136,33 @@ function activeCodexSlot(store: Store): string | null {
   }
 }
 
+function slotRecorded(dbPath: string, accountId: string): boolean {
+  const db = openStoreConnection(dbPath, true);
+  try {
+    return readCodexSlotRow(db, accountId) !== undefined;
+  } finally {
+    db.close();
+  }
+}
+
+export function readRefreshSnapshot(
+  slots: Pick<CodexSlots, 'readSlot'>,
+  accountId: string,
+  recorded: boolean,
+): { ok: true; document: CodexAuthDocument } | { ok: false; result: CodexConsumeResult } {
+  const removed = (state: 'missing' | 'malformed') => ({ ok: false as const,
+    result: recorded ? { status: 'slot-removed' as const, message: codexRepairHint(accountId, state) } : { status: 'slot-removed' as const } });
+  let document: CodexAuthDocument;
+  try {
+    document = slots.readSlot(accountId, { fresh: true }).document;
+  } catch (error) {
+    if (isCredentialNotFound(error)) return removed('missing');
+    if (isMalformedCodexSlot(error)) return removed('malformed');
+    return { ok: false, result: { status: 'transient' } };
+  }
+  return hasCodexSlotIdentity(document, accountId) ? { ok: true, document } : removed('malformed');
+}
+
 async function execute(args: string[], ctx: CommandContext): Promise<number> {
   const parsed = parse(args);
   if (!parsed) return runCodexRefreshCommand(args, {
@@ -156,9 +189,9 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
             return { status: 'c9-unavailable' as const };
           }
           const recoveryFence = codexRecoveryFenceState(codexSwitchJournalDir({ env: ctx.env }), store);
-          let snapshot;
-          try { snapshot = slots.readSlot(accountId, { fresh: true }).document; } catch { return { status: 'slot-removed' as const }; }
-          if (!hasCodexSlotIdentity(snapshot, accountId)) return { status: 'slot-removed' as const };
+          const read = readRefreshSnapshot(slots, accountId, slotRecorded(store.dbPath, accountId));
+          if (!read.ok) return read.result;
+          const snapshot = read.document;
           const result = await consumeCodexSlot({
             accountId, snapshot, trigger: 'force', force, allowHeld, slots, store, transport: sendRefresh,
             inFlightSlots: recoveryFence.state === 'fenced' ? recoveryFence.accounts : undefined,
