@@ -611,7 +611,6 @@ export function verifyBackup(source: DatabaseSync, copy: DatabaseSync): boolean 
  * Creates an online SQLite backup before migration and verifies the copy before
  * the caller changes the source. Copy and verification share one WAL read
  * snapshot, so writers neither wait for them nor change what they compare.
- * `verify` exists solely for tests.
  */
 export async function backupBeforeMigrate(
   dbPath: string,
@@ -619,8 +618,9 @@ export async function backupBeforeMigrate(
   verify: BackupVerifier = verifyBackup,
 ): Promise<string> {
   mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
-  const source = openStoreConnection(dbPath);
+  const source = new DatabaseSync(dbPath);
   try {
+    source.exec('PRAGMA busy_timeout = 5000');
     // BEGIN alone takes no snapshot; the first read does.
     source.exec('BEGIN; SELECT count(*) FROM sqlite_master');
     await backup(source, backupPath);
