@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { qlbUnavailable, type ActiveAccess } from '../active-access.js';
 import { decidePiMode, ownerStateForProvider, readPiOwnerFile } from '../consume.js';
+import { qlbOwnedAuth, type QlbOwnedAuth } from '../owned-auth.js';
 
 const PROVIDER = 'kimi-coding';
 const OWNER_FILE = join(homedir(), '.pi', 'agent', 'qlb-owner.json');
@@ -227,7 +228,7 @@ function qlbRequestOptions(options: Record<string, unknown> | undefined, token: 
 export function registerKimiCodingProvider(
   pi: {
     unregisterProvider(name: string): void;
-    registerProvider(name: string, config: {
+    registerProvider(name: string, config: QlbOwnedAuth & {
       api: string;
       streamSimple: (model: ModelLike, context: unknown, options?: Record<string, unknown>) => Stream;
     }): void;
@@ -243,6 +244,7 @@ export function registerKimiCodingProvider(
   pi.unregisterProvider(PROVIDER);
   pi.registerProvider(PROVIDER, {
     api: 'openai-completions',
+    ...qlbOwnedAuth(PROVIDER),
     streamSimple: (model, context, options) => {
       const output = createStream();
       void (async () => {

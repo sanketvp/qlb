@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { qlbUnavailable, type ActiveAccess, type ActiveAccessSource } from '../active-access.js';
+import { qlbOwnedAuth, type QlbOwnedAuth } from '../owned-auth.js';
 
 export interface XaiModel {
   id: string;
@@ -17,7 +18,7 @@ export interface XaiEventSink {
 
 export interface XaiProviderApi {
   unregisterProvider(name: string): void;
-  registerProvider(name: string, config: {
+  registerProvider(name: string, config: QlbOwnedAuth & {
     api: string;
     streamSimple: (model: XaiModel, context: unknown, options?: Record<string, unknown>) => unknown;
   }): void;
@@ -220,6 +221,7 @@ export function registerXaiProvider(
   pi.unregisterProvider('xai');
   pi.registerProvider('xai', {
     api: 'openai-responses',
+    ...qlbOwnedAuth('xai'),
     streamSimple: (model, context, options = {}) => {
       const output = deps.createStream();
       void (async () => {

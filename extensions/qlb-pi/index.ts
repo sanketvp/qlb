@@ -63,6 +63,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { validatePiOwnerDocument } from "../../src/pi-owner-document.js";
 import { ownedSmokeResync, streamWithAuthRetry } from "./auth-retry.js";
 import { qlbUnavailable } from "./active-access.js";
+import { qlbOwnedAuth } from "./owned-auth.js";
 import { createAnthropicSource } from "./providers/anthropic.js";
 import {
   composeOpenRouterModels,
@@ -596,6 +597,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       builtin = await resolveBuiltinAnthropicStreamSimple();
     } catch (err) {
       console.error("[qlb-pi] could not resolve builtin anthropic transport:", err);
+      // Never leave Pi's native Anthropic provider active when QLB owns it.
+      pi.unregisterProvider("anthropic");
+      pi.registerProvider("anthropic", {
+        api: "anthropic-messages",
+        ...qlbOwnedAuth("anthropic"),
+        streamSimple: (model) => {
+          const output = createAssistantMessageEventStream();
+          output.push(qlbUnavailable("anthropic", "unknown", model) as never);
+          output.end();
+          return output;
+        },
+      });
       return;
     }
     const source = createAnthropicSource({
@@ -614,6 +627,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     pi.unregisterProvider("anthropic");
     pi.registerProvider("anthropic", {
       api: "anthropic-messages",
+      ...qlbOwnedAuth("anthropic"),
       streamSimple: (model, context, options) => {
         const output = createAssistantMessageEventStream();
         void (async () => {
