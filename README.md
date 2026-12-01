@@ -16,7 +16,7 @@ QLB ships with five built-in provider adapters (Claude/Anthropic, Codex, Grok/xA
 
 | Change | What landed |
 |---|---|
-| [#439](https://github.com/sanketvp/qlb/pull/439) | Interactive `pi` process-title guard in `src/commands/token.ts` (`INTERACTIVE_PI_PROCESS_TITLE`, `tokenCallAllowed`) |
+| [#439](https://github.com/sanketvp/qlb/pull/439) | Interactive `pi` process-title guard in `src/token-guard.ts` (`INTERACTIVE_PI_PROCESS_TITLE`, `tokenCallAllowed`) |
 | [#441](https://github.com/sanketvp/qlb/pull/441) | Fixed gate refusal cause `token-call-refused` in `extensions/qlb-pi/active-access.ts` |
 | [#442](https://github.com/sanketvp/qlb/pull/442) | Standalone S30 module `src/pi-rpc-guard.ts` (`piRpcCallAllowed`) |
 | [#443](https://github.com/sanketvp/qlb/pull/443) | `tokenCallAllowed` calls `piRpcCallAllowed` before the interactive-title checks |

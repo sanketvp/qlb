@@ -1,4 +1,3 @@
-// Child of a process.title probe. Inspects the parent the way `qlb token` does.
 const { basename } = require('node:path');
 const { tokenCallAllowed } = require(process.env.QLB_TOKEN_MODULE);
 

@@ -1051,7 +1051,7 @@ usage: qlb gate anthropic|openai-codex|xai|kimi-coding|openrouter [--json] [--re
 
 `--json` is accepted and is how Pi asks for the envelope. A refusal still prints no JSON. `--retry-after-401` takes one `sha256-at:` fingerprint (64 hex digits). `--no-refresh` is accepted only with `anthropic` (the usage line does not list it). It is the bounded smoke path: the gate does not refresh. Combining it with `--retry-after-401` prints `smoke-no-retry` on stderr and exits `1`. An access token with no expiry prints `smoke-token-expiry-unknown` and exits `1`; an expired one prints `smoke-token-expired` and exits `1`. Any other flag, or `--no-refresh` on another provider, is a usage error (exit `2`, the usage line on stderr).
 
-The guard lives in `tokenCallAllowed` (`src/commands/token.ts`) and `piRpcCallAllowed` (`src/pi-rpc-guard.ts`). Both require `QLB_PI_TOKEN_CALL=1`. Either stdin or stdout being a TTY is a refusal. An interactive Pi parent is accepted only when Pi's package root can be located and `process.title` has replaced argv with exactly `pi` while the executable name is still Node (`ps comm` and `ps command` are `pi`, `ps ucomm` stays `node` on macOS). Pi RPC mode is a separate check. A `pi-rpc` title is accepted only when the kernel comm, the Node text executable, Pi's RPC environment, and an RPC entry inside the located package agree. An argv that was not overwritten is accepted only when it is Node running that package's `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js`, with no code-injecting option. A title by itself is not enough. Any uncertainty refuses.
+The guard lives in `tokenCallAllowed` (`src/token-guard.ts`) and `piRpcCallAllowed` (`src/pi-rpc-guard.ts`). Both require `QLB_PI_TOKEN_CALL=1`. Either stdin or stdout being a TTY is a refusal. An interactive Pi parent is accepted only when Pi's package root can be located and `process.title` has replaced argv with exactly `pi` while the executable name is still Node (`ps comm` and `ps command` are `pi`, `ps ucomm` stays `node` on macOS). Pi RPC mode is a separate check. A `pi-rpc` title is accepted only when the kernel comm, the Node text executable, Pi's RPC environment, and an RPC entry inside the located package agree. An argv that was not overwritten is accepted only when it is Node running that package's `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js`, with no code-injecting option. A title by itself is not enough. Any uncertainty refuses.
 
 Lifecycle admission runs first. A phase that does not admit `gate` exits `3` with `qlb gate: refused: <code>` and empty stdout. After admission, an unauthorized parent exits `3` with stderr `token-call-refused` and empty stdout, before any credential read. Setting `QLB_PI_TOKEN_CALL=1` does not authorize a plain shell:
 
@@ -1064,18 +1064,6 @@ token-call-refused
 `qlb-pi` maps that stderr line through the fixed cause list in `extensions/qlb-pi/active-access.ts`, so Pi shows `QLB unavailable for anthropic — run qlb doctor (token-call-refused)` instead of a raw parent-process dump. The cause list is data: `token-call-refused` is one of the codes safe to display.
 
 A successful call prints one JSON object on the secret channel and nothing else. The object is `{ token, accountId, source }` plus `chatgptAccountId` and `expiresAt` only when the provider supplied them. Do not log it.
-
-## `qlb token`
-
-Same S30 parent check as `qlb gate`, for the three static resolvers that are not pool gates: `xai`, `kimi-coding`, and `openrouter`.
-
-```text
-qlb token xai|kimi-coding|openrouter
-```
-
-There is no `--json` flag. A missing provider, any extra argument, or a failed `tokenCallAllowed` check exits `3` with empty stdout and empty stderr. It does not print `token-call-refused`; that cause string is the `qlb gate` refusal. A resolver failure after the guard has passed exits `1`. Success prints the credential on stdout and nothing else. Anthropic and OpenAI Codex go through `qlb gate`, not `qlb token`.
-
-`QLB_PI_TOKEN_CALL` must be `1`, the process must not be a TTY, and the parent must pass the interactive `pi` title check or `piRpcCallAllowed`. Interactive `pi` is the `process.title` case above. `pi-rpc` is delegated to `src/pi-rpc-guard.ts` and does not replace that interactive title.
 
 ## `qlb release install`
 

@@ -116,7 +116,7 @@ Anthropic OAuth rotates the access token on refresh. Two refreshers on the same 
 
 ## Pi calls fail closed (S30)
 
-`qlb gate` and `qlb token` print a live credential only for a verified Pi parent. `tokenCallAllowed` (`src/commands/token.ts`) is the predicate. `runPiGate` (`src/pi-gate.ts`) evaluates it before the store opens and before any grant is read.
+`qlb gate` prints a live credential only for a verified Pi parent. `tokenCallAllowed` (`src/token-guard.ts`) is the predicate. `runPiGate` (`src/pi-gate.ts`) evaluates it before the store opens and before any grant is read.
 
 An unauthorized call fails closed:
 
@@ -125,7 +125,7 @@ $ QLB_PI_TOKEN_CALL=1 qlb gate anthropic --json --no-refresh
 token-call-refused
 ```
 
-The process exits `3`. Stdout is empty. The token, account id, and parent command line are absent from both streams. The stderr line is the fixed cause `token-call-refused`. `--json` does not turn the refusal into a JSON document, and `--no-refresh` is never applied because credential resolution does not start. The same predicate covers `qlb token` for `xai`, `kimi-coding`, and `openrouter`: a refused parent exits `3` with empty stdout. The cause string is written on the gate path.
+The process exits `3`. Stdout is empty. The token, account id, and parent command line are absent from both streams. The stderr line is the fixed cause `token-call-refused`. `--json` does not turn the refusal into a JSON document, and `--no-refresh` is never applied because credential resolution does not start.
 
 `extensions/qlb-pi/active-access.ts` allowlists `token-call-refused` in `FIXED_CAUSE_CODES`. When Pi surfaces the refusal, `qlbUnavailable` keeps that code:
 
@@ -142,7 +142,7 @@ What counts as a verified parent, from `tokenCallAllowed` and `piRpcCallAllowed`
 - Interactive Pi sets `process.title` to `pi`. On macOS, libuv overwrites the argv buffer `ps` prints, so `ps comm` and `ps command` are both `pi` while `ps ucomm` stays `node`. The guard accepts that parent only when `ucomm` (macOS `ps ucomm`, or the Linux `/proc/<pid>/exe` basename) is `node`, `nodejs`, or `node.exe`, and `locatePi` resolves `@earendil-works/pi-coding-agent`. A snapshot whose `ucomm` is the title, with Node attested only by a separate executable field, is refused. An argv that still looks like a command line is accepted only when it is Node running a script inside that package's `dist`, with no code-injecting option (`-e`, `-r`, `--require`, `--eval`, `--import`, `--loader`, including those shapes in `NODE_OPTIONS`).
 - Pi RPC sets `process.title` to `pi-rpc`. The title alone is a refusal. `piRpcCallAllowed` requires `comm` and `command` exactly `pi-rpc`, `ucomm` of `node` or `nodejs`, exactly one ELF or Mach-O Node text executable from `lsof -a -p <pid> -d txt -Fn`, `PI_CODING_AGENT=true`, `AI_AGENT=pi`, and `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js` inside the package root. `tokenCallAllowed` calls that function after the marker and TTY checks. Production does not pass the interactive parent snapshot into it, because that snapshot has no `lsof` text executable and would refuse a real RPC parent. The RPC module reads no credentials and writes no logs.
 
-`test/token-guard-process-title.test.ts` (PR #440) is the regression suite for the macOS overwrite. It sets `process.title` to `pi` and to `pi-rpc`, records that `ps` argv becomes the title while the text executable stays `node`, and on macOS records that `ps ucomm` stays `node`. A live `pi-rpc` title whose `ucomm` is the title and whose text executable is absent stays refused. The interactive acceptance landed in `src/commands/token.ts` (PR #439), the RPC verifier is the standalone module `src/pi-rpc-guard.ts` (PR #442), and `tokenCallAllowed` calls `piRpcCallAllowed` (PR #443). PR #441 put `token-call-refused` on the extension allowlist so the gate's exit-3 cause survives into the Pi error event.
+`test/token-guard-process-title.test.ts` (PR #440) is the regression suite for the macOS overwrite. It sets `process.title` to `pi` and to `pi-rpc`, records that `ps` argv becomes the title while the text executable stays `node`, and on macOS records that `ps ucomm` stays `node`. A live `pi-rpc` title whose `ucomm` is the title and whose text executable is absent stays refused. The interactive acceptance is in `src/token-guard.ts` (PR #439), the RPC verifier is the standalone module `src/pi-rpc-guard.ts` (PR #442), and `tokenCallAllowed` calls `piRpcCallAllowed` (PR #443). PR #441 put `token-call-refused` on the extension allowlist so the gate's exit-3 cause survives into the Pi error event.
 
 ## Retiring a native store comes last
 
@@ -162,7 +162,7 @@ Even after QLB owns your credentials, the original native stores for harnesses l
 | Stale backups | Never trusted: rollback re-exports QLB's *current* grants; backups are used only with a fingerprint proving they were never rotated |
 | Proxy credential access | Fails closed unless the journal says `QLB_OWNED`/`RETIRED` |
 | Two Anthropic refreshers | `pi-pool` `QLB_OWNED` and `cswap-anthropic` `NATIVE` are mutually exclusive; `qlb consume enable` and forward `qlb migrate` exit 1 with `DUAL_OWNERSHIP_REFUSED`, and `decidePiMode` enters `conflict` if both are claimed. See [One Anthropic refresher](#one-anthropic-refresher) |
-| `qlb gate` / `qlb token` from an unverified parent | Exit `3`, stderr `token-call-refused` on the gate path, empty stdout, no credential. See [Pi calls fail closed (S30)](#pi-calls-fail-closed-s30) |
+| `qlb gate` from an unverified parent | Exit `3`, stderr `token-call-refused`, empty stdout, no credential. See [Pi calls fail closed (S30)](#pi-calls-fail-closed-s30) |
 | Native store removal | Last step, gated on a 7-day / 20-clean-decision soak plus an explicit flag |
 | Native refresh invalidating QLB's copy (shadow-retain providers) | Structural risk of shared credentials, mitigated not eliminated; see [Native credential drift](#native-credential-drift-the-shadow-retain-tradeoff) — drift is fingerprint-detected and auto-resynced (one retry) on the next 401, surfaced proactively by `qlb doctor`, and manually triggerable via `qlb native-resync`; a fingerprint-identical (genuinely revoked) credential still requires native re-auth |
 | `native-sync` on non-member Anthropic rows | Current doctor check walks every Anthropic `accounts` row once `pi-pool` is owned and reports a missing Keychain item as unreadable. A read-only follow-up scopes `inspectOwnedNativeDrift` to owned `pi-pool` members and separates "not found" from "unreadable". No database rows or credentials are modified |

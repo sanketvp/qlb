@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { tokenCallAllowed } from './commands/token';
+import { tokenCallAllowed } from './token-guard';
 import { resolveCswapCheck } from './cc-resync';
 import type { CswapProcess } from './cswap-processes';
 import { loadGate } from './gate';

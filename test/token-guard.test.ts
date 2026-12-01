@@ -4,14 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import tokenCommand, {
-  executeToken,
+import {
   INTERACTIVE_PI_PROCESS_TITLE,
   isNodeProcessTitle,
   tokenCallAllowed,
   type ParentProcess,
-  type TokenCommandDeps,
-} from '../src/commands/token';
+} from '../src/token-guard';
 import { createCommandContext, runExecutingCommand } from '../src/app';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { resolve as resolveKimi } from '../src/token/kimi-coding';
@@ -29,17 +27,7 @@ function fakePiScript(): { root: string; script: string } {
   return { root: realpathSync(root), script: realpathSync(script) };
 }
 
-function allowedDeps(script: string, root: string): TokenCommandDeps {
-  return {
-    guard: (env) => tokenCallAllowed(env, {
-      parent: () => ({ comm: '/usr/local/bin/node', command: `/usr/local/bin/node ${script}` }),
-      piPackageRoot: () => root,
-      isTty: () => false,
-    }),
-  };
-}
-
-describe('qlb token', () => {
+describe('S30 token-call guard', () => {
   it('resolves only the QLB-owned default credential for each supported provider', () => {
     const keychain = new MockKeychain();
     keychain.setSync(qlbKeychainService('xai', 'default'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ access: 'fake-xai-access', refresh: 'fake-xai-refresh', expires: 123 }));
@@ -61,6 +49,7 @@ describe('qlb token', () => {
     const base = { parent, piPackageRoot: () => root, isTty: () => false };
 
     assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, base), true);
+    assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: '/usr/local/bin/node', command: `/usr/local/bin/node ${script}` }) }), true);
     assert.equal(tokenCallAllowed({}, base), false);
     assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: 'node', command: 'node /tmp/not-pi.js' }) }), false);
     assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: 'node', command: `node /tmp/other.js ${script}` }) }), false);
@@ -179,60 +168,21 @@ describe('qlb token', () => {
     }), true);
   });
 
-  it('writes a credential only after S30 passes and refuses all other providers silently', async () => {
-    const { root, script } = fakePiScript();
-    const output: string[] = [];
-    const errors: string[] = [];
-    const ctx = {
-      stdout: (line: string) => output.push(line),
-      stderr: (line: string) => errors.push(line),
-      env: { QLB_PI_TOKEN_CALL: '1' },
-      config: {} as never,
-      loadConfig: () => ({} as never),
-      home: '/tmp/qlb-token-test',
-      registerSecret: () => undefined,
-      knownSecrets: () => [],
-      deliverSecret: (line: string) => output.push(line),
-    };
-    const deps: TokenCommandDeps = {
-      ...allowedDeps(script, root),
-      resolve: () => ({ token: 'fake-command-access', accountId: 'default', source: 'keychain' }),
-    };
-
-    assert.equal(await executeToken(['xai'], ctx, deps), 0);
-    assert.deepEqual(output, ['fake-command-access']);
-    assert.equal(await executeToken(['xai'], ctx, { ...deps, guard: () => false }), 3);
-    assert.equal(await executeToken(['anthropic'], ctx, deps), 3);
-    assert.deepEqual(errors, []);
-    assert.deepEqual(output, ['fake-command-access']);
-  });
-
   it('delivers the S30 credential unredacted but redacts later ordinary stdout', async () => {
     const token = 'xai-test-0123456789abcdef';
     const output: string[] = [];
     const errors: string[] = [];
     const context = {
       ...createCommandContext(),
-      env: { QLB_PI_TOKEN_CALL: '1' },
       stdout: (line: string) => output.push(line),
       stderr: (line: string) => errors.push(line),
     };
-    const command = {
-      ...tokenCommand,
-      execute: (args: string[], ctx: Parameters<NonNullable<typeof tokenCommand.execute>>[1]) => executeToken(args, ctx, {
-        guard: () => true,
-        resolve: () => ({ token, accountId: 'default', source: 'keychain' }),
-      }),
-    };
-
-    assert.equal(await runExecutingCommand({ command, args: ['xai'] }, context), 0);
-    assert.deepEqual(output, [token]);
-    assert.deepEqual(errors, []);
 
     assert.equal(await runExecutingCommand({
       command: {
         name: 'fixture',
         execute: (_args, ctx) => {
+          ctx.deliverSecret(token);
           ctx.deliverSecret(token);
           ctx.stdout(token);
           return 0;
