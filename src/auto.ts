@@ -19,7 +19,7 @@ import { reconcileClaudeSwitch } from './journal';
 import { platformKeychain } from './keychain';
 import { assertAdmitted, assertAdmittedInConnection, drillActive, type LifecycleResult } from './lifecycle';
 import { loadProviderStub } from './provider-loader';
-import { redactError, redactSecrets } from './redact';
+import { isInstanceOf, redactError, redactSecrets } from './redact';
 import { listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, Store, type AutoswitchSettings, type UsagePollRow } from './store';
 import type { BucketReading } from './types';
 
@@ -411,7 +411,8 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
           }
         }
       } catch (error) {
-        if (error instanceof AutoAdmissionRefused) throw error;
+        // Bounded check: a thrown proxy must not hang or crash the tick (TC-14).
+        if (isInstanceOf(error, AutoAdmissionRefused)) throw error;
         redactedLog(log, `auto: tick error: ${redactError(error, [])}`);
       }
       if (options.once || stopping) break;

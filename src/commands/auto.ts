@@ -8,6 +8,7 @@ import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent'
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
 import { assertAdmitted, assertAdmittedInConnection, drillActive, markDrillBegan, phase } from '../lifecycle';
+import { dataProperty, isInstanceOf } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStore } from '../store';
 
@@ -415,10 +416,12 @@ export async function runAutoCommand(
     ctx.stdout(receipt(result, options.json));
     return 0;
   } catch (error) {
-    if (error instanceof AutoAdmissionRefused) {
-      ctx.stderr(error.code === 'drill-active'
+    // Bounded reads: a thrown proxy or accessor must not hang or crash the command (TC-14).
+    if (isInstanceOf(error, AutoAdmissionRefused)) {
+      const code = dataProperty(error, 'code');
+      ctx.stderr(code === 'drill-active'
         ? 'qlb auto: refused: drill-active; finish with qlb lifecycle drill-done'
-        : `qlb auto: refused: ${error.code}`);
+        : `qlb auto: refused: ${typeof code === 'string' ? code : '[unreadable]'}`);
       return 3;
     }
     throw error;

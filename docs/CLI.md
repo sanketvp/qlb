@@ -6,7 +6,7 @@ Global behavior:
 
 - Configuration resolves in this order: CLI flag → environment variable → `~/.qlb/config.json` → built-in default. `--config` or `QLB_CONFIG_PATH` selects a different config file. See the [README](../README.md#configuration) for the full field/env/flag table.
 - `qlb <command> --json` always exists where output is structured, and `--json` output is additive (fields are kept, not renamed).
-- Exit codes: `0` on success, `1` on "ran but nothing available" (e.g. `EXHAUSTED`, doctor `FAIL`) and on `DUAL_OWNERSHIP_REFUSED`, `2` on a usage error or a refused destructive operation, `3` on a fail-closed refusal that must not print a credential (the S30 gate's `token-call-refused`, and lifecycle refusals such as `qlb gate: refused: <code>`).
+- Exit codes: `0` on success, `1` on an unclassified command error, on "ran but nothing available" (e.g. `EXHAUSTED`, doctor `FAIL`) and on `DUAL_OWNERSHIP_REFUSED`, `2` on a usage error or a refused destructive operation, `3` on a fail-closed refusal that must not print a credential (the S30 gate's `token-call-refused`, and lifecycle refusals such as `qlb gate: refused: <code>`).
 
 ## `qlb init`
 
@@ -116,6 +116,8 @@ Exit `0` only when every row is `PASS` or `DEFERRED`; exit `1` for `FAIL` or `EX
 ## `qlb auto`
 
 Run QLB's Anthropic autoswitch loop. `--once` performs one live tick; `--dry-run` makes a decision without mutating state or switching credentials. The normal loop refuses to run while an active lifecycle drill is in progress.
+
+If QLB recognizes an admission refusal but cannot read its reason as text, it prints `qlb auto: refused: [unreadable]` to stderr and exits `3`. If a live tick throws an unrecognized error that QLB cannot describe, it logs `auto: tick error: [unreadable]`. The continuous loop then waits for its next tick.
 
 A dry run never creates a store. When the resolved store path (`QLB_DB_PATH`, `--db-path`, `config.json`, or the default `~/.qlb/qlb.db`) does not exist, `qlb auto --dry-run` prints `qlb auto: refused: no-store` to stderr, prints nothing to stdout (with or without `--json`), and exits `3` without opening SQLite or making a usage request. A store path that exists but cannot be read, or a file that is not a valid store, still exits `1`.
 

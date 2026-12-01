@@ -400,25 +400,79 @@ function domExceptionText(value: object): { message: string; name: string } | un
   }
 }
 
+interface PrototypeWalk {
+  chain: object[];
+  /** True when the walk stopped at `stop`, false when it reached null. */
+  stopped: boolean;
+}
+
 /**
- * Walks at most MAX_PROTOTYPE_STEPS prototypes in place of `instanceof Error`.
- * Returns the chain from the value up to Error.prototype, null when the chain
- * ends without reaching it, or undefined when the value is opaque: a cycle, a
- * throwing trap, or a chain longer than the bound.
+ * Counts the value itself as the first step. Returns undefined on a cycle,
+ * a throwing prototype trap, or exhaustion of the step budget before the
+ * loop observes `stop` or null.
  */
-function errorChain(value: object): object[] | null | undefined {
+function boundedChain(value: object, stop?: object): PrototypeWalk | undefined {
   const chain: object[] = [];
   let target: object | null = value;
   try {
     for (let step = 0; step < MAX_PROTOTYPE_STEPS; step += 1) {
-      if (target === null) return null;
+      if (target === null) return { chain, stopped: false };
       if (chain.includes(target)) return undefined;
       chain.push(target);
-      if (target === ERROR_PROTOTYPE) return chain;
+      if (target === stop) return { chain, stopped: true };
       target = Object.getPrototypeOf(target);
     }
   } catch {
     // Proxies can reject prototype inspection.
+  }
+  return undefined;
+}
+
+/**
+ * Returns the chain through Error.prototype, null for a known non-Error,
+ * or undefined when boundedChain cannot classify the value.
+ */
+function errorChain(value: object): object[] | null | undefined {
+  const walk = boundedChain(value, ERROR_PROTOTYPE);
+  if (walk === undefined) return undefined;
+  return walk.stopped ? walk.chain : null;
+}
+
+function isObjectLike(value: unknown): value is object {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+/**
+ * Classifies a thrown value against a trusted constructor with a readable
+ * prototype. Checks prototype identity without calling Symbol.hasInstance.
+ * If the bounded walk cannot establish a match, returns false.
+ */
+export function isInstanceOf(value: unknown, ctor: abstract new (...args: never[]) => unknown): boolean {
+  if (!isObjectLike(value)) return false;
+  const prototype: unknown = ctor.prototype;
+  if (!isObjectLike(prototype)) return false;
+  const walk = boundedChain(value, prototype);
+  // instanceof starts at the value's prototype, so the prototype itself is not an instance.
+  return walk !== undefined && walk.stopped && walk.chain.length > 1;
+}
+
+/**
+ * Reads the nearest descriptor for `key` only after boundedChain reaches
+ * the end of the chain. An accessor shadows inherited data without being
+ * invoked. A missing key, an accessor, or failed inspection yields undefined.
+ */
+export function dataProperty(value: unknown, key: PropertyKey): unknown {
+  if (!isObjectLike(value)) return undefined;
+  const walk = boundedChain(value);
+  if (walk === undefined) return undefined;
+  try {
+    for (const target of walk.chain) {
+      const descriptor = Object.getOwnPropertyDescriptor(target, key);
+      if (!descriptor) continue;
+      return 'value' in descriptor ? descriptor.value : undefined;
+    }
+  } catch {
+    // Proxies can reject descriptor inspection.
   }
   return undefined;
 }
