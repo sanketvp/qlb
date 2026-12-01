@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 import { openStore, openStoreConnection } from '../src/store';
 
 const support = join(__dirname, '..', '..', 'test', 'support');
@@ -324,32 +324,52 @@ describe('Store constructor contention and cleanup', () => {
     }
   });
 
-  it('waits 5 s in all when a writer on a rollback-journal database turns exclusive', { timeout: 20_000 }, async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-total-wait-'));
-    const dbPath = join(dir, 'qlb.db');
-    const holder = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', `
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(process.argv[1]);
-      db.exec('PRAGMA cache_size = 1; BEGIN IMMEDIATE; CREATE TABLE rows (value TEXT)');
-      process.stdout.write('held');
-      setTimeout(() => db.exec('INSERT INTO rows VALUES (hex(zeroblob(100000)))'), 3000);
-      setTimeout(() => {}, 30_000);
-    `, dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
-    const holderExit = new Promise<void>((resolve) => { holder.once('exit', () => resolve()); });
-    try {
-      await new Promise<void>((resolve) => { holder.stdout.once('data', () => resolve()); });
+  for (const fixture of [
+    { name: 'steady clock and sleeps', disturb: () => {} },
+    {
+      name: 'the wall clock set back 3 s after 1 s',
+      disturb: (t: TestContext) => {
+        const now = Date.now;
+        const jumpAt = now() + 1000;
+        t.mock.method(Date, 'now', () => now() - (now() >= jumpAt ? 3000 : 0));
+      },
+    },
+    {
+      name: 'each retry sleep overrunning to 2 s',
+      disturb: (t: TestContext) => {
+        const wait = Atomics.wait;
+        t.mock.method(Atomics, 'wait', (view: Int32Array<SharedArrayBuffer>) => wait(view, 0, 0, 2000));
+      },
+    },
+  ]) {
+    it(`waits 5 s in all when a writer on a rollback-journal database turns exclusive: ${fixture.name}`, { timeout: 20_000 }, async (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-total-wait-'));
+      const dbPath = join(dir, 'qlb.db');
+      const holder = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', `
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(process.argv[1]);
+        db.exec('PRAGMA cache_size = 1; BEGIN IMMEDIATE; CREATE TABLE rows (value TEXT)');
+        process.stdout.write('held');
+        setTimeout(() => db.exec('INSERT INTO rows VALUES (hex(zeroblob(100000)))'), 3000);
+        setTimeout(() => {}, 30_000);
+      `, dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const holderExit = new Promise<void>((resolve) => { holder.once('exit', () => resolve()); });
+      try {
+        await new Promise<void>((resolve) => { holder.stdout.once('data', () => resolve()); });
+        fixture.disturb(t);
 
-      const started = Date.now();
-      assert.equal(rawError(() => openStore(dbPath)).errcode, 5);
+        const started = performance.now();
+        assert.equal(rawError(() => openStore(dbPath)).errcode, 5);
 
-      const elapsedMs = Date.now() - started;
-      assert.ok(elapsedMs >= 4500 && elapsedMs < 7000, `waited ${elapsedMs}ms`);
-    } finally {
-      holder.kill('SIGKILL');
-      await holderExit;
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+        const elapsedMs = performance.now() - started;
+        assert.ok(elapsedMs >= 4500 && elapsedMs < 6500, `waited ${elapsedMs}ms`);
+      } finally {
+        holder.kill('SIGKILL');
+        await holderExit;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 
   for (const fixture of [
     { name: 'early schema-version failure', initKind: 'early', mutate: 'PRAGMA user_version = 99' },
