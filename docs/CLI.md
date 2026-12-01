@@ -1086,7 +1086,7 @@ installed <sha> at ~/.qlb/app/<sha>
 
 `qlb release install` is the same command once `qlb` is on `PATH`. With a clean source tree the SHA is `git rev-parse HEAD`. A dirty tree exits `1` with `qlb release: source tree is dirty`. When git cannot name `HEAD`, pass `--sha <sha>` or the command exits `1` with `qlb release: cannot determine release SHA; pass --sha <sha>`. Usage errors (`qlb release: expected install [--sha <sha>]`) exit `2`. An integrity failure (`ReleaseIntegrityError`: incomplete tree, digest mismatch, unexpected symlink, and the same class of refusal) exits `3` with `qlb release: <message>`.
 
-The command copies the compiled tree, checks the build stamp, writes a manifest of `{ sha, digest }`, and only then swaps `current`. An existing SHA directory is reused only when its manifest matches the bytes just built.
+The command copies the compiled tree, checks the build stamp, writes a manifest of `{ sha, digest }`, and only then swaps `current`. On POSIX systems, a fresh release installs `dist/cli.js` with mode `0755`, so a `qlb` symlink to `~/.qlb/app/current/dist/cli.js` can run it directly. Reusing an existing SHA directory requires a manifest matching the bytes just built and preserves the existing CLI permissions.
 
 ## `qlb pi deploy`
 

@@ -276,6 +276,8 @@ function copyReleaseContents(
   let helperSigning: HelperSigningState | null = null;
   const checkoutRoot = realpathSync(sourceDir);
   copyContained(join(sourceDir, 'dist'), join(stagingDir, 'dist'), checkoutRoot);
+  // tsc emits cli.js as 0644 and the copy keeps that mode; a bin link to it must be executable.
+  chmodSync(join(stagingDir, 'dist', 'cli.js'), 0o755);
   if (existsSync(join(sourceDir, 'package.json'))) {
     copyContained(join(sourceDir, 'package.json'), join(stagingDir, 'package.json'), checkoutRoot);
   }

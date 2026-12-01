@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -634,6 +635,30 @@ describe('release install (AC45)', () => {
 
     const output = execFileSync(process.execPath, [join(installed.releaseDir, 'dist', 'cli.js'), '--list-commands', '--json'], {
       cwd: installed.releaseDir,
+      env: { ...process.env, HOME: join(root, 'home'), QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home') },
+      encoding: 'utf8',
+    });
+    assert.match(output, /"release"/);
+  });
+
+  it('installs an executable CLI that runs through a bin link from a 0644 build', { skip: process.platform === 'win32' }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-cli-mode-'));
+    const sha = 'cli-mode-sha';
+    const sourceDir = compiledSource(root, sha);
+    // A fresh tsc build emits 0644; pin that here so the checkout's own mode cannot mask the bug.
+    const sourceCli = join(sourceDir, 'dist', 'cli.js');
+    chmodSync(sourceCli, 0o644);
+    const appDir = join(root, 'qlb-home', 'app');
+    await installRelease({ sourceDir, appDir, sha, dbPath: join(root, 'qlb-home', 'qlb.db') });
+
+    const installedCli = join(appDir, 'current', 'dist', 'cli.js');
+    assert.equal(statSync(installedCli).mode & 0o777, 0o755);
+    assert.equal(statSync(sourceCli).mode & 0o777, 0o644);
+    mkdirSync(join(root, 'bin'));
+    const binLink = join(root, 'bin', 'qlb');
+    symlinkSync(installedCli, binLink);
+    const output = execFileSync(binLink, ['--list-commands', '--json'], {
+      cwd: root,
       env: { ...process.env, HOME: join(root, 'home'), QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home') },
       encoding: 'utf8',
     });
