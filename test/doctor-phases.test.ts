@@ -213,16 +213,18 @@ describe('claude:unclaimed doctor check', () => {
     assert.equal((await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'dead-lineage']]))).level, 'WARN');
   });
 
-  it('names a dead slot\'s stash as old too once it is past 30 days', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-old-dead-'));
-    await stash(root, NOW - 31 * 24 * 60 * 60 * 1_000);
-    const restore = `qlb claude restore-unclaimed ${stashId} slot-1`;
-    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
-      name: 'claude:unclaimed', level: 'WARN',
-      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restore}; `
-        + `1 unclaimed Claude stash(es) older than 30 days: ${restore}`,
+  for (const consumedFp of ['fixture-lineage', '']) {
+    it(`names a dead slot's stash ${consumedFp ? 'issued from its lineage' : 'tagged by a switch'} as old too once it is past 30 days`, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-old-dead-'));
+      await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId, consumedFp, location: 'keychain', createdAt: NOW - 31 * 24 * 60 * 60 * 1_000 });
+      const restore = `qlb claude restore-unclaimed ${stashId} slot-1`;
+      assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'fixture-lineage']])), {
+        name: 'claude:unclaimed', level: 'WARN',
+        message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restore}; `
+          + `1 unclaimed Claude stash(es) older than 30 days: ${restore}`,
+      });
     });
-  });
+  }
 
   it('names both a dead slot stash and an unrelated old stash', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-both-'));

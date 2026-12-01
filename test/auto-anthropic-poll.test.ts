@@ -13,6 +13,7 @@ import { ClaudeCodeLockTimeout, claudeLockPaths } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { credentialLineage, ProbeVerdictMemo, type FetchActiveUsageDeps, type LiveIdentity } from '../src/cc-resync';
 import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
+import { qlbHomeDir } from '../src/home';
 import { MockKeychain } from '../src/keychain';
 import { CANDIDATE_DEFAULT_INTERVAL_S, JITTER_FRAC, MIN_INTERVAL_S } from '../src/poll-policy';
 import { openStore } from '../src/store';
@@ -379,6 +380,10 @@ describe('auto anthropic poll (G8)', () => {
         slotToken: async () => JSON.parse((await f.slots.readSlot('inactive')).credential).claudeAiOauth.refreshToken as string,
         status: () => f.store.listUsagePolls('anthropic').inactive?.lastStatus,
         setLive: (live: string) => f.backend.set(f.paths.keychainService, 'fixture', live),
+        backoffOver: () => {
+          f.now(NOW + 7200);
+          f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: NOW + 9000, pollIntervalS: 300 } });
+        },
         stash: (id: string, tag: string, accountId: string | undefined, consumedFp?: string, expiresAt = EXPIRED) =>
           f.slots.stashUnclaimed(id, credential(tag, expiresAt), consumedFp, accountId),
         stashes: async () => (await listStashes(f.stashDir, 'anthropic')).map((entry) => entry.stashId),
@@ -569,9 +574,11 @@ describe('auto anthropic poll (G8)', () => {
       assert.equal(f.status(), 'consume-busy');
     });
 
-    it('adopts and posts a stash under the consume, switch and Claude credential locks, and the slot\'s own token under the consume lock', async () => {
-      const f = await rejectedSlot(['refresh-rt2']);
-      await f.stash('foreign-stash', 'rt2', 'inactive');
+    it('adopts and posts every stash under the consume, switch and Claude credential locks, and the slot\'s own token under the consume lock', async () => {
+      const f = await rejectedSlot(['refresh-older']);
+      await f.stash('older', 'older', 'inactive');
+      f.now(NOW + 1);
+      await f.stash('newer', 'newer', 'inactive');
       const held: string[] = [];
       const events: string[] = [];
       const lock = (name: string) => async <T>(fn: (handle: never) => Promise<T>): Promise<T> => {
@@ -588,46 +595,150 @@ describe('auto anthropic poll (G8)', () => {
       });
       assert.deepEqual(events, [
         'post refresh-rt1 within 10000 under consume',
-        'write refresh-rt2 under consume,switch,credential',
-        'post refresh-rt2 within 6000 under consume,switch,credential',
-        'write next-refresh-rt2 under consume,switch,credential',
+        'write refresh-newer under consume,switch,credential',
+        'post refresh-newer within 6000 under consume,switch,credential',
+        'write refresh-older under consume,switch,credential',
+        'post refresh-older within 6000 under consume,switch,credential',
+        'write next-refresh-older under consume,switch,credential',
       ]);
     });
 
-    it('holds the lock directories Claude Code itself uses while it spends a stash, and none after', async () => {
+    it('holds its own lock directories and the ones Claude Code uses while it spends a stash, and none after', async () => {
       const f = await rejectedSlot(['refresh-rt2']);
       await f.stash('foreign-stash', 'rt2', 'inactive');
       const { oauthRefreshLockDir, credentialsLockDir } = claudeLockPaths({ configDir: f.paths.configHome, env: {} });
+      const own = (name: string) => join(qlbHomeDir(), '.qlb', 'locks', name);
+      const locks = () => [own('consume-anthropic-inactive.lock'), own('switch-anthropic.lock'), oauthRefreshLockDir, credentialsLockDir].map((path) => existsSync(path));
       const held: Record<string, boolean[]> = {};
-      const locks = () => [existsSync(oauthRefreshLockDir), existsSync(credentialsLockDir)];
       await f.poll((token) => { held[token] = locks(); return undefined; });
-      assert.deepEqual(held, { 'refresh-rt1': [false, false], 'refresh-rt2': [true, true] });
-      assert.deepEqual(locks(), [false, false]);
+      assert.deepEqual(held, { 'refresh-rt1': [true, false, false, false], 'refresh-rt2': [true, true, true, true] });
+      assert.deepEqual(locks(), [false, false, false, false]);
     });
 
-    it('does not post an adopted token that Claude Code logged in with right after the adoption', async () => {
-      const f = await rejectedSlot(['refresh-rt2']);
-      await f.stash('foreign-stash', 'rt2', 'inactive');
+    type RejectedSlot = Awaited<ReturnType<typeof rejectedSlot>>;
+    const rightAfterAdopting = (f: RejectedSlot, tag: string, change: () => Promise<unknown>) => {
       const set = f.backend.set.bind(f.backend);
       f.backend.set = async (service, account, value) => {
         await set(service, account, value);
-        if (service === 'qlb:anthropic:inactive' && value.includes('refresh-rt2')) await f.setLive(credential('rt2', EXPIRED));
+        if (service === 'qlb:anthropic:inactive' && value.includes(`"refresh-${tag}"`)) await change();
       };
+    };
+    for (const { name, change } of [
+      { name: 'Claude Code logged in with it', change: (f: RejectedSlot) => f.setLive(credential('rt2', EXPIRED)) },
+      { name: 'Claude Code logged in with another token', change: (f: RejectedSlot) => f.setLive(credential('relogin')) },
+      { name: 'Claude Code renewed only its access token', change: (f: RejectedSlot) => f.setLive(claudeCredential('active', { accessToken: 'access-renewed', expiresAt: (NOW + 3600) * 1000 })) },
+      { name: 'Claude Code was logged out', change: (f: RejectedSlot) => f.backend.delete(f.paths.keychainService, 'fixture') },
+      { name: 'Claude Code\'s login became unreadable', change: async (f: RejectedSlot) => {
+        const get = f.backend.get.bind(f.backend);
+        f.backend.get = async (service, account) => {
+          if (service === f.paths.keychainService) throw new Error('fixture keychain locked');
+          return get(service, account);
+        };
+      } },
+    ]) {
+      it(`does not post an adopted token when ${name} right after the adoption`, async () => {
+        const f = await rejectedSlot(['refresh-rt2']);
+        await f.stash('foreign-stash', 'rt2', 'inactive');
+        await f.setLive(credential('active'));
+        rightAfterAdopting(f, 'rt2', () => change(f));
+        await f.poll(undefined, profileDown);
+        assert.deepEqual(f.posted, ['refresh-rt1']);
+        assert.equal(f.status(), 'consume-busy');
+        assert.equal(f.slot()?.dead, false);
+        assert.equal(await f.slotToken(), 'refresh-rt2');
+      });
+    }
+
+    it('does not post a second adopted token when Claude Code\'s login changed right after its adoption', async () => {
+      const f = await rejectedSlot(['refresh-older']);
+      await f.stash('older', 'older', 'inactive');
+      f.now(NOW + 1);
+      await f.stash('newer', 'newer', 'inactive');
+      rightAfterAdopting(f, 'older', () => f.setLive(credential('older', EXPIRED)));
       await f.poll();
-      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-newer']);
       assert.equal(f.status(), 'consume-busy');
       assert.equal(f.slot()?.dead, false);
-      assert.equal(await f.slotToken(), 'refresh-rt2');
-      f.now(NOW + 7200);
-      f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: NOW + 9000, pollIntervalS: 300 } });
+    });
+
+    const LATER = (NOW + 90_000) * 1000;
+    for (const { name, adopt } of [
+      { name: 'the login check stopped', adopt: async (f: RejectedSlot) => {
+        rightAfterAdopting(f, 'rt2', async () => { if (f.posted.length === 1) await f.setLive(credential('relogin')); });
+        await f.poll();
+        assert.deepEqual(f.posted, ['refresh-rt1']);
+      } },
+      { name: 'an ambiguous answer left', adopt: async (f: RejectedSlot) => {
+        await f.poll((token) => token === 'refresh-rt2' ? { status: 503, body: '' } : undefined);
+        assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
+      } },
+      { name: 'the owner restored', adopt: async (f: RejectedSlot) => {
+        await f.slots.strikeDead('inactive', { reason: 'invalid_grant', struckFp: credentialLineage(credential('rt1', EXPIRED))!, ts: NOW * 1000 });
+        await f.slots.restoreUnclaimed('foreign-stash', 'inactive');
+      } },
+    ]) {
+      for (const { holder, uuid, live, spent } of [
+        { holder: 'this account\'s login', uuid: 'inactive', live: credential('rotated-from-rt2', LATER), spent: false },
+        { holder: 'a login nobody can identify', uuid: undefined, live: credential('rotated-from-rt2', LATER), spent: false },
+        { holder: 'an expired login nobody can identify', uuid: undefined, live: credential('rotated-from-rt2', EXPIRED), spent: false },
+        { holder: 'another account\'s login', uuid: 'active', live: credential('relogin', LATER), spent: true },
+      ]) {
+        it(`${spent ? 'spends under Claude Code\'s locks' : 'does not spend'} a token ${name} in its slot while Claude Code holds ${holder}`, async () => {
+          const f = await rejectedSlot(['refresh-rt2']);
+          await f.stash('foreign-stash', 'rt2', 'inactive');
+          await adopt(f);
+          assert.equal(await f.slotToken(), 'refresh-rt2');
+          const before = f.posted.length;
+          await f.setLive(live);
+          f.backoffOver();
+          const { oauthRefreshLockDir } = claudeLockPaths({ configDir: f.paths.configHome, env: {} });
+          const lockedAtPost: boolean[] = [];
+          await f.poll(() => { lockedAtPost.push(existsSync(oauthRefreshLockDir)); return undefined; }, uuid === undefined ? profileDown : profile(uuid));
+          assert.deepEqual(f.posted.slice(before), spent ? ['refresh-rt2'] : []);
+          assert.deepEqual(lockedAtPost, spent ? [true] : []);
+          assert.equal(f.status(), spent ? 'ok' : 'consume-busy');
+          assert.equal(f.slot()?.dead, false);
+          assert.equal(await f.slotToken(), spent ? 'next-refresh-rt2' : 'refresh-rt2');
+        });
+      }
+    }
+
+    it('tries the next stash when a token an earlier poll left in the slot is rejected', async () => {
+      const f = await rejectedSlot(['refresh-older']);
+      await f.stash('older', 'older', 'inactive');
+      f.now(NOW + 1);
+      await f.stash('newer', 'newer', 'inactive');
+      await f.poll((token) => token === 'refresh-newer' ? { status: 503, body: '' } : undefined);
+      assert.equal(await f.slotToken(), 'refresh-newer');
+      f.backoffOver();
       await f.poll();
-      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-newer', 'refresh-newer', 'refresh-older']);
+      assert.equal(await f.slotToken(), 'next-refresh-older');
+    });
+
+    it('keeps a successor of an adopted token that its slot could not store, and continues from it at the next poll', async () => {
+      const f = await rejectedSlot(['refresh-rt2', 'next-refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive');
+      const set = f.backend.set.bind(f.backend);
+      let full = true;
+      f.backend.set = async (service, account, value) => {
+        if (full && service === 'qlb:anthropic:inactive' && value.includes('next-refresh-rt2')) throw new Error('fixture keychain full');
+        return set(service, account, value);
+      };
+      await f.poll();
+      assert.equal(f.status(), 'consume-transient');
+      assert.equal((await f.stashes()).length, 1);
+      full = false;
+      f.backoffOver();
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2', 'next-refresh-rt2']);
+      assert.equal(await f.slotToken(), 'next-next-refresh-rt2');
     });
 
     for (const { name, change } of [
-      { name: 'Claude Code logged in with the stashed token', change: (f: Awaited<ReturnType<typeof rejectedSlot>>) => f.setLive(credential('rt2', EXPIRED)) },
-      { name: 'Claude Code rotated its login', change: (f: Awaited<ReturnType<typeof rejectedSlot>>) => f.setLive(credential('rotated')) },
-      { name: 'the account became the active login', change: async (f: Awaited<ReturnType<typeof rejectedSlot>>) => { f.store.setActiveLogin('anthropic', 'inactive', 'fixture', NOW); } },
+      { name: 'Claude Code logged in with the stashed token', change: (f: RejectedSlot) => f.setLive(credential('rt2', EXPIRED)) },
+      { name: 'Claude Code rotated its login', change: (f: RejectedSlot) => f.setLive(credential('rotated')) },
+      { name: 'the account became the active login', change: async (f: RejectedSlot) => { f.store.setActiveLogin('anthropic', 'inactive', 'fixture', NOW); } },
     ]) {
       it(`neither adopts nor posts a stash when ${name} before its locks were taken`, async () => {
         const f = await rejectedSlot(['refresh-rt2']);
@@ -648,11 +759,11 @@ describe('auto anthropic poll (G8)', () => {
       await f.stash('foreign-stash', 'rt2', 'inactive');
       await f.poll(undefined, undefined, { withCredentialLocks: async () => { throw new ClaudeCodeLockTimeout('fixture.lock'); } });
       assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.status(), 'consume-transient');
       assert.equal(f.slot()?.dead, false);
       assert.equal(await f.slotToken(), 'refresh-rt1');
       assert.deepEqual(await f.stashes(), ['foreign-stash']);
-      f.now(NOW + 7200);
-      f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: NOW + 9000, pollIntervalS: 300 } });
+      f.backoffOver();
       await f.poll();
       assert.equal(await f.slotToken(), 'next-refresh-rt2');
     });
@@ -696,22 +807,27 @@ describe('auto anthropic poll (G8)', () => {
       });
     }
 
-    for (const later of ['accepts', 'rejects'] as const) {
-      it(`treats an adopted token after an ambiguous answer as it treats the slot's own, when the server later ${later} it`, async () => {
+    for (const { name, ambiguous, status } of [
+      { name: 'a 503', ambiguous: () => ({ status: 503, body: '' }), status: 'consume-transient' },
+      { name: 'a network error', ambiguous: () => { throw new Error('fixture network down'); }, status: 'consume-transient' },
+      { name: 'an unusable 200', ambiguous: () => ({ status: 200, body: '{}' }), status: 'consume-transient' },
+      { name: 'a 401 without an OAuth error', ambiguous: () => ({ status: 401, body: '{}' }), status: 'consume-transient' },
+      { name: 'invalid_client', ambiguous: () => ({ status: 401, body: '{"error":"invalid_client"}' }), status: 'invalid_client' },
+    ]) for (const later of ['accepts', 'rejects'] as const) {
+      it(`treats an adopted token after ${name} as it treats the slot's own, when the server later ${later} it`, async () => {
         const afterAmbiguousAnswer = async (adopted: boolean) => {
           const f = await rejectedSlot();
           const token = adopted ? 'refresh-rt2' : 'refresh-rt1';
           if (adopted) await f.stash('foreign-stash', 'rt2', 'inactive');
-          await f.poll((posted) => posted === token ? { status: 503, body: '' } : undefined);
+          await f.poll((posted) => posted === token ? ambiguous() : undefined);
           assert.equal(f.slot()?.dead, false);
-          assert.equal(f.status(), 'consume-transient');
+          assert.equal(f.status(), status);
           assert.equal(await f.slotToken(), token);
           const before = f.posted.length;
           await f.poll();
           assert.equal(f.posted.length, before);
           const backoffUntil = f.store.listUsagePolls('anthropic').inactive?.backoffUntil;
-          f.now(NOW + 7200);
-          f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: NOW + 9000, pollIntervalS: 300 } });
+          f.backoffOver();
           await f.poll((posted) => later === 'accepts' && posted === token
             ? { status: 200, body: JSON.stringify({ access_token: 'access-next', refresh_token: 'refresh-next', expires_in: 3600 }) } : undefined);
           return {

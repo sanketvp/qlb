@@ -354,6 +354,8 @@ describe('qlb-pi footer helpers', () => {
       assert.equal(line2(null), 'no selection · !1 dead slot! · cache display · 0 owned · 0 accts');
       slot.run('dead-2', 1, null);
       assert.match(line2(), /!2 dead slots!/);
+      db.exec("INSERT INTO decisions (harness, account_id, requested_model) VALUES ('pi', 'claude-1', 'fixture-model')");
+      assert.equal(line2(null), '★ one · !2 dead slots! · cache display · 0 owned · 0 accts');
 
       db.exec('UPDATE claude_slots SET dead = 0');
       assert.equal(line2().includes('dead slot'), false);
