@@ -740,9 +740,9 @@ export function productionTryAcquireLock(path: string, startHelper: FlockHelperS
 /** existsSync is also false for a path that cannot be looked up and for a moved relative symlink. */
 function entryExists(path: string): boolean {
   if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) return true;
-  // A directory link that cannot be followed hides its entries. statSync throws for one.
   let directory = dirname(path);
   while (lstatSync(directory, { throwIfNoEntry: false }) === undefined) directory = dirname(directory);
+  // Throws for a directory link that cannot be followed, because it hides its entries.
   statSync(directory);
   return false;
 }

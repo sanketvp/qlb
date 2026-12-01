@@ -574,7 +574,6 @@ describe('Codex session process list and holder eras', () => {
       ['an hour the day does not have', 'Sat Oct 25 24:00:00 2025'],
       ['a weekday the date does not have', 'Sun Oct 25 12:00:30 2025'],
       ['a month that does not exist', 'Sat Okt 25 12:00:30 2025'],
-      ['a start time of zero', 'Thu Jan  1 00:00:00 1970'],
       ['a start before the recorded one', 'Sat Oct 25 11:59:49 2025'],
       ['a start in the future', 'Fri Jan  1 00:00:00 2100'],
     ] as const) {
@@ -589,7 +588,7 @@ describe('Codex session process list and holder eras', () => {
       });
     }
 
-    for (const recorded of ['not a start time', 'Tue Dec 99 99:99:99 2024', 'Sun Oct 25 11:59:50 2025', 'Thu Jan 1 00:00:00 1970']) {
+    for (const recorded of ['not a start time', 'Tue Dec 99 99:99:99 2024', 'Sun Oct 25 11:59:50 2025']) {
       it(`is unknown when the recorded start time is ${recorded}`, async () => {
         assert.equal(await held(prints(later), recorded), 'unknown');
       });

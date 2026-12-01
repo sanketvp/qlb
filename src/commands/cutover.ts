@@ -119,7 +119,6 @@ async function recoverInterruptedBegin(
   const refused: CutoverBeginResult = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
   const { raw, record } = readCutoverBeginRecord(store, row.id);
   const boot = bootSession();
-  // No process outlives the boot it ran in.
   const bootEnded = isBootSession(boot) && record?.seenInBoot !== undefined && record.seenInBoot !== boot;
   if (record !== null && 'pid' in record) {
     const owner = await provenLiveness(record);
