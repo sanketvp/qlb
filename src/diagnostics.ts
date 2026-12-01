@@ -1027,13 +1027,7 @@ export async function doctorQlb(
     appDir: piReleaseAppDir(piHome),
     dbPath: config.dbPath,
   }));
-  checks.push(piStaleSessionsCheck({
-    dbPath: config.dbPath,
-    // Tests must provide a fixture rather than observe the developer's process table.
-    list: options.piProcessList ?? (process.env.QLB_TEST_MODE === '1'
-      ? () => { throw new Error('Pi process listing requires an injected fixture in test mode'); }
-      : undefined),
-  }));
+  checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
   checks.push(piEvidenceGapCheck(config.dbPath));
 
   const providers = inspectProviders(config, options.command);

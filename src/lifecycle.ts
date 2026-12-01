@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import { piStaleSessionsCheck } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import type { Store } from './store';
@@ -31,9 +32,6 @@ export const FINISH_CSWAP_RESTORE_FIRST = 'finish the C-swap restore first: run 
 export const RETIREMENT_IN_PROGRESS = 'retirement-in-progress';
 /** Operator guidance when lifecycle close meets the retirement fence (user decision X4a-r). */
 export const FINISH_RETIREMENT_FIRST = 'finish the retirement first: run qlb retire cswap again';
-export const PI_STALE_SESSION_COUNT_KEY = 'pi.staleSessionCount';
-export const PI_STALE_SESSIONS_KEY = 'pi.staleSessions';
-export const PI_STALE_SESSION_COUNT_CLEAR = '0';
 
 export interface LifecycleRow {
   id: number;
@@ -463,23 +461,11 @@ function hasSharedAnthropicTarget(db: DatabaseSync): boolean {
   return Boolean(db.prepare("SELECT 1 FROM pi_export_targets WHERE provider = 'anthropic' LIMIT 1").get());
 }
 
-function stalePiSessions(db: DatabaseSync): 'stale' | 'clear' | 'unknown' {
-  // S61's producer writes a canonical decimal count; only its exact zero is
-  // evidence that no stale Pi session remains. The legacy boolean key is
-  // accepted only in its two exact producer spellings.
-  const count = configValue(db, PI_STALE_SESSION_COUNT_KEY);
-  if (count != null) {
-    if (count === PI_STALE_SESSION_COUNT_CLEAR) return 'clear';
-    return /^[1-9]\d*$/.test(count) ? 'stale' : 'unknown';
-  }
-  const legacy = configValue(db, PI_STALE_SESSIONS_KEY);
-  if (legacy === 'false') return 'clear';
-  if (legacy === 'true') return 'stale';
-  return 'unknown';
-}
-
 /** Commit gates from S50, S61, and S63. */
-export function commitCutover(store: Store, opts: { now?: number; releaseSha?: string; piDeferred?: boolean } = {}): LifecycleResult {
+export function commitCutover(
+  store: Store,
+  opts: { now?: number; releaseSha?: string; piDeferred?: boolean; piProcessList?: () => string } = {},
+): LifecycleResult {
   const admission = assertAdmitted(store, 'cutover-commit');
   if (!admission.ok) return admission;
   const commit = (db: DatabaseSync, transactional: boolean): LifecycleResult => {
@@ -498,9 +484,10 @@ export function commitCutover(store: Store, opts: { now?: number; releaseSha?: s
       }
     }
     if (hasSharedAnthropicTarget(db)) {
-      const sessions = stalePiSessions(db);
-      if (sessions === 'stale') return { ok: false, code: 'pi-stale-sessions-shared' };
-      if (sessions === 'unknown') return { ok: false, code: 'pi-stale-sessions-unknown' };
+      const sessions = piStaleSessionsCheck({ dbPath: store.dbPath, list: opts.piProcessList });
+      if (sessions.level !== 'PASS') {
+        return { ok: false, code: sessions.detail === undefined ? 'pi-stale-sessions-unknown' : 'pi-stale-sessions-shared' };
+      }
     }
     const now = opts.now ?? Date.now();
     const changed = db.prepare(`UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?, release_sha = ?

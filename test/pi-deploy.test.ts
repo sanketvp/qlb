@@ -270,6 +270,22 @@ describe('qlb pi deploy (P12)', () => {
     assert.equal(readFileSync(foreign, 'utf8'), 'not ours\n');
   });
 
+  it('lists a Pi session started in the second the deployment was recorded', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-stale-second-'));
+    const f = fixture(root);
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025') + 900 });
+
+    const check = piStaleSessionsCheck({
+      dbPath: f.dbPath,
+      list: () => [
+        '  301 Sat Oct 25 12:00:00 2025 pi',
+        '  302 Sat Oct 25 12:00:01 2025 pi',
+      ].join('\n'),
+    });
+    assert.equal(check.level, 'WARN');
+    assert.deepEqual(check.detail, [{ pid: 301, startedAt: 'Sat Oct 25 12:00:00 2025' }]);
+  });
+
   it('lists only Pi sessions that predate deployment and WARNs on malformed ps output', () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-pi-stale-'));
     const f = fixture(root);
