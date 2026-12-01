@@ -17,17 +17,23 @@ import { recordTransition } from '../src/lineage-log';
 import { openStore } from '../src/store';
 import { credential } from './support/claude-fixtures';
 
+assert.equal(platformKeychain.kind, 'test-memory', 'these tests write Claude Code\'s login item, so run them with QLB_TEST_MODE=1');
+
 const ACTIVE = '11111111-1111-4111-8111-111111111111';
 const INACTIVE = '22222222-2222-4222-8222-222222222222';
 
 /** Two managed accounts. The inactive one holds an expired `rt1`, and the server accepts only `rt2`. */
-async function runOneTick(name: string, prepare: (slots: ClaudeSlots, token: (tag: string) => string, store: ReturnType<typeof openStore>) => Promise<void> = async () => {}) {
+async function runOneTick(
+  name: string,
+  prepare: (slots: ClaudeSlots, token: (tag: string) => string, store: ReturnType<typeof openStore>, logIn: (tag: string) => Promise<void>) => Promise<void> = async () => {},
+) {
   const home = mkdtempSync(join(tmpdir(), `qlb-auto-dead-${name}-`));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home, USER: macosKeychainAccountName() };
   const prior = { QLB_HOME: process.env.QLB_HOME, QLB_TEST_MODE: process.env.QLB_TEST_MODE };
   const originalFetch = globalThis.fetch;
   Object.assign(process.env, { QLB_HOME: home, QLB_TEST_MODE: '1' });
   const now = Date.now();
+  const liveItem = [claudePaths({ home, env }).keychainService, macosKeychainAccountName(env)] as const;
   const config = defaultConfig(home);
   const store = openStore(config.dbPath);
   const repository = SqliteClaudeSlotRepository.open(config.dbPath);
@@ -41,7 +47,8 @@ async function runOneTick(name: string, prepare: (slots: ClaudeSlots, token: (ta
     await slots.createSlot({ accountId: INACTIVE, credential: credential(`${name}-rt1`, { expiresAt: now - 1 }), email: 'inactive@example.test', slotNum: 2, source: 'fixture' });
     store.setActiveLogin('anthropic', ACTIVE, 'fixture', now);
     store.writeUsagePollPlans('anthropic', { [ACTIVE]: { nextDueAt: Math.floor(now / 1000) + 3_600, pollIntervalS: 300 } });
-    await prepare(slots, (tag) => credential(`${name}-${tag}`, { expiresAt: now - 1 }), store);
+    await prepare(slots, (tag) => credential(`${name}-${tag}`, { expiresAt: now - 1 }), store,
+      (tag) => platformKeychain.set(...liveItem, credential(`${name}-${tag}`, { expiresAt: now + 3_600_000 })));
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { refresh_token?: string } : {};
       if (body.refresh_token === undefined) return new Response('{}', { status: 500 });
@@ -56,6 +63,7 @@ async function runOneTick(name: string, prepare: (slots: ClaudeSlots, token: (ta
     globalThis.fetch = originalFetch;
     // The test Keychain outlives this home.
     for (const accountId of [ACTIVE, INACTIVE]) await slots.deleteSlot(accountId);
+    await platformKeychain.delete(...liveItem).catch(() => undefined);
     for (const [key, value] of Object.entries(prior)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -101,6 +109,17 @@ describe('qlb auto and dead Claude slots (SAN-232, SAN-233)', () => {
     });
     assert.deepEqual(tick.spent, ['refresh-spent-rt1']);
     assert.equal(tick.slot?.dead, true);
+  });
+
+  it('leaves a restored token alone while Claude Code holds a login nobody can identify', async () => {
+    const tick = await runOneTick('restored', async (slots, token, _store, logIn) => {
+      await slots.stashUnclaimed('foreign-stash', token('rt2'), undefined, INACTIVE);
+      await slots.strikeDead(INACTIVE, { reason: 'invalid_grant', struckFp: credentialLineage(token('rt1'))!, ts: Date.now() });
+      await slots.restoreUnclaimed('foreign-stash', INACTIVE);
+      await logIn('rotated-from-rt2');
+    });
+    assert.deepEqual(tick.spent, []);
+    assert.equal(tick.slot?.dead, false);
   });
 
   it('logs a death found by the usage check after a switch', async () => {
