@@ -251,6 +251,19 @@ describe('qlb codex repair', () => {
     } finally { h.close(); }
   });
 
+  it('--check does not call a slot diverged when a repair finishes while it reads the live login', async () => {
+    const h = harness();
+    try {
+      h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+      const later = live(codexDocument('s', 'later'));
+      assert.equal(await h.run(['--check'], async () => {
+        assert.equal(await h.run([S], later), 0);
+        return later();
+      }), 0);
+      assert.equal(h.stdout.at(-1), `${S} present → nothing to repair`);
+    } finally { h.close(); }
+  });
+
   it('never prints credential bytes from the old item, the live login or a Keychain error (T16)', async () => {
     const h = harness();
     try {
