@@ -5,19 +5,21 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { runAuto } from '../src/auto';
+import { credentialLineage } from '../src/cc-resync';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { defaultConfig } from '../src/config';
 import { platformKeychain } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { beginCutover, transition } from '../src/lifecycle';
+import { recordTransition } from '../src/lineage-log';
 import { openStore } from '../src/store';
 import { credential } from './support/claude-fixtures';
 
 const ACTIVE = '11111111-1111-4111-8111-111111111111';
 const INACTIVE = '22222222-2222-4222-8222-222222222222';
 
-/** Two managed accounts; the inactive one's token is expired and the server rejects it. */
-async function runOneTick(name: string, prepare: (slots: ClaudeSlots) => Promise<void> = async () => {}) {
+/** Two managed accounts. The inactive one holds an expired `rt1`, and the server accepts only `rt2`. */
+async function runOneTick(name: string, prepare: (slots: ClaudeSlots, token: (tag: string) => string, store: ReturnType<typeof openStore>) => Promise<void> = async () => {}) {
   const home = mkdtempSync(join(tmpdir(), `qlb-auto-dead-${name}-`));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home, USER: macosKeychainAccountName() };
   const prior = { QLB_HOME: process.env.QLB_HOME, QLB_TEST_MODE: process.env.QLB_TEST_MODE };
@@ -37,17 +39,21 @@ async function runOneTick(name: string, prepare: (slots: ClaudeSlots) => Promise
     await slots.createSlot({ accountId: INACTIVE, credential: credential(`${name}-rt1`, { expiresAt: now - 1 }), email: 'inactive@example.test', slotNum: 2, source: 'fixture' });
     store.setActiveLogin('anthropic', ACTIVE, 'fixture', now);
     store.writeUsagePollPlans('anthropic', { [ACTIVE]: { nextDueAt: Math.floor(now / 1000) + 3_600, pollIntervalS: 300 } });
-    await prepare(slots);
+    await prepare(slots, (tag) => credential(`${name}-${tag}`, { expiresAt: now - 1 }), store);
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { refresh_token?: string } : {};
       if (body.refresh_token === undefined) return new Response('{}', { status: 500 });
       spent.push(body.refresh_token);
-      return new Response('{"error":"invalid_grant"}', { status: 400 });
+      return body.refresh_token === `refresh-${name}-rt2`
+        ? new Response(JSON.stringify({ access_token: 'access-next', refresh_token: `refresh-${name}-rt3`, expires_in: 3600 }), { status: 200 })
+        : new Response('{"error":"invalid_grant"}', { status: 400 });
     }) as typeof fetch;
     await runAuto({ once: true }, { env, home, config, log: (line) => log.push(line), listCswapProcesses: () => [] });
     return { log, spent, slot: slots.getSlot(INACTIVE) };
   } finally {
     globalThis.fetch = originalFetch;
+    // The test Keychain outlives this home.
+    for (const accountId of [ACTIVE, INACTIVE]) await slots.deleteSlot(accountId);
     for (const [key, value] of Object.entries(prior)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -64,5 +70,34 @@ describe('qlb auto and dead Claude slots (SAN-232, SAN-233)', () => {
     assert.equal(tick.slot?.dead, true);
     assert.deepEqual(tick.log.filter((line) => line.includes('slot-dead')), [`auto: slot-dead(${INACTIVE},invalid_grant)`]);
     assert.equal(tick.log.some((line) => line.includes('@')), false);
+  });
+
+  it('recovers the slot from its tagged stash and reports no death', async () => {
+    const tick = await runOneTick('recover', (slots, token) => slots.stashUnclaimed('foreign-stash', token('rt2'), undefined, INACTIVE).then(() => undefined));
+    assert.deepEqual(tick.spent, ['refresh-recover-rt1', 'refresh-recover-rt2']);
+    assert.equal(tick.slot?.dead, false);
+    assert.deepEqual(tick.log.filter((line) => line.includes('slot-dead')), []);
+  });
+
+  it('recovers from a token that was logged as issued but never reached the slot', async () => {
+    const tick = await runOneTick('unwritten', async (slots, token, store) => {
+      recordTransition(store, {
+        provider: 'anthropic', accountId: INACTIVE, fromFp: credentialLineage(token('rt1'))!, toFp: credentialLineage(token('rt2'))!,
+        cause: 'post', by: 'qlb-auto', evidence: 'post',
+      });
+      await slots.stashUnclaimed('foreign-stash', token('rt2'), undefined, INACTIVE);
+    });
+    assert.deepEqual(tick.spent, ['refresh-unwritten-rt1', 'refresh-unwritten-rt2']);
+    assert.equal(tick.slot?.dead, false);
+  });
+
+  it('never goes back to a token its slot already moved on from', async () => {
+    const tick = await runOneTick('spent', async (slots, token) => {
+      await slots.writeSlot(INACTIVE, token('rt2'), { cause: 'fixture' });
+      await slots.writeSlot(INACTIVE, token('rt1'), { cause: 'post', evidence: 'post' });
+      await slots.stashUnclaimed('synced-stash', token('rt2'), undefined, INACTIVE);
+    });
+    assert.deepEqual(tick.spent, ['refresh-spent-rt1']);
+    assert.equal(tick.slot?.dead, true);
   });
 });

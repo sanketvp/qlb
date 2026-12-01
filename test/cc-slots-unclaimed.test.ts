@@ -616,6 +616,62 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     }
   });
 
+  for (const storage of ['memory', 'SQLite'] as const) {
+    describe(`choosing among an account's own stashes with ${storage} slots (SAN-232)`, () => {
+      async function withSlots(run: (slots: ClaudeSlots) => Promise<void>): Promise<void> {
+        const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-choose-'));
+        const dbPath = join(root, 'qlb.db');
+        openStore(dbPath).close();
+        const repository = storage === 'SQLite' ? SqliteClaudeSlotRepository.open(dbPath) : new InMemoryClaudeSlotRepository();
+        try {
+          const slots = new ClaudeSlots({ backend: new StashFailingBackend(), repository, stashDir: join(root, 'unclaimed'), now: () => 1_000 });
+          await slots.createSlot({ accountId: 'account-a', credential: credential('a-one'), source: 'cswap-import' });
+          await slots.createSlot({ accountId: 'account-b', credential: credential('b-one'), source: 'cswap-import' });
+          await run(slots);
+        } finally {
+          if (repository instanceof SqliteClaudeSlotRepository) repository.close();
+        }
+      }
+      const move = (accountId: string, cause: string, evidence: 'post' | 'oracle' | 'identity' | null) => async (slots: ClaudeSlots) => {
+        await slots.writeSlot(accountId, credential('kept'), { cause: 'adopt', evidence: null });
+        await slots.writeSlot(accountId, credential('after'), { cause, evidence });
+      };
+      for (const { name, prepare, usable } of [
+        { name: 'no slot has held', prepare: async () => {}, usable: true },
+        { name: 'another slot holds', prepare: (slots: ClaudeSlots) => slots.writeSlot('account-b', credential('kept'), { cause: 'adopt', evidence: null }), usable: false },
+        { name: 'the account exchanged', prepare: move('account-a', 'post', 'post'), usable: false },
+        { name: 'another account exchanged', prepare: move('account-b', 'post', 'post'), usable: false },
+        { name: 'a stash replaced after its rejection', prepare: move('account-a', 'stash-adopt', null), usable: false },
+        { name: 'the account rotated away from outside QLB', prepare: move('account-a', 'adopt', 'oracle'), usable: false },
+        { name: 'the owner replaced by a new login', prepare: move('account-a', 'replace', 'identity'), usable: false },
+        { name: 'a login of unproven ownership overwrote', prepare: move('account-a', 'adopt', null), usable: true },
+        { name: 'another account held by mistake', prepare: move('account-b', 'replace', 'identity'), usable: true },
+      ]) {
+        it(`${usable ? 'offers and restores' : 'passes over and refuses'} a token ${name}`, () => withSlots(async (slots) => {
+          await prepare(slots);
+          await slots.stashUnclaimed('tagged', credential('kept'), undefined, 'account-a');
+          await slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp: (await slots.readSlot('account-a')).fingerprint, ts: 1_000 });
+          assert.equal((await slots.newestIdentityStash('account-a'))?.stashId, usable ? 'tagged' : undefined);
+          if (usable) {
+            await slots.restoreUnclaimed('tagged', 'account-a');
+            assert.equal((await slots.readSlot('account-a')).credential, credential('kept'));
+          } else {
+            await assert.rejects(slots.restoreUnclaimed('tagged', 'account-a'), /unclaimed lineage mismatch/);
+          }
+        }));
+      }
+
+      it('passes over a stash with nothing to refresh, another account\'s stash and a known successor', () => withSlots(async (slots) => {
+        await slots.stashUnclaimed('usable', credential('kept'), undefined, 'account-a');
+        await slots.stashUnclaimed('successor', credential('issued'), 'sha256:consumed', 'account-a');
+        await slots.stashUnclaimed('foreign', credential('foreign'), undefined, 'account-b');
+        await slots.stashUnclaimed('untagged', credential('untagged'));
+        await slots.stashUnclaimed('access-only', JSON.stringify({ claudeAiOauth: { accessToken: 'access-only', expiresAt: 1 } }), undefined, 'account-a');
+        assert.equal((await slots.newestIdentityStash('account-a'))?.stashId, 'usable');
+      }));
+    });
+  }
+
   it('restore CLI accepts a legacy colon id with strict argument handling and no credential output', async () => {
     const output: string[] = [];
     const seen: Array<[string, string]> = [];
