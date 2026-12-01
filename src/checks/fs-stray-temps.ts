@@ -8,7 +8,6 @@ import { check } from './_check';
 
 export default check('fs:stray-temps');
 
-/** The temp name CodexSlots gives a stash body. listStrayTemps must not match it: its sweep deletes what it lists. */
 const UNPUBLISHED_STASH = /^\..+\.tmp\.[1-9]\d*\.[a-f0-9]{16}$/;
 const UNPUBLISHED_STASH_MIN_AGE_MS = 60_000;
 
@@ -47,8 +46,9 @@ function listUnpublishedStashes(root: string): string[] {
   const newest = Date.now() - UNPUBLISHED_STASH_MIN_AGE_MS;
   return readdirSync(root).filter((name) => UNPUBLISHED_STASH.test(name)).map((name) => join(root, name)).filter((path) => {
     const stat = lstatSync(path, { throwIfNoEntry: false });
-    // A second link means the body was published.
-    return stat !== undefined && stat.size > 0 && stat.nlink === 1 && stat.mtimeMs <= newest;
+    if (!stat) return false;
+    const published = stat.nlink > 1;
+    return !published && stat.size > 0 && stat.mtimeMs <= newest;
   });
 }
 

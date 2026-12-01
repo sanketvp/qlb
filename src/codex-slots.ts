@@ -466,7 +466,6 @@ export class CodexSlots {
     // Node's rename replaces an existing destination on POSIX. link(2) is
     // the no-replace publication primitive that preserves wx semantics.
     await link(temporary, path);
-    // Until link succeeds the temp may be the only copy, so nothing else removes it.
     await rm(temporary, { force: true });
     if (bodyFailure) throw bodyFailure.error;
     await this.syncStashDirectoryAndParent();
