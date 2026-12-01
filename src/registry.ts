@@ -49,14 +49,9 @@ function isNamed(value: unknown): value is { name: string } {
   return !!value && typeof value === 'object' && typeof (value as { name?: unknown }).name === 'string';
 }
 
-function runtimeExtensions(): string[] {
-  // ts-node preserves this module's .ts filename; compiled CLIs load .js only.
-  return [__filename.endsWith('.ts') ? '.ts' : '.js'];
-}
-
 function loadDefinitions<T extends { name: string }>(
   directory: string,
-  extensions = runtimeExtensions(),
+  extensions = ['.js'],
   loadModule: ModuleLoader = module.require.bind(module),
 ): Array<{ definition: T; moduleName: string }> {
   return readdirSync(directory, { withFileTypes: true })
