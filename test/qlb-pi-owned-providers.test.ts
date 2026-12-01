@@ -200,7 +200,7 @@ export default () => spawn('sh', ['-c', 'while kill -0 ' + process.pid + ' 2>/de
     const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
     // Pi retries a refused refresh for up to 45 s; one attempt is the whole answer.
     const blockedPoll = setInterval(() => { if (lines(blockedLog).length > 0) child.kill('SIGKILL'); }, 100);
-    const code = await new Promise<number | null>((resolve) => child.on('exit', resolve));
+    const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
     clearTimeout(timer);
     clearInterval(blockedPoll);
     const qlbCalls = lines(env.OWNED_CALLS).map((line) => JSON.parse(line) as string[]);
