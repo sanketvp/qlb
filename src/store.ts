@@ -616,10 +616,14 @@ export async function backupBeforeMigrate(
   backupPath: string = join(dirname(dbPath), 'backups', `db-${Date.now()}.sqlite`),
   verify: BackupVerifier = verifyBackup,
 ): Promise<string> {
-  mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
   const source = new DatabaseSync(dbPath);
   try {
     source.exec('PRAGMA busy_timeout = 5000');
+    const { journal_mode: journalMode } = source.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+    if (journalMode !== 'wal') {
+      throw new Error(`${dbPath} is not in WAL mode; run \`qlb why\` once to convert it, then retry`);
+    }
+    mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
     // BEGIN alone takes no snapshot; the first read does.
     source.exec('BEGIN; SELECT count(*) FROM sqlite_master');
     await backup(source, backupPath);

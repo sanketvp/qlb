@@ -644,6 +644,7 @@ describe('release install (AC45)', () => {
     writeFileSync(helper, 'fake helper bytes\n');
     const before = new DatabaseSync(dbPath);
     before.exec(`
+      PRAGMA journal_mode = WAL;
       CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT);
       CREATE TABLE relogin_events (id INTEGER PRIMARY KEY, detail TEXT, evidence TEXT);
       PRAGMA user_version = 4;
@@ -675,7 +676,7 @@ describe('release install (AC45)', () => {
     mkdirSync(join(appDir, 'previous'), { recursive: true });
     symlinkSync('previous', join(appDir, 'current'));
     const before = new DatabaseSync(dbPath);
-    before.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 7');
+    before.exec('PRAGMA journal_mode = WAL; CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 7');
     before.close();
 
     await assert.rejects(
@@ -701,7 +702,7 @@ describe('release install (AC45)', () => {
     mkdirSync(dirname(helper), { recursive: true });
     writeFileSync(helper, 'fake helper bytes\n');
     const seeded = new DatabaseSync(dbPath);
-    seeded.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 5');
+    seeded.exec('PRAGMA journal_mode = WAL; CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 5');
     seeded.close();
 
     const migrator = spawn(process.execPath, ['-e', `
