@@ -35,6 +35,7 @@ type Fsutil = {
 // Kept as require so this red-first test compiles before src/fsutil.ts exists.
 const fsutil = require('../src/fsutil') as Fsutil;
 const mutableFs = require('node:fs') as {
+  closeSync: typeof closeSync;
   openSync: typeof openSync;
   renameSync: typeof renameSync;
   fchmodSync: typeof fchmodSync;
@@ -201,6 +202,16 @@ describe('fsutil atomic publish primitives', () => {
       }
     }));
   }
+
+  it('a directory close error is always reported', (t) => withFixture((dir) => {
+    const { closeSync } = mutableFs;
+    let code = '';
+    t.mock.method(mutableFs, 'closeSync', (fd: number) => { closeSync(fd); throw Object.assign(new Error('close failed'), { code }); });
+    for (code of ['EINVAL', 'EPERM', 'EIO']) {
+      assert.throws(() => fsutil.fsyncDirSync(dir), { code });
+      assert.throws(() => fsutil.fsyncDirIfSupported(dir), { code });
+    }
+  }));
 
   it('does not create a missing parent', () => withFixture((dir) => {
     const parent = join(dir, 'missing');

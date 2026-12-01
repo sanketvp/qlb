@@ -7,7 +7,7 @@ import fs, {
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, type TestContext } from 'node:test';
 
 import { runExecutingCommand } from '../src/app';
 import { strayTempDirectories } from '../src/checks/fs-stray-temps';
@@ -137,6 +137,33 @@ async function placeholderRow(provider: Provider): Promise<DoctorCheck & { code?
   const rows = await placeholderRows();
   assert.deepEqual(rows.map((row) => row.name), [`pi:placeholder:${provider}`]);
   return rows[0] as DoctorCheck & { code?: string; detail?: { fix?: string } };
+}
+
+function symlinkAuthJson(): string {
+  const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
+  writeFileSync(target, readFileSync(fx.authJsonPath));
+  rmSync(fx.authJsonPath);
+  symlinkSync(target, fx.authJsonPath);
+  return target;
+}
+
+/** Runs `act` each time repair opens the temporary file it would rename over auth.json. */
+function onAuthTempOpened(t: TestContext, act: () => void): void {
+  const { openSync } = fs;
+  t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+    const fd = openSync(...args);
+    if (basename(String(args[0])).startsWith('.qlb-auth.json')) act();
+    return fd;
+  }) as typeof openSync);
+}
+
+/** Files stay readable through `matches`, but the first `times` attempts to resolve it fail. */
+function failToResolve(t: TestContext, matches: (path: string) => boolean, times = Infinity): void {
+  const { native } = fs.realpathSync;
+  t.mock.method(fs.realpathSync, 'native', ((path: string) => {
+    if (matches(path) && times-- > 0) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+    return native(path);
+  }) as typeof native);
 }
 
 const FAULTS: Array<{ code: string; apply: (provider: Provider) => void }> = [
@@ -437,6 +464,12 @@ describe('qlb pi repair', () => {
       const refused = await qlb('pi', 'repair', 'xai');
       assert.deepEqual([refused.code, readlinkSync(fx.agentDir)], [3, 'agent']);
       assert.match(refused.err, /refused: owner-file-malformed/);
+      rmSync(fx.agentDir);
+      writeFileSync(fx.agentDir, '');
+      assert.equal(await gateCode('xai'), 'owner-file-malformed');
+      const onFile = await qlb('pi', 'repair', 'xai');
+      assert.equal(onFile.code, 3, onFile.err);
+      assert.match(onFile.err, /refused: owner-file-malformed/);
     });
 
     it('when either owner file is malformed', async () => {
@@ -520,6 +553,45 @@ describe('qlb pi repair', () => {
         rmSync(fx.authJsonPath);
         writeFileSync(fx.authJsonPath, '{}');
       }
+    });
+
+    const unresolvable: Array<[string, (path: string) => boolean, typeof FAULTS]> = [
+      ['the link at auth.json', (path) => basename(path) === 'auth.json', FAULTS.filter(({ code }) => code !== 'auth-json-missing')],
+      ['the agent directory', (path) => path === fx.agentDir, FAULTS],
+    ];
+    for (const [name, matches, faults] of unresolvable) {
+      for (const { code, apply } of faults) {
+        it(`when ${name} can be read but not resolved: ${code}`, async (t) => {
+          own('xai');
+          apply('xai');
+          const target = code === 'auth-json-missing' ? undefined : symlinkAuthJson();
+          if (target !== undefined) mkdirSync(`${target}.lock`);
+          const before = target && readFileSync(target, 'utf8');
+          failToResolve(t, matches);
+
+          const row = await placeholderRow('xai');
+          assert.deepEqual([await gateCode('xai'), row.code], ['auth-json-malformed', 'auth-json-malformed']);
+          const message = await refusal('xai');
+
+          assert.ok(message.includes(`refused: auth-json-malformed: ${row.detail?.fix}`), message);
+          assert.equal(target && readFileSync(target, 'utf8'), before);
+        });
+      }
+
+      it(`when ${name} cannot be resolved and the placeholder is there`, async (t) => {
+        own('xai');
+        symlinkAuthJson();
+        failToResolve(t, matches);
+        assert.deepEqual([await gateCode('xai'), (await placeholderRow('xai')).level], ['served', 'PASS']);
+        const result = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
+        assert.deepEqual([result.code, result.out, result.err], [0, 'xai: placeholder already in auth.json; nothing changed', '']);
+      });
+    }
+
+    it('when the agent directory can be resolved only after it was first looked for', async (t) => {
+      own('xai', LOGIN);
+      failToResolve(t, (path) => path === fx.agentDir, 1);
+      assert.match(await refusal('xai'), /refused: auth-json-changed/);
     });
 
     it('when rewriting auth.json would change a number in it', async () => {
@@ -627,14 +699,6 @@ describe('qlb pi repair', () => {
       assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
     });
 
-    function symlinkAuthJson(): string {
-      const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
-      writeFileSync(target, readFileSync(fx.authJsonPath));
-      rmSync(fx.authJsonPath);
-      symlinkSync(target, fx.authJsonPath);
-      return target;
-    }
-
     /** Exit codes of the repairs that lose `lock` at each clock reading they make while they hold it. */
     function exitsWhenLosing(arrange: () => string): unknown[] {
       const exits = new Set<unknown>();
@@ -736,11 +800,6 @@ describe('qlb pi repair', () => {
         repoint('auth.json', 'a.json');
         return () => { rmSync(fx.authJsonPath); file('auth.json', 'new'); };
       }],
-      ['a link that could not be resolved is repointed', () => {
-        heldByPi('b.json');
-        repoint('auth.json', 'auth.json');
-        return () => repoint('auth.json', 'b.json');
-      }],
     ];
     const writes: Array<[string, () => void]> = [
       ['writes it in place', () => file('auth.json', 'replacing')],
@@ -821,7 +880,7 @@ describe('qlb pi repair', () => {
       }, false],
     ];
     const others: Array<[string, () => () => void]> = [
-      ...moves.filter(([name]) => !name.includes('could not be resolved')),
+      ...moves,
       ...writes.map(([name, write]): [string, () => () => void] => [`a writer that ignores the lock ${name}`, () => write]),
     ];
     for (const [state, prepare, kept] of states) {
@@ -857,12 +916,7 @@ describe('qlb pi repair', () => {
     it('just before it publishes a missing auth.json: a writer that ignores the lock creates it', async (t) => {
       own('xai', LOGIN);
       rmSync(fx.authJsonPath);
-      const { openSync } = fs;
-      t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
-        const fd = openSync(...args);
-        if (basename(String(args[0])).startsWith('.qlb-auth.json')) file('auth.json', 'replacing');
-        return fd;
-      }) as typeof openSync);
+      onAuthTempOpened(t, () => file('auth.json', 'replacing'));
       const result = await qlb('pi', 'repair', 'xai', '--json');
       assert.equal(result.code, 3);
       assert.deepEqual((({ ok, code }) => ({ ok, code }))(JSON.parse(result.out)), { ok: false, code: 'auth-json-changed' });
@@ -871,17 +925,49 @@ describe('qlb pi repair', () => {
 
     it('--json names the copy it kept when it refuses after keeping one', async (t) => {
       own('xai', LOGIN);
-      const { openSync } = fs;
-      t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
-        const fd = openSync(...args);
-        if (basename(String(args[0])).startsWith('.qlb-auth.json')) file('auth.json', 'replacing');
-        return fd;
-      }) as typeof openSync);
+      onAuthTempOpened(t, () => file('auth.json', 'replacing'));
       const result = await qlb('pi', 'repair', 'xai', '--json');
       assert.equal(result.code, 1);
       const { ok, provider, code, keptAt } = JSON.parse(result.out);
       assert.deepEqual({ ok, provider, code, keptAt }, { ok: false, provider: 'xai', code: 'auth-json-changed', keptAt: join(keptDir(), keptFiles()[0]!) });
     });
+  });
+
+  it('keeps the copy in its own directory whatever the auth key is', async () => {
+    own('xai');
+    fx.store.upsertMigration('pi-xai', 'QLB_OWNED', '{"authJsonKey":"../../grok"}');
+    setEntry('../../grok', LOGIN);
+    const original = readFileSync(fx.authJsonPath);
+    const repaired = await qlb('pi', 'repair', 'xai');
+    assert.equal(repaired.code, 0, repaired.err);
+    assert.deepEqual(keptFiles().map((name) => readFileSync(join(keptDir(), name))), [original]);
+    assert.equal(readJson<Record<string, { access: string }>>(fx.authJsonPath)['../../grok']!.access, 'qlb-managed');
+  });
+
+  it('names the copy it kept when it fails after keeping one', async (t) => {
+    own('xai', LOGIN);
+    const before = readFileSync(fx.authJsonPath, 'utf8');
+    onAuthTempOpened(t, () => writeFileSync(join(`${fx.authJsonPath}.lock`, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}'));
+    const failed = await qlb('pi', 'repair', 'xai');
+    assert.equal(failed.code, 1);
+    assert.match(failed.err, /pi-auth-lock-lost/);
+    assert.ok(failed.err.includes(join(keptDir(), keptFiles()[0]!)), failed.err);
+    assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+  });
+
+  it('names a temporary file it could not remove, and does not say nothing was written', async (t) => {
+    own('xai');
+    writeAuthEntry(fx, 'xai', undefined);
+    onAuthTempOpened(t, () => writeFileSync(fx.authJsonPath, '{"other":1}'));
+    const { unlinkSync } = fs;
+    t.mock.method(fs, 'unlinkSync', (path: string) => {
+      if (path.endsWith('.tmp')) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      unlinkSync(path);
+    });
+    const failed = await qlb('pi', 'repair', 'xai');
+    const [left] = readdirSync(fx.agentDir).filter((name) => name.endsWith('.tmp'));
+    assert.equal(failed.code, 1, failed.err);
+    assert.ok(left !== undefined && failed.err.includes(left), failed.err);
   });
 
   it('keeps the replaced login through qlb retire cswap, and doctor sweeps its directory for stray temps', async () => {
