@@ -119,7 +119,8 @@ export interface OpenAICodexEventSink {
   end(): void;
 }
 
-export const QLB_RUNTIME_AUTH_SENTINEL = 'qlb-managed';
+// The newline makes it an illegal header value, which fetch refuses to send.
+export const QLB_RUNTIME_AUTH_SENTINEL = "QLB manages this provider in Pi\nand does not serve this model's API";
 
 export interface OpenAICodexNativeProvider {
   id: 'openai-codex';

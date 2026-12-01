@@ -62,7 +62,8 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { validatePiOwnerDocument } from "../../src/pi-owner-document.js";
 import { ownedSmokeResync, streamWithAuthRetry } from "./auth-retry.js";
-import { qlbUnavailable } from "./active-access.js";
+import { qlbUnavailable, type PiProvider } from "./active-access.js";
+import { qlbOwnedAuth, withoutAuthorization } from "./owned-auth.js";
 import { createAnthropicSource } from "./providers/anthropic.js";
 import {
   composeOpenRouterModels,
@@ -385,6 +386,54 @@ async function resolveBuiltinAnthropicStreamSimple(): Promise<StreamSimple> {
   return streamSimple;
 }
 
+/**
+ * Pi's RuntimeCredentials answers with this non-secret key before it reads
+ * auth.json, so Pi never refreshes an expired entry.
+ */
+function holdRuntimeSentinel(pi: ExtensionAPI, provider: PiProvider): void {
+  pi.on("session_start", (_event, ctx) => {
+    if (ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime") return;
+    const { runtime } = ctx.modelRegistry as unknown as { runtime?: { setRuntimeApiKey?: (provider: string, key: string) => void | Promise<void> } };
+    callRuntimeApiKey(() => runtime?.setRuntimeApiKey?.(provider, QLB_RUNTIME_AUTH_SENTINEL));
+  });
+}
+
+/**
+ * Pi sends a models.json model whose API differs from the registered one to its
+ * global API table, with the provider's key.
+ */
+async function refuseUnservedApis(pi: ExtensionAPI, owned: ReadonlySet<string>): Promise<void> {
+  const { getApiProviders } = await import("@earendil-works/pi-ai/compat");
+  const guarded = new WeakSet<object>();
+  const refuseOwned = (model: Model<Api>) => {
+    if (owned.has(model.provider)) {
+      throw new Error(`QLB owns ${model.provider} in Pi and does not serve its ${model.api} models`);
+    }
+  };
+  const guard = () => {
+    for (const entry of getApiProviders()) {
+      if (guarded.has(entry)) continue;
+      guarded.add(entry);
+      const { stream, streamSimple } = entry;
+      // In place: Pi compares its built-in entries by identity, and a new
+      // registration would lose the owning extension's source id.
+      entry.stream = (model, context, options) => {
+        refuseOwned(model);
+        return stream(model, context, options);
+      };
+      entry.streamSimple = (model, context, options) => {
+        refuseOwned(model);
+        return streamSimple(model, context, options);
+      };
+    }
+  };
+  guard();
+  // Extensions loaded after this one can add APIs, and another session's reload
+  // in this process replaces the entries.
+  pi.on("session_start", guard);
+  pi.on("turn_start", guard);
+}
+
 /** Install xAI only after its owner entry exists; a compat failure still replaces native auth. */
 async function registerOwnedXaiProvider(pi: ExtensionAPI): Promise<void> {
   const deps = { createStream: () => createAssistantMessageEventStream() as unknown as XaiEventSink };
@@ -438,9 +487,11 @@ async function registerOwnedOpenAICodexProvider(pi: ExtensionAPI): Promise<void>
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
-  registerKimiCodingProvider(pi as unknown as Parameters<typeof registerKimiCodingProvider>[0], {
+  const owned = new Set<PiProvider>();
+  const kimiCodingOwner = registerKimiCodingProvider(pi as unknown as Parameters<typeof registerKimiCodingProvider>[0], {
     createStream: () => createAssistantMessageEventStream() as unknown as { push(event: unknown): void; end(): void },
   });
+  if (kimiCodingOwner) owned.add("kimi-coding");
   // Each v2 provider decides ownership independently; OpenRouter must be
   // registered even when Anthropic remains inert. A missing Pi compat surface
   // replaces its catalog with a fail-closed source rather than native auth.
@@ -495,17 +546,25 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       owner: ownerStateForProvider(owner, "xai"),
     }) !== "inert";
   })();
-  if (xaiOwner) await registerOwnedXaiProvider(pi);
+  if (xaiOwner) {
+    owned.add("xai");
+    await registerOwnedXaiProvider(pi);
+  }
   const openAICodexOwner = base && qlbOwnsProvider("openai-codex");
   if (openAICodexOwner) {
-    // RuntimeCredentials returns this in-memory non-secret sentinel before it
-    // consults auth.json (Pi 1.4.0 dist/core/runtime-credentials.js:17-19).
-    // The adapter immediately replaces it with the per-request QLB gate token.
-    pi.on("session_start", (_event, ctx) => {
-      const registry = ctx.modelRegistry as unknown as { runtime?: { setRuntimeApiKey?: (provider: string, key: string) => Promise<void> } };
-      void registry.runtime?.setRuntimeApiKey?.("openai-codex", QLB_RUNTIME_AUTH_SENTINEL).catch(() => undefined);
-    });
+    owned.add("openai-codex");
     await registerOwnedOpenAICodexProvider(pi);
+  }
+  const rehearsalOnly = modeInput?.owner === "absent";
+  if ((mode === "owned" || mode === "conflict") && !rehearsalOnly) owned.add("anthropic");
+  if (owned.size > 0) {
+    for (const provider of owned) holdRuntimeSentinel(pi, provider);
+    try {
+      await refuseUnservedApis(pi, owned);
+    } catch (err) {
+      // Throwing here would unload QLB and leave every owned provider native.
+      console.error("[qlb-pi] could not refuse Pi's other APIs for owned providers:", err);
+    }
   }
   if (mode === "inert") {
     // Inert for Anthropic: QLB does not own it and consume is off. Its pool remains registered.
@@ -592,10 +651,23 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       setRuntimeAnthropicSentinel(ctx);
     });
   } else {
+    const ownedAuth = rehearsalOnly ? {} : qlbOwnedAuth("anthropic");
     try {
       builtin = await resolveBuiltinAnthropicStreamSimple();
     } catch (err) {
       console.error("[qlb-pi] could not resolve builtin anthropic transport:", err);
+      if (rehearsalOnly) return;
+      pi.unregisterProvider("anthropic");
+      pi.registerProvider("anthropic", {
+        api: "anthropic-messages",
+        ...ownedAuth,
+        streamSimple: (model) => {
+          const output = createAssistantMessageEventStream();
+          output.push(qlbUnavailable("anthropic", "unknown", model) as never);
+          output.end();
+          return output;
+        },
+      });
       return;
     }
     const source = createAnthropicSource({
@@ -614,6 +686,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     pi.unregisterProvider("anthropic");
     pi.registerProvider("anthropic", {
       api: "anthropic-messages",
+      ...ownedAuth,
       streamSimple: (model, context, options) => {
         const output = createAssistantMessageEventStream();
         void (async () => {
@@ -643,6 +716,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               startStream: (token) =>
                 builtin(model, context, {
                   ...options,
+                  headers: withoutAuthorization(options?.headers),
                   apiKey: token,
                   onPayload,
                   // SAN-211: a message-thread continue drops `system`, where

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { chmod, link, mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 import { codexFingerprint, codexIdentity, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
 import { isCredentialNotFound } from './credential-backends';
@@ -16,7 +16,7 @@ import { qlbHomeDir } from './home';
 import { CodexAdmissionRefused, codexAdmission, ensureCodexSlotAccount, rekeyCodexAccounts, type RekeySummary } from './codex-rekey';
 import { defaultCodexStashId } from './codex-consume';
 import { recordRestoreBaseline } from './codex-restore-baseline';
-import { listStashes, recordStash, removeStash, type UnclaimedIndexEntry } from './unclaimed-index';
+import { fsyncDirectory, listStashes, recordStash, removeStash, type UnclaimedIndexEntry } from './unclaimed-index';
 
 const PROVIDER = 'openai-codex';
 const BASELINE_CONSUMED_BY_KEY = 'pi.openai-codex.baselineConsumedBy';
@@ -58,6 +58,10 @@ export class CodexStashUnverifiable extends Error {
     super('unclaimed credential unverifiable');
     this.name = 'CodexStashUnverifiable';
   }
+}
+
+interface DurableUnclaimedCodexSlot extends ReadUnclaimedCodexSlot {
+  location: UnclaimedIndexEntry['location'];
 }
 
 interface UnclaimedRecord {
@@ -208,11 +212,7 @@ export class CodexSlots {
     } catch {
       try {
         await recordStash(this.stashRoot(), { ...entry, location: 'file' }, { replace: true });
-        await mkdir(this.stashRoot(), { recursive: true, mode: 0o700 });
-        await chmod(this.stashRoot(), 0o700);
-        const path = this.unclaimedFile(stashId);
-        await writeFile(path, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-        await chmod(path, 0o600);
+        await this.writeBodyDurably(stashId, text);
         return { stashId, location: 'file' };
       } catch {
         // Retain the non-secret reservation so a doctor/repair path can see
@@ -244,7 +244,7 @@ export class CodexSlots {
       throw error;
     }
     if (entry) {
-      let stashed: ReadUnclaimedCodexSlot;
+      let stashed: DurableUnclaimedCodexSlot;
       try {
         stashed = await this.readUnclaimedDurable(entry.stashId);
       } catch (error) {
@@ -264,6 +264,7 @@ export class CodexSlots {
         && codexIdentity(stashed.document) === identity
         && stashed.fingerprint === fingerprint
       ) {
+        if (stashed.location === 'file') await this.resyncPublishedBody(entry.stashId);
         return { stashId: entry.stashId, created: false };
       }
       throw new CodexStashUnverifiable();
@@ -288,7 +289,7 @@ export class CodexSlots {
   ): Promise<{ stashId: string }> {
     if (!accountId || !consumedFp) throw new Error('unclaimed consumed lineage is required');
     const stashId = `${defaultCodexStashId(now)}-lost-${randomBytes(4).toString('hex')}`;
-    await this.writeEmergencyBody(stashId, JSON.stringify({ credential: successor, consumedFp }));
+    await this.writeBodyDurably(stashId, JSON.stringify({ credential: successor, consumedFp }));
     await this.options.emergencyStashAfterBody?.(stashId);
     const entry: UnclaimedIndexEntry = {
       provider: PROVIDER, accountId, stashId, consumedFp, location: 'file', createdAt: now,
@@ -320,7 +321,7 @@ export class CodexSlots {
       // An unknown-login stash (C6-7) is a safety copy of a document, never a
       // successor; the refresh fingerprint alone cannot tell them apart.
       if (isUnknownLoginStashId(entry.stashId)) continue;
-      let stashed: ReadUnclaimedCodexSlot;
+      let stashed: DurableUnclaimedCodexSlot;
       try {
         stashed = await this.readUnclaimedDurable(entry.stashId);
       } catch (error) {
@@ -338,6 +339,7 @@ export class CodexSlots {
         throw error;
       }
       if (!stashed.consumedFp || stashed.consumedFp !== consumedFp) continue;
+      if (stashed.location === 'file') await this.resyncPublishedBody(entry.stashId);
       return { stashId: entry.stashId, document: stashed.document, consumedFp: stashed.consumedFp };
     }
     return null;
@@ -439,7 +441,7 @@ export class CodexSlots {
     }
   }
 
-  private async writeEmergencyBody(stashId: string, contents: string): Promise<void> {
+  private async writeBodyDurably(stashId: string, contents: string): Promise<void> {
     const root = this.stashRoot();
     await mkdir(root, { recursive: true, mode: 0o700 });
     await chmod(root, 0o700);
@@ -447,31 +449,43 @@ export class CodexSlots {
     // Keep temps outside the final *.json orphan-discovery pattern.
     const temporary = join(root, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
     const handle = await open(temporary, 'wx', 0o600);
+    let bodyWritten = false;
+    let bodyFailure: { error: unknown } | undefined;
     try {
-      await handle.writeFile(contents, 'utf8');
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    try {
-      // Node's rename replaces an existing destination on POSIX. link(2) is
-      // the no-replace publication primitive that preserves wx semantics.
-      try { await link(temporary, path); } catch (error: unknown) {
-        if (isAlreadyExists(error)) return;
-        throw error;
+      try {
+        await handle.writeFile(contents, 'utf8');
+        bodyWritten = true;
+        await handle.sync();
+      } finally {
+        await handle.close();
       }
-      // link(2) published the final name without replacement. Drop the temp
-      // name before the directory sync so no second link to the secret body
-      // outlives this call (rename onto a hard link of itself is a no-op).
-      await rm(temporary, { force: true });
-      await chmod(path, 0o600);
-      const body = await open(path, 'r');
-      try { await body.sync(); } finally { await body.close(); }
-      const directory = await open(root, 'r');
-      try { await directory.sync(); } finally { await directory.close(); }
-    } finally {
-      await rm(temporary, { force: true });
+    } catch (error: unknown) {
+      if (!bodyWritten) throw error;
+      bodyFailure = { error };
     }
+    // Node's rename replaces an existing destination on POSIX. link(2) is
+    // the no-replace publication primitive that preserves wx semantics.
+    await link(temporary, path);
+    await rm(temporary, { force: true });
+    if (bodyFailure) throw bodyFailure.error;
+    await this.syncStashDirectoryAndParent();
+  }
+
+  private async resyncPublishedBody(stashId: string): Promise<void> {
+    try {
+      // Windows refuses to flush a read-only handle.
+      const handle = await open(this.unclaimedFile(stashId), 'r+');
+      try { await handle.sync(); } finally { await handle.close(); }
+      await this.syncStashDirectoryAndParent();
+    } catch {
+      throw new Error('unable to persist unclaimed credential');
+    }
+  }
+
+  private async syncStashDirectoryAndParent(): Promise<void> {
+    const root = this.stashRoot();
+    await fsyncDirectory(root);
+    await fsyncDirectory(dirname(root));
   }
 
   private slotService(accountId: string): string {
@@ -495,11 +509,14 @@ export class CodexSlots {
     return join(this.stashRoot(), `${stashId}.json`);
   }
 
-  async readUnclaimedDurable(stashId: string): Promise<ReadUnclaimedCodexSlot> {
-    try { return this.readUnclaimed(stashId, { fresh: true }); } catch (keychainError) {
+  async readUnclaimedDurable(stashId: string): Promise<DurableUnclaimedCodexSlot> {
+    try { return { ...this.readUnclaimed(stashId, { fresh: true }), location: 'keychain' }; } catch (keychainError) {
       try {
         const record = parseUnclaimed(await readFile(this.unclaimedFile(stashId), 'utf8'));
-        return { document: record.credential, fingerprint: codexFingerprint(record.credential), consumedFp: record.consumedFp };
+        return {
+          document: record.credential, fingerprint: codexFingerprint(record.credential), consumedFp: record.consumedFp,
+          location: 'file',
+        };
       } catch (fileError) {
         if (isCredentialNotFound(keychainError) && (fileError as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
           throw new CodexStashNotFound();
@@ -521,11 +538,7 @@ export class CodexSlots {
       return;
     } catch {
       try {
-        await mkdir(this.stashRoot(), { recursive: true, mode: 0o700 });
-        await chmod(this.stashRoot(), 0o700);
-        const path = this.unclaimedFile(stashId);
-        await writeFile(path, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-        await chmod(path, 0o600);
+        await this.writeBodyDurably(stashId, text);
       } catch {
         throw new Error('unable to persist unclaimed credential');
       }

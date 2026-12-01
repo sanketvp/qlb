@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { qlbUnavailable, type ActiveAccess } from '../active-access.js';
 import { decidePiMode, ownerStateForProvider, readPiOwnerFile } from '../consume.js';
+import { qlbOwnedAuth, withoutAuthorization, type QlbOwnedAuth } from '../owned-auth.js';
 
 const PROVIDER = 'kimi-coding';
 const OWNER_FILE = join(homedir(), '.pi', 'agent', 'qlb-owner.json');
@@ -214,12 +215,9 @@ function qlbOwnsKimiCoding(): boolean {
 }
 
 function qlbRequestOptions(options: Record<string, unknown> | undefined, token: string): Record<string, unknown> {
-  const inheritedHeaders = options?.headers;
-  const headers = inheritedHeaders && typeof inheritedHeaders === 'object' && !Array.isArray(inheritedHeaders)
-    ? Object.fromEntries(Object.entries(inheritedHeaders).filter(([name]) => name.toLowerCase() !== 'authorization'))
-    : {};
-  // Pi resolves native Kimi OAuth before this source. openai-completions merges
-  // request headers last, so retain no inherited Authorization value here.
+  const headers = withoutAuthorization(options?.headers as Record<string, unknown> | undefined);
+  // openai-completions merges request headers last, so retain no inherited
+  // Authorization value here.
   return { ...options, apiKey: token, headers: { ...headers, Authorization: `Bearer ${token}` } };
 }
 
@@ -227,15 +225,15 @@ function qlbRequestOptions(options: Record<string, unknown> | undefined, token: 
 export function registerKimiCodingProvider(
   pi: {
     unregisterProvider(name: string): void;
-    registerProvider(name: string, config: {
+    registerProvider(name: string, config: QlbOwnedAuth & {
       api: string;
       streamSimple: (model: ModelLike, context: unknown, options?: Record<string, unknown>) => Stream;
     }): void;
   },
   deps: KimiCodingProviderDeps = {},
-): void {
+): boolean {
   const owned = deps.owned ?? qlbOwnsKimiCoding;
-  if (!owned()) return;
+  if (!owned()) return false;
   const source = createKimiCodingSource(deps);
   const createStream = deps.createStream ?? fallbackStream;
   const builtin = deps.builtin;
@@ -243,6 +241,7 @@ export function registerKimiCodingProvider(
   pi.unregisterProvider(PROVIDER);
   pi.registerProvider(PROVIDER, {
     api: 'openai-completions',
+    ...qlbOwnedAuth(PROVIDER),
     streamSimple: (model, context, options) => {
       const output = createStream();
       void (async () => {
@@ -272,4 +271,5 @@ export function registerKimiCodingProvider(
       return output;
     },
   });
+  return true;
 }
