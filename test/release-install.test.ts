@@ -32,7 +32,7 @@ import {
 import { runReleaseCommand } from '../src/commands/release';
 import { releaseCurrentCheck } from '../src/checks/release-current';
 import type { CommandContext } from '../src/registry';
-import { openStore } from '../src/store';
+import { backupBeforeMigrate, openStore, verifyBackup } from '../src/store';
 
 const QLB_HELPER_SIGNING = {
   authority: 'QLB Keychain Helper', binaryHash: 'a'.repeat(40), identityHash: 'b'.repeat(40),
@@ -288,6 +288,53 @@ describe('release install (AC45)', () => {
       holder.close();
     }
   });
+
+  for (const journalMode of ['WAL', 'DELETE']) {
+    it(`never blocks a forced-401 gate claim, and verifies what it copied (${journalMode} database)`, { timeout: 30_000 }, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-release-gate-claim-'));
+      const sourceDir = sourceBuild(root);
+      const dbPath = join(root, 'qlb.db');
+      openStore(dbPath).close();
+      const seeded = new DatabaseSync(dbPath);
+      seeded.exec(`PRAGMA journal_mode = ${journalMode}`);
+      seeded.close();
+      const claimRow = (path: string): unknown => {
+        const db = new DatabaseSync(path, { readOnly: true });
+        try {
+          return db.prepare("SELECT value FROM config WHERE key = 'pi.anthropic.forced401'").get();
+        } finally {
+          db.close();
+        }
+      };
+      let claim: { status: number | null; stderr: string } = { status: null, stderr: 'the claim never ran' };
+
+      const installed = await installRelease({
+        sourceDir,
+        appDir: join(root, 'app'),
+        sha: 'test-sha',
+        dbPath,
+        // The claim runs to completion before verification may start, so a
+        // backup that blocks writers makes it exhaust its whole busy timeout.
+        backup: (path) => backupBeforeMigrate(path, undefined, (source, copy) => {
+          claim = spawnSync(process.execPath, ['-e', `
+            const [anthropicGate, store, dbPath] = process.argv.slice(1);
+            const opened = require(store).openStore(dbPath);
+            if (!require(anthropicGate).claimForced401(opened, 'account', 'fp', Date.now())) process.exitCode = 2;
+            opened.close();
+          `, join(__dirname, '..', 'src', 'gate', 'anthropic.js'), join(__dirname, '..', 'src', 'store.js'), dbPath], {
+            encoding: 'utf8',
+            env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+          });
+          return verifyBackup(source, copy);
+        }),
+      });
+
+      assert.equal(claim.status, 0, claim.stderr);
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      assert.notEqual(claimRow(dbPath), undefined);
+      assert.equal(claimRow(installed.backupPath!), undefined);
+    });
+  }
 
   it('ships a present Keychain helper byte-for-byte, executable, and attested', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-release-helper-'));
