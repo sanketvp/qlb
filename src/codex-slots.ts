@@ -447,25 +447,29 @@ export class CodexSlots {
     const path = this.unclaimedFile(stashId);
     // Keep temps outside the final *.json orphan-discovery pattern.
     const temporary = join(root, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
-    let bodySyncFailure: { error: unknown } | undefined;
     const handle = await open(temporary, 'wx', 0o600);
+    let bodyWritten = false;
+    let bodyFailure: { error: unknown } | undefined;
     try {
       try {
         await handle.writeFile(contents, 'utf8');
+        bodyWritten = true;
         await handle.chmod(0o600);
-        try { await handle.sync(); } catch (error: unknown) { bodySyncFailure = { error }; }
+        await handle.sync();
       } finally {
         await handle.close();
       }
-      // Node's rename replaces an existing destination on POSIX. link(2) is
-      // the no-replace publication primitive that preserves wx semantics.
-      await link(temporary, path);
-      await rm(temporary, { force: true });
-      if (bodySyncFailure) throw bodySyncFailure.error;
-      await this.syncStashDirectoryAndParent();
-    } finally {
-      await rm(temporary, { force: true });
+    } catch (error: unknown) {
+      if (!bodyWritten) throw error;
+      bodyFailure = { error };
     }
+    // Node's rename replaces an existing destination on POSIX. link(2) is
+    // the no-replace publication primitive that preserves wx semantics.
+    await link(temporary, path);
+    // Until link succeeds the temp may be the only copy, so nothing else removes it.
+    await rm(temporary, { force: true });
+    if (bodyFailure) throw bodyFailure.error;
+    await this.syncStashDirectoryAndParent();
   }
 
   private async resyncPublishedBody(stashId: string): Promise<void> {
