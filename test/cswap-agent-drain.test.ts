@@ -9,7 +9,7 @@ import { cutoverBegin } from '../src/commands/cutover';
 import { phase } from '../src/lifecycle';
 import { openStore } from '../src/store';
 import { join } from 'node:path';
-import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 function helperEnv(home: string): NodeJS.ProcessEnv {
@@ -1001,6 +1001,22 @@ test('a bootout that launchctl refuses is done only if launchd no longer lists t
     assert.deepEqual(await listed.agent.bootout(), { ok: false, code: 'cswap-agent-error' });
     assert.equal(listed.sleptMs(), 0);
   }
+});
+
+test('a plist that is a relative symlink is moved and put back', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-cswap-symlink-'));
+  try {
+    const plist = join(root, 'Library', 'LaunchAgents', 'com.cswap.auto.plist');
+    mkdirSync(join(root, 'Library', 'LaunchAgents'), { recursive: true });
+    mkdirSync(join(root, 'dotfiles'));
+    writeFileSync(join(root, 'dotfiles', 'com.cswap.auto.plist'), 'fixture');
+    symlinkSync('../../dotfiles/com.cswap.auto.plist', plist);
+    const agent = productionLaunchctlCswapAgent(root, root, undefined, (deps) => launchctlCswapAgent({ ...deps, exec: () => {} }));
+
+    assert.deepEqual(await agent.movePlist(), { ok: true });
+    assert.deepEqual(await agent.restorePlist(), { ok: true });
+    assert.equal(readFileSync(plist, 'utf8'), 'fixture');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('restorePlist does not call a plist it cannot look up missing', async () => {

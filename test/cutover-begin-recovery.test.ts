@@ -285,7 +285,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
           assert.deepEqual(refused.steps, [], refused.output);
           assert.equal(refused.code, 3, refused.output);
           assert.equal(JSON.parse(refused.output).code, CUTOVER_BEGIN_IN_PROGRESS);
-          assert.match(JSON.parse(refused.output).nextStep, new RegExp(`cannot tell whether process ${begin.pid} is still running`));
+          assert.match(JSON.parse(refused.output).nextStep, new RegExp(`cannot tell whether process ${begin.pid} is still running.*run the same command again`));
         }
         assertFenced();
       } finally { await kill(begin); }
@@ -385,16 +385,16 @@ describe('interrupted cutover begin (SAN-237)', () => {
         return JSON.parse(refused.output).nextStep as string;
       };
 
-      assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid/);
+      assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
       assert.deepEqual(ownerRows(), value === null ? [] : [value]);
 
       boot = 'boot-1';
       for (const command of ['begin', 'abort', 'begin']) {
-        assert.match(await refusal(command), /Restart the Mac, then run: qlb cutover abort/);
+        assert.match(await refusal(command), /Restart the Mac, then run the same command again/);
         assert.deepEqual(ownerRows(), [JSON.stringify({ lifecycleId: 1, bootSession: 'boot-1' })]);
       }
       boot = null;
-      assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid/);
+      assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
 
       boot = 'boot-2';
       const recovered = await run([recover, '--json'], {}, () => boot);
@@ -404,6 +404,17 @@ describe('interrupted cutover begin (SAN-237)', () => {
       assert.deepEqual(ownerRows(), []);
     });
   }
+
+  it('gives no advice about a marker that is gone by the time it would record the boot', async () => {
+    crashBegin();
+    sql('DELETE FROM config WHERE key = ?', OWNER_KEY);
+
+    const refused = await run(['begin', '--json'], {}, () => { sql('UPDATE lifecycle SET note = NULL'); return 'boot-1'; });
+
+    assert.deepEqual(JSON.parse(refused.output), { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: 'cutting-over' });
+    assert.deepEqual(refused.steps, []);
+    assert.deepEqual(ownerRows(), []);
+  });
 
   it('reads a boot session on macOS that does not depend on the clock', { skip: process.platform !== 'darwin' }, async () => {
     crashBegin();

@@ -556,6 +556,8 @@ describe('Codex session process list and holder eras', () => {
     }
     assert.equal(await live(async () => lstarts.afterThird, 'not a start time'), 'unknown');
 
+    assert.equal(await processLiveness({ pid: 1, lstart: lstarts.before }, { runPs: async () => lstarts.before }), 'alive');
+
     const gone = spawnSync(process.execPath, ['--version']);
     assert.equal(await processLiveness({ pid: gone.pid, lstart: lstarts.before }, { runPs: exits(2) }), 'dead');
   });
