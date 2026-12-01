@@ -69,6 +69,8 @@ export interface ConsumeClaudeSlotInput {
   /** Credential read by the caller before it entered the consume gate. */
   snapshot: string;
   rejectedLineages?: ReadonlySet<string>;
+  /** Set while Claude Code's credential locks are held. The POST is then kept short and needs this to be true. */
+  loginUnchanged?: () => Promise<boolean>;
 }
 
 function slotMissing(error: unknown): boolean {
@@ -140,10 +142,11 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       // Lineage remains refresh-token based, but the CAS must guard all bytes:
       // a concurrent access-token/expiry update may retain the refresh token.
       const consumedContentFingerprint = reread.contentFingerprint;
-      const request = buildRefreshRequest(reread.credential);
+      const request = buildRefreshRequest(reread.credential, input.loginUnchanged ? 6_000 : undefined);
       if (request.kind === 'no_refresh_token') return { kind: 'dead', consumedFp, deadReason: 'no_refresh_token' };
       if (request.kind !== 'request') return { kind: 'transient', consumedFp };
       if (input.rejectedLineages?.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
+      if (input.loginUnchanged && !await input.loginUnchanged()) return { kind: 'busy', consumedFp };
 
       let response: RefreshHttpResponse;
       // Keep a pre-POST clock fallback so a faulty injected clock cannot
@@ -253,17 +256,20 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
   }
 }
 
-export type StashAdoption = 'now' | 'later' | 'needs-owner';
+export type StashAdoption =
+  | { kind: 'now'; loginUnchanged: () => Promise<boolean> }
+  | { kind: 'later' | 'needs-owner' };
 
 export async function consumeClaudeSlotOrStash(
-  deps: ConsumeGateDeps & { stashAdoption: (credential: string) => Promise<StashAdoption> },
-  input: Omit<ConsumeClaudeSlotInput, 'rejectedLineages'>,
+  deps: ConsumeGateDeps & { stashAdoption: (credential: string) => Promise<StashAdoption>; withCredentialLocks: GateLock },
+  input: Pick<ConsumeClaudeSlotInput, 'accountId' | 'snapshot'>,
 ): Promise<ConsumeGateResult> {
   const consumeLock = deps.withConsumeLock ?? ((fn) => withClaudeConsumeLock(input.accountId, fn));
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
+  const alreadyHeld: GateLock = (fn) => fn();
   const rejectedLineages = new Set<string>();
+  let result = await consumeClaudeSlot(deps, { ...input, rejectedLineages });
   for (;;) {
-    const result = await consumeClaudeSlot(deps, { ...input, rejectedLineages });
     const deadFp = result.consumedFp;
     if (result.kind !== 'dead' || !deadFp) return result;
     rejectedLineages.add(deadFp);
@@ -271,9 +277,17 @@ export async function consumeClaudeSlotOrStash(
       const stash = await deps.slots.newestUnusedIdentityStash(input.accountId);
       if (stash === null) return result;
       const adoption = await deps.stashAdoption(stash.credential);
-      if (adoption === 'needs-owner') return result;
-      if (adoption === 'later') return { kind: 'busy', consumedFp: deadFp };
-      await consumeLock(() => switchLock(() => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp)));
+      if (adoption.kind === 'needs-owner') return result;
+      if (adoption.kind !== 'now') return { kind: 'busy', consumedFp: deadFp };
+      const { loginUnchanged } = adoption;
+      result = await consumeLock(() => switchLock(() => deps.withCredentialLocks(async () => {
+        if (!await loginUnchanged()) return { kind: 'busy', consumedFp: deadFp };
+        await deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp);
+        return consumeClaudeSlot(
+          { ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld },
+          { ...input, rejectedLineages, loginUnchanged },
+        );
+      })));
     } catch (error) {
       const unreadable = error instanceof Error && /unclaimed credential unavailable/.test(error.message);
       return { kind: unreadable ? 'stash-unreadable' : 'transient', consumedFp: deadFp };
