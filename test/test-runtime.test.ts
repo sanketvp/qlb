@@ -1,7 +1,7 @@
 import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, posix, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -88,15 +88,25 @@ describe('test runtime guard', () => {
     assert.deepEqual(readdirSync(fakeHome), []);
   });
 
-  it('refuses a state directory of the real home even when TMPDIR makes it look temporary', () => {
+  it('refuses to put tests in a state directory of the real home, however it is spelled', () => {
     const stateDir = join(fakeHome, '.qlb');
     mkdirSync(stateDir);
-    const result = launch([
-      '-e',
-      `const os = require('node:os'); os.userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} }); require(${JSON.stringify(GUARD)});`,
-    ], { QLB_TEST_MODE: '1', QLB_HOME: stateDir });
-    assert.notEqual(result.status, 0, result.output);
-    assert.match(result.output, /refuse to run: QLB_HOME is inside the account's real state/);
+    const home = isolatedHome();
+    const launches: [string, Record<string, string>][] = [
+      ['QLB_HOME', { QLB_HOME: stateDir }],
+      ['TMPDIR', { QLB_HOME: home, TMPDIR: stateDir }],
+    ];
+    const otherCase = join(dir, 'HOME', '.qlb');
+    if (existsSync(otherCase)) launches.push(['QLB_HOME', { QLB_HOME: otherCase }]);
+    for (const [name, env] of launches) {
+      const result = launch([
+        '-e',
+        `const os = require('node:os'); os.userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} }); require(${JSON.stringify(GUARD)});`,
+      ], { QLB_TEST_MODE: '1', ...env });
+      assert.notEqual(result.status, 0, result.output);
+      assert.match(result.output, new RegExp(`refuse to run: ${name} is inside the account's real state`));
+    }
+    assert.deepEqual(readdirSync(stateDir), []);
   });
 
   it('gives an accepted run a home below QLB_HOME and no inherited paths to real state', () => {
@@ -170,6 +180,9 @@ describe('source refusal in a test process', () => {
     );
     const resolved = { status: 0, output: fakeHome };
     assert.deepEqual(launch([probe(HOME_MODULE)], { NODE_TEST_CONTEXT: '' }), resolved);
+    const stashProbe = fixture(`process.stdout.write(require(${JSON.stringify(join(ROOT, 'dist', 'single-stash.js'))}).resolveQlbHome());`, 'stash.js');
+    assert.deepEqual(launch([stashProbe], { NODE_TEST_CONTEXT: '' }), resolved);
+    assert.match(launch([stashProbe], { NODE_TEST_CONTEXT: 'child-v8' }).output, /an explicit home is required/);
     assert.match(launch([probe(HOME_MODULE)], { NODE_TEST_CONTEXT: 'child-v8' }).output, /REAL_HOME_IN_TEST/);
 
     const installed = join(dir, 'dist-test', 'dist');
