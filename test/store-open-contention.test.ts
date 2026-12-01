@@ -298,6 +298,32 @@ describe('Store constructor contention and cleanup', () => {
     }
   });
 
+  it('waits for another process that is writing to a new rollback-journal database', { timeout: 20_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-first-write-'));
+    const dbPath = join(dir, 'qlb.db');
+    const holder = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('BEGIN IMMEDIATE; CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)');
+      process.stdout.write('held');
+      setTimeout(() => { db.exec('COMMIT'); db.close(); }, 500);
+    `, dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const holderExit = new Promise<number | null>((resolve) => { holder.once('exit', resolve); });
+    try {
+      await new Promise<void>((resolve) => { holder.stdout.once('data', () => resolve()); });
+
+      openStore(dbPath).close();
+
+      assert.equal(await holderExit, 0);
+      const reopened = new DatabaseSync(dbPath, { readOnly: true });
+      assert.equal((reopened.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode, 'wal');
+      reopened.close();
+    } finally {
+      await holderExit;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   for (const fixture of [
     { name: 'early schema-version failure', initKind: 'early', mutate: 'PRAGMA user_version = 99' },
     { name: 'late prepare failure', initKind: 'late', mutate: 'DROP TABLE leases' },
