@@ -78,6 +78,13 @@ export interface AccountFooterData {
   deadClaudeSlots?: number;
 }
 
+export interface NoSelectionFooterData {
+  accountId?: undefined;
+  model?: undefined;
+  index?: undefined;
+  deadClaudeSlots: number;
+}
+
 export interface DriftCheck {
   accountId: string;
   level: "PASS" | "WARN" | "FAIL";
@@ -185,9 +192,9 @@ function countDeadClaudeSlots(db: DatabaseSync): number {
 export function readAccountFooterData(opts: {
   lastDecision: { accountId?: string; model?: string } | null;
   currentModel?: string;
-}): AccountFooterData | null {
+}): AccountFooterData | NoSelectionFooterData | null {
   try {
-    const fromDb = withQlbDb((db) => {
+    const fromDb = withQlbDb<AccountFooterData | NoSelectionFooterData | null>((db) => {
       const fromDecision = opts.lastDecision?.accountId;
       let accountId = fromDecision;
       let model =
@@ -213,7 +220,8 @@ export function readAccountFooterData(opts: {
           model = row?.served_model || row?.requested_model || "";
         }
       }
-      if (!accountId) return null;
+      const deadClaudeSlots = countDeadClaudeSlots(db);
+      if (!accountId) return { deadClaudeSlots };
 
       const accounts = db
         .prepare("SELECT id, label FROM accounts ORDER BY created_at ASC, id ASC")
@@ -233,7 +241,7 @@ export function readAccountFooterData(opts: {
           key: s.bucket,
           usedPct: s.used_pct,
         })),
-        deadClaudeSlots: countDeadClaudeSlots(db),
+        deadClaudeSlots,
       };
     }, null);
     return fromDb ?? fallbackAccount(opts.lastDecision, opts.currentModel);
@@ -381,7 +389,7 @@ function joinFitting(
 export function buildFooterLines(opts: {
   width: number;
   session?: SessionFooterData | null;
-  account: AccountFooterData | null;
+  account: AccountFooterData | NoSelectionFooterData | null;
   health: HealthFooterData;
   model: string;
   paintAccount: (text: string) => string;
@@ -424,11 +432,12 @@ export function buildFooterLines(opts: {
   const health = healthLineParts(opts.health);
   const paintHealth = health.warn ? opts.paintWarn : opts.paintDim;
   // The footer reads persisted snapshots only; it never selects an account.
-  const accountSeg = opts.account
-    ? opts.paintAccount(`★ ${shortLabel(opts.account.label)}`)
+  const selected = opts.account?.accountId === undefined ? null : opts.account;
+  const accountSeg = selected
+    ? opts.paintAccount(`★ ${shortLabel(selected.label)}`)
     : opts.paintDim("no selection");
   const deadSlots = opts.account?.deadClaudeSlots ?? 0;
-  const usage = opts.account ? formatUsage(opts.account.buckets) : "";
+  const usage = selected ? formatUsage(selected.buckets) : "";
   // Drop from the end on overflow: account counts, then cache display, drift,
   // then usage. Priority: dead slots > real usage numbers > drift summary > cache display > account counts.
   const line2 = joinFitting(
