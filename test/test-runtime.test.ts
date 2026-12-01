@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { dirname, join, parse, posix, relative, sep } from 'node:path';
+import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const ROOT = join(__dirname, '..', '..');
@@ -231,29 +231,63 @@ describe('direct Keychain CLI calls', () => {
   });
 });
 
-// What a bare `node --test` runs: kDefaultPattern in Node 22's lib/internal/test_runner/utils.js, type stripping on.
+// What a bare `node --test` runs: kDefaultPattern in Node 22's lib/internal/test_runner/utils.js.
 // https://nodejs.org/docs/latest-v22.x/api/test.html#running-tests-from-the-command-line
-const NODE_TEST_PATTERN = '**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}';
+const NODE_TEST_PATTERN = `**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs${process.features.typescript ? ',ts,mts,cts' : ''}}`;
 
-function discoverTestFiles(root: string): string[] {
-  return globSync(NODE_TEST_PATTERN, { cwd: root, exclude: (name) => name === 'node_modules' })
-    .map((file) => file.split(sep).join('/'));
+function discoverTestFiles(root: string, pattern = NODE_TEST_PATTERN): string[] {
+  return globSync(pattern, { cwd: root, exclude: (name) => name === 'node_modules' })
+    .map((file) => file.split(sep).join('/')).sort();
 }
 
-function loadsGuardFirst(root: string, file: string): boolean {
-  const source = readFileSync(join(root, file), 'utf8');
-  const compiled = file.startsWith('dist-test/');
-  const path = posix.relative(posix.dirname(file), `${compiled ? 'dist-test/' : ''}test-support/runtime-guard`);
-  const guard = path.startsWith('.') ? path : `./${path}`;
-  if (compiled) return /\brequire\("([^"]+)"\)/.exec(source)?.[1] === guard;
-  return source.replace(/^(?:\s+|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '').startsWith(`import '${guard}';`);
+// With no QLB environment the guard's refusal escapes a guarded file before it loads anything else.
+// A source Node cannot parse runs nothing; the check on its compiled file covers it.
+const GUARD_PROBE = `
+const Module = require('node:module');
+const { appendFileSync } = require('node:fs');
+const [guard, report, ...files] = process.argv.slice(1);
+const load = Module._load;
+let loaded;
+Module._load = function (request, parent, isMain) {
+  loaded.push(Module._resolveFilename(request, parent, isMain));
+  return load.apply(this, arguments);
+};
+for (const file of files) {
+  loaded = [];
+  let failure;
+  try { require(file); } catch (error) { failure = error; }
+  const firstImport = loaded[1];
+  const refused = firstImport === guard && /^QLB tests refuse to run:/.test(failure?.message);
+  const unparsable = firstImport === undefined && failure instanceof SyntaxError;
+  if (refused || unparsable) appendFileSync(report, file + '\\n');
+}
+process.exit();
+`;
+
+function filesThatLoadUnguarded(root: string, files: string[]): string[] {
+  const realRoot = realpathSync(root);
+  const guard = join(realRoot, 'dist-test', 'test-support', 'runtime-guard.js');
+  const report = join(dir, 'stopped.log');
+  writeFileSync(report, '');
+  const bin = join(dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'qlb'), '#!/bin/sh\nexit 97\n', { mode: 0o755 });
+  launch(['-e', GUARD_PROBE, guard, report, ...files.map((file) => join(realRoot, file))], { PATH: bin });
+  const stopped = new Set(readFileSync(report, 'utf8').split('\n'));
+  return files.filter((file) => !stopped.has(join(realRoot, file)));
+}
+
+function assertCoversWhatNodeRuns(root: string, executed: string[], pattern = NODE_TEST_PATTERN): void {
+  assert.deepEqual(filesThatLoadUnguarded(root, discoverTestFiles(root, pattern)), executed);
 }
 
 describe('test runtime wiring', () => {
-  it('loads the guard first in every file a bare `node --test` would run as a test', () => {
+  it('runs the guard first in every file a bare `node --test` would run as a test', () => {
     const discovered = discoverTestFiles(ROOT);
-    assert.ok(discovered.filter((file) => file.startsWith('dist-test/test/')).length > 200);
-    assert.deepEqual(discovered.filter((file) => !loadsGuardFirst(ROOT, file)), []);
+    const compiled = globSync('test/**/*.ts', { cwd: ROOT }).map((file) => `dist-test/${file.split(sep).join('/').replace(/ts$/, 'js')}`);
+    assert.deepEqual(compiled.filter((file) => !discovered.includes(file)), []);
+    assert.deepEqual(filesThatLoadUnguarded(ROOT, discovered), []);
+    assert.deepEqual(readdirSync(fakeHome), []);
   });
 
   it('flags a file that loads without running the guard first, whatever its text says', () => {
@@ -266,6 +300,7 @@ describe('test runtime wiring', () => {
       'never-called.test.js': `() => { ${load} };\n${CANARY_BODY}`,
       'swallowed.test.js': `try { ${load} } catch {}\n${CANARY_BODY}`,
       'late.test.js': `require('node:test');\n${load}\n${CANARY_BODY}`,
+      'syntax-error-later.test.js': `${CANARY_BODY}\nJSON.parse('{');`,
     };
     const tests = join(dir, 'dist-test', 'test');
     mkdirSync(join(dir, 'dist-test', 'test-support'), { recursive: true });
@@ -279,25 +314,26 @@ describe('test runtime wiring', () => {
     rmSync(join(fakeHome, '.qlb'), { recursive: true });
 
     const unguarded = Object.keys(planted).filter((name) => name !== 'guarded.test.js').map((name) => `dist-test/test/${name}`);
-    assert.deepEqual(discoverTestFiles(dir).filter((file) => !loadsGuardFirst(dir, file)).sort(), unguarded.sort());
+    assert.deepEqual(filesThatLoadUnguarded(dir, discoverTestFiles(dir)), unguarded.sort());
   });
 
-  it('covers exactly the files Node executes, whatever they contain', () => {
-    const executable = ['test.mjs', 'test-a.cjs', 'a-test.js', 'a_test.js', 'a.test.js', 'sub/a.test.ts', 'test/a.ts',
+  it('covers exactly the files Node executes', () => {
+    const planted = ['test.mjs', 'test-a.cjs', 'a-test.js', 'a_test.js', 'a.test.js', 'sub/a.test.ts', 'test/a.ts',
       'test/support/probe.test.cjs', 'test/support/plain.cjs', 'test/fixtures/plain.cjs', 'dist-test/test/a.test.js',
-      'dist-test/test/support/plain.js', 'test-support/probe.test.cjs'];
-    const ignored = ['node_modules/a.test.js', 'test-support/plain.cjs', 'test-support/fixtures/plain.js', 'dist-test/test-support/plain.js'];
-    for (const name of [...executable, ...ignored]) {
+      'dist-test/test/support/plain.js', 'test-support/probe.test.cjs',
+      'node_modules/a.test.js', 'test-support/plain.cjs', 'test-support/fixtures/plain.js', 'dist-test/test-support/plain.js'];
+    for (const name of planted) {
       mkdirSync(dirname(join(dir, name)), { recursive: true });
       writeFileSync(join(dir, name), "import('node:fs').then(({ appendFileSync }) => appendFileSync(process.env.EXECUTED, `${process.argv[1]}\n`));\n");
     }
     const log = join(dir, 'executed.log');
     const run = launch(['--test'], { EXECUTED: log });
     assert.equal(run.status, 0, run.output);
-    const executed = readFileSync(log, 'utf8').trim().split('\n').map((file) => relative(realpathSync(dir), realpathSync(file)).split(sep).join('/'));
-    const runnable = executable.filter((name) => process.features.typescript || !name.endsWith('.ts'));
-    assert.deepEqual(executed.sort(), runnable.sort());
-    assert.deepEqual(discoverTestFiles(dir).filter((file) => !loadsGuardFirst(dir, file)).sort(), executable.sort());
+    const executed = readFileSync(log, 'utf8').trim().split('\n').map((file) => relative(realpathSync(dir), realpathSync(file)).split(sep).join('/')).sort();
+    assertCoversWhatNodeRuns(dir, executed);
+    for (const [pattern, misjudged] of [['**/*.test.*', /'test\/support\/plain\.cjs'/], ['**/*.{js,mjs,cjs,ts}', /'test-support\/plain\.cjs'/]] as const) {
+      assert.throws(() => assertCoversWhatNodeRuns(dir, executed, pattern), { code: 'ERR_ASSERTION', message: misjudged });
+    }
   });
 
   it('keeps tests from looking up the account home, which ignores the pinned HOME', () => {
