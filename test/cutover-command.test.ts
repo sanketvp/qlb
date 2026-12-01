@@ -157,17 +157,16 @@ const DEPLOYED = { 'pi.deployedAt': String(Date.parse('Sat Oct 25 12:00:00 2025'
 const PI_STARTED_BEFORE_DEPLOY = '  101 Sat Oct 25 11:59:59 2025 pi\n';
 const PI_STARTED_AFTER_DEPLOY = '  102 Sat Oct 25 12:00:01 2025 pi\n';
 
-function preparePiCommit(dbPath: string, config: Record<string, string>, sharedTarget = true): void {
+function preparePiCommit(dbPath: string, config: Record<string, string>, targetProvider = 'anthropic'): void {
   prepareDeferredCommit(dbPath);
   const store = openStore(dbPath);
   try {
     for (const provider of PI_PROVIDERS) store.setConfig(`pi.${provider}.state`, 'migrated');
     for (const [key, value] of Object.entries(config)) store.setConfig(key, value);
-    if (!sharedTarget) return;
     const db = new DatabaseSync(dbPath);
     try {
       db.prepare('INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at) VALUES (?, ?, ?, ?, ?)')
-        .run('anthropic', 'pool', 'claude-a', 'fp', 1);
+        .run(targetProvider, 'pool', 'claude-a', 'fp', 1);
     } finally { db.close(); }
   } finally { store.close(); }
 }
@@ -209,10 +208,10 @@ for (const route of [['--pi-deferred'], []]) {
     }
   });
 
-  test(`${label} without a shared Pi target does not depend on Pi sessions`, async () => {
+  test(`${label} without a shared Anthropic target does not depend on Pi sessions`, async () => {
     const f = fixture();
     try {
-      preparePiCommit(f.dbPath, DEPLOYED, false);
+      preparePiCommit(f.dbPath, DEPLOYED, 'openai-codex');
       const command = createCutoverCommand({ piProcessList: () => PI_STARTED_BEFORE_DEPLOY });
 
       assert.equal(await command.execute!(['commit', ...route, '--json'], f.context), 0);
