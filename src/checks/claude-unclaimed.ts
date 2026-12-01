@@ -41,7 +41,7 @@ export async function claudeUnclaimedCheck(
 
   const forDeadSlot = entries.filter((entry) => entry.accountId !== null && deadLineageByAccount.has(entry.accountId)
     && (entry.consumedFp === '' || entry.consumedFp === deadLineageByAccount.get(entry.accountId)));
-  const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS && !forDeadSlot.includes(entry));
+  const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS);
   const restore = (stashes: typeof entries): string => stashes.map((entry) =>
     `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
   const warnings: string[] = [];
