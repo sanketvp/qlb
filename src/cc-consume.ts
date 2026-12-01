@@ -19,7 +19,7 @@ import {
   serializeCredentialBlob,
   type HttpRequestDescription,
 } from './anthropic-oauth';
-import { withClaudeConsumeLock, withClaudeSwitchLock } from './cc-locks';
+import { CLAUDE_LOCKED_POST_TIMEOUT_MS, withClaudeConsumeLock, withClaudeSwitchLock } from './cc-locks';
 import { ClaudeSlots, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
 
 export interface RefreshHttpResponse {
@@ -68,9 +68,8 @@ export interface ConsumeClaudeSlotInput {
   accountId: string;
   /** Credential read by the caller before it entered the consume gate. */
   snapshot: string;
-  rejectedLineages?: ReadonlySet<string>;
-  /** Set while Claude Code's credential locks are held. The POST is then kept short and needs this to be true. */
-  loginUnchanged?: () => Promise<boolean>;
+  beforePost?: (credential: string, consumedFp: string) => Promise<ConsumeGateResult | null>;
+  postTimeoutMs?: number;
 }
 
 function slotMissing(error: unknown): boolean {
@@ -94,9 +93,9 @@ export function defaultStashTimestamp(now: number): string {
 }
 
 /**
- * Spend an inactive slot's refresh token exactly once: locked re-read, unlocked
- * POST, then locked CAS/persist (or S36 stash). This is an exact N8 port:
- * only a *changed and non-expired* access token skips the POST.
+ * Spend an inactive slot's refresh token exactly once: locked re-read, POST,
+ * then locked CAS/persist (or S36 stash). As in N8, only a *changed and
+ * non-expired* access token skips the POST.
  */
 export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotInput): Promise<ConsumeGateResult> {
   const now = deps.now;
@@ -142,11 +141,11 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       // Lineage remains refresh-token based, but the CAS must guard all bytes:
       // a concurrent access-token/expiry update may retain the refresh token.
       const consumedContentFingerprint = reread.contentFingerprint;
-      const request = buildRefreshRequest(reread.credential, input.loginUnchanged ? 6_000 : undefined);
+      const request = buildRefreshRequest(reread.credential, input.postTimeoutMs);
       if (request.kind === 'no_refresh_token') return { kind: 'dead', consumedFp, deadReason: 'no_refresh_token' };
       if (request.kind !== 'request') return { kind: 'transient', consumedFp };
-      if (input.rejectedLineages?.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
-      if (input.loginUnchanged && !await input.loginUnchanged()) return { kind: 'busy', consumedFp };
+      const instead = await input.beforePost?.(reread.credential, consumedFp);
+      if (instead) return instead;
 
       let response: RefreshHttpResponse;
       // Keep a pre-POST clock fallback so a faulty injected clock cannot
@@ -272,20 +271,25 @@ export async function consumeClaudeSlotOrStash(
     consumeLock(() => switchLock(() => deps.withCredentialLocks(async () => {
       if (!await loginUnchanged()) return { kind: 'busy' };
       await adopt?.();
-      return consumeClaudeSlot(
-        { ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld },
-        { ...input, rejectedLineages, loginUnchanged },
-      );
+      return consumeClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld }, {
+        ...input,
+        postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
+        beforePost: async (_credential, consumedFp) => {
+          if (rejectedLineages.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
+          return await loginUnchanged() ? null : { kind: 'busy', consumedFp };
+        },
+      });
     })));
-  const heldFp = credentialFingerprint(input.snapshot);
   try {
-    let result: ConsumeGateResult;
-    if (heldFp && deps.slots.identityAdopted(input.accountId, heldFp)) {
-      const adoption = await deps.stashAdoption(input.snapshot);
+    let result = await consumeClaudeSlot(deps, {
+      ...input,
+      beforePost: async (credential, consumedFp) => deps.slots.identityAdopted(input.accountId, consumedFp)
+        ? { kind: 'busy', consumedFp, credential } : null,
+    });
+    if (result.kind === 'busy' && result.credential !== undefined) {
+      const adoption = await deps.stashAdoption(result.credential);
       if (adoption.kind !== 'now') return { kind: 'busy' };
       result = await spendWhile(adoption.loginUnchanged);
-    } else {
-      result = await consumeClaudeSlot(deps, { ...input, rejectedLineages });
     }
     for (;;) {
       const deadFp = result.consumedFp;
