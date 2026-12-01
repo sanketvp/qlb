@@ -1,21 +1,27 @@
 import { existsSync } from 'node:fs';
+import { uptime } from 'node:os';
 import { join } from 'node:path';
 
-import { productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent } from '../cswap-agent';
+import { processLstart, stillTheSameProcess } from '../codex-sessions';
+import { productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
 import { runUndoCswapCommand, type UndoCswapCommandDependencies } from './undo-cswap';
 import {
   abortCutoverBegin,
   assertAdmitted,
-  beginCutover,
+  claimCutoverBegin,
   completeCutoverBegin,
   commitCutover,
   CUTOVER_BEGIN_IN_PROGRESS,
   phase,
   phaseForConnection,
+  readCutoverBeginOwner,
+  startCutoverBegin,
+  type CutoverBeginOwner,
+  type LifecycleRow,
 } from '../lifecycle';
 import { qlbHomeDir } from '../home';
 import { currentReleaseSha, readReleaseManifest } from '../release';
-import { openStore, openStoreConnection, readOnlySchemaRefusal } from '../store';
+import { openStore, openStoreConnection, readOnlySchemaRefusal, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 function json(ctx: CommandContext, value: unknown): void {
@@ -46,16 +52,75 @@ function currentReleaseManifestSha(ctx: CommandContext): string | undefined {
   return current == null ? undefined : readReleaseManifest(join(appDir, current))?.sha;
 }
 
+interface CutoverBeginResult {
+  ok: boolean;
+  code?: string;
+  state: string;
+  warning?: string;
+  nextStep?: string;
+}
+
+async function ownProcess(): Promise<CutoverBeginOwner> {
+  const lstart = await processLstart(process.pid);
+  if (!lstart) throw new Error('cutover-begin-owner-unreadable');
+  return { pid: process.pid, lstart };
+}
+
+/**
+ * Puts C-swap back, then ends the begin as `aborted`. Restoring covers every
+ * step a begin can have reached, including a move that threw after its rename.
+ * The marker remains if restoration fails, so commit cannot claim a possibly
+ * restored external state.
+ */
+async function compensateBegin(
+  store: Store, id: number, owner: CutoverBeginOwner, agent: CswapAgent, failureCode: string,
+): Promise<CutoverBeginResult> {
+  let restored: CswapAgentResult;
+  try { restored = await agent.restorePlist(); } catch { restored = { ok: false }; }
+  // With no plist on disk there is nothing to put back, and waiting cannot change that.
+  const missing = restored.code === 'cswap-plist-missing';
+  if (!restored.ok && !missing) return { ok: false, code: 'cswap-restore-failed', state: phase(store).state };
+  const aborted = abortCutoverBegin(store, id, owner, failureCode);
+  if (!aborted.ok) return { ok: false, code: aborted.code, state: aborted.row!.state };
+  return {
+    ok: false, code: failureCode, state: 'aborted',
+    ...(missing ? { warning: 'cswap-plist-missing; reinstall C-swap by hand if you still use it' } : {}),
+  };
+}
+
+/** A marker without a readable owner can only be judged by the boot it was written in. */
+async function beginIsDead(row: LifecycleRow, owner: CutoverBeginOwner | null): Promise<boolean> {
+  if (owner) return !(await stillTheSameProcess(owner));
+  return row.beganAt < Date.now() - uptime() * 1000;
+}
+
+/** Backs out a begin whose process died before it could complete or compensate. */
+async function recoverInterruptedBegin(store: Store, row: LifecycleRow, agent: CswapAgent): Promise<CutoverBeginResult> {
+  const refused = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
+  const { raw, owner } = readCutoverBeginOwner(store, row.id);
+  if (!(await beginIsDead(row, owner))) return refused;
+  const self = await ownProcess();
+  if (!claimCutoverBegin(store, row.id, raw, self)) return refused;
+  // The dead begin's bootout may still be tearing the job down, and restorePlist
+  // does not bootstrap a job that launchd still lists.
+  const bootout = await agent.bootout();
+  if (!bootout.ok) return { ok: false, code: bootout.code ?? 'cswap-agent-failed', state: row.state };
+  const result = await compensateBegin(store, row.id, self, agent, 'cutover-begin-interrupted');
+  return result.state === 'aborted' ? { ...result, nextStep: `qlb lifecycle close ${row.id} --note <why>` } : result;
+}
+
 /** Exported for AC49's injected C-swap-agent fake. */
-export async function cutoverBegin(storePath: string, agent: CswapAgent = unavailableCswapAgent): Promise<{ ok: boolean; code?: string; state: string }> {
+export async function cutoverBegin(storePath: string, agent: CswapAgent = unavailableCswapAgent): Promise<CutoverBeginResult> {
   const store = openStore(storePath);
   try {
     const admission = assertAdmitted(store, 'cutover-begin');
+    if (admission.code === CUTOVER_BEGIN_IN_PROGRESS) return await recoverInterruptedBegin(store, admission.row!, agent);
     if (!admission.ok) return { ok: false, code: admission.code, state: admission.row!.state };
 
+    const owner = await ownProcess();
     let row;
     try {
-      row = beginCutover(store, Date.now(), CUTOVER_BEGIN_IN_PROGRESS);
+      row = startCutoverBegin(store, owner);
     } catch (err) {
       // The partial unique index is the cross-process backstop after admission.
       const message = err instanceof Error ? err.message : String(err);
@@ -80,24 +145,13 @@ export async function cutoverBegin(storePath: string, agent: CswapAgent = unavai
       failureCode = err instanceof Error ? err.message : String(err);
     }
     if (failureCode == null) {
-      const completed = completeCutoverBegin(store, row.id);
+      const completed = completeCutoverBegin(store, row.id, owner);
       return completed.ok
         ? { ok: true, state: completed.row!.state }
         : { ok: false, code: completed.code, state: completed.row!.state };
     }
 
-    // restorePlist is the compensation for every successful preceding step and
-    // also covers a move that threw after its rename. The in-progress marker
-    // remains if restoration fails, so commit cannot claim a possibly restored
-    // external state.
-    let restored = false;
-    try { restored = (await agent.restorePlist()).ok; } catch { /* recorded below */ }
-    if (restored) {
-      const aborted = abortCutoverBegin(store, row.id, failureCode);
-      if (aborted.ok) return { ok: false, code: failureCode, state: 'aborted' };
-      return { ok: false, code: aborted.code, state: aborted.row!.state };
-    }
-    return { ok: false, code: 'cswap-restore-failed', state: phase(store).state };
+    return await compensateBegin(store, row.id, owner, agent, failureCode);
   } finally { store.close(); }
 }
 
@@ -114,7 +168,25 @@ function defaultMakeAgent(ctx: CommandContext): CswapAgent {
   return productionLaunchctlCswapAgent(ctx.home, qlbHomeDir(ctx.env), ctx.config.cswapSequencePath);
 }
 
+function printFollowUp(ctx: CommandContext, { warning, nextStep }: CutoverBeginResult): void {
+  if (warning) ctx.stderr(`warning: ${warning}`);
+  if (nextStep) ctx.stderr(`next: ${nextStep}`);
+}
+
+/** An abort succeeds when the interrupted begin ends `aborted`. */
+function reportRecoveryAbort(ctx: CommandContext, result: CutoverBeginResult, asJson: boolean): number {
+  const { code, state, warning, nextStep } = result;
+  const aborted = state === 'aborted';
+  if (asJson) json(ctx, aborted ? { ok: true, state, warning, nextStep } : { ok: false, code });
+  else {
+    ctx.stderr(aborted ? `cutover aborted: ${code}` : `cutover abort refused: ${code}`);
+    printFollowUp(ctx, result);
+  }
+  return aborted ? 0 : 3;
+}
+
 async function execute(args: string[], ctx: CommandContext, deps: CutoverCommandDeps): Promise<number> {
+  const makeAgent = deps.makeAgent ?? defaultMakeAgent;
   const [subcommand, ...rest] = args;
   const beginArgs = subcommand === 'begin' ? parseBeginArgs(rest) : null;
   if (subcommand === 'begin' && beginArgs) {
@@ -141,9 +213,12 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
       else ctx.stderr(result.ok ? 'cutover begin dry-run: preconditions pending later slices' : `cutover begin refused: phase=${current.state}`);
       return result.ok ? 0 : 3;
     }
-    const result = await cutoverBegin(ctx.config.dbPath, (deps.makeAgent ?? defaultMakeAgent)(ctx));
+    const result = await cutoverBegin(ctx.config.dbPath, makeAgent(ctx));
     if (beginArgs.json) json(ctx, result);
-    else ctx.stderr(result.ok ? 'cutover begin admitted' : `cutover begin refused: ${result.code}`);
+    else {
+      ctx.stderr(result.ok ? 'cutover begin admitted' : `cutover begin refused: ${result.code}`);
+      printFollowUp(ctx, result);
+    }
     return result.ok ? 0 : 3;
   }
   const commitArgs = subcommand === 'commit' ? parseCommitArgs(rest) : null;
@@ -165,6 +240,10 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
     const store = openStore(ctx.config.dbPath);
     try {
       const admission = assertAdmitted(store, 'cutover-abort');
+      if (admission.code === CUTOVER_BEGIN_IN_PROGRESS) {
+        const result = await recoverInterruptedBegin(store, admission.row!, makeAgent(ctx));
+        return reportRecoveryAbort(ctx, result, rest[0] === '--json');
+      }
       if (!admission.ok) {
         const code = admission.code ?? `phase=${phase(store).state}`;
         if (rest[0] === '--json') json(ctx, { ok: false, code });
@@ -174,7 +253,7 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
     } finally { store.close(); }
     return runUndoCswapCommand(rest, ctx, {
       ...deps.undoCswap,
-      cswapAgent: deps.undoCswap?.cswapAgent ?? (deps.makeAgent ?? defaultMakeAgent)(ctx),
+      cswapAgent: deps.undoCswap?.cswapAgent ?? makeAgent(ctx),
     });
   }
   ctx.stderr('usage: qlb cutover begin|commit [--pi-deferred] [--json]|abort [--json]');

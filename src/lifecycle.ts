@@ -23,6 +23,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const OPEN_STATES = ['cutting-over', 'cutover', 'undoing', 'rolled-back', 'retired', 'aborted'];
 export const PI_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter'] as const;
 export const CUTOVER_BEGIN_IN_PROGRESS = 'cutover-begin-in-progress';
+const CUTOVER_BEGIN_OWNER_KEY = 'cutover.beginOwner';
 /** The terminal hand-back state is durable, but C-swap has not been restored yet. */
 export const CSWAP_RESTORE_PENDING = 'cswap-restore-pending';
 /** Operator guidance when lifecycle close meets the C-swap restore fence. */
@@ -226,13 +227,11 @@ export function transition(store: Store, to: LifecycleState, now: number = Date.
   return { ok: true, row: phase(store) };
 }
 
-export function beginCutover(store: Store, now: number = Date.now(), note: string | null = null): LifecycleRow {
+function insertCuttingOver(db: DatabaseSync, now: number, note: string | null): LifecycleRow {
   try {
-    return withDb(store, (db) => {
-      const result = db.prepare('INSERT INTO lifecycle (state, began_at, note) VALUES (?, ?, ?)').run('cutting-over', now, note);
-      const row = db.prepare('SELECT * FROM lifecycle WHERE id = ?').get(Number(result.lastInsertRowid)) as Record<string, unknown>;
-      return rowFromSql(row);
-    });
+    const result = db.prepare('INSERT INTO lifecycle (state, began_at, note) VALUES (?, ?, ?)').run('cutting-over', now, note);
+    const row = db.prepare('SELECT * FROM lifecycle WHERE id = ?').get(Number(result.lastInsertRowid)) as Record<string, unknown>;
+    return rowFromSql(row);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.includes('lifecycle_one_open')) throw err;
@@ -240,6 +239,10 @@ export function beginCutover(store: Store, now: number = Date.now(), note: strin
     (constraint as Error & { code?: string }).code = 'SQLITE_CONSTRAINT';
     throw constraint;
   }
+}
+
+export function beginCutover(store: Store, now: number = Date.now()): LifecycleRow {
+  return withDb(store, (db) => insertCuttingOver(db, now, null));
 }
 
 /** Install the retirement fence only after retire-cswap has durably recorded its journal. */
@@ -426,19 +429,77 @@ export async function withRetirementMutationLock<T>(
   }
 }
 
-export function completeCutoverBegin(store: Store, id: number): LifecycleResult {
-  const changed = withDb(store, (db) => db.prepare(
+/** The process that owns an unfinished begin, in the form `stillTheSameProcess` compares. */
+export interface CutoverBeginOwner {
+  pid: number;
+  lstart: string;
+}
+
+function ownerValue(lifecycleId: number, owner: CutoverBeginOwner): string {
+  return JSON.stringify({ lifecycleId, pid: owner.pid, lstart: owner.lstart });
+}
+
+function writeOwner(db: DatabaseSync, value: string): void {
+  db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(CUTOVER_BEGIN_OWNER_KEY, value);
+}
+
+/** Opens the cutover row behind the in-progress marker and records who must clear it. */
+export function startCutoverBegin(store: Store, owner: CutoverBeginOwner, now: number = Date.now()): LifecycleRow {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const row = insertCuttingOver(db, now, CUTOVER_BEGIN_IN_PROGRESS);
+    writeOwner(db, ownerValue(row.id, owner));
+    return row;
+  });
+}
+
+/** `raw` is the value to claim against; `owner` is null when it does not name this row's owner. */
+export function readCutoverBeginOwner(store: Store, id: number): { raw: string | null; owner: CutoverBeginOwner | null } {
+  const raw = withDb(store, (db) => configValue(db, CUTOVER_BEGIN_OWNER_KEY));
+  if (raw === null) return { raw, owner: null };
+  let value: Partial<CutoverBeginOwner & { lifecycleId: number }> | null;
+  try { value = JSON.parse(raw); } catch { return { raw, owner: null }; }
+  if (value?.lifecycleId !== id || !Number.isSafeInteger(value.pid) || value.pid! <= 0
+    || typeof value.lstart !== 'string' || value.lstart === '') return { raw, owner: null };
+  return { raw, owner: { pid: value.pid!, lstart: value.lstart } };
+}
+
+/** Takes over a dead begin. False when another recovery claimed it, or it ended, since `previousRaw` was read. */
+export function claimCutoverBegin(store: Store, id: number, previousRaw: string | null, owner: CutoverBeginOwner): boolean {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const current = phaseForConnection(db);
+    if (current.id !== id || current.state !== 'cutting-over' || current.note !== CUTOVER_BEGIN_IN_PROGRESS) return false;
+    if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== previousRaw) return false;
+    writeOwner(db, ownerValue(id, owner));
+    return true;
+  });
+}
+
+/** Clears the marker through `update`, only while `owner` still owns it. */
+function endCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, update: (db: DatabaseSync) => number | bigint): boolean {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== ownerValue(id, owner) || update(db) !== 1) return false;
+    db.prepare('DELETE FROM config WHERE key = ?').run(CUTOVER_BEGIN_OWNER_KEY);
+    return true;
+  });
+}
+
+export function completeCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner): LifecycleResult {
+  const completed = endCutoverBegin(store, id, owner, (db) => db.prepare(
     "UPDATE lifecycle SET note = NULL WHERE id = ? AND state = 'cutting-over' AND note = ?",
   ).run(id, CUTOVER_BEGIN_IN_PROGRESS).changes);
-  if (changed !== 1) return { ok: false, code: 'cutover-begin-state-lost', row: phase(store) };
+  if (!completed) return { ok: false, code: 'cutover-begin-state-lost', row: phase(store) };
   return { ok: true, row: phase(store) };
 }
 
-export function abortCutoverBegin(store: Store, id: number, failureCode: string, now: number = Date.now()): LifecycleResult {
-  const changed = withDb(store, (db) => db.prepare(
+export function abortCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, failureCode: string, now: number = Date.now()): LifecycleResult {
+  const aborted = endCutoverBegin(store, id, owner, (db) => db.prepare(
     "UPDATE lifecycle SET state = 'aborted', rollback_at = ?, pre_fence_state = 'cutting-over', note = ? WHERE id = ? AND state = 'cutting-over' AND note = ?",
   ).run(now, `cutover begin failed: ${failureCode}`, id, CUTOVER_BEGIN_IN_PROGRESS).changes);
-  if (changed !== 1) return { ok: false, code: 'transition=cutting-over->aborted', row: phase(store) };
+  if (!aborted) return { ok: false, code: 'transition=cutting-over->aborted', row: phase(store) };
   return { ok: true, row: phase(store) };
 }
 

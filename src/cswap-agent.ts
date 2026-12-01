@@ -79,6 +79,7 @@ const COOPERATIVE_WAIT_MS = 60_000;
 const LOCK_WAIT_MS = 5 * 60_000;
 const TERM_WAIT_MS = 10_000;
 const POLL_MS = 100;
+const BOOTOUT_POLLS = 900;
 
 function survivorCode(processes: CswapProcess[]): string {
   const pids = processes.map(({ pid }) => pid).join(' ');
@@ -451,7 +452,16 @@ export function launchctlCswapAgent(deps: LaunchctlCswapAgentDependencies): Cswa
   const plist = () => join(deps.home(), 'Library', 'LaunchAgents', CSWAP_PLIST);
   const backup = () => join(deps.qlbHome(), '.qlb', 'backups', 'cswap-plist', CSWAP_PLIST);
   return {
-    bootout: () => operation(deps, ['bootout', `${domain()}/${CSWAP_AGENT_LABEL}`], true),
+    // launchctl bootout can return before launchd has finished tearing the job down.
+    bootout: async () => {
+      const requested = operation(deps, ['bootout', `${domain()}/${CSWAP_AGENT_LABEL}`], true);
+      if (!requested.ok) return requested;
+      for (let poll = 0; poll < BOOTOUT_POLLS; poll += 1) {
+        if (inspectCswapAgent(deps) === 'not-loaded') return { ok: true };
+        await deps.sleep(POLL_MS);
+      }
+      return { ok: false, code: 'cswap-bootout-timeout' };
+    },
     disable: () => operation(deps, ['disable', `${domain()}/${CSWAP_AGENT_LABEL}`], true),
     movePlist: () => {
       const source = plist();

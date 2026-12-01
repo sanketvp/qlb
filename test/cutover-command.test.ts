@@ -236,7 +236,7 @@ test('direct cutover abort observes the cutover-begin in-progress fence', async 
   try {
     const store = openStore(f.dbPath);
     try {
-      beginCutover(store, 10);
+      beginCutover(store, Date.now());
       const db = new DatabaseSync(f.dbPath);
       try { db.prepare('UPDATE lifecycle SET note = ?').run(CUTOVER_BEGIN_IN_PROGRESS); } finally { db.close(); }
     } finally { store.close(); }
