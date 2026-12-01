@@ -95,7 +95,7 @@ export interface UnclaimedIndexWriteOptions {
   directorySync?: (path: string) => Promise<void>;
 }
 
-async function fsyncDirectory(path: string, options: UnclaimedIndexWriteOptions): Promise<void> {
+export async function fsyncDirectory(path: string, options: UnclaimedIndexWriteOptions = {}): Promise<void> {
   // Node cannot fsync a directory handle on Windows. Its durability contract
   // is unavailable there, while other platforms must still surface failures.
   if ((options.platform ?? process.platform) === 'win32') return;

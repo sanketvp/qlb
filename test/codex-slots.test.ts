@@ -1,14 +1,16 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { link, open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
 import { createCodexAdapter } from '../src/adapters/codex';
+import { consumeCodexSlot } from '../src/codex-consume';
 import {
   KeychainBackedOff,
   KeychainReadBackoff,
@@ -26,6 +28,7 @@ import {
 } from '../src/codex-slots';
 import { snapshotsFromStore } from '../src/resolve';
 import { openStore } from '../src/store';
+import { recordStash } from '../src/unclaimed-index';
 
 function jwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
@@ -909,5 +912,346 @@ describe('Codex slots and import-active', () => {
       rmSync(home, { recursive: true, force: true });
       rmSync(codexHome, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Codex stash file fallback durability', () => {
+  class RefusingKeychain extends MockKeychain {
+    refusing = true;
+    beforeRefusal?: () => void;
+
+    override setSync(service: string, account: string, value: string): void {
+      if (!this.refusing) return super.setSync(service, account, value);
+      this.beforeRefusal?.();
+      throw new Error('fixture Keychain write refused');
+    }
+  }
+
+  const successor = parsedDocument('successor');
+  const successorFp = codexFingerprint(successor);
+  const accountId = planImportActiveCodex(successor).slotId;
+  const body = JSON.stringify({ credential: successor, consumedFp: successorFp });
+
+  const fallbackWriters = [
+    {
+      name: 'a new stash',
+      stashId: 'new-stash',
+      reserve: async (_root: string) => {},
+      write: (slots: CodexSlots) => slots.stashUnclaimedDurably('new-stash', successor, successorFp, accountId),
+    },
+    {
+      name: 'a reserved stash',
+      stashId: 'reserved-stash-unknown',
+      reserve: async (root: string) => {
+        await recordStash(root, {
+          provider: 'openai-codex', accountId, stashId: 'reserved-stash-unknown', consumedFp: successorFp,
+          location: 'keychain', createdAt: 1,
+        });
+      },
+      write: (slots: CodexSlots) => slots.ensureUnclaimedStash(successor, 2),
+    },
+  ];
+  const writers = [
+    ...fallbackWriters,
+    {
+      name: 'an emergency stash',
+      reserve: async (_root: string) => {},
+      write: (slots: CodexSlots) => slots.stashSuccessorEmergency(accountId, successor, successorFp, 2),
+    },
+  ];
+
+  const syncTargets = [
+    {
+      name: 'body',
+      inodes: (_home: string, root: string) => bodyFiles(root).map((name) => statSync(join(root, name)).ino),
+    },
+    { name: 'stash directory', inodes: (_home: string, root: string) => [statSync(root).ino] },
+    { name: 'stash directory parent', inodes: (home: string, _root: string) => [statSync(home).ino] },
+  ];
+
+  async function withRefusingKeychain(
+    run: (h: { home: string; root: string; keychain: RefusingKeychain; slots: CodexSlots }) => Promise<void>,
+  ): Promise<void> {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-codex-stash-fallback-'));
+    const root = join(home, 'unclaimed');
+    const keychain = new RefusingKeychain();
+    try {
+      await run({ home, root, keychain, slots: new CodexSlots({ keychain, stashDir: root }) });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  async function beforeEachSync(t: TestContext, hook: (inode: number) => void): Promise<void> {
+    const handle = await open(tmpdir(), 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = prototype.sync;
+    t.mock.method(prototype, 'sync', async function (this: FileHandle) {
+      hook(fstatSync(this.fd).ino);
+      await sync.call(this);
+    });
+  }
+
+  function onBodyOpen(t: TestContext, root: string, change: (handle: FileHandle) => void): void {
+    const fsPromises = require('node:fs/promises') as { open: typeof open };
+    const originalOpen = fsPromises.open;
+    t.mock.method(fsPromises, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await originalOpen(...args);
+      if (dirname(String(args[0])) === root && args[1] === 'wx') change(handle);
+      return handle;
+    });
+  }
+
+  function failAfter(handle: FileHandle, step: 'sync' | 'close'): void {
+    const original = handle[step].bind(handle);
+    handle[step] = async () => {
+      await original();
+      throw new Error(`fixture ${step} failed`);
+    };
+  }
+
+  function failPublication(t: TestContext, root: string): void {
+    const fsPromises = require('node:fs/promises') as { link: typeof link };
+    const originalLink = fsPromises.link;
+    t.mock.method(fsPromises, 'link', async (...args: Parameters<typeof link>) => {
+      if (dirname(String(args[1])) === root) throw new Error('fixture link failed');
+      await originalLink(...args);
+    });
+  }
+
+  function assertOnlyUnpublishedBody(root: string, expected: string, published: readonly string[] = []): void {
+    const unpublished = bodyFiles(root).filter((name) => !name.endsWith('.json'));
+    assert.deepEqual(unpublished.map((name) => readFileSync(join(root, name), 'utf8')), [expected]);
+    assert.equal(statSync(join(root, unpublished[0])).mode & 0o777, 0o600);
+    assert.deepEqual(bodyFiles(root).filter((name) => name.endsWith('.json')), published);
+  }
+
+  function bodyFiles(root: string): string[] {
+    return readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name);
+  }
+
+  async function assertOnlyReadableBody(root: string, slots: CodexSlots): Promise<string> {
+    const [name, ...others] = bodyFiles(root);
+    assert.deepEqual(others, []);
+    assert.match(name, /\.json$/);
+    assert.equal((await slots.readUnclaimedDurable(name.slice(0, -'.json'.length))).fingerprint, successorFp);
+    return join(root, name);
+  }
+
+  for (const writer of writers) {
+    it(`${writer.name} reaches disk whole before its name exists, and its name before success`, async (t) => {
+      await withRefusingKeychain(async ({ home, root, slots }) => {
+        await writer.reserve(root);
+        const bodySyncs: { contents: string; published: boolean }[] = [];
+        const namesAtRootSync: string[][] = [];
+        const namesAtHomeSync: string[][] = [];
+        await beforeEachSync(t, (inode) => {
+          const names = bodyFiles(root);
+          if (inode === statSync(root).ino) namesAtRootSync.push(names);
+          if (inode === statSync(home).ino) namesAtHomeSync.push(readdirSync(home));
+          const synced = names.find((name) => statSync(join(root, name)).ino === inode);
+          if (synced) {
+            bodySyncs.push({
+              contents: readFileSync(join(root, synced), 'utf8'),
+              published: names.some((name) => name.endsWith('.json')),
+            });
+          }
+        });
+
+        await writer.write(slots);
+
+        const published = await assertOnlyReadableBody(root, slots);
+        assert.deepEqual(bodySyncs, [{ contents: body, published: false }]);
+        assert.deepEqual(namesAtRootSync, [[basename(published)]]);
+        assert.deepEqual(namesAtHomeSync, [['unclaimed']]);
+        assert.equal(statSync(published).mode & 0o777, 0o600);
+      });
+    });
+
+    for (const target of syncTargets) {
+      it(`${writer.name} whose ${target.name} sync fails is not reported stashed, but its only copy is kept`, async (t) => {
+        await withRefusingKeychain(async ({ home, root, slots }) => {
+          await writer.reserve(root);
+          await beforeEachSync(t, (inode) => {
+            if (target.inodes(home, root).includes(inode)) throw new Error('fixture sync failed');
+          });
+
+          await assert.rejects(writer.write(slots));
+          await assertOnlyReadableBody(root, slots);
+        });
+      });
+    }
+
+    for (const steps of [['close'], ['sync', 'close']] as const) {
+      it(`${writer.name} whose body ${steps.join(' and ')} fails is not reported stashed, but its only copy is kept`, async (t) => {
+        await withRefusingKeychain(async ({ root, slots }) => {
+          await writer.reserve(root);
+          onBodyOpen(t, root, (handle) => { for (const step of steps) failAfter(handle, step); });
+
+          await assert.rejects(writer.write(slots));
+          await assertOnlyReadableBody(root, slots);
+        });
+      });
+    }
+
+    it(`${writer.name} cut short by a failed write keeps the bytes it wrote, unpublished`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        const written = body.slice(0, -1);
+        onBodyOpen(t, root, (handle) => {
+          const writeFile = handle.writeFile.bind(handle);
+          handle.writeFile = async () => {
+            await writeFile(written, 'utf8');
+            throw new Error('fixture write failed');
+          };
+        });
+
+        await assert.rejects(writer.write(slots));
+        assertOnlyUnpublishedBody(root, written);
+      });
+    });
+
+    it(`${writer.name} that cannot be published keeps its only copy, unpublished`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        failPublication(t, root);
+
+        await assert.rejects(writer.write(slots));
+        assertOnlyUnpublishedBody(root, body);
+      });
+    });
+
+    it(`${writer.name} never removes a temp file another writer created`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        const fsPromises = require('node:fs/promises') as { open: typeof open };
+        const originalOpen = fsPromises.open;
+        t.mock.method(fsPromises, 'open', async (...args: Parameters<typeof open>) => {
+          const path = String(args[0]);
+          if (dirname(path) === root && args[1] === 'wx') writeFileSync(path, 'another writer', { mode: 0o600 });
+          return await originalOpen(...args);
+        });
+
+        await assert.rejects(writer.write(slots));
+        assert.deepEqual(bodyFiles(root).map((name) => readFileSync(join(root, name), 'utf8')), ['another writer']);
+      });
+    });
+  }
+
+  for (const reserved of [false, true]) {
+    for (const target of syncTargets) {
+      const name = `${reserved ? 'a reserved' : 'a new'} stash left by a failed ${target.name} sync`;
+
+      it(`${name} is not reported stashed on retry until that sync succeeds`, async (t) => {
+        await withRefusingKeychain(async ({ home, root, keychain, slots }) => {
+          if (reserved) await fallbackWriters[1].reserve(root);
+          let failing = true;
+          let synced = false;
+          await beforeEachSync(t, (inode) => {
+            if (!target.inodes(home, root).includes(inode)) return;
+            if (failing) throw new Error('fixture sync failed');
+            synced = true;
+          });
+
+          await assert.rejects(slots.ensureUnclaimedStash(successor, 2));
+          const later = new CodexSlots({ keychain, stashDir: root });
+          await assert.rejects(later.ensureUnclaimedStash(successor, 3), /unable to persist unclaimed credential/);
+          failing = false;
+          const retried = await later.ensureUnclaimedStash(successor, 4);
+
+          assert.equal(retried.created, false);
+          assert.equal(synced, true);
+          assert.equal(basename(await assertOnlyReadableBody(root, slots)), `${retried.stashId}.json`);
+        });
+      });
+    }
+  }
+
+  for (const writer of fallbackWriters) {
+    it(`${writer.name} never overwrites a body that appears first, nor reports it as its own`, async () => {
+      await withRefusingKeychain(async ({ root, keychain, slots }) => {
+        const first = join(root, `${writer.stashId}.json`);
+        await writer.reserve(root);
+        keychain.beforeRefusal = () => writeFileSync(first, 'first writer', { mode: 0o600 });
+
+        await assert.rejects(writer.write(slots), /unable to persist unclaimed credential/);
+        assert.equal(readFileSync(first, 'utf8'), 'first writer');
+        assertOnlyUnpublishedBody(root, body, [basename(first)]);
+      });
+    });
+  }
+
+  function refreshing(slots: CodexSlots, keychain: RefusingKeychain) {
+    const predecessor = parsedDocument('predecessor');
+    keychain.refusing = false;
+    slots.writeSlot(accountId, predecessor, predecessor);
+    keychain.refusing = true;
+    const spent: unknown[] = [];
+    const consume = () => consumeCodexSlot({
+      accountId, snapshot: predecessor, trigger: 'scheduled', force: true, slots,
+      transport: async (request) => {
+        spent.push(JSON.parse(String(request.body)).refresh_token);
+        return { status: 200, body: JSON.stringify({ refresh_token: 'rotated' }) };
+      },
+    });
+    return { spent, consume };
+  }
+
+  it('a refreshed login whose stash fails to close is adopted by the next consume, without a second request', async (t) => {
+    await withRefusingKeychain(async ({ root, keychain, slots }) => {
+      const { spent, consume } = refreshing(slots, keychain);
+      let failing = true;
+      onBodyOpen(t, root, (handle) => { if (failing) failAfter(handle, 'close'); });
+
+      assert.equal((await consume()).status, 'successor-unpersisted');
+      keychain.refusing = false;
+      failing = false;
+      const recovered = await consume();
+
+      assert.deepEqual(spent, ['predecessor']);
+      assert.equal(recovered.status, 'fresh');
+      assert.equal(slots.readSlot(accountId, { fresh: true }).document.tokens.refresh_token, 'rotated');
+    });
+  });
+
+  for (const target of syncTargets) {
+    it(`a refreshed login left by a failed ${target.name} sync is not reported stashed by a later consume until that sync succeeds`, async (t) => {
+      await withRefusingKeychain(async ({ home, root, keychain, slots }) => {
+        const { spent, consume } = refreshing(slots, keychain);
+        let failing = true;
+        let synced = false;
+        await beforeEachSync(t, (inode) => {
+          if (!target.inodes(home, root).includes(inode)) return;
+          if (failing) throw new Error('fixture sync failed');
+          synced = true;
+        });
+
+        assert.equal((await consume()).status, 'successor-unpersisted');
+        assert.equal((await consume()).status, 'transient');
+        failing = false;
+        assert.equal((await consume()).status, 'stashed');
+
+        assert.equal(synced, true);
+        assert.deepEqual(spent, ['predecessor']);
+        assert.equal(slots.readSlot(accountId, { fresh: true }).document.tokens.refresh_token, 'predecessor');
+      });
+    });
+  }
+
+  it('an orphan -lost- stash its killed writer never synced is synced before recovery returns it', async (t) => {
+    await withRefusingKeychain(async ({ home, root, slots }) => {
+      mkdirSync(root, { mode: 0o700 });
+      writeFileSync(join(root, 'killed-lost-deadbeef.json'), body, { mode: 0o600 });
+      const synced = new Set<string>();
+      await beforeEachSync(t, (inode) => {
+        for (const target of syncTargets) if (target.inodes(home, root).includes(inode)) synced.add(target.name);
+      });
+
+      const found = await slots.findStashedSuccessor(accountId, successorFp);
+
+      assert.equal(found?.stashId, 'killed-lost-deadbeef');
+      assert.deepEqual([...synced].sort(), syncTargets.map((target) => target.name).sort());
+    });
   });
 });

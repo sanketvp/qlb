@@ -276,7 +276,7 @@ const pi = {
   registerCommand() {}, registerShortcut() {},
 };
 await extension(pi);
-const lifecycleContext = { ui: { setStatus() {} }, modelRegistry: { runtime: { setRuntimeApiKey() { return Promise.resolve(); }, removeRuntimeApiKey() { return Promise.resolve(); } } } };
+const lifecycleContext = { ui: { setStatus() {} }, modelRegistry: { getProviderAuthStatus: () => ({ configured: true }), runtime: { setRuntimeApiKey() { return Promise.resolve(); }, removeRuntimeApiKey() { return Promise.resolve(); } } } };
 for (const handler of listeners.get('session_start') || []) await handler({}, lifecycleContext);
 const provider = process.env.CALL_PROVIDER;
 const api = { anthropic: 'anthropic-messages', 'openai-codex': 'openai-codex-responses', xai: 'openai-responses', 'kimi-coding': 'openai-completions', openrouter: 'openai-completions' }[provider];

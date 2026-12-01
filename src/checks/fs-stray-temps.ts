@@ -8,8 +8,12 @@ import { check } from './_check';
 
 export default check('fs:stray-temps');
 
+const UNPUBLISHED_STASH = /^\..+\.tmp\.[1-9]\d*\.[a-f0-9]{16}$/;
+const UNPUBLISHED_STASH_MIN_AGE_MS = 60_000;
+
 export interface StrayTempsCheckOptions {
   directories?: readonly string[];
+  stashRoot?: string;
   exists?: (path: string) => boolean;
   list?: (path: string) => string[];
 }
@@ -38,34 +42,46 @@ export function strayTempDirectories(home = qlbHomeDir()): string[] {
   return directories;
 }
 
+function listUnpublishedStashes(root: string): string[] {
+  const newest = Date.now() - UNPUBLISHED_STASH_MIN_AGE_MS;
+  return readdirSync(root).filter((name) => UNPUBLISHED_STASH.test(name)).map((name) => join(root, name)).filter((path) => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return false;
+    const published = stat.nlink > 1;
+    return !published && stat.size > 0 && stat.mtimeMs <= newest;
+  });
+}
+
 /** Lists abandoned QLB atomic-write temps without reading their contents or mutating the filesystem. */
 export function strayTempsCheck(options: StrayTempsCheckOptions = {}) {
   const exists = options.exists ?? existsSync;
-  const list = options.list ?? listStrayTemps;
-  const paths: string[] = [];
   const unreadableDirectories: string[] = [];
-  const directories = [...new Set((options.directories ?? strayTempDirectories()).map((directory) => resolve(directory)))];
-  for (const directory of directories) {
-    if (!exists(directory)) continue;
+  const scan = (directory: string, list: (path: string) => string[]): string[] => {
+    if (!exists(directory)) return [];
     try {
-      paths.push(...list(directory));
+      return list(directory);
     } catch {
       unreadableDirectories.push(directory);
+      return [];
     }
-  }
-  if (paths.length === 0 && unreadableDirectories.length === 0) {
+  };
+  const directories = [...new Set((options.directories ?? strayTempDirectories()).map((directory) => resolve(directory)))];
+  const paths = directories.flatMap((directory) => scan(directory, options.list ?? listStrayTemps));
+  const unpublishedStashes = options.stashRoot ? scan(options.stashRoot, listUnpublishedStashes) : [];
+  if (paths.length === 0 && unpublishedStashes.length === 0 && unreadableDirectories.length === 0) {
     return {
       name: 'fs:stray-temps' as const, level: 'PASS' as const, message: 'no stray temporary files found',
     };
   }
   const findings = [
     paths.length > 0 ? `${paths.length} stray temporary ${paths.length === 1 ? 'file' : 'files'} found: ${paths.join(', ')}` : '',
+    unpublishedStashes.length > 0 ? `${unpublishedStashes.length} unpublished credential ${unpublishedStashes.length === 1 ? 'stash' : 'stashes'} found, possibly the only copy of a login (do not delete until that login works again): ${unpublishedStashes.join(', ')}` : '',
     unreadableDirectories.length > 0 ? `unable to inspect stray temporary files in ${unreadableDirectories.join(', ')}` : '',
   ].filter(Boolean).join('; ');
   return {
     name: 'fs:stray-temps' as const,
     level: 'WARN' as const,
     message: findings,
-    detail: { paths, unreadableDirectories },
+    detail: { paths, unreadableDirectories, ...(unpublishedStashes.length > 0 ? { unpublishedStashes } : {}) },
   };
 }
