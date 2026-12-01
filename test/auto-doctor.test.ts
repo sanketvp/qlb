@@ -141,28 +141,38 @@ describe('auto doctor (G14)', () => {
     }).level, 'FAIL');
   });
 
-  it('classifies real launchctl missing-service error shapes through an injected seam', () => {
-    assert.equal(inspectCswapAgent({ exec: () => '', uid: () => 501 }), 'loaded');
-    assert.equal(inspectCswapAgent({
+  describe('inspectCswapAgent', () => {
+    const inspect = (failure: { status?: number | null; code?: string; signal?: string; stderr: string } | null, uid = 501) => inspectCswapAgent({
       exec: () => {
-        throw Object.assign(new Error('Command failed: /bin/launchctl print gui/501/com.cswap.auto'), {
-          status: 113, code: undefined,
-        });
-      }, uid: () => 501,
-    }), 'not-loaded');
-    assert.equal(inspectCswapAgent({
-      exec: () => {
-        throw Object.assign(new Error('Command failed: /bin/launchctl print gui/501/com.cswap.auto\nCould not find service'), {
-          status: 113, code: undefined,
-        });
-      }, uid: () => 501,
-    }), 'not-loaded');
-    assert.equal(inspectCswapAgent({
-      exec: () => {
-        throw Object.assign(new Error('Command failed: /bin/launchctl print gui/501/com.cswap.auto\npermission denied'), {
-          status: 1, code: undefined,
-        });
-      }, uid: () => 501,
-    }), 'unknown');
+        if (failure) throw Object.assign(new Error(`Command failed: /bin/launchctl print gui/${uid}/com.cswap.auto\n${failure.stderr}`), failure);
+      },
+      uid: () => uid,
+    });
+    const missing = { status: 113, stderr: 'Bad request.\nCould not find service "com.cswap.auto" in domain for user gui: 501\n' };
+
+    it('is loaded when launchctl print exits 0', () => assert.equal(inspect(null), 'loaded'));
+
+    it('is not loaded when launchctl print exits 113, its status for no such service', () => {
+      assert.equal(inspect(missing), 'not-loaded');
+      assert.equal(inspect({ ...missing, stderr: '' }), 'not-loaded');
+    });
+
+    for (const [name, failure] of [
+      ['a missing configuration', { status: 1, stderr: 'launchctl: required configuration not found\n' }],
+      ['no such process', { status: 3, stderr: 'Print failed: 3: No such process\n' }],
+      ['the service text with another status', { ...missing, status: 1 }],
+      ['a missing domain', { status: 112, stderr: 'Bad request.\nCould not find domain for user gui: 501\n' }],
+      ['a domain that does not support the action', { status: 125, stderr: 'Domain does not support specified action\n' }],
+      ['a refusal', { status: 1, stderr: 'permission denied\n' }],
+      ['a signal', { status: null, signal: 'SIGKILL', stderr: '' }],
+      ['a spawn failure', { code: 'ESRCH', stderr: 'spawnSync /bin/launchctl ESRCH' }],
+      ['a launchctl that is not there', { code: 'ENOENT', stderr: 'spawnSync /bin/launchctl ENOENT: not found' }],
+    ] as const) {
+      it(`is unknown when launchctl print ends with ${name}`, () => assert.equal(inspect(failure), 'unknown'));
+    }
+
+    it('is unknown for root, whose launchd domain is not the one C-swap runs in', () => {
+      assert.equal(inspect(missing, 0), 'unknown');
+    });
   });
 });

@@ -8,7 +8,7 @@ import { listCswapProcesses, listCswapProcessesAsync, listCswapProcessesToSignal
 import { cutoverBegin } from '../src/commands/cutover';
 import { phase } from '../src/lifecycle';
 import { openStore } from '../src/store';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -930,6 +930,10 @@ test('signals a survivor only when the strict lister identifies its PID', async 
   assert.deepEqual(kills, [{ pid: 89, signal: 'SIGTERM' }]);
 });
 
+function noSuchService(): Error {
+  return Object.assign(new Error('Command failed: /bin/launchctl print gui/501/com.cswap.auto\nBad request.\nCould not find service "com.cswap.auto" in domain for user gui: 501\n'), { status: 113 });
+}
+
 test('launchctlCswapAgent issues bootout, disable and plist move with the exact argv', async () => {
   const root = '/fixture-home';
   const calls: Array<{ file: string; args: readonly string[] }> = [];
@@ -937,7 +941,7 @@ test('launchctlCswapAgent issues bootout, disable and plist move with the exact 
   const agent = launchctlCswapAgent({
     exec: (file, args) => {
       calls.push({ file, args });
-      if (args[0] === 'print') throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+      if (args[0] === 'print') throw noSuchService();
     },
     fs: {
       exists: (path) => path === `${root}/Library/LaunchAgents/com.cswap.auto.plist` ? !plistMoved : plistMoved,
@@ -977,7 +981,7 @@ function tearingDownAgent(
 test('bootout waits until launchd has finished tearing the job down', async () => {
   const { agent, polls } = tearingDownAgent((poll) => {
     if (poll === 2) throw new Error('print failed once');
-    if (poll === 4) throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+    if (poll === 4) throw noSuchService();
   });
 
   assert.deepEqual(await agent.bootout(), { ok: true });
@@ -993,7 +997,7 @@ test('bootout fails after 90 seconds when the job never goes away', async () => 
 
 test('a bootout that launchctl refuses is done only if launchd no longer lists the job', async () => {
   const refuse = () => { throw Object.assign(new Error('Boot-out failed: 5: Input/output error'), { status: 5 }); };
-  const gone = tearingDownAgent(() => { throw Object.assign(new Error('Could not find service'), { status: 113 }); }, refuse);
+  const gone = tearingDownAgent(() => { throw noSuchService(); }, refuse);
   assert.deepEqual(await gone.agent.bootout(), { ok: true });
 
   for (const print of [() => {}, () => { throw new Error('print failed'); }]) {
@@ -1032,6 +1036,38 @@ test('restorePlist does not call a plist it cannot look up missing', async () =>
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+for (const link of ['.qlb/backups/cswap-plist', 'Library/LaunchAgents']) {
+  test(`restorePlist calls a plist missing only when its directory can be followed (${link})`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-cswap-dangling-'));
+    try {
+      const agent = productionLaunchctlCswapAgent(root, root, undefined, (deps) => launchctlCswapAgent({
+        ...deps, exec: () => { throw new Error('launchctl must not run'); },
+      }));
+      assert.deepEqual(await agent.restorePlist(), { ok: false, code: 'cswap-plist-missing' });
+
+      mkdirSync(dirname(join(root, link)), { recursive: true });
+      symlinkSync('unmounted', join(root, link));
+      assert.deepEqual(await agent.restorePlist(), { ok: false, code: 'cswap-agent-error ENOENT' });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test('restorePlist does not report a C-swap that launchctl did not enable as restored', async () => {
+  const calls: string[] = [];
+  const agent = launchctlCswapAgent({
+    exec: (_file, [verb]) => {
+      calls.push(verb!);
+      if (verb === 'enable') throw Object.assign(new Error('launchctl: required configuration not found'), { status: 1 });
+    },
+    fs: { exists: () => true, mkdir: () => {}, readFile: () => '', rename: () => {} },
+    uid: () => 501, home: () => '/fixture-home', qlbHome: () => '/fixture-home',
+    tryAcquireLock: () => () => {}, kill: () => {}, now: () => 0, sleep: async () => {},
+  });
+
+  assert.deepEqual(await agent.restorePlist(), { ok: false, code: 'cswap-agent-error' });
+  assert.deepEqual(calls, ['enable']);
+});
+
 test('restorePlist accepts a bootstrap EIO only when launchd reports the service loaded', async () => {
   const root = '/fixture-home';
   const source = `${root}/Library/LaunchAgents/com.cswap.auto.plist`;
@@ -1040,7 +1076,7 @@ test('restorePlist accepts a bootstrap EIO only when launchd reports the service
   const agent = launchctlCswapAgent({
     exec: (_file, args) => {
       calls.push([...args]);
-      if (args[0] === 'print' && ++prints === 1) throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+      if (args[0] === 'print' && ++prints === 1) throw noSuchService();
       if (args[0] === 'bootstrap') throw new Error('Bootstrap failed: 5: Input/output error');
     },
     fs: { exists: (path) => path === source, mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }), rename: () => {} },
@@ -1062,7 +1098,7 @@ test('restorePlist leaves bootstrap failure fatal when launchd reports the servi
   const source = `${root}/Library/LaunchAgents/com.cswap.auto.plist`;
   const agent = launchctlCswapAgent({
     exec: (_file, args) => {
-      if (args[0] === 'print') throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+      if (args[0] === 'print') throw noSuchService();
       if (args[0] === 'bootstrap') throw new Error('Bootstrap failed: 5: Input/output error');
     },
     fs: { exists: (path) => path === source, mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }), rename: () => {} },
@@ -1079,7 +1115,7 @@ test('a repeat restore sees the loaded service and does not bootstrap it again',
   let bootstraps = 0;
   const agent = launchctlCswapAgent({
     exec: (_file, args) => {
-      if (args[0] === 'print' && bootstraps === 0) throw Object.assign(new Error('Could not find service'), { code: 'ESRCH' });
+      if (args[0] === 'print' && bootstraps === 0) throw noSuchService();
       if (args[0] === 'bootstrap') bootstraps += 1;
     },
     fs: { exists: (path) => path === source, mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }), rename: () => {} },
@@ -1105,9 +1141,9 @@ test('restorePlist reports a terminal code when neither plist copy exists', asyn
 
 test('an already booted-out agent is treated as drained', async () => {
   const agent = launchctlCswapAgent({
-    exec: (file) => {
-      if (file === '/bin/launchctl') throw Object.assign(new Error('No such process'), { code: 'ESRCH' });
-      return '';
+    exec: (_file, [verb]) => {
+      if (verb === 'print') throw noSuchService();
+      throw Object.assign(new Error('Command failed: 3: No such process'), { status: 3 });
     },
     fs: { exists: () => true, mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }), rename: () => {} },
     uid: () => 501, home: () => '/fixture-home', qlbHome: () => '/fixture-home',

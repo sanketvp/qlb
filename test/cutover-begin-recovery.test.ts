@@ -24,6 +24,8 @@ type Behaviors = Partial<Record<Step, 'die' | 'hang' | CswapAgentResult>>;
 const CHILD = join(__dirname, '..', '..', 'test', 'support', 'cutover-child.cjs');
 const OWNER_KEY = 'cutover.beginOwner';
 const OTHER_START = 'Sat Oct 25 12:00:00 2025';
+const FIRST_BOOT = '6B1F2A3C-0D4E-4F50-8A61-7B8C9D0E1F20';
+const SECOND_BOOT = '0C9D8E7F-6A5B-4C3D-9E2F-1A0B2C3D4E5F';
 
 describe('interrupted cutover begin (SAN-237)', () => {
   let root: string;
@@ -101,25 +103,31 @@ describe('interrupted cutover begin (SAN-237)', () => {
     try { return phase(store); } finally { store.close(); }
   }
 
-  function pathWithPs(pid: number, answer: string): string {
+  function pathWithPs(argument: number | '-p', answer: string): string {
     const bin = join(root, 'bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'ps'), `#!/bin/sh\ncase " $* " in *" ${pid} "*) ${answer};; esac\nexec /bin/ps "$@"\n`);
+    writeFileSync(join(bin, 'ps'), `#!/bin/sh\ncase " $* " in *" ${argument} "*) ${answer};; esac\nexec /bin/ps "$@"\n`);
     chmodSync(join(bin, 'ps'), 0o755);
     return `${bin}:${process.env.PATH}`;
   }
 
-  function simulatedLaunchd(teardownMs: number): { agent: CswapAgent; bootstraps(): number; loaded(): boolean; wait(ms: number): void } {
+  interface SimulatedLaunchd { agent: CswapAgent; bootstraps(): number; loaded(): boolean; wait(ms: number): void; failPrint(error: Error | null): void }
+
+  function simulatedLaunchd(teardownMs: number): SimulatedLaunchd {
     const plist = join(root, 'Library', 'LaunchAgents', 'com.cswap.auto.plist');
     mkdirSync(join(root, 'Library', 'LaunchAgents'), { recursive: true });
     writeFileSync(plist, '');
     let clock = 0;
     let goneAt = Infinity;
     let bootstraps = 0;
+    let printError: Error | null = null;
     const loaded = () => clock < goneAt;
     const agent = launchctlCswapAgent({
       exec: (_file, [verb]) => {
-        if (verb === 'print' && !loaded()) throw Object.assign(new Error('Could not find service'), { status: 113 });
+        if (verb === 'print' && printError) throw printError;
+        if (verb === 'print' && !loaded()) {
+          throw Object.assign(new Error('Bad request.\nCould not find service "com.cswap.auto" in domain for user gui: 501'), { status: 113 });
+        }
         if (verb === 'bootout') {
           if (!loaded()) throw Object.assign(new Error('Boot-out failed: 3: No such process'), { status: 3 });
           if (goneAt === Infinity) goneAt = clock + teardownMs;
@@ -134,7 +142,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
       listProcesses: () => [], listSignalTargets: () => [],
       tryAcquireLock: () => () => {}, kill: () => {}, now: () => clock, sleep: async (ms) => { clock += ms; },
     });
-    return { agent, bootstraps: () => bootstraps, loaded, wait: (ms) => { clock += ms; } };
+    return { agent, bootstraps: () => bootstraps, loaded, wait: (ms) => { clock += ms; }, failPrint: (error) => { printError = error; } };
   }
 
   function sql(statement: string, ...values: Array<string | number>): void {
@@ -274,6 +282,9 @@ describe('interrupted cutover begin (SAN-237)', () => {
     ['exits 1', 'exit 1'],
     ['exits 2', 'exit 2'],
     ['prints something else', 'echo unavailable; exit 0'],
+    ['prints an impossible date', 'echo "Tue Dec 99 99:99:99 2026"; exit 0'],
+    ['prints a start before the begin', `echo "${OTHER_START}"; exit 0`],
+    ['prints a start in the future', 'echo "Fri Jan  1 00:00:00 2100"; exit 0'],
   ] as const) {
     it(`never recovers a live begin when ps ${name} for it`, async () => {
       const begin = await hangingBegin('drain');
@@ -294,6 +305,23 @@ describe('interrupted cutover begin (SAN-237)', () => {
       assert.equal(current().state, 'aborted');
     });
   }
+
+  it('neither a begin nor a recovery goes on without a real start time of its own', () => {
+    const path = pathWithPs('-p', 'echo "Tue Dec 99 99:99:99 2026"; exit 0');
+    const begin = runChild(['begin', '--json'], {}, path);
+    assert.notEqual(begin.code, 0, begin.output);
+    assert.deepEqual(begin.steps, []);
+    assert.equal(current().state, 'pre-cutover');
+    assert.deepEqual(ownerRows(), []);
+
+    crashBegin();
+    const recorded = ownerRows();
+    const abort = runChild(['abort', '--json'], {}, path);
+    assert.notEqual(abort.code, 0, abort.output);
+    assert.deepEqual(abort.steps, []);
+    assertFenced();
+    assert.deepEqual(ownerRows(), recorded);
+  });
 
   it('never recovers a live begin that left no owner record, whatever the clock says', async () => {
     const begin = await hangingBegin('drain');
@@ -345,6 +373,40 @@ describe('interrupted cutover begin (SAN-237)', () => {
     assert.equal(launchd.bootstraps(), 1);
   });
 
+  for (const [name, error] of [
+    ['a missing configuration', Object.assign(new Error('launchctl: required configuration not found'), { status: 1 })],
+    ['no such process', Object.assign(new Error('Print failed: 3: No such process'), { status: 3 })],
+    ['a missing domain', Object.assign(new Error('Could not find domain for user gui: 501'), { status: 112 })],
+    ['a failed spawn', Object.assign(new Error('spawnSync /bin/launchctl ESRCH'), { code: 'ESRCH' })],
+  ] as const) {
+    it(`does not restore C-swap while launchd still has it and launchctl print only answers ${name}`, async () => {
+      const launchd = simulatedLaunchd(Infinity);
+      launchd.failPrint(error);
+      for (const command of ['begin', 'abort', 'begin']) {
+        const refused = await runWith(launchd.agent, [command, '--json']);
+        assert.equal(refused.code, 3, refused.output);
+        assert.equal(JSON.parse(refused.output).code, 'cswap-bootout-timeout');
+        assert.equal(launchd.loaded(), true);
+        assert.equal(launchd.bootstraps(), 0);
+        assertFenced();
+        recycleOwnerPid();
+      }
+    });
+  }
+
+  it('restores C-swap once launchctl print answers again', async () => {
+    const launchd = simulatedLaunchd(0);
+    launchd.failPrint(Object.assign(new Error('launchctl: required configuration not found'), { status: 1 }));
+    assert.equal(JSON.parse((await runWith(launchd.agent, ['begin', '--json'])).output).code, 'cswap-bootout-timeout');
+    recycleOwnerPid();
+
+    launchd.failPrint(null);
+    assert.equal((await runWith(launchd.agent, ['abort', '--json'])).code, 0);
+    assert.equal(current().state, 'aborted');
+    assert.equal(launchd.bootstraps(), 1);
+    assert.equal(launchd.loaded(), true);
+  });
+
   for (const [name, bootout] of [
     ['fails', () => ({ ok: false, code: 'cswap-agent-error' })],
     ['throws', () => { throw new Error('cswap-agent-error'); }],
@@ -369,6 +431,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
     ['missing', null, 'abort'],
     ['unreadable', '{', 'begin'],
     ['for another lifecycle row', JSON.stringify({ lifecycleId: 99, pid: 2 ** 22, lstart: OTHER_START }), 'abort'],
+    ['a malformed boot session', JSON.stringify({ lifecycleId: 1, seenInBoot: 'unavailable' }), 'abort'],
   ] as const) {
     it(`a marker whose owner is ${name} is recovered only in a later boot than the one it was first seen in`, async () => {
       crashBegin();
@@ -384,18 +447,21 @@ describe('interrupted cutover begin (SAN-237)', () => {
         return JSON.parse(refused.output).nextStep as string;
       };
 
-      assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
-      assert.deepEqual(ownerRows(), value === null ? [] : [value]);
+      for (boot of [null, '', 'unknown oid', `${FIRST_BOOT} `, FIRST_BOOT.slice(1)]) {
+        assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
+        assert.deepEqual(ownerRows(), value === null ? [] : [value]);
+      }
 
-      boot = 'boot-1';
+      boot = FIRST_BOOT;
       for (const command of ['begin', 'abort', 'begin']) {
         assert.match(await refusal(command), /Restart the Mac, then run the same command again/);
-        assert.deepEqual(ownerRows(), [JSON.stringify({ lifecycleId: 1, seenInBoot: 'boot-1' })]);
+        assert.deepEqual(ownerRows(), [JSON.stringify({ lifecycleId: 1, seenInBoot: FIRST_BOOT })]);
       }
-      boot = null;
-      assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
+      for (boot of [null, '', 'unknown oid']) {
+        assert.match(await refusal('abort'), /cannot read kern\.bootsessionuuid.*run the same command again/);
+      }
 
-      boot = 'boot-2';
+      boot = SECOND_BOOT;
       const recovered = await run([recover, '--json'], {}, () => boot);
       assert.equal(recovered.code, recover === 'abort' ? 0 : 3, recovered.output);
       assert.deepEqual(recovered.steps, ['bootout', 'restorePlist']);
@@ -408,7 +474,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
     crashBegin();
     sql('DELETE FROM config WHERE key = ?', OWNER_KEY);
 
-    const refused = await run(['begin', '--json'], {}, () => { sql('UPDATE lifecycle SET note = NULL'); return 'boot-1'; });
+    const refused = await run(['begin', '--json'], {}, () => { sql('UPDATE lifecycle SET note = NULL'); return FIRST_BOOT; });
 
     assert.deepEqual(JSON.parse(refused.output), { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: 'cutting-over' });
     assert.deepEqual(refused.steps, []);
