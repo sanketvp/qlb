@@ -72,7 +72,7 @@ const native = new Map(names.map((name) => [name, {
     }
     throw new Error('native used');
   },
-  ...(name === 'openai-codex' ? { auth: { oauth: {
+  ...(name !== 'openrouter' ? { auth: { oauth: {
     toAuth() { oauth.resolve += 1; return { apiKey: 'native' }; },
     refresh() { oauth.refresh += 1; return {}; },
   } } } : {}),
@@ -85,9 +85,13 @@ const pi = {
   unregisterProvider(name) { calls.push('unregister:' + name); providers.delete(name); },
   registerProvider(name, config) {
     const id = typeof name === 'string' ? name : name.id;
-    // Pi's name/config registration merges omitted fields from the built-in;
-    // a native Provider object replaces it wholesale.
-    const provider = typeof name === 'string' ? { ...native.get(id), ...config } : name;
+    // Pi's name/config registration merges omitted fields from the built-in,
+    // and its oauth replaces the built-in handler; a native Provider object
+    // replaces the built-in wholesale.
+    const provider = typeof name === 'string' ? { ...native.get(id), ...config, ...(config.oauth ? { auth: { oauth: {
+      toAuth: (credential) => ({ apiKey: config.oauth.getApiKey(credential) }),
+      refresh: (credential) => config.oauth.refreshToken(credential),
+    } } } : {}) } : name;
     calls.push('register:' + id); providers.set(id, provider);
   },
   on(event, handler) {
@@ -113,6 +117,11 @@ if (process.env.RELOAD_INERT === '1') {
   const reloaded = await jiti.import(process.env.QLB_PI_EXTENSION, { default: true });
   await reloaded(reloadPi);
   for (const handler of reloadListeners.get('session_start') || []) await handler({}, lifecycleContext);
+}
+// What Pi does with a stored, expired OAuth entry before it calls streamSimple.
+for (const name of (process.env.RESOLVE_OAUTH || '').split(',').filter(Boolean)) {
+  const handler = providers.get(name).auth?.oauth;
+  await handler?.toAuth(await handler.refresh({ type: 'oauth', access: 'a', refresh: 'r', expires: 1 }));
 }
 const events = [];
 if (process.env.CALL_ANTHROPIC === '1') {
@@ -206,6 +215,8 @@ function load(owner?: string, gateFail = false, callCodex = false, perProviderOw
   auth401?: boolean;
   retryAccount?: string;
   continuationProbe?: boolean;
+  noTransport?: boolean;
+  resolveOAuth?: string[];
 } = {}): {
   continuation: Array<{ disableContinuation?: unknown; sessionId?: unknown; body: Record<string, unknown> }>;
   calls: string[];
@@ -248,11 +259,13 @@ function load(owner?: string, gateFail = false, callCodex = false, perProviderOw
     mkdirSync(dirname(dbPath), { recursive: true });
     writeFileSync(dbPath, '');
   }
-  const fakeCompat = options.streamSimpleOnly || options.auth401 || options.continuationProbe;
+  const fakeCompat = options.streamSimpleOnly || options.auth401 || options.continuationProbe || options.noTransport;
   if (fakeCompat) {
     const compat = join(PI_GLOBAL_ROOT, 'node_modules', '@earendil-works', 'pi-ai', 'dist', 'compat.js');
     const fakeAnthropicApi = options.continuationProbe
       ? CONTINUATION_PROBE_COMPAT
+      : options.noTransport
+      ? 'export function anthropicMessagesApi() { return {}; }\n'
       : options.auth401
       ? `const response = (stopReason, errorMessage) => ({ role: 'assistant', content: [], api: 'anthropic-messages', provider: 'anthropic', model: 'claude-sonnet-5', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason, ...(errorMessage ? { errorMessage } : {}), timestamp: Date.now() });\nexport function anthropicMessagesApi() { return { streamSimple(_model, _context, options) { return (async function* () { if (options?.apiKey === 'fixture-anthropic-access') yield { type: 'error', reason: 'error', error: response('error', '401 unauthorized') }; else yield { type: 'done', reason: 'stop', message: response('stop') }; })(); } }; }\n`
       : `export function anthropicMessagesApi() { return { streamSimple: actual.anthropicMessagesApi().streamSimple }; }\n`;
@@ -291,6 +304,7 @@ function load(owner?: string, gateFail = false, callCodex = false, perProviderOw
       ...(fakeCompat ? { PI_COMPAT_OVERRIDE: compatOverride } : {}),
       ...(options.continuationProbe ? { CALL_ANTHROPIC_TWICE: '1' } : {}),
       ...(options.reloadInert ? { RELOAD_INERT: '1' } : {}),
+      ...(options.resolveOAuth ? { RESOLVE_OAUTH: options.resolveOAuth.join(',') } : {}),
       ...(callCodex ? { CALL_CODEX: '1' } : {}),
       ...(callAnthropic ? { CALL_ANTHROPIC: '1' } : {}),
     },
@@ -530,6 +544,24 @@ describe('qlb-pi provider wiring', { skip: piAvailable ? false : 'global Pi inst
     });
     const owned = load(undefined, false, false, migrationOwner);
     assert.equal(owned.replaced['openai-codex'], true);
+  });
+
+  it('does not run Pi\'s OAuth resolve or refresh for an owned provider (SAN-230)', () => {
+    const resolveOAuth = ['anthropic', 'xai', 'kimi-coding'];
+    const run = (owned: string[]) => load(JSON.stringify({
+      providers: Object.fromEntries(owned.map((name) => [name, { mode: 'qlb', since: 1 }])),
+    }), false, false, undefined, false, false, false, undefined, false, 0, { resolveOAuth }).oauth;
+    assert.deepEqual(run(resolveOAuth), { resolve: 0, refresh: 0 });
+    assert.deepEqual(run(['openrouter']), { resolve: 3, refresh: 3 }, 'control: not owned');
+  });
+
+  it('errors instead of leaving native Anthropic when Pi\'s transport cannot be loaded (SAN-230)', () => {
+    const result = load(JSON.stringify({ providers: { anthropic: { mode: 'qlb', since: 1 } } }), false, false, undefined, false, false, true, undefined, false, 0, {
+      noTransport: true, resolveOAuth: ['anthropic'],
+    });
+    assert.deepEqual(result.events.map((event) => event.error?.errorMessage), ['QLB unavailable for anthropic — run qlb doctor (unknown)']);
+    assert.deepEqual(result.gateCalls, []);
+    assert.deepEqual(result.oauth, { resolve: 0, refresh: 0 });
   });
 
   it('does not merge Pi OAuth or touch shadow-retained auth.json after QLB takes Codex', () => {
