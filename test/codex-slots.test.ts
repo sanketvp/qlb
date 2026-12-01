@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { open, type FileHandle } from 'node:fs/promises';
+import { link, open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,7 @@ import { describe, it, type TestContext } from 'node:test';
 
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
 import { createCodexAdapter } from '../src/adapters/codex';
+import { consumeCodexSlot } from '../src/codex-consume';
 import {
   KeychainBackedOff,
   KeychainReadBackoff,
@@ -915,9 +916,11 @@ describe('Codex slots and import-active', () => {
 
 describe('Codex stash file fallback durability', () => {
   class RefusingKeychain extends MockKeychain {
+    refusing = true;
     beforeRefusal?: () => void;
 
-    override setSync(): void {
+    override setSync(service: string, account: string, value: string): void {
+      if (!this.refusing) return super.setSync(service, account, value);
       this.beforeRefusal?.();
       throw new Error('fixture Keychain write refused');
     }
@@ -926,6 +929,7 @@ describe('Codex stash file fallback durability', () => {
   const successor = parsedDocument('successor');
   const successorFp = codexFingerprint(successor);
   const accountId = planImportActiveCodex(successor).slotId;
+  const body = JSON.stringify({ credential: successor, consumedFp: successorFp });
 
   const fallbackWriters = [
     {
@@ -988,6 +992,42 @@ describe('Codex stash file fallback durability', () => {
     });
   }
 
+  function onBodyOpen(t: TestContext, root: string, change: (handle: FileHandle) => void): void {
+    const fsPromises = require('node:fs/promises') as { open: typeof open };
+    const originalOpen = fsPromises.open;
+    t.mock.method(fsPromises, 'open', async (...args: Parameters<typeof open>) => {
+      const handle = await originalOpen(...args);
+      if (dirname(String(args[0])) === root && args[1] === 'wx') change(handle);
+      return handle;
+    });
+  }
+
+  function failAfter(handle: FileHandle, step: 'chmod' | 'sync' | 'close'): void {
+    const original = handle[step].bind(handle) as (...args: unknown[]) => Promise<void>;
+    Object.defineProperty(handle, step, {
+      value: async (...args: unknown[]) => {
+        await original(...args);
+        throw new Error(`fixture ${step} failed`);
+      },
+    });
+  }
+
+  function failPublication(t: TestContext, root: string): void {
+    const fsPromises = require('node:fs/promises') as { link: typeof link };
+    const originalLink = fsPromises.link;
+    t.mock.method(fsPromises, 'link', async (...args: Parameters<typeof link>) => {
+      if (dirname(String(args[1])) === root) throw new Error('fixture link failed');
+      await originalLink(...args);
+    });
+  }
+
+  function assertOnlyUnpublishedBody(root: string, expected: string, published: readonly string[] = []): void {
+    const unpublished = bodyFiles(root).filter((name) => !name.endsWith('.json'));
+    assert.deepEqual(unpublished.map((name) => readFileSync(join(root, name), 'utf8')), [expected]);
+    assert.equal(statSync(join(root, unpublished[0])).mode & 0o777, 0o600);
+    assert.deepEqual(bodyFiles(root).filter((name) => name.endsWith('.json')), published);
+  }
+
   function bodyFiles(root: string): string[] {
     return readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name);
   }
@@ -1022,13 +1062,11 @@ describe('Codex stash file fallback durability', () => {
 
         await writer.write(slots);
 
-        const body = await assertOnlyReadableBody(root, slots);
-        assert.deepEqual(bodySyncs, [{
-          contents: JSON.stringify({ credential: successor, consumedFp: successorFp }), published: false,
-        }]);
-        assert.deepEqual(namesAtRootSync, [[basename(body)]]);
+        const published = await assertOnlyReadableBody(root, slots);
+        assert.deepEqual(bodySyncs, [{ contents: body, published: false }]);
+        assert.deepEqual(namesAtRootSync, [[basename(published)]]);
         assert.deepEqual(namesAtHomeSync, [['unclaimed']]);
-        assert.equal(statSync(body).mode & 0o777, 0o600);
+        assert.equal(statSync(published).mode & 0o777, 0o600);
       });
     });
 
@@ -1045,6 +1083,45 @@ describe('Codex stash file fallback durability', () => {
         });
       });
     }
+
+    for (const steps of [['chmod'], ['close'], ['sync', 'close']] as const) {
+      it(`${writer.name} whose body ${steps.join(' and ')} fails is not reported stashed, but its only copy is kept`, async (t) => {
+        await withRefusingKeychain(async ({ root, slots }) => {
+          await writer.reserve(root);
+          onBodyOpen(t, root, (handle) => { for (const step of steps) failAfter(handle, step); });
+
+          await assert.rejects(writer.write(slots));
+          await assertOnlyReadableBody(root, slots);
+        });
+      });
+    }
+
+    it(`${writer.name} cut short by a failed write keeps the bytes it wrote, unpublished`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        const written = body.slice(0, -1);
+        onBodyOpen(t, root, (handle) => {
+          const writeFile = handle.writeFile.bind(handle);
+          handle.writeFile = async () => {
+            await writeFile(written, 'utf8');
+            throw new Error('fixture write failed');
+          };
+        });
+
+        await assert.rejects(writer.write(slots));
+        assertOnlyUnpublishedBody(root, written);
+      });
+    });
+
+    it(`${writer.name} that cannot be published keeps its only copy, unpublished`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        failPublication(t, root);
+
+        await assert.rejects(writer.write(slots));
+        assertOnlyUnpublishedBody(root, body);
+      });
+    });
 
     it(`${writer.name} never removes a temp file another writer created`, async (t) => {
       await withRefusingKeychain(async ({ root, slots }) => {
@@ -1095,14 +1172,42 @@ describe('Codex stash file fallback durability', () => {
   for (const writer of fallbackWriters) {
     it(`${writer.name} never overwrites a body that appears first, nor reports it as its own`, async () => {
       await withRefusingKeychain(async ({ root, keychain, slots }) => {
-        const body = join(root, `${writer.stashId}.json`);
+        const first = join(root, `${writer.stashId}.json`);
         await writer.reserve(root);
-        keychain.beforeRefusal = () => writeFileSync(body, 'first writer', { mode: 0o600 });
+        keychain.beforeRefusal = () => writeFileSync(first, 'first writer', { mode: 0o600 });
 
         await assert.rejects(writer.write(slots), /unable to persist unclaimed credential/);
-        assert.equal(readFileSync(body, 'utf8'), 'first writer');
-        assert.deepEqual(bodyFiles(root), [`${writer.stashId}.json`]);
+        assert.equal(readFileSync(first, 'utf8'), 'first writer');
+        assertOnlyUnpublishedBody(root, body, [basename(first)]);
       });
     });
   }
+
+  it('a refreshed login whose stash fails to close is adopted by the next consume, without a second request', async (t) => {
+    await withRefusingKeychain(async ({ root, keychain, slots }) => {
+      const predecessor = parsedDocument('predecessor');
+      keychain.refusing = false;
+      slots.writeSlot(accountId, predecessor, predecessor);
+      const spent: unknown[] = [];
+      const consume = () => consumeCodexSlot({
+        accountId, snapshot: predecessor, trigger: 'scheduled', force: true, slots,
+        transport: async (request) => {
+          spent.push(JSON.parse(String(request.body)).refresh_token);
+          return { status: 200, body: JSON.stringify({ refresh_token: 'rotated' }) };
+        },
+      });
+      let failing = true;
+      onBodyOpen(t, root, (handle) => { if (failing) failAfter(handle, 'close'); });
+
+      keychain.refusing = true;
+      assert.equal((await consume()).status, 'successor-unpersisted');
+      keychain.refusing = false;
+      failing = false;
+      const recovered = await consume();
+
+      assert.deepEqual(spent, ['predecessor']);
+      assert.equal(recovered.status, 'fresh');
+      assert.equal(slots.readSlot(accountId, { fresh: true }).document.tokens.refresh_token, 'rotated');
+    });
+  });
 });

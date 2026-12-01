@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -9,8 +9,10 @@ import { claudeLoginExpiryCheck } from '../src/checks/claude-login-expiry';
 import { claudeUnclaimedCheck } from '../src/checks/claude-unclaimed';
 import { claudeUnpersistedTokenCheck } from '../src/checks/claude-unpersisted-token';
 import { strayTempDirectories, strayTempsCheck } from '../src/checks/fs-stray-temps';
+import { CodexSlots } from '../src/codex-slots';
 import { defaultConfig } from '../src/config';
 import { doctorQlb, s64DoctorVerdict } from '../src/diagnostics';
+import { sweepStrayTemps } from '../src/fsutil';
 import { LIFECYCLE_STATES } from '../src/checks/lifecycle-phase';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { openStore } from '../src/store';
@@ -591,6 +593,46 @@ describe('fs:stray-temps doctor check', () => {
         assert.equal(row?.level, 'WARN');
         assert.deepEqual(row?.detail, { paths, unreadableDirectories: [] });
         for (const path of paths) assert.equal(existsSync(path), true);
+      });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('lists a Codex stash its writer could not publish as a possible only copy, and no sweep removes it', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-doctor-unpublished-stash-'));
+    try {
+      await withTestQlbHome(home, async () => {
+        const config = defaultConfig(home);
+        const store = openStore(config.dbPath);
+        store.close();
+        const root = join(home, '.qlb', 'unclaimed');
+        mkdirSync(root, { recursive: true });
+        writeFileSync(join(root, 'taken.json'), 'another writer');
+        const keychain = new MockKeychain();
+        keychain.setSync = () => { throw new Error('fixture Keychain write refused'); };
+        const slots = new CodexSlots({ keychain });
+        await assert.rejects(slots.stashUnclaimedDurably(
+          'taken', { tokens: { id_token: '', access_token: '', refresh_token: 'fixture-successor' } }, 'sha256:predecessor', 'user:account',
+        ));
+        const unpublished = readdirSync(root).filter((name) => name.startsWith('.'));
+        assert.equal(unpublished.length, 1);
+        const kept = join(root, unpublished[0]);
+        const stray = async () => (await doctorQlb(config, { command: () => '', hostCommand: () => '' }))
+          .checks.find((check) => check.name === 'fs:stray-temps');
+
+        assert.equal((await stray())?.level, 'PASS', 'a body still being written is not a finding');
+        const old = new Date(Date.now() - 61_000);
+        utimesSync(kept, old, old);
+        const row = await stray();
+
+        assert.equal(row?.level, 'WARN');
+        assert.match(row?.message ?? '', /do not delete/);
+        assert.ok(row?.message.includes(kept));
+        assert.deepEqual(row?.detail, { paths: [], unreadableDirectories: [], unpublishedStashes: [kept] });
+        assert.doesNotMatch(JSON.stringify(row), /fixture-successor/);
+        assert.equal(sweepStrayTemps(root, { isProcessAlive: () => false }), 0);
+        assert.match(readFileSync(kept, 'utf8'), /fixture-successor/);
       });
     } finally {
       rmSync(home, { recursive: true, force: true });
