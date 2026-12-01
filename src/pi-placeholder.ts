@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -6,7 +6,7 @@ import { errno, isAbsent } from './fsutil';
 
 export const REPAIRABLE_PI_FAULTS = ['auth-json-missing', 'placeholder-missing', 'placeholder-replaced'] as const;
 export type RepairablePiFault = (typeof REPAIRABLE_PI_FAULTS)[number];
-export type PiPlaceholderFault = RepairablePiFault | 'auth-json-malformed' | 'auth-json-number-inexact';
+export type PiPlaceholderFault = RepairablePiFault | 'auth-json-malformed' | 'auth-json-in-backup-dir' | 'auth-json-number-inexact';
 
 export interface PiPlaceholderFacts {
   owner: 'malformed' | 'none' | 'v1' | 'v2';
@@ -16,7 +16,7 @@ export interface PiPlaceholderFacts {
 
 export type PiPlaceholderRefusal =
   | 'owner-file-malformed' | 'owner-entry-missing' | 'owner-file-legacy-v1' | 'auth-json-malformed' | 'migration-unfinished'
-  | 'auth-json-number-inexact';
+  | 'auth-json-in-backup-dir' | 'auth-json-number-inexact';
 
 export type PiPlaceholderVerdict =
   | { kind: 'present' }
@@ -30,7 +30,7 @@ export function classifyPiPlaceholder({ owner, settled, fault }: PiPlaceholderFa
   if (fault === null) return { kind: 'present' };
   if (fault === 'auth-json-malformed') return { kind: 'refused', code: fault };
   if (!settled) return { kind: 'refused', code: 'migration-unfinished' };
-  if (fault === 'auth-json-number-inexact') return { kind: 'refused', code: fault };
+  if (fault === 'auth-json-in-backup-dir' || fault === 'auth-json-number-inexact') return { kind: 'refused', code: fault };
   return { kind: 'repairable', code: fault };
 }
 
@@ -79,15 +79,38 @@ export function resolvePiAuthLockPaths(authPath: string): PiAuthLockPaths | null
   }
 }
 
-export function readPiAuthState(authPath: string, key: string): PiAuthState {
+/**
+ * Compares directory identity, because one directory can have several resolved
+ * names: macOS also serves it under /System/Volumes/Data.
+ */
+export function mayLieInside(dir: string, path: string): boolean {
+  try {
+    const root = statSync(dir, { bigint: true, throwIfNoEntry: false });
+    if (root === undefined) return false;
+    for (let at = dirname(path); ; at = dirname(at)) {
+      const { dev, ino } = statSync(at, { bigint: true });
+      if (dev === root.dev && ino === root.ino) return true;
+      if (at === dirname(at)) return false;
+    }
+  } catch {
+    return true;
+  }
+}
+
+function faultOfLocation(authPath: string, backupDir: string): PiPlaceholderFault | null {
+  const lockPaths = resolvePiAuthLockPaths(authPath);
+  if (lockPaths === null) return 'auth-json-malformed';
+  return mayLieInside(backupDir, lockPaths.target) ? 'auth-json-in-backup-dir' : null;
+}
+
+export function readPiAuthState(authPath: string, key: string, backupDir: string): PiAuthState {
   const unreadable = { auth: {}, bytes: Buffer.alloc(0) };
-  const lockable = resolvePiAuthLockPaths(authPath) !== null;
+  const unwritable = faultOfLocation(authPath, backupDir);
   let bytes: Buffer;
   try {
     bytes = readFileSync(authPath);
   } catch (error) {
-    const missing = lockable && errno(error) === 'ENOENT';
-    return { fault: missing ? 'auth-json-missing' : 'auth-json-malformed', ...unreadable };
+    return { fault: errno(error) === 'ENOENT' ? unwritable ?? 'auth-json-missing' : 'auth-json-malformed', ...unreadable };
   }
   const text = bytes.toString('utf8');
   let auth: unknown;
@@ -99,7 +122,7 @@ export function readPiAuthState(authPath: string, key: string): PiAuthState {
   if (!isObject(auth)) return { fault: 'auth-json-malformed', ...unreadable };
   const present = Object.prototype.hasOwnProperty.call(auth, key);
   if (present && isPiPlaceholder(auth[key])) return { fault: null, auth, bytes };
-  if (!lockable) return { fault: 'auth-json-malformed', ...unreadable };
+  if (unwritable !== null) return { fault: unwritable, ...unreadable };
   if (!numbersSurviveRewrite(text)) return { fault: 'auth-json-number-inexact', auth, bytes };
   return { fault: present ? 'placeholder-replaced' : 'placeholder-missing', auth, bytes };
 }

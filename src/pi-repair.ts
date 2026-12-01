@@ -5,10 +5,10 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { atomicWriteText, isAbsent } from './fsutil';
 import { qlbHomeDir } from './home';
-import { keepReplacedPiAuth } from './pi-auth-backup';
+import { keepReplacedPiAuth, replacedPiAuthDir } from './pi-auth-backup';
 import { readPiPlaceholder } from './pi-gate';
-import { defaultPiMigratePaths, underAuthLock, withPiAuthLock, type AuthLockTiming } from './pi-migrate';
-import { piPlaceholder, resolvePiAuthLockPaths, type PiPlaceholderRefusal, type PiPlaceholderVerdict, type RepairablePiFault } from './pi-placeholder';
+import { underAuthLock, withPiAuthLock, type AuthLockTiming } from './pi-migrate';
+import { mayLieInside, piPlaceholder, resolvePiAuthLockPaths, type PiPlaceholderRefusal, type PiPlaceholderVerdict, type RepairablePiFault } from './pi-placeholder';
 
 export const PI_REPAIR_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
 export type PiRepairProvider = (typeof PI_REPAIR_PROVIDERS)[number];
@@ -23,6 +23,8 @@ export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider
       return `a v1 owner claim keeps Pi's own ${provider} login, so there is no placeholder to repair; for shadow-login-missing run pi --no-extensions, then /login`;
     case 'auth-json-malformed': return `restore a valid Pi auth.json at a path that can be resolved, then run qlb pi repair ${provider}`;
     case 'migration-unfinished': return `a migration or rollback of ${provider} is unfinished; finish it first (docs/CLI.md, qlb pi repair)`;
+    case 'auth-json-in-backup-dir':
+      return `make Pi's auth.json lead to a file outside ~/.qlb/backups/pi-replaced, where QLB keeps copies of it (docs/CLI.md, qlb pi repair), then run qlb pi repair ${provider}`;
     case 'auth-json-number-inexact':
       return `a rewrite would change a number in Pi's auth.json; correct that number, then run qlb pi repair ${provider}`;
     case 'auth-json-changed': return `Pi's auth.json moved or changed during the repair and was not written; run qlb pi repair ${provider} again`;
@@ -35,12 +37,11 @@ export function piPlaceholderFix(verdict: Exclude<PiPlaceholderVerdict, { kind: 
 
 export interface PiRepairPaths {
   agentDir: string;
-  journalDir: string;
   home: string;
 }
 
 export function piRepairPaths(piAuthJsonPath: string, home = qlbHomeDir()): PiRepairPaths {
-  return { agentDir: dirname(piAuthJsonPath), journalDir: defaultPiMigratePaths(home, piAuthJsonPath).journalPath, home };
+  return { agentDir: dirname(piAuthJsonPath), home };
 }
 
 function holdsBytes(path: string, bytes: Buffer): boolean {
@@ -74,8 +75,9 @@ export function repairPiPlaceholder(
 ): PiRepairResult {
   const authPath = join(paths.agentDir, 'auth.json');
   const lockPaths = resolvePiAuthLockPaths(authPath);
-  if (lockPaths === null) {
-    const { verdict } = readPiPlaceholder(db, provider, paths.agentDir, paths.journalDir);
+  const backupDir = replacedPiAuthDir(paths.home);
+  if (lockPaths === null || mayLieInside(backupDir, lockPaths.target)) {
+    const { verdict } = readPiPlaceholder(db, provider, paths.agentDir, paths.home);
     return verdict.kind === 'repairable' ? { state: 'refused', code: 'auth-json-changed' } : withoutRepair(verdict);
   }
   const { path, target } = lockPaths;
@@ -83,7 +85,7 @@ export function repairPiPlaceholder(
 
   return underAuthLock((locked, fn) => withPiAuthLocks(locked, target, fn, timing), path, (refresh) => {
     if (!unmoved()) return { state: 'refused', code: 'auth-json-changed' };
-    const { verdict, key, auth, bytes } = readPiPlaceholder(db, provider, dirname(path), paths.journalDir, target);
+    const { verdict, key, auth, bytes } = readPiPlaceholder(db, provider, dirname(path), paths.home, target);
     if (verdict.kind !== 'repairable') return withoutRepair(verdict);
 
     let keptAt: string | undefined;
@@ -92,7 +94,8 @@ export function repairPiPlaceholder(
       keptAt = keepReplacedPiAuth(key, bytes, paths.home);
     }
     const kept = keptAt === undefined ? {} : { keptAt };
-    const unchanged = () => unmoved() && (verdict.code === 'auth-json-missing' ? isAbsent(target) : holdsBytes(target, bytes));
+    const unchanged = () => unmoved() && !mayLieInside(backupDir, target)
+      && (verdict.code === 'auth-json-missing' ? isAbsent(target) : holdsBytes(target, bytes));
     try {
       atomicWriteText(target, `${JSON.stringify({ ...auth, [key]: piPlaceholder() }, null, 2)}\n`, {
         mode: 0o600, followSymlinks: false, reportEveryFailure: true,

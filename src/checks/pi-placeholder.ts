@@ -16,7 +16,7 @@ export function piPlaceholderChecks(dbPath: string, phase: string, paths: PiRepa
   const summary = guardCheck(NAME, () => {
     const db = openStoreConnection(dbPath, true);
     try {
-      rows = PI_REPAIR_PROVIDERS.flatMap((provider) => placeholderRow(provider, readPiPlaceholder(db, provider, paths.agentDir, paths.journalDir)));
+      rows = PI_REPAIR_PROVIDERS.flatMap((provider) => placeholderRow(provider, readPiPlaceholder(db, provider, paths.agentDir, paths.home)));
     } finally {
       db.close();
     }

@@ -104,6 +104,7 @@ const FIXED_CAUSE_CODES = new Set([
   "identity-mismatch",
   "auth-json-missing",
   "auth-json-malformed",
+  "auth-json-in-backup-dir",
   "auth-json-number-inexact",
   "auth-json-unstable",
   "refresh-failed",

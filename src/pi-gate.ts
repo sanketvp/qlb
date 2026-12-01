@@ -10,6 +10,7 @@ import { errno } from './fsutil';
 import { loadGate } from './gate';
 import { assertAdmittedInConnection } from './lifecycle';
 import { genericAuthJsonKey } from './migration';
+import { replacedPiAuthDir } from './pi-auth-backup';
 import { defaultPiMigratePaths } from './pi-migrate';
 import { classifyPiPlaceholder, piOwnershipSettled, readPiAuthState, type PiPlaceholderFacts, type PiPlaceholderVerdict } from './pi-placeholder';
 import {
@@ -200,12 +201,12 @@ export interface PiPlaceholderReading {
 }
 
 export function readPiPlaceholder(
-  db: DatabaseSync, provider: PiGateProvider, agentDir: string, journalDir: string, authPath = join(agentDir, 'auth.json'),
+  db: DatabaseSync, provider: PiGateProvider, agentDir: string, home: string, authPath = join(agentDir, 'auth.json'),
 ): PiPlaceholderReading {
   const key = piGateAuthKey(db, provider);
-  const { fault, auth, bytes } = readPiAuthState(authPath, key);
+  const { fault, auth, bytes } = readPiAuthState(authPath, key, replacedPiAuthDir(home));
   const owner = ownerClaim(agentDir, provider);
-  const settled = piOwnershipSettled(db, provider, journalDir);
+  const settled = piOwnershipSettled(db, provider, defaultPiMigratePaths(home).journalPath);
   return { owner, verdict: classifyPiPlaceholder({ owner, settled, fault }), key, auth, bytes };
 }
 
@@ -235,12 +236,12 @@ function defaultPrerequisites(
   if (provider === 'openrouter' || (provider === 'anthropic' && formats.includes('v1'))) return;
 
   if (!formats.includes('v1')) {
-    const { verdict } = readPiPlaceholder(db, provider, agentDir, defaultPiMigratePaths(qlbHome).journalPath);
+    const { verdict } = readPiPlaceholder(db, provider, agentDir, qlbHome);
     if (verdict.kind !== 'present') throw new GateFailure(verdict.code);
     return;
   }
   const authPath = join(agentDir, 'auth.json');
-  if (formats.includes('v2') && readPiAuthState(authPath, piGateAuthKey(db, provider)).fault === null) return;
+  if (formats.includes('v2') && readPiAuthState(authPath, piGateAuthKey(db, provider), replacedPiAuthDir(qlbHome)).fault === null) return;
   if (!holdsShadowLogin(authPath, provider)) throw new GateFailure('shadow-login-missing');
 }
 
