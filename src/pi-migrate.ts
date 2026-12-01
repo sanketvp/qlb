@@ -197,10 +197,10 @@ function lockLostError(detail = '', cause?: Error): Error { return Object.assign
  * P7a-r-Q2: run fn under the auth lock; a lost lock exits 3 before the run's first write and 1 once a write may have landed.
  * Every write is preceded by a passing refresh(), so "a refresh passed" over-reports writes, never under-reports them.
  */
-function underAuthLock(lock: NonNullable<PiMigrateDeps['withAuthLock']>, authPath: string, fn: (refresh: () => void) => void): void {
+export function underAuthLock<T>(lock: NonNullable<PiMigrateDeps['withAuthLock']>, authPath: string, fn: (refresh: () => void) => T): T {
   let wrote = false;
   try {
-    lock(authPath, (refresh) => fn(() => { refresh(); wrote = true; }));
+    return lock(authPath, (refresh) => fn(() => { refresh(); wrote = true; }));
   } catch (error) {
     if ((error as { code?: unknown }).code === 'pi-auth-lock-lost') Object.assign(error as object, { exitCode: wrote ? 1 : 3 });
     throw error;

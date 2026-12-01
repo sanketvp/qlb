@@ -88,6 +88,7 @@ Beyond the core and per-provider lines, doctor also reports provider-usage compa
 | `undo:lineage-match` | always; `N/A` outside terminal undo phases and `WARN` when lifecycle state is unavailable | Reads QLB and C-swap Keychain credentials without changing either. `PASS` when every lineage matches and no encrypted fallback remains. `WARN` when a readable C-swap credential rotated after a completed hand-back. `FAIL` for malformed hand-back structure, missing or malformed C-swap credentials, required-state/refusal failures, unavailable credential reads, or a leftover encrypted fallback. `N/A` when the lifecycle was not produced by undo or is outside terminal undo phases. |
 | `pi:extension` | always, except when Pi and the extension are installed but the QLB repo root cannot be located | `PASS` when the installed `~/.pi/agent/extensions/qlb-pi` tree and its shared sources match this repo, or when Pi / the extension is not installed. Shared sources are `redact.ts` and `pi-owner-document.ts` beside the resolved extensions directory (`~/.pi/agent/src/` when `extensions` is a real directory). `WARN` when the installed copy has drifted (the fix is `qlb pi deploy`, which publishes the current release rather than a hand copy) or the Pi package behind the launcher on `PATH` cannot be located (set `QLB_PI_PACKAGE_ROOT`). |
 | `pi:extension-drift` | always | Compares that same install with the extension inside `~/.qlb/app/current`, not with the git checkout. `PASS` when `pi.deployedAt` is recorded and the installed hash, the recorded `pi.extensionHash`, and the current-release hash are the same (`installed qlb-pi deployment hash matches the current release`). `WARN` when nothing has been deployed (`not deployed`), the deployment record cannot be read, or the current release cannot be planned. `FAIL` when the hash differs (`installed qlb-pi deployment hash differs from the current release`), a legacy `.qlb-pi-` staging directory is still under `extensions`, or the installed tree is unavailable. `qlb release install` followed by `qlb pi deploy` makes this row pass. `pi:extension` passes with it when this repo's `extensions/qlb-pi` matches those same bytes. |
+| `pi:placeholder:<provider>` | `cutting-over`, `cutover`, or `retired`, for each of Anthropic, OpenAI Codex, xAI and Kimi that a v2 owner entry claims; one `pi:placeholder` row otherwise, `N/A` or, when lifecycle state is unavailable, `WARN` | `PASS` when Pi's `auth.json` holds the QLB placeholder. `FAIL` names why it does not, with the same code `qlb gate` refuses with, and `detail.fix` names the next step: [`qlb pi repair <provider>`](#qlb-pi-repair), or what has to be finished or restored first. `WARN` when a Pi owner file is malformed. Reads only. `FAIL` blocks S64. |
 | `pi:seam:<name>` | Pi and the extension are installed | One line per Pi API the extension depends on (`anthropicMessagesApi`, `registerProvider`, `model_select`, `after_provider_response`); flags a Pi upgrade that removed one. |
 | `pi:typecheck` | `--live` only | Typechecks the extension against the Pi you actually run. |
 | `hermes:checkout` | no Hermes checkout at `$HERMES_HOME/hermes-agent` (default: `~/.hermes/hermes-agent`) | `PASS`; all other Hermes checks are skipped. |
@@ -1063,6 +1064,17 @@ token-call-refused
 
 `qlb-pi` maps that stderr line through the fixed cause list in `extensions/qlb-pi/active-access.ts`, so Pi shows `QLB unavailable for anthropic — run qlb doctor (token-call-refused)` instead of a raw parent-process dump. The cause list is data: `token-call-refused` is one of the codes safe to display.
 
+For a provider a v2 owner entry claims, other than OpenRouter, the gate also requires QLB's placeholder in Pi's `auth.json`. It refuses with exit `1` and one of these codes:
+
+| Code | `auth.json` | Pi says |
+| --- | --- | --- |
+| `auth-json-missing` | is missing | run `qlb pi repair <provider>` |
+| `placeholder-missing` | has no entry for the provider | run `qlb pi repair <provider>` |
+| `placeholder-replaced` | has another entry for the provider, such as a login | run `qlb pi repair <provider>` |
+| `auth-json-malformed` | cannot be read as a JSON object | run `qlb doctor` |
+
+A v1 owner claim has no placeholder; Pi keeps its own login. When that login is missing the gate refuses with `shadow-login-missing`: run `pi --no-extensions`, then `/login`.
+
 A successful call prints one JSON object on the secret channel and nothing else. The object is `{ token, accountId, source }` plus `chatgptAccountId` and `expiresAt` only when the provider supplied them. Do not log it.
 
 ## `qlb release install`
@@ -1094,6 +1106,48 @@ deployed <hash> from ~/.qlb/app/<sha>/extensions/qlb-pi to ~/.pi/agent/extension
 ```
 
 `--dry-run` prints `would deploy …` and writes nothing. `--json` prints `{ "source", "target", "hash", "dryRun" }` and does not include the timestamp. A repeated or unknown flag exits `2` with `qlb pi deploy: expected [--dry-run] [--json]`. A missing `current` release exits `1` with `qlb pi deploy: current release is missing or invalid under ~/.qlb/app; run qlb release install first`. Publishing across volumes exits `1`. The thrown text is `qlb pi deploy: the Pi extensions folder and ~/.pi/agent are on different volumes; this layout is not supported`, and the command wrapper prefixes `qlb pi deploy:` again.
+
+## `qlb pi repair`
+
+Puts QLB's placeholder back into Pi's `auth.json` for one provider QLB owns. Use it when Pi or `qlb doctor` reports `auth-json-missing`, `placeholder-missing` or `placeholder-replaced`.
+
+```text
+qlb pi repair anthropic|openai-codex|xai|kimi-coding [--json]
+```
+
+```console
+$ qlb pi repair xai
+xai: placeholder restored (placeholder-replaced)
+The login it replaced is kept at ~/.qlb/backups/pi-replaced/xai.<digest>.json; delete that file when you no longer need it.
+```
+
+The command works under Pi's auth lock. It changes only that provider's entry, reads no Keychain item and starts no login. A replaced entry is first written to a mode-0600 file and read back; that file can hold a live login. Nothing reads it later. A second run changes nothing. `--json` prints `{ "ok", "provider", "state", "fault", "keptAt" }` with `state` `repaired` or `present`, or `{ "ok": false, "provider", "code", "message" }` for a refusal.
+
+A later `qlb migrate rollback` or `qlb pi rollback` restores what it would have restored without the overwrite. The exception: if `qlb native-resync` copied the replacing login into QLB's Keychain item before the repair, a later rollback may restore the login from commit time, or the replacing login's own lineage if QLB has refreshed it since. The replacing login stays in the kept file.
+
+Exit `0` repaired or already present, `2` usage, `3` refused with nothing written. A lock that another run takes over exits `3` before the first write and `1` after it. Refusals:
+
+| Code | Meaning |
+| --- | --- |
+| `owner-entry-missing` | QLB does not own the provider in Pi. |
+| `owner-file-malformed` | A Pi owner file cannot be read. Restore a valid one. |
+| `owner-file-legacy-v1` | A v1 owner claim has no placeholder. For `shadow-login-missing`, run `pi --no-extensions`, then `/login`. |
+| `auth-json-malformed` | Restore a valid `auth.json`, then run the command again. |
+| `migration-unfinished` | A migration or rollback of the provider is part way. Finish it first. |
+| `pi-auth-locked` | Pi or another QLB run holds the auth lock. Try again. |
+
+A lifecycle phase that does not admit `qlb gate` does not admit this command.
+
+### Finishing a migration
+
+For `migration-unfinished`:
+
+1. Run `qlb migrate resume --provider <provider> --confirm-real-cutover`. If it finishes, stop.
+2. If it refuses with `owner-file-orphan` for `openai-codex` or `anthropic`, do what that refusal says and stop.
+3. If it refuses because the entry changed or is invalid, or with `owned-by-pi-migrate` or `owner-file-orphan`, remove the provider's entry: start `pi --no-extensions` and run `/logout`. Copy the entry first if you want to keep it.
+4. After `owned-by-pi-migrate` or `owner-file-orphan`, run `qlb pi rollback <provider>`. Otherwise run `qlb migrate rollback --provider <provider> --confirm-real-cutover`.
+
+Step 3 comes first because a rollback that finds a login in the entry keeps that login instead of handing back the migrated one.
 
 ## `/qlb` (Pi in-session command)
 

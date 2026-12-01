@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { atomicWriteText } from './fsutil';
 import { qlbHomeDir } from './home';
@@ -91,6 +92,21 @@ export function writePiAuthBackup(authPath: string, key: string, cycleId: string
   };
   writeJson(piAuthBackupPath(authPath, key), backup);
   return backup;
+}
+
+/** Outside backups/pi-auth, which holds rollback baselines and which qlb retire cswap deletes. */
+export function replacedPiAuthDir(home = qlbHomeDir()): string {
+  return join(home, '.qlb', 'backups', 'pi-replaced');
+}
+
+/** Keep an entry `qlb pi repair` is about to replace. Named by content, so a rerun rewrites the same file. */
+export function keepReplacedPiAuthEntry(authPath: string, key: string, entry: unknown, home = qlbHomeDir()): string {
+  const digest = createHash('sha256').update(JSON.stringify(entry), 'utf8').digest('hex').slice(0, 16);
+  const path = join(replacedPiAuthDir(home), `${key}.${digest}.json`);
+  const record: PiAuthBackup = { version: 1, authPath: resolve(authPath), key, cycleId: 'pi-repair', filePresent: true, entryPresent: true, entry };
+  writeJson(path, record);
+  if (!isDeepStrictEqual(JSON.parse(readFileSync(path, 'utf8')), record)) throw new Error('replaced Pi auth entry was not kept');
+  return path;
 }
 
 export function readPiAuthBackup(authPath: string, key: string): PiAuthBackup | null {

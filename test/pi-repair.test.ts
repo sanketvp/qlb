@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { runExecutingCommand } from '../src/app';
@@ -10,12 +10,14 @@ import { productionDependencies } from '../src/commands/retire-cswap';
 import { defaultConfig } from '../src/config';
 import { doctorQlb, type DoctorCheck } from '../src/diagnostics';
 import { MockKeychain, platformKeychain, qlbKeychainService } from '../src/keychain';
-import { phase, transition } from '../src/lifecycle';
+import { phase, PHASE_RULES, transition } from '../src/lifecycle';
 import { Migration, PI_POOL_STORE, preQlbPath, sidecarPath, stagingOwnerPath } from '../src/migration';
 import { piAuthBackupPath } from '../src/pi-auth-backup';
 import { runPiGate } from '../src/pi-gate';
 import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider } from '../src/pi-migrate';
+import { decidePiRepair, piRepairPaths, repairPiPlaceholder } from '../src/pi-repair';
 import { resolveCommand, type CommandContext } from '../src/registry';
+import { openStoreConnection } from '../src/store';
 import { ANTHROPIC_POOL_HISTORY, installHistoricalPoolArtifact, type HistoricalPoolArtifact } from './fixtures/anthropic-pool-history';
 import {
   createDrillFixture, cutOver, gate, nativeGrant, ownerClaims, PLACEHOLDER, readJson, stageAndRehearse, writeAuthEntry, type DrillFixture,
@@ -253,6 +255,13 @@ describe('qlb pi repair', () => {
       assert.match(await refusal('xai'), /refused: owner-entry-missing/);
     });
 
+    it('when Pi has no agent directory', async () => {
+      rmSync(fx.agentDir, { recursive: true });
+      const refused = await qlb('pi', 'repair', 'xai');
+      assert.deepEqual([refused.code, existsSync(fx.agentDir)], [3, false]);
+      assert.match(refused.err, /refused: owner-entry-missing/);
+    });
+
     it('when either owner file is malformed', async () => {
       own('xai', LOGIN);
       writeFileSync(join(fx.agentDir, 'qlb-owner-xai.json'), '{');
@@ -340,6 +349,61 @@ describe('qlb pi repair', () => {
       assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
     });
 
+    it('a lock lost before the first write exits 3 and after it exits 1, with auth.json unchanged', () => {
+      for (const [loseAtClockRead, exitCode, kept] of [[3, 3, 0], [5, 1, 1]] as const) {
+        own('xai', LOGIN);
+        const before = readFileSync(fx.authJsonPath, 'utf8');
+        let reads = 0;
+        // Each lock refresh reads the clock twice; the first refresh is the acquisition.
+        const now = () => {
+          reads += 1;
+          if (reads === loseAtClockRead) writeFileSync(join(`${fx.authJsonPath}.lock`, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
+          return Date.now();
+        };
+        const db = openStoreConnection(fx.dbPath, true);
+        try {
+          assert.throws(() => repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }),
+            (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === exitCode);
+        } finally {
+          db.close();
+        }
+        assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+        assert.equal(keptFiles().length, kept);
+        rmSync(`${fx.authJsonPath}.lock`, { recursive: true });
+      }
+    });
+
+    it('losing the lock on either path of a symlinked auth.json stops the repair before it writes', () => {
+      for (const lost of ['link', 'target'] as const) {
+        own('xai', LOGIN);
+        const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
+        writeFileSync(target, readFileSync(fx.authJsonPath));
+        rmSync(fx.authJsonPath);
+        symlinkSync(target, fx.authJsonPath);
+        const lock = `${lost === 'link' ? fx.authJsonPath : target}.lock`;
+        let reads = 0;
+        // Reads 1 and 2 acquire the link's lock, 3 and 4 the target's; read 5 starts the first refresh.
+        const now = () => {
+          reads += 1;
+          if (reads === (lost === 'link' ? 4 : 5)) writeFileSync(join(lock, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
+          return Date.now();
+        };
+        const before = readFileSync(target, 'utf8');
+        const db = openStoreConnection(fx.dbPath, true);
+        try {
+          assert.throws(() => repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }),
+            (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 3, lost);
+        } finally {
+          db.close();
+        }
+        assert.equal(readFileSync(target, 'utf8'), before);
+        assert.deepEqual(keptFiles(), []);
+        rmSync(lock, { recursive: true });
+        rmSync(fx.authJsonPath);
+        writeFileSync(fx.authJsonPath, '{}');
+      }
+    });
+
     it('a symlinked auth.json is locked at the link and at its target, then written through', async () => {
       own('xai', LOGIN);
       const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
@@ -368,6 +432,34 @@ describe('qlb pi repair', () => {
 
     assert.equal(existsSync(baselines), false);
     assert.equal(keptFiles().length, 1);
+  });
+});
+
+describe('the repair decision', () => {
+  it('covers every owner, settled and fault combination', () => {
+    const written = { 'auth-json-missing': 'write', 'placeholder-missing': 'write', 'placeholder-replaced': 'write' } as const;
+    let rows = 0;
+    for (const owner of ['malformed', 'none', 'v1', 'v2'] as const) {
+      for (const settled of [true, false]) {
+        for (const fault of [null, 'auth-json-missing', 'auth-json-malformed', 'placeholder-missing', 'placeholder-replaced'] as const) {
+          rows += 1;
+          const decision = decidePiRepair({ owner, settled, fault });
+          const actual = decision.kind === 'refuse' ? decision.code : decision.kind;
+          const expected = owner === 'malformed' ? 'owner-file-malformed'
+            : owner === 'none' ? 'owner-entry-missing'
+              : owner === 'v1' ? 'owner-file-legacy-v1'
+                : fault === null ? 'present'
+                  : fault === 'auth-json-malformed' ? 'auth-json-malformed'
+                    : settled ? written[fault] : 'migration-unfinished';
+          assert.equal(actual, expected, `${owner} ${settled} ${fault}`);
+        }
+      }
+    }
+    assert.equal(rows, 40);
+  });
+
+  it('is admitted in exactly the phases that admit the gate', () => {
+    for (const [state, rules] of Object.entries(PHASE_RULES)) assert.equal(rules.has('pi-repair'), rules.has('gate'), state);
   });
 });
 
