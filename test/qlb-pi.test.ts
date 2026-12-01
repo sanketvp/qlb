@@ -326,11 +326,11 @@ describe('qlb-pi footer helpers', () => {
     store.upsertAccount('claude-1', 'anthropic', 'one');
     store.close();
     const db = new DatabaseSync(dbPath);
-    const line2 = () => {
+    const line2 = (lastDecision: { accountId: string; model: string } | null = { accountId: 'claude-1', model: 'fixture-model' }) => {
       const identity = (text: string) => text;
       return buildFooterLines({
         width: 120,
-        account: readAccountFooterData({ lastDecision: { accountId: 'claude-1', model: 'fixture-model' } }),
+        account: readAccountFooterData({ lastDecision }),
         health: EMPTY_HEALTH,
         model: 'fixture-model',
         paintAccount: identity,
@@ -347,9 +347,11 @@ describe('qlb-pi footer helpers', () => {
       slot.run('live', 0, null);
       slot.run('archived', 1, 1);
       assert.equal(line2(), '★ one · cache display · 0 owned · 0 accts');
+      assert.equal(line2(null), 'no selection · cache display · 0 owned · 0 accts');
 
       slot.run('dead-1', 1, null);
       assert.equal(line2(), '★ one · !1 dead slot! · cache display · 0 owned · 0 accts');
+      assert.equal(line2(null), 'no selection · !1 dead slot! · cache display · 0 owned · 0 accts');
       slot.run('dead-2', 1, null);
       assert.match(line2(), /!2 dead slots!/);
 
