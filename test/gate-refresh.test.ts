@@ -414,6 +414,16 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
     expired.store.close();
   });
 
+  it('a strike on the active slot appends one auto.log line with the account id, the reason and no email', async () => {
+    const f = await fixture(NOW - 1);
+    const rejected: Partial<AnthropicGateDeps> = { slots: undefined, postRefresh: async () => ({ status: 400, body: '{"error":"invalid_grant"}' }) };
+    assert.deepEqual((await run(f, undefined, rejected)).stderr, ['relogin-needed']);
+    assert.equal(f.slots.getSlot('account-a')?.dead, true);
+    assert.deepEqual((await run(f, undefined, rejected)).stderr, ['relogin-needed']);
+    assert.equal(readFileSync(join(f.live.home, 'auto.log'), 'utf8'), 'auto: slot-dead(account-a,invalid_grant)\n');
+    f.store.close();
+  });
+
   it('lock contention refuses locks-held with exit 3 and 0 POSTs', async () => {
     const f = await fixture(NOW - 1);
     let posts = 0;

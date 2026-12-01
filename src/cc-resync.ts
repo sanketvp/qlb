@@ -35,6 +35,7 @@ import {
 } from './cc-credentials';
 import { claudePaths } from './cc-paths';
 import {
+  CLAUDE_LOCKED_POST_TIMEOUT_MS,
   ClaudeCodeLockTimeout,
   withClaudeConfigLock,
   withClaudeConsumeLock,
@@ -376,7 +377,7 @@ function defaultDeferSignals<T>(fn: () => Promise<T>): Promise<T> {
   });
 }
 
-function defaultAutoLog(store: Store, line: string): void {
+export function defaultAutoLog(store: Store, line: string): void {
   try {
     const directory = dirname(store.dbPath);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -681,7 +682,7 @@ export async function refreshActiveLogin(
         slotFp = credentialLineage(choice.input);
       }
 
-      const request = buildRefreshRequest(choice.input, 6_000);
+      const request = buildRefreshRequest(choice.input, CLAUDE_LOCKED_POST_TIMEOUT_MS);
       if (request.kind === 'no_refresh_token') {
         const fp = credentialLineage(choice.input);
         if (!fp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
@@ -818,7 +819,7 @@ export function resolvedMatchesSlotIdentity(
  */
 export async function cacheProfileVerdict(
   deps: Pick<ResyncRotatedBackupDeps, 'getProfile' | 'verdicts'>,
-  input: ResyncRotatedBackupInput,
+  input: Pick<ResyncRotatedBackupInput, 'accountId' | 'email' | 'orgUuid' | 'creds'>,
 ): Promise<boolean | null> {
   const servedFp = credentialLineage(input.creds);
   const accessToken = extractAccessToken(input.creds);

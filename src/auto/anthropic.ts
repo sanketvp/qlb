@@ -7,15 +7,18 @@ import {
   parseUsageResponse,
   type ParsedUsageResponse,
 } from '../anthropic-oauth';
-import { consumeClaudeSlot, type ConsumeGateDeps } from '../cc-consume';
+import { consumeClaudeSlotOrStash, type ConsumeGateDeps, type StashAdoption } from '../cc-consume';
 import {
+  cacheProfileVerdict,
   credentialLineage,
   fetchActiveUsage,
   resyncHook,
   type FetchActiveUsageDeps,
   type ResyncRotatedBackupDeps,
 } from '../cc-resync';
-import { readLiveClaudeCredentials } from '../cc-credentials';
+import { looksLikeApiKey, readLiveClaudeCredentials } from '../cc-credentials';
+import { withClaudeCredentialLocks } from '../cc-locks';
+import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
 import { ClaudeSlots } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
@@ -221,6 +224,46 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     deps.store.writeUsagePollPlans(PROVIDER, { [accountId]: { nextDueAt, pollIntervalS } });
   };
 
+  const liveOptions = { ...deps.fetchActiveDeps.live, env: deps.fetchActiveDeps.live.env ?? deps.fetchActiveDeps.env };
+
+  /** Claude Code's login, or null when the active row is unset or this account, or the login is unreadable. */
+  const otherActiveLogin = async (accountId: string): Promise<{ activeId: string; live: string | null } | null> => {
+    const activeNow = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
+    if (activeNow === null || activeNow === accountId) return null;
+    try {
+      return { activeId: activeNow, live: await readLiveClaudeCredentials(liveOptions) };
+    } catch (error) {
+      return isCredentialNotFound(error) ? { activeId: activeNow, live: null } : null;
+    }
+  };
+
+  /** Claude Code rotates its refresh token, so a login of another lineage can still be the stash's own grant. */
+  const stashAdoption = async (accountId: string, stash: string): Promise<StashAdoption> => {
+    const login = await otherActiveLogin(accountId);
+    if (login === null) return { kind: 'later' };
+    const { activeId: activeNow, live } = login;
+    const now: StashAdoption = {
+      kind: 'now',
+      loginUnchanged: async () => {
+        const current = await otherActiveLogin(accountId);
+        return current !== null && current.live === live;
+      },
+    };
+    if (live === null || looksLikeApiKey(live)) return now;
+    const blob = parseCredentialBlob(live);
+    if (blob !== null && !blob.oauth?.refreshToken) return now;
+    const lineage = credentialLineage(live);
+    if (lineage === null || lineage === credentialLineage(stash)) return { kind: 'later' };
+    const slot = deps.slots.getSlot(accountId);
+    const own = await cacheProfileVerdict(
+      { getProfile: deps.resyncDeps.getProfile, verdicts: deps.fetchActiveDeps.verdicts },
+      { accountId, email: slot?.email ?? '', orgUuid: slot?.orgUuid ?? '', creds: live },
+    ).catch(() => null);
+    if (own !== null) return own ? { kind: 'later' } : now;
+    if (deps.slots.lineageProven(activeNow, lineage)) return now;
+    return { kind: isOAuthTokenExpired(blob?.oauth?.expiresAt, nowS * 1000) ? 'needs-owner' : 'later' };
+  };
+
   const active = activeId === null ? null : slots.find((slot) => slot.accountId === activeId) ?? null;
   if (active && !active.dead && (deps.injectUsage5xx === true || due(active.accountId, polls, nowS))) {
     const previous = readUsage(deps.store.getAllSnapshots(active.accountId));
@@ -236,7 +279,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       let creds = current.credential;
       let degraded = false;
       try {
-        creds = await readLiveClaudeCredentials({ ...deps.fetchActiveDeps.live, env: deps.fetchActiveDeps.live.env ?? deps.fetchActiveDeps.env });
+        creds = await readLiveClaudeCredentials(liveOptions);
       } catch {
         // The slot is only a degraded fallback; do not run the resync hook on it.
         degraded = true;
@@ -287,21 +330,24 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       if (isOAuthTokenExpired(expiresAt, nowS * 1000)) {
         // The active row and Claude Code's live lineage can change between the
         // candidate selection above and a refresh POST. Re-check both at spend time.
-        const activeNow = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
-        let live: string | null = null;
-        let liveUnreadable = false;
-        try { live = await readLiveClaudeCredentials({ ...deps.fetchActiveDeps.live, env: deps.fetchActiveDeps.live.env ?? deps.fetchActiveDeps.env }); } catch (error) { liveUnreadable = !isCredentialNotFound(error); }
-        if (activeNow === null || activeNow === inactiveId || liveUnreadable || (live !== null && credentialLineage(live) === credentialLineage(credential))) {
+        const login = await otherActiveLogin(inactiveId);
+        if (login === null || (login.live !== null && credentialLineage(login.live) === credentialLineage(credential))) {
           // Yield this candidate so another inactive account can be polled.
           deps.store.writeUsagePollPlans(PROVIDER, { [inactiveId]: { nextDueAt: nowS + (polls[inactiveId]?.pollIntervalS ?? 300), pollIntervalS: polls[inactiveId]?.pollIntervalS ?? 300 } });
           skipped = true;
         } else {
-          const consumed = await consumeClaudeSlot({ ...deps.consumeDeps, slots: deps.slots, now: () => nowS * 1000 }, { accountId: inactiveId, snapshot: credential });
+          const consumed = await consumeClaudeSlotOrStash({
+            ...deps.consumeDeps, slots: deps.slots, now: () => nowS * 1000,
+            stashAdoption: (stash) => stashAdoption(inactiveId, stash),
+            withCredentialLocks: deps.fetchActiveDeps.withCredentialLocks ?? ((fn) => withClaudeCredentialLocks({
+              configDir: (liveOptions.paths ?? claudePaths(liveOptions)).configHome, env: liveOptions.env,
+            }, fn)),
+          }, { accountId: inactiveId, snapshot: credential });
           if (consumed.kind === 'dead') {
             let strike: 'struck' | 'already-dead' | 'lineage-moved' = 'lineage-moved';
             if (consumed.consumedFp) {
               try {
-                strike = await deps.slots.strikeDead(inactiveId, { reason: parseCredentialBlob(credential)?.oauth?.refreshToken ? 'invalid_grant' : 'no_refresh_token', struckFp: consumed.consumedFp, ts: nowS * 1000 });
+                strike = await deps.slots.strikeDead(inactiveId, { reason: consumed.deadReason ?? 'invalid_grant', struckFp: consumed.consumedFp, ts: nowS * 1000 });
               } catch { /* a failed strike is not a durable dead mark */ }
             }
             record(inactiveId, previous, null, undefined, 'consume-dead', false);

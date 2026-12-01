@@ -153,7 +153,10 @@ function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'ho
   const store = openStore(deps.config.dbPath);
   const repository = SqliteClaudeSlotRepository.open(deps.config.dbPath);
   const paths = claudePaths({ home: deps.home, env: deps.env });
-  const slots = new ClaudeSlots({ backend: platformKeychain, repository, stashDir: join(qlbHomeDir(deps.env), '.qlb', 'unclaimed') });
+  const slots = new ClaudeSlots({
+    backend: platformKeychain, repository, stashDir: join(qlbHomeDir(deps.env), '.qlb', 'unclaimed'),
+    onDeadStrike: (accountId, reason) => redactedLog(deps.log, `auto: slot-dead(${accountId},${reason})`),
+  });
   const warn = (message: string): void => redactedLog(deps.log, `auto: warning: ${message}`);
   const live = { backend: platformKeychain, paths, env: deps.env };
   const verdicts = new ProbeVerdictMemo();
