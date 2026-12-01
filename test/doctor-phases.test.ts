@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -623,7 +623,7 @@ describe('fs:stray-temps doctor check', () => {
 
         assert.equal((await stray())?.level, 'PASS', 'a body still being written is not a finding');
         const old = new Date(Date.now() - 61_000);
-        utimesSync(kept, old, old);
+        for (const path of [kept, join(root, 'taken.json')]) utimesSync(path, old, old);
         const row = await stray();
 
         assert.equal(row?.level, 'WARN');
@@ -636,6 +636,24 @@ describe('fs:stray-temps doctor check', () => {
       });
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('does not flag a stash temp that holds nothing or is a second link to a published body', () => {
+    const stashRoot = mkdtempSync(join(tmpdir(), 'qlb-doctor-settled-stash-'));
+    try {
+      const temp = (name: string) => join(stashRoot, `.${name}.tmp.4242.0123456789abcdef`);
+      writeFileSync(temp('empty'), '');
+      writeFileSync(join(stashRoot, 'published.json'), 'body');
+      linkSync(join(stashRoot, 'published.json'), temp('published'));
+      const old = new Date(Date.now() - 61_000);
+      for (const path of [temp('empty'), temp('published')]) utimesSync(path, old, old);
+
+      assert.equal(strayTempsCheck({ directories: [], stashRoot }).level, 'PASS');
+      rmSync(join(stashRoot, 'published.json'));
+      assert.deepEqual(strayTempsCheck({ directories: [], stashRoot }).detail?.unpublishedStashes, [temp('published')]);
+    } finally {
+      rmSync(stashRoot, { recursive: true, force: true });
     }
   });
 

@@ -1002,14 +1002,12 @@ describe('Codex stash file fallback durability', () => {
     });
   }
 
-  function failAfter(handle: FileHandle, step: 'chmod' | 'sync' | 'close'): void {
-    const original = handle[step].bind(handle) as (...args: unknown[]) => Promise<void>;
-    Object.defineProperty(handle, step, {
-      value: async (...args: unknown[]) => {
-        await original(...args);
-        throw new Error(`fixture ${step} failed`);
-      },
-    });
+  function failAfter(handle: FileHandle, step: 'sync' | 'close'): void {
+    const original = handle[step].bind(handle);
+    handle[step] = async () => {
+      await original();
+      throw new Error(`fixture ${step} failed`);
+    };
   }
 
   function failPublication(t: TestContext, root: string): void {
@@ -1084,7 +1082,7 @@ describe('Codex stash file fallback durability', () => {
       });
     }
 
-    for (const steps of [['chmod'], ['close'], ['sync', 'close']] as const) {
+    for (const steps of [['close'], ['sync', 'close']] as const) {
       it(`${writer.name} whose body ${steps.join(' and ')} fails is not reported stashed, but its only copy is kept`, async (t) => {
         await withRefusingKeychain(async ({ root, slots }) => {
           await writer.reserve(root);
@@ -1183,23 +1181,28 @@ describe('Codex stash file fallback durability', () => {
     });
   }
 
+  function refreshing(slots: CodexSlots, keychain: RefusingKeychain) {
+    const predecessor = parsedDocument('predecessor');
+    keychain.refusing = false;
+    slots.writeSlot(accountId, predecessor, predecessor);
+    keychain.refusing = true;
+    const spent: unknown[] = [];
+    const consume = () => consumeCodexSlot({
+      accountId, snapshot: predecessor, trigger: 'scheduled', force: true, slots,
+      transport: async (request) => {
+        spent.push(JSON.parse(String(request.body)).refresh_token);
+        return { status: 200, body: JSON.stringify({ refresh_token: 'rotated' }) };
+      },
+    });
+    return { spent, consume };
+  }
+
   it('a refreshed login whose stash fails to close is adopted by the next consume, without a second request', async (t) => {
     await withRefusingKeychain(async ({ root, keychain, slots }) => {
-      const predecessor = parsedDocument('predecessor');
-      keychain.refusing = false;
-      slots.writeSlot(accountId, predecessor, predecessor);
-      const spent: unknown[] = [];
-      const consume = () => consumeCodexSlot({
-        accountId, snapshot: predecessor, trigger: 'scheduled', force: true, slots,
-        transport: async (request) => {
-          spent.push(JSON.parse(String(request.body)).refresh_token);
-          return { status: 200, body: JSON.stringify({ refresh_token: 'rotated' }) };
-        },
-      });
+      const { spent, consume } = refreshing(slots, keychain);
       let failing = true;
       onBodyOpen(t, root, (handle) => { if (failing) failAfter(handle, 'close'); });
 
-      keychain.refusing = true;
       assert.equal((await consume()).status, 'successor-unpersisted');
       keychain.refusing = false;
       failing = false;
@@ -1208,6 +1211,46 @@ describe('Codex stash file fallback durability', () => {
       assert.deepEqual(spent, ['predecessor']);
       assert.equal(recovered.status, 'fresh');
       assert.equal(slots.readSlot(accountId, { fresh: true }).document.tokens.refresh_token, 'rotated');
+    });
+  });
+
+  for (const target of syncTargets) {
+    it(`a refreshed login left by a failed ${target.name} sync is not reported stashed by a later consume until that sync succeeds`, async (t) => {
+      await withRefusingKeychain(async ({ home, root, keychain, slots }) => {
+        const { spent, consume } = refreshing(slots, keychain);
+        let failing = true;
+        let synced = false;
+        await beforeEachSync(t, (inode) => {
+          if (!target.inodes(home, root).includes(inode)) return;
+          if (failing) throw new Error('fixture sync failed');
+          synced = true;
+        });
+
+        assert.equal((await consume()).status, 'successor-unpersisted');
+        assert.equal((await consume()).status, 'transient');
+        failing = false;
+        assert.equal((await consume()).status, 'stashed');
+
+        assert.equal(synced, true);
+        assert.deepEqual(spent, ['predecessor']);
+        assert.equal(slots.readSlot(accountId, { fresh: true }).document.tokens.refresh_token, 'predecessor');
+      });
+    });
+  }
+
+  it('an orphan -lost- stash its killed writer never synced is synced before recovery returns it', async (t) => {
+    await withRefusingKeychain(async ({ home, root, slots }) => {
+      mkdirSync(root, { mode: 0o700 });
+      writeFileSync(join(root, 'killed-lost-deadbeef.json'), body, { mode: 0o600 });
+      const synced = new Set<string>();
+      await beforeEachSync(t, (inode) => {
+        for (const target of syncTargets) if (target.inodes(home, root).includes(inode)) synced.add(target.name);
+      });
+
+      const found = await slots.findStashedSuccessor(accountId, successorFp);
+
+      assert.equal(found?.stashId, 'killed-lost-deadbeef');
+      assert.deepEqual([...synced].sort(), syncTargets.map((target) => target.name).sort());
     });
   });
 });
