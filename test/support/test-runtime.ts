@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
 
@@ -21,7 +21,7 @@ function existing(path: string): string | null {
   try { return realpathSync(path); } catch { return null; }
 }
 
-function assertIsolated(): void {
+function isolatedRoot(): string {
   if (process.env.QLB_TEST_MODE !== '1') refuse('QLB_TEST_MODE=1 is not set');
   const home = process.env.QLB_HOME ? existing(process.env.QLB_HOME) : null;
   if (home === null) refuse('QLB_HOME is not an existing directory');
@@ -32,17 +32,20 @@ function assertIsolated(): void {
   if (home === realHome || /^\.[^.]/.test(relative(realHome, home))) {
     refuse("QLB_HOME is inside the account's real state");
   }
+  return home;
 }
 
-function pinHome(): void {
-  const osHome = join(process.env.QLB_HOME!, 'os-home');
-  mkdirSync(osHome, { recursive: true });
+function pinHome(root: string): void {
+  const processHome = mkdtempSync(join(root, 'run-'));
+  const osHome = join(processHome, 'os-home');
+  mkdirSync(osHome);
   // The Python oracles run under interpreters uv keeps in the real home.
   process.env.UV_PYTHON_INSTALL_DIR ??= join(userInfo().homedir, '.local', 'share', 'uv', 'python');
   for (const key of Object.keys(process.env)) {
     const kept = key === 'QLB_HOME' || key === 'QLB_PI_PACKAGE_ROOT' || key.startsWith('QLB_TEST_');
     if (PROVIDER_HOME_OVERRIDES.includes(key) || (key.startsWith('QLB_') && !kept)) delete process.env[key];
   }
+  process.env.QLB_HOME = processHome;
   process.env.HOME = osHome;
   process.env.USERPROFILE = osHome;
 }
@@ -51,6 +54,5 @@ const isOptedInKeychainSuite = process.env.QLB_REAL_KEYCHAIN_TESTS === '1'
   && require.main !== undefined && basename(require.main.filename) === 'keychain-real.test.js';
 
 if (!isOptedInKeychainSuite) {
-  assertIsolated();
-  pinHome();
+  pinHome(isolatedRoot());
 }

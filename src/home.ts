@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { basename, dirname } from 'node:path';
+import { join, sep } from 'node:path';
 
 export class RealHomeInTestError extends Error {
   readonly code = 'REAL_HOME_IN_TEST';
@@ -12,7 +12,7 @@ export class RealHomeInTestError extends Error {
 }
 
 export function isSandboxedTestProcess(): boolean {
-  const inTest = process.env.NODE_TEST_CONTEXT !== undefined || basename(dirname(__dirname)) === 'dist-test';
+  const inTest = Boolean(process.env.NODE_TEST_CONTEXT) || __dirname.endsWith(join(sep, 'dist-test', 'src'));
   return inTest && process.env.QLB_REAL_KEYCHAIN_TESTS !== '1';
 }
 

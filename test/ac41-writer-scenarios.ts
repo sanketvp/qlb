@@ -4,6 +4,7 @@
  * artifacts that writer actually persisted or printed. Callers assert on those
  * artifacts; nothing here calls a redactor.
  */
+import './support/test-runtime';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

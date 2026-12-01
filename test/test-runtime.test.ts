@@ -1,9 +1,9 @@
 import './support/test-runtime';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { dirname, join, parse, relative, sep } from 'node:path';
+import { dirname, join, parse, posix, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const ROOT = join(__dirname, '..', '..');
@@ -112,7 +112,7 @@ describe('test runtime guard', () => {
     ))], { QLB_TEST_MODE: '1', QLB_HOME: home, ...Object.fromEntries(inherited.map((key) => [key, join(fakeHome, 'real')])) });
     const { home: pinned, kept } = JSON.parse(report.output) as { home: string; kept: string[] };
     assert.deepEqual(kept, []);
-    assert.match(relative(home, pinned), /^[^.]/);
+    assert.match(relative(realpathSync(home), pinned), /^[^.]/);
   });
 
   it('cannot be redirected by symlinks planted below QLB_HOME', () => {
@@ -207,25 +207,26 @@ describe('direct Keychain CLI calls', () => {
 const NODE_TEST_PATTERN = '**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}';
 const HELPER = /^(?:dist-test\/)?test\/(?:support|fixtures)\//;
 
-function discoverUnguarded(root: string): { discovered: string[]; unguarded: string[] } {
-  const discovered = globSync(NODE_TEST_PATTERN, { cwd: root, exclude: (name) => name === 'node_modules' })
-    .map((file) => file.split(sep).join('/'));
-  const unguarded = discovered.filter((file) => {
-    const source = readFileSync(join(root, file), 'utf8');
-    if (HELPER.test(file) && !/['"](?:node:)?test['"]/.test(source)) return false;
-    const testRoot = file.startsWith('dist-test/') ? 'dist-test/test' : 'test';
-    const guard = `${relative(dirname(file), `${testRoot}/support/test-runtime`).split(sep).join('/')}`.replace(/^(?!\.)/, './');
-    if (file.startsWith('dist-test/')) return /\brequire\("([^"]+)"\)/.exec(source)?.[1] !== guard;
-    return !source.replace(/^(?:\s+|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '').startsWith(`import '${guard}';`);
-  });
-  return { discovered, unguarded };
+function discoverTestFiles(root: string): string[] {
+  return globSync(NODE_TEST_PATTERN, { cwd: root, exclude: (name) => name === 'node_modules' })
+    .map((file) => file.split(sep).join('/'))
+    .filter((file) => !HELPER.test(file) || readFileSync(join(root, file), 'utf8').includes('node:test'));
+}
+
+function loadsGuardFirst(root: string, file: string): boolean {
+  const source = readFileSync(join(root, file), 'utf8');
+  const compiled = file.startsWith('dist-test/');
+  const path = posix.relative(posix.dirname(file), `${compiled ? 'dist-test/' : ''}test/support/test-runtime`);
+  const guard = path.startsWith('.') ? path : `./${path}`;
+  if (compiled) return /\brequire\("([^"]+)"\)/.exec(source)?.[1] === guard;
+  return source.replace(/^(?:\s+|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '').startsWith(`import '${guard}';`);
 }
 
 describe('test runtime wiring', () => {
   it('loads the guard first in every file a bare `node --test` would run as a test', () => {
-    const { discovered, unguarded } = discoverUnguarded(ROOT);
+    const discovered = discoverTestFiles(ROOT);
     assert.ok(discovered.filter((file) => file.startsWith('dist-test/test/')).length > 200);
-    assert.deepEqual(unguarded, []);
+    assert.deepEqual(discovered.filter((file) => !loadsGuardFirst(ROOT, file)), []);
   });
 
   it('covers every name Node discovers', () => {
@@ -237,8 +238,10 @@ describe('test runtime wiring', () => {
     }
     const run = launch(['--test', '--test-reporter=tap']);
     assert.equal(run.status, 0, run.output);
-    assert.match(run.output, new RegExp(`^# tests ${names.length - 1}$`, 'm'));
-    assert.equal(discoverUnguarded(dir).unguarded.length, names.length - 1);
+    const discoverable = names.slice(0, -1);
+    const runnable = discoverable.filter((name) => process.features.typescript || !name.endsWith('.ts'));
+    assert.match(run.output, new RegExp(`^# tests ${runnable.length}$`, 'm'));
+    assert.deepEqual(discoverTestFiles(dir).filter((file) => !loadsGuardFirst(dir, file)).sort(), discoverable.sort());
   });
 
   it('keeps tests from looking up the account home, which ignores the pinned HOME', () => {
