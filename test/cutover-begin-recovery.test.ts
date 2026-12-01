@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -11,7 +11,9 @@ import { createCutoverCommand, cutoverBegin } from '../src/commands/cutover';
 import lifecycleCommand from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
 import type { CswapAgent, CswapAgentResult } from '../src/cswap-agent';
-import { CUTOVER_BEGIN_IN_PROGRESS, beginCutover, phase } from '../src/lifecycle';
+import {
+  CUTOVER_BEGIN_IN_PROGRESS, abortCutoverBegin, beginCutover, claimCutoverBegin, phase, readCutoverBeginOwner, startCutoverBegin,
+} from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
 
@@ -51,14 +53,12 @@ describe('interrupted cutover begin (SAN-237)', () => {
     return { PATH: path, QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root };
   }
 
-  /** One `qlb cutover` run that exits by itself, or by its own SIGKILL at a `die` step. */
   function runChild(args: string[], behaviors: Behaviors, path?: string): { code: number | null; signal: string | null; output: string; steps: string[] } {
     const child = spawnSync(process.execPath, childArgs(args, behaviors), { encoding: 'utf8', env: childEnvironment(path), timeout: 30_000 });
     const steps = child.stderr.split('\n').filter((line) => line.startsWith('agent:')).map((line) => line.slice('agent:'.length));
     return { code: child.status, signal: child.signal, output: child.stdout, steps };
   }
 
-  /** A begin that stays alive inside `step` until the test kills it. */
   async function hangingBegin(step: Step): Promise<ChildProcess> {
     const child = spawn(process.execPath, childArgs(['begin', '--json'], { [step]: 'hang' }), { env: childEnvironment(), stdio: ['ignore', 'ignore', 'pipe'] });
     await new Promise<void>((resolve, reject) => {
@@ -86,9 +86,13 @@ describe('interrupted cutover begin (SAN-237)', () => {
 
   async function run(args: string[], results: Results = {}): Promise<{ code: number; output: string; steps: Step[] }> {
     const { agent, steps } = recordingAgent(results);
+    return { ...(await runWith(agent, args)), steps };
+  }
+
+  async function runWith(agent: CswapAgent, args: string[]): Promise<{ code: number; output: string }> {
     const output: string[] = [];
     const code = await runExecutingCommand({ command: createCutoverCommand({ makeAgent: () => agent }), args }, context(output));
-    return { code, output: output.join('\n'), steps };
+    return { code, output: output.join('\n') };
   }
 
   function current(): ReturnType<typeof phase> {
@@ -181,14 +185,37 @@ describe('interrupted cutover begin (SAN-237)', () => {
     await assertAbortRecovers();
   });
 
-  it('still refuses commit while the marker is set', async () => {
+  it('still refuses the other lifecycle commands while the marker is set', async () => {
     crashBegin();
+    for (const [name, args] of [['cutover', ['commit']], ['undo cswap', []], ['lifecycle', ['close', '1', '--note', 'why']]] as const) {
+      const output: string[] = [];
+      const command = { name, execute: async () => { throw new Error('admitted'); } };
 
-    const commit = await run(['commit', '--json']);
+      assert.equal(await runExecutingCommand({ command, args: [...args] }, context(output)), 3);
+      assert.deepEqual(output, [`qlb ${name}: refused: cutover-begin-in-progress`]);
+    }
+  });
 
-    assert.equal(commit.code, 3);
-    assert.match(commit.output, /cutover-begin-in-progress/);
-    assertFenced();
+  it('tells the owner in plain text what happened and what to run next', async () => {
+    crashBegin();
+    const refused = await run(['abort'], { bootout: { ok: false, code: 'cswap-bootout-timeout' } });
+    assert.equal(refused.output, 'cutover abort refused: cswap-bootout-timeout');
+    setOwner(JSON.stringify({ lifecycleId: 1, pid: process.pid, lstart: 'Sat Oct 25 12:00:00 2025' }));
+
+    const abort = await run(['abort'], { restorePlist: { ok: false, code: 'cswap-plist-missing' } });
+    assert.deepEqual(abort.output.split('\n'), [
+      'cutover aborted: cutover-begin-interrupted',
+      'warning: cswap-plist-missing; reinstall C-swap by hand if you still use it',
+      'next: qlb lifecycle close 1 --note <why>',
+    ]);
+
+    sql("UPDATE lifecycle SET state = 'closed'");
+    crashBegin();
+    const begin = await run(['begin']);
+    assert.deepEqual(begin.output.split('\n'), [
+      'cutover begin refused: cutover-begin-interrupted',
+      'next: qlb lifecycle close 2 --note <why>',
+    ]);
   });
 
   it('treats a recycled pid as a dead owner', async () => {
@@ -222,24 +249,59 @@ describe('interrupted cutover begin (SAN-237)', () => {
       if (value === null) sql('DELETE FROM config WHERE key = ?', OWNER_KEY);
       else setOwner(value);
 
+      const bootMs = Date.now() - uptime() * 1000;
+      sql('UPDATE lifecycle SET began_at = ?', Math.round((bootMs + Date.now()) / 2));
       const sinceBoot = await run(['abort', '--json']);
       assert.equal(sinceBoot.code, 3);
       assert.equal(JSON.parse(sinceBoot.output).code, CUTOVER_BEGIN_IN_PROGRESS);
       assert.deepEqual(sinceBoot.steps, []);
 
-      sql('UPDATE lifecycle SET began_at = 1');
+      sql('UPDATE lifecycle SET began_at = ?', Math.round(bootMs - 60_000));
       await assertAbortRecovers();
     });
   }
 
   it('only one of two racing recoveries runs the compensation', async () => {
     crashBegin();
+    const { agent, steps } = recordingAgent();
+    let otherFinished = (): void => {};
+    const other = new Promise<void>((resolve) => { otherFinished = resolve; });
+    const slowBootout: CswapAgent = {
+      ...agent,
+      bootout: async () => {
+        steps.push('bootout');
+        if (steps.length > 1) otherFinished();
+        await other;
+        return { ok: true };
+      },
+    };
 
-    const results = await Promise.all([run(['abort', '--json']), run(['abort', '--json'])]);
+    const abort = async () => {
+      const { code } = await runWith(slowBootout, ['abort', '--json']);
+      otherFinished();
+      return code;
+    };
+    const codes = await Promise.all([abort(), abort()]);
 
-    assert.deepEqual(results.map(({ code }) => code).sort(), [0, 3]);
-    assert.deepEqual(results.flatMap(({ steps }) => steps), ['bootout', 'restorePlist']);
+    assert.deepEqual(codes.sort(), [0, 3]);
+    assert.deepEqual(steps, ['bootout', 'restorePlist']);
     assert.equal(current().state, 'aborted');
+  });
+
+  it('a recovery that looked before another one finished cannot claim the ended begin', () => {
+    const first = { pid: 1, lstart: 'first' };
+    const late = { pid: 2, lstart: 'late' };
+    const store = openStore(dbPath);
+    try {
+      const { id } = startCutoverBegin(store, { pid: 3, lstart: 'dead' });
+      sql('DELETE FROM config WHERE key = ?', OWNER_KEY);
+      const { raw } = readCutoverBeginOwner(store, id);
+      assert.equal(claimCutoverBegin(store, id, raw, first), true);
+      assert.equal(abortCutoverBegin(store, id, first, 'cutover-begin-interrupted').ok, true);
+
+      assert.equal(claimCutoverBegin(store, id, raw, late), false);
+    } finally { store.close(); }
+    assert.deepEqual(ownerRows(), []);
   });
 
   for (const [step, reported] of [['bootout', 'cswap-agent-error'], ['restorePlist', 'cswap-restore-failed']] as const) {

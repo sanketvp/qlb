@@ -1,4 +1,3 @@
-// Runs one `qlb cutover` subcommand in its own process, so a test can kill it or let it die.
 // argv[2]: { root, args, behaviors: { <agent step>: 'die' | 'hang' | { ok, code } } }
 const { join } = require('node:path');
 const { runExecutingCommand } = require('../../dist-test/src/app.js');

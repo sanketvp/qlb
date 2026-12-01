@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import type { CodexProcess } from './codex-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import type { Store } from './store';
@@ -156,7 +157,8 @@ export function isOperational(state: LifecycleState): boolean {
 function assertAdmittedForPhase(current: LifecycleRow, operation: LifecycleOperation): LifecycleResult {
   if (current.state !== 'undoing' && operation.endsWith(':dry-run')) return { ok: true, row: current };
   // cutoverBegin's compensation uses its durable primitives directly. Every
-  // separately admitted mutation must wait until that transaction clears this marker.
+  // separately admitted mutation must wait until the marker is cleared. `qlb cutover
+  // begin` and `abort` clear it for a begin whose process died.
   if (current.note === CUTOVER_BEGIN_IN_PROGRESS && operation !== 'doctor' && operation !== 'status') {
     return { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, row: current };
   }
@@ -429,11 +431,7 @@ export async function withRetirementMutationLock<T>(
   }
 }
 
-/** The process that owns an unfinished begin, in the form `stillTheSameProcess` compares. */
-export interface CutoverBeginOwner {
-  pid: number;
-  lstart: string;
-}
+export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'>;
 
 function ownerValue(lifecycleId: number, owner: CutoverBeginOwner): string {
   return JSON.stringify({ lifecycleId, pid: owner.pid, lstart: owner.lstart });
@@ -444,7 +442,6 @@ function writeOwner(db: DatabaseSync, value: string): void {
     .run(CUTOVER_BEGIN_OWNER_KEY, value);
 }
 
-/** Opens the cutover row behind the in-progress marker and records who must clear it. */
 export function startCutoverBegin(store: Store, owner: CutoverBeginOwner, now: number = Date.now()): LifecycleRow {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
@@ -454,7 +451,6 @@ export function startCutoverBegin(store: Store, owner: CutoverBeginOwner, now: n
   });
 }
 
-/** `raw` is the value to claim against; `owner` is null when it does not name this row's owner. */
 export function readCutoverBeginOwner(store: Store, id: number): { raw: string | null; owner: CutoverBeginOwner | null } {
   const raw = withDb(store, (db) => configValue(db, CUTOVER_BEGIN_OWNER_KEY));
   if (raw === null) return { raw, owner: null };
@@ -465,7 +461,6 @@ export function readCutoverBeginOwner(store: Store, id: number): { raw: string |
   return { raw, owner: { pid: value.pid!, lstart: value.lstart } };
 }
 
-/** Takes over a dead begin. False when another recovery claimed it, or it ended, since `previousRaw` was read. */
 export function claimCutoverBegin(store: Store, id: number, previousRaw: string | null, owner: CutoverBeginOwner): boolean {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
@@ -477,7 +472,6 @@ export function claimCutoverBegin(store: Store, id: number, previousRaw: string 
   });
 }
 
-/** Clears the marker through `update`, only while `owner` still owns it. */
 function endCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, update: (db: DatabaseSync) => number | bigint): boolean {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;

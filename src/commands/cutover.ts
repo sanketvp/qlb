@@ -78,13 +78,13 @@ async function compensateBegin(
   let restored: CswapAgentResult;
   try { restored = await agent.restorePlist(); } catch { restored = { ok: false }; }
   // With no plist on disk there is nothing to put back, and waiting cannot change that.
-  const missing = restored.code === 'cswap-plist-missing';
-  if (!restored.ok && !missing) return { ok: false, code: 'cswap-restore-failed', state: phase(store).state };
+  const nothingToRestore = restored.code === 'cswap-plist-missing';
+  if (!restored.ok && !nothingToRestore) return { ok: false, code: 'cswap-restore-failed', state: phase(store).state };
   const aborted = abortCutoverBegin(store, id, owner, failureCode);
   if (!aborted.ok) return { ok: false, code: aborted.code, state: aborted.row!.state };
   return {
     ok: false, code: failureCode, state: 'aborted',
-    ...(missing ? { warning: 'cswap-plist-missing; reinstall C-swap by hand if you still use it' } : {}),
+    ...(nothingToRestore ? { warning: 'cswap-plist-missing; reinstall C-swap by hand if you still use it' } : {}),
   };
 }
 
@@ -94,7 +94,6 @@ async function beginIsDead(row: LifecycleRow, owner: CutoverBeginOwner | null): 
   return row.beganAt < Date.now() - uptime() * 1000;
 }
 
-/** Backs out a begin whose process died before it could complete or compensate. */
 async function recoverInterruptedBegin(store: Store, row: LifecycleRow, agent: CswapAgent): Promise<CutoverBeginResult> {
   const refused = { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, state: row.state };
   const { raw, owner } = readCutoverBeginOwner(store, row.id);
@@ -173,7 +172,6 @@ function printFollowUp(ctx: CommandContext, { warning, nextStep }: CutoverBeginR
   if (nextStep) ctx.stderr(`next: ${nextStep}`);
 }
 
-/** An abort succeeds when the interrupted begin ends `aborted`. */
 function reportRecoveryAbort(ctx: CommandContext, result: CutoverBeginResult, asJson: boolean): number {
   const { code, state, warning, nextStep } = result;
   const aborted = state === 'aborted';
