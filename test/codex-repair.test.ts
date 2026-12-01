@@ -12,6 +12,7 @@ import { withCodexConsumeThenSwitchLocks } from '../src/codex-consume';
 import { classifyCodexSlotItem } from '../src/codex-repair';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
+import refreshCommand, { readRefreshSnapshot } from '../src/commands/codex-refresh';
 import { runCodexRepairCommand } from '../src/commands/codex-repair';
 import { defaultConfig } from '../src/config';
 import { MockKeychain, platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
@@ -299,5 +300,101 @@ describe('qlb codex repair', () => {
         assert.equal(await h.run(args), 2, JSON.stringify(args));
       } finally { h.close(); }
     }
+  });
+});
+
+describe('guidance for a missing or malformed managed-slot item', () => {
+  const hint = (state: string) => `managed slot ${S} Keychain item is ${state}; run qlb codex repair ${S} while Codex is logged in as that account`;
+  const damaged: Array<[string, string, string | undefined]> = [
+    ['missing', 'missing', undefined],
+    ['unparseable', 'malformed', '{not json'],
+    ['same fingerprint, another identity', 'malformed', JSON.stringify(codexDocument('other', 'head'))],
+  ];
+  const damage = (h: Harness, bytes: string | undefined, keychain: Pick<MockKeychain, 'setSync' | 'deleteSync'> = h.keychain) => {
+    if (bytes === undefined) keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+    else keychain.setSync(item(), QLB_KEYCHAIN_ACCOUNT, bytes);
+  };
+
+  it('import-active refuses with the repair hint, does not throw, and writes nothing (T13)', async () => {
+    for (const [name, state, bytes] of damaged) {
+      const h = harness();
+      try {
+        damage(h, bytes);
+        h.keychain.writes.length = 0;
+        const before = snapshot(h);
+        const exit = await runCodexImportActiveCommand([], h.ctx, {
+          keychain: h.keychain,
+          readAuth: async () => ({ status: 'ok', doc: h.head }),
+          writeAuth: async () => { throw new Error('auth.json must not be written'); },
+          withAuthLock: withCodexAuthLock,
+        });
+        assert.equal(exit, 3, name);
+        assert.deepEqual(h.stderr, [`codex import-active refused: ${hint(state)}`], name);
+        assert.deepEqual(h.keychain.writes, [], name);
+        assert.equal(snapshot(h), before, name);
+      } finally { h.close(); }
+    }
+  });
+
+  it('add --replace refuses with the repair hint before rekeying: no backup, no Keychain or row change (T14)', async () => {
+    const replace = async (h: Harness) => {
+      const store = openStore(h.dbPath);
+      try {
+        const deps = productionCodexAddDeps(store, h.keychain, h.ctx.env);
+        deps.login = async (options) => {
+          writeFileSync(join(options.cwd, 'auth.json'), JSON.stringify(codexDocument('s', 'second')), { mode: 0o600 });
+          return 0;
+        };
+        return await addCodexAccount({ home: h.home, nativeAuthPath: h.authPath, replace: S }, deps);
+      } finally { store.close(); }
+    };
+    const legacy = (h: Harness) => {
+      const store = openStore(h.dbPath);
+      try { store.upsertAccount('account', 'openai-codex', 'legacy'); } finally { store.close(); }
+      writeFileSync(h.authPath, '{}');
+    };
+    const control = harness();
+    try {
+      legacy(control);
+      assert.ok((await replace(control)).rekey.backupTaken, 'the fixture is a legacy-rekey candidate');
+    } finally { control.close(); }
+
+    for (const [name, state, bytes] of damaged) {
+      const h = harness();
+      try {
+        legacy(h);
+        damage(h, bytes);
+        h.keychain.writes.length = 0;
+        const before = { db: snapshot(h), files: files(h) };
+        await assert.rejects(replace(h), (error: unknown) =>
+          error instanceof CodexAddError && error.exitCode === 3 && error.message === hint(state), name);
+        assert.deepEqual(h.keychain.writes, [], name);
+        assert.equal(snapshot(h), before.db, name);
+        assert.deepEqual(files(h), before.files, name);
+      } finally { h.close(); }
+    }
+  });
+
+  it('codex refresh reports slot-removed with the repair hint and exits 3 (T14r)', async () => {
+    for (const [name, state, bytes] of [...damaged, ['own fingerprint, another identity', 'malformed', JSON.stringify(codexDocument('other', 'fresh'))]] as const) {
+      const h = harness();
+      try {
+        h.sql('DELETE FROM active_login');
+        if (bytes !== undefined) damage(h, bytes, platformKeychain);
+        assert.equal(await refreshCommand.execute!([S, '--force'], h.ctx), 3, name);
+        assert.deepEqual(h.stdout, [`${S}: slot-removed`], name);
+        assert.deepEqual(h.stderr, [hint(state)], name);
+      } finally {
+        try { platformKeychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT); } catch {}
+        h.close();
+      }
+    }
+  });
+
+  it('codex refresh keeps a Keychain failure transient and a slot without a row plain slot-removed (T14r)', () => {
+    const throwing = (error: Error) => ({ readSlot: () => { throw error; } });
+    assert.deepEqual(readRefreshSnapshot(throwing(new Error('keychain helper failed')), S, true), { ok: false, result: { status: 'transient' } });
+    const notFound = new Error(`keychain get failed for service=${item()} account=${QLB_KEYCHAIN_ACCOUNT}: item not found`);
+    assert.deepEqual(readRefreshSnapshot(throwing(notFound), S, false), { ok: false, result: { status: 'slot-removed' } });
   });
 });

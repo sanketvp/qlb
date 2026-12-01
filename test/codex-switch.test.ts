@@ -1419,7 +1419,7 @@ describe('Codex recovery fence state — C6-12', () => {
       assert.equal(state.state, 'fenced');
       if (state.state !== 'fenced') return;
       assert.equal(state.reason, 'slot-split');
-      assert.equal(state.message, 'Codex switch recovery needs you (slot-split): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.');
+      assert.equal(state.message, "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery.");
       assert.deepEqual((state.accounts === '*' ? [] : [...state.accounts]).sort(), [
         'fence-from:account', 'fence-third:account', 'fence-to:account', 'from:account', 'journal-third:account', 'to:account',
       ]);
@@ -2466,7 +2466,9 @@ function recoveryJournal(h: ReturnType<typeof switchHarness>, attemptId = 'recov
 }
 
 type SwitchHarness = ReturnType<typeof switchHarness>;
-const recoveryMessage = (reason: string) => `Codex switch recovery needs you (${reason}): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.`;
+const recoveryMessage = (reason: string) => reason === 'slot-split'
+  ? "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery."
+  : `Codex switch recovery needs you (${reason}): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.`;
 /** Codex's own save: new bytes at a new inode. */
 const codexWrites = (h: SwitchHarness, doc: CodexAuthDocument) => {
   const temp = `${h.authPath}.codex-save`;

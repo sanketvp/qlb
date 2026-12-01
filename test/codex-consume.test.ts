@@ -760,7 +760,7 @@ describe('Codex consume gate — AC34', () => {
     const store = openStore(join(home, 'qlb.db'));
     const fixture = slots(document());
     let posts = 0;
-    const expected = 'Codex switch recovery needs you (slot-split): log in to Codex with the account you want (codex login), then run qlb codex import-active. QLB finishes the recovery at its next check.';
+    const expected = "Codex switch recovery needs you (slot-split): QLB's Keychain copy of a Codex slot in this switch disagrees with QLB's record. Run qlb codex repair --check to see which slot and what to do, then run qlb codex latch clear to re-check the recovery.";
     try {
       store.setConfig('codex.recoveryFence', JSON.stringify({
         v: 1, switchId: 1, attempt: 'fence-attempt', from: 'user-a:account-a', to: 'user-b:account-b', publishedAt: 1,
