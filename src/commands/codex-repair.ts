@@ -16,10 +16,11 @@ import { platformKeychain, type KeychainBackend } from '../keychain';
 import { assertAdmitted, assertAdmittedInConnection } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStore, openStoreConnection } from '../store';
+import { resolveCodexAuthPath } from './codex-import-active';
 
 export interface CodexRepairCommandDeps {
   keychain?: Pick<KeychainBackend, 'getSync' | 'setSync'>;
-  readLive?: (path: string) => Promise<CodexAuthStableResult>;
+  readLive?: () => Promise<CodexAuthStableResult>;
 }
 
 type Parsed = { mode: 'repair'; slotId: string } | { mode: 'check'; json: boolean };
@@ -65,7 +66,7 @@ function fenceLine(reason: string): string {
   return `switch recovery is fenced (${reason}); run qlb codex latch clear to re-check it`;
 }
 
-async function check(json: boolean, ctx: CommandContext, keychain: Pick<KeychainBackend, 'getSync'>, readLive: (path: string) => Promise<CodexAuthStableResult>): Promise<number> {
+async function check(json: boolean, ctx: CommandContext, keychain: Pick<KeychainBackend, 'getSync'>, readLive: () => Promise<CodexAuthStableResult>): Promise<number> {
   if (!existsSync(ctx.config.dbPath)) {
     ctx.stdout(json ? JSON.stringify({ slots: [], fence: null }) : 'no managed Codex slots');
     return 0;
@@ -79,15 +80,15 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
     refused = admission.ok ? null : `${admission.code}`;
     rows = db.prepare('SELECT account_id AS slotId, fingerprint FROM codex_slots WHERE archived_at IS NULL ORDER BY account_id')
       .all() as typeof rows;
-    const config = (key: string) => (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
+    const configRow = (key: string) => db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string | null } | undefined;
     fence = codexRecoveryFenceState(codexSwitchJournalDir({ env: ctx.env }), {
-      getConfig: config,
-      hasConfig: (key) => config(key) !== null,
+      getConfig: (key) => configRow(key)?.value ?? null,
+      hasConfig: (key) => configRow(key) !== undefined,
     });
   } finally {
     db.close();
   }
-  const live = await readLive(ctx.config.codexAuthJsonPath);
+  const live = await readLive();
   const liveId = live.status === 'ok' ? codexIdentity(live.doc) : null;
   const slots = rows.map(({ slotId, fingerprint }) => {
     const state = classifyCodexSlotItem(slotId, { fingerprint }, readCodexSlotItem(keychain, slotId));
@@ -104,7 +105,7 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
   return slots.every((slot) => slot.state === 'present') ? 0 : 3;
 }
 
-async function repair(slotId: string, ctx: CommandContext, keychain: Pick<KeychainBackend, 'getSync' | 'setSync'>, readLive: (path: string) => Promise<CodexAuthStableResult>): Promise<number> {
+async function repair(slotId: string, ctx: CommandContext, keychain: Pick<KeychainBackend, 'getSync' | 'setSync'>, readLive: () => Promise<CodexAuthStableResult>): Promise<number> {
   const store = openStore(ctx.config.dbPath);
   try {
     const admission = assertAdmitted(store, 'codex-repair');
@@ -118,7 +119,7 @@ async function repair(slotId: string, ctx: CommandContext, keychain: Pick<Keycha
         dbPath: store.dbPath,
         keychain,
         now: Date.now,
-        readLive: () => readLive(ctx.config.codexAuthJsonPath),
+        readLive,
         withLocks: (id, fn) => withCodexSlotLocks(store.dbPath, id, { home: ctx.home, env: ctx.env }, fn),
       });
     } catch (error) {
@@ -147,7 +148,7 @@ export async function runCodexRepairCommand(args: string[], ctx: CommandContext,
     return 2;
   }
   const keychain = deps.keychain ?? platformKeychain;
-  const readLive = deps.readLive ?? ((path: string) => readCodexAuthStable(path));
+  const readLive = deps.readLive ?? (() => readCodexAuthStable(resolveCodexAuthPath(ctx.env, ctx.config)));
   return parsed.mode === 'check' ? check(parsed.json, ctx, keychain, readLive) : repair(parsed.slotId, ctx, keychain, readLive);
 }
 
