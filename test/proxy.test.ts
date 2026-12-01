@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import * as http from 'node:http';

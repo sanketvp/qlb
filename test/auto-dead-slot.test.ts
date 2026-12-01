@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,7 +16,7 @@ import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { beginCutover, transition } from '../src/lifecycle';
 import { recordTransition } from '../src/lineage-log';
 import { openStore } from '../src/store';
-import { credential } from './support/claude-fixtures';
+import { credential } from '../test-support/claude-fixtures';
 
 const ACTIVE = '11111111-1111-4111-8111-111111111111';
 const INACTIVE = '22222222-2222-4222-8222-222222222222';

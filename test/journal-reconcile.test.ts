@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { credential as claudeCredential } from './support/claude-fixtures';
+import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
 import { defaultConfig } from '../src/config';
 import { claudePaths } from '../src/cc-paths';

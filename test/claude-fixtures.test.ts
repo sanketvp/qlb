@@ -1,8 +1,8 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { credential, twoSlotFixture } from './support/claude-fixtures';
+import { credential, twoSlotFixture } from '../test-support/claude-fixtures';
 
 test('Claude fixture helpers preserve canonical OAuth blobs and slot metadata', () => {
   assert.equal(

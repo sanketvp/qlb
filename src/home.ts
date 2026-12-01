@@ -6,7 +6,10 @@ export class RealHomeInTestError extends Error {
   readonly code = 'REAL_HOME_IN_TEST';
 
   constructor() {
-    super('refusing the real home in a test process: set QLB_TEST_MODE=1 and a temporary QLB_HOME');
+    const cause = process.env.NODE_TEST_CONTEXT
+      ? 'NODE_TEST_CONTEXT is set, so this process is below a `node --test` run. To run QLB normally, start it outside that run: env -u NODE_TEST_CONTEXT qlb ...'
+      : 'this code was compiled for tests (dist-test/src). To run QLB normally, use the installed qlb';
+    super(`refusing the real home: ${cause}. A test sets QLB_TEST_MODE=1 and a temporary QLB_HOME`);
     this.name = 'RealHomeInTestError';
   }
 }

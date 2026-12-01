@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -216,8 +216,8 @@ describe('decodeJournalEvidence', () => {
 describe('T-IMPORT-2 entry-order', () => {
   it('store/migration/retire/cli produce identical decoder output', () => {
     const root = join(__dirname, '..', '..');
-    const support = join(root, 'test', 'support', 'entry-order.cjs');
-    const guard = join(root, 'test', 'support', 'guard.cjs');
+    const support = join(root, 'test-support', 'entry-order.cjs');
+    const guard = join(root, 'test-support', 'guard.cjs');
     const entries: Array<string[]> = [
       [join(root, 'dist', 'store.js')],
       [join(root, 'dist', 'migration.js')],

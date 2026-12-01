@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -13,7 +13,7 @@ import { PROOF_FRESH_MS, assessAnthropicForwardAdmission } from '../src/anthropi
 import { MockKeychain } from '../src/keychain';
 import { Migration, PI_POOL_STORE, projectMigrationStatusDetail, type MigrationConfig } from '../src/migration';
 import { openStore, type Store } from '../src/store';
-import { seedActiveSlots } from './support/adoption-slots';
+import { seedActiveSlots } from '../test-support/adoption-slots';
 
 const NOW = 1_700_000_000_000;
 const EMAIL = 'ada@example.com';

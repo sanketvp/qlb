@@ -1,5 +1,5 @@
 // Ported from claude-swap 0.28.0 (MIT) — TestAddAccount*, TestDuplicateAccountDetection, test_add_account_identity.py
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,7 @@ import { MockKeychain } from '../src/keychain';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
 import type { CommandContext } from '../src/registry';
-import { credential } from './support/claude-fixtures';
+import { credential } from '../test-support/claude-fixtures';
 
 function config(accountId: string, email = `${accountId}@example.test`): Record<string, unknown> {
   return { oauthAccount: { accountUuid: accountId, emailAddress: email, organizationUuid: 'org-1' } };

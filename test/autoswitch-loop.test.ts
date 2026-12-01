@@ -1,11 +1,11 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { credentialWithFixtureAccess } from './support/claude-fixtures';
+import { credentialWithFixtureAccess } from '../test-support/claude-fixtures';
 
 import { anthropicTick } from '../src/auto/anthropic';
 import type { AutoswitchAccount } from '../src/autoswitch';

@@ -1,4 +1,4 @@
-import type { AnthropicPoolTransport } from '../../src/anthropic-rehearsal-proof';
+import type { AnthropicPoolTransport } from '../src/anthropic-rehearsal-proof';
 
 /** Fake profile/usage transport for pool fixtures whose identity is `accountUuid`. */
 export function uuidPoolTransport(

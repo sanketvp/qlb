@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
@@ -226,7 +226,7 @@ describe('consume import-closure walker', () => {
   });
 
   it('walker covers four static forms, detects writer reach, and fail-closes dynamics', () => {
-    const dir = join(ROOT, 'test', 'fixtures', 'closure');
+    const dir = join(ROOT, 'test-support', 'fixtures', 'closure');
     const leaf = join(dir, 'leaf.ts');
     const forms = [
       join(dir, 'from-import.ts'),

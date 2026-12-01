@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
@@ -27,7 +27,7 @@ import {
 } from '../src/store';
 import type { BucketReading } from '../src/types';
 
-const support = join(__dirname, '..', '..', 'test', 'support');
+const support = join(__dirname, '..', '..', 'test-support');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { buildV4Store } = require(join(support, 'v4-fixture.cjs')) as {
   buildV4Store: (path: string, rows?: Array<Record<string, unknown>>) => string;

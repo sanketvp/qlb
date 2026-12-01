@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { credentialWithFixtureAccess } from './support/claude-fixtures';
+import { credentialWithFixtureAccess } from '../test-support/claude-fixtures';
 
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { runAuto, type LiveBinding } from '../src/auto';

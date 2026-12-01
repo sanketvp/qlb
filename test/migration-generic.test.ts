@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -33,8 +33,8 @@ import { canonicalDigest, keychainDigest, restoreRecordFor } from '../src/pi-han
 import { bindDetectAndResync } from '../src/native-resync';
 import { hasLegacyPiOwnerEntry, isPiPlaceholder } from '../src/pi-migrate';
 import { openStore } from '../src/store';
-import { seedActiveSlots } from './support/adoption-slots';
-import { uuidPoolTransport } from './support/anthropic-pool-rehearse';
+import { seedActiveSlots } from '../test-support/adoption-slots';
+import { uuidPoolTransport } from '../test-support/anthropic-pool-rehearse';
 
 const fs = require('node:fs') as typeof import('node:fs');
 

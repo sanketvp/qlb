@@ -1,5 +1,5 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:2039-3513,7857-7946,8098-8180
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,7 +28,7 @@ import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { openStore } from '../src/store';
 import { listReloginEvents } from '../src/relogin';
-import { credential as buildCredential } from './support/claude-fixtures';
+import { credential as buildCredential } from '../test-support/claude-fixtures';
 
 const NOW = 1_700_000_000_000;
 

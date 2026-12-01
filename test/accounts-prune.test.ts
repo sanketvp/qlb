@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
@@ -1314,7 +1314,7 @@ describe('T-SCEN parameterized driver',
       const supplied = process.env.QLB_TEST_SOURCE_ORACLE;
       if (supplied) return supplied;
       const oracle = join(trustedDir, 'source-oracle.json');
-      const generator = join(root, 'test', 'support', 'source-oracle.cjs');
+      const generator = join(root, 'test-support', 'source-oracle.cjs');
       const result = spawnSync(
         process.execPath,
         [
@@ -1328,7 +1328,7 @@ describe('T-SCEN parameterized driver',
     }
 
     function runProvenance(root: string, head: string, oracle: string, output: string) {
-      const builder = join(root, 'test', 'support', 'build-provenance.cjs');
+      const builder = join(root, 'test-support', 'build-provenance.cjs');
       return spawnSync(
         process.execPath,
         [
@@ -1352,8 +1352,8 @@ describe('T-SCEN parameterized driver',
       artifact: string;
       guarded?: boolean;
     }) {
-      const driver = join(opts.root, 'test', 'support', 'prune-scenarios.cjs');
-      const guard = join(opts.root, 'test', 'support', 'guard.cjs');
+      const driver = join(opts.root, 'test-support', 'prune-scenarios.cjs');
+      const guard = join(opts.root, 'test-support', 'guard.cjs');
       return spawnSync(
         process.execPath,
         [
@@ -1406,7 +1406,7 @@ describe('T-SCEN parameterized driver',
       const fixture = mkdtempSync(join(tmpdir(), 'qlb-provenance-negative-'));
       const trusted = mkdtempSync(join(tmpdir(), 'qlb-provenance-negative-manifest-'));
       temps.push(fixture, trusted);
-      for (const rel of ['src', 'dist', 'test/support']) {
+      for (const rel of ['src', 'dist', 'test-support']) {
         mkdirSync(join(fixture, rel), { recursive: true });
         cpSync(join(root, rel), join(fixture, rel), { recursive: true });
       }

@@ -5,6 +5,6 @@
     "outDir": "dist-test",
     "noEmit": false
   },
-  "include": ["src/**/*", "test/**/*", "extensions/qlb-pi/*.ts"],
+  "include": ["src/**/*", "test/**/*", "test-support/**/*", "extensions/qlb-pi/*.ts"],
   "exclude": ["extensions/qlb-pi/index.ts"]
 }

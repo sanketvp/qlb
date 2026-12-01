@@ -1,15 +1,15 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-const support = join(__dirname, '..', '..', 'test', 'support');
+const support = join(__dirname, '..', '..', 'test-support');
 const guard = join(support, 'guard.cjs');
 
 describe('T-GUARD-1 isolation guard', () => {
   // The stub-first inert bypass matrix is intentionally executed as a
-  // separate preflight (`node test/support/guard-inert-selftest.cjs`) before
+  // separate preflight (`node test-support/guard-inert-selftest.cjs`) before
   // this guarded suite. Running it as a child here would correctly propagate
   // the already-loaded guard before the script can install inert stubs.
   it('denies spawn(sh) in a guarded child', () => {

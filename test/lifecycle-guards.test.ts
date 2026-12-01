@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ import { MockKeychain } from '../src/keychain';
 import { assertAdmitted, beginCutover, transition, type LifecycleState } from '../src/lifecycle';
 import type { CommandContext, CommandDefinition } from '../src/registry';
 import { openStore } from '../src/store';
-import { credential as buildCredential, twoSlotFixture } from './support/claude-fixtures';
+import { credential as buildCredential, twoSlotFixture } from '../test-support/claude-fixtures';
 
 const NOW = 1_000_000;
 

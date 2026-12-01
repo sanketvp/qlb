@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { credential } from './support/claude-fixtures';
+import { credential } from '../test-support/claude-fixtures';
 
 import { statusAnthropicLoginExpiry } from '../src/app';
 import { readAnthropicStoreSnapshots } from '../src/anthropic-usage-view';

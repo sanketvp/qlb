@@ -4,7 +4,7 @@
 // module, in process, against the same DB and the same QLB_TEST_MODE backend.
 // The live cutover runbook (TB-A3) relies on every assertion here.
 
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, mock } from 'node:test';
 
-import { portableLockf } from './support/portable-lockf';
+import { portableLockf } from '../test-support/portable-lockf';
 
 import {
   KEYCHAIN_LOCKF_BIN,

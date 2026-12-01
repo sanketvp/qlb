@@ -1,6 +1,6 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) — autoswitch.py
 
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 

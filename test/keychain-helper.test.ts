@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -25,7 +25,7 @@ import type { CommandContext } from '../src/registry';
 import { defaultConfig } from '../src/config';
 import { openStore } from '../src/store';
 import { KeychainClientNotStarted, KeychainRequestStillWaiting, keychainRequestFromArgv, runKeychainClientSync } from '../src/keychain-client';
-import { portableLockf } from './support/portable-lockf';
+import { portableLockf } from '../test-support/portable-lockf';
 
 describe('Swift Keychain helper trust path', () => {
   it('creates a large payload through security with both required trusted applications', () => {

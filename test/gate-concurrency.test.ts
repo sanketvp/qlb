@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { FileKeychain } from './support/file-keychain';
+import { FileKeychain } from '../test-support/file-keychain';
 
 import { runPiGate } from '../src/pi-gate';
 import { beginCutover } from '../src/lifecycle';
@@ -63,7 +63,7 @@ type ChildResult = {
   result?: { exitCode: number; elapsedMs: number; fingerprint: string; stderr: string[] };
 };
 
-const CHILD = join(process.cwd(), 'dist-test', 'test', 'support', 'kimi-gate-child.js');
+const CHILD = join(process.cwd(), 'dist-test', 'test-support', 'kimi-gate-child.js');
 const FIXTURE_ACCESS = 'fixture-kimi-access-next';
 const FIXTURE_REFRESH = 'fixture-kimi-refresh-next';
 

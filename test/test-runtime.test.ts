@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -7,7 +7,7 @@ import { dirname, join, parse, posix, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const ROOT = join(__dirname, '..', '..');
-const GUARD = join(__dirname, 'support', 'test-runtime.js');
+const GUARD = join(__dirname, '..', 'test-support', 'runtime-guard.js');
 const HOME_MODULE = join(ROOT, 'dist', 'home.js');
 const KEYCHAIN_CLIENT_MODULE = join(ROOT, 'dist', 'keychain-client.js');
 const REAL_KEYCHAIN_SUITE = 'keychain-real.test';
@@ -155,27 +155,27 @@ describe('test runtime guard', () => {
 });
 
 describe('source refusal in a test process', () => {
-  const homeProbe = `process.stdout.write(require(${JSON.stringify(HOME_MODULE)}).qlbHomeDir());`;
+  const COMPILED_FOR_TESTS = join(ROOT, 'dist-test', 'src', 'home.js');
+  const homeProbe = (module = HOME_MODULE): string => `process.stdout.write(require(${JSON.stringify(module)}).qlbHomeDir());`;
   const realHome = userInfo().homedir;
 
   it('never returns the real home to a test file that skipped the guard', () => {
     const launches: Record<string, string>[] = [{ HOME: realHome }, { HOME: `${realHome}/.` }, { HOME: realHome, QLB_TEST_MODE: '1', QLB_HOME: realHome }];
     for (const env of launches) {
-      const result = launch(['--test', fixture(homeProbe)], env);
+      const result = launch(['--test', fixture(homeProbe())], env);
       assert.notEqual(result.status, 0, result.output);
       assert.match(result.output, /REAL_HOME_IN_TEST/);
     }
-    const compiledForTests = homeProbe.replace(JSON.stringify(HOME_MODULE), JSON.stringify(join(ROOT, 'dist-test', 'src', 'home.js')));
-    assert.match(launch([fixture(compiledForTests)], { HOME: realHome }).output, /REAL_HOME_IN_TEST/);
+    assert.match(launch([fixture(homeProbe(COMPILED_FOR_TESTS))], { HOME: realHome }).output, /REAL_HOME_IN_TEST/);
   });
 
   it('still resolves the real home outside a test process', () => {
-    assert.deepEqual(launch([fixture(homeProbe, 'probe.js')], { HOME: realHome }), { status: 0, output: realHome });
+    assert.deepEqual(launch([fixture(homeProbe(), 'probe.js')], { HOME: realHome }), { status: 0, output: realHome });
   });
 
   it('needs a marker that Node sets for a test process', () => {
     const probe = (module: string): string => fixture(
-      `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} });\n${homeProbe.replace(JSON.stringify(HOME_MODULE), JSON.stringify(module))}`,
+      `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(fakeHome)} });\n${homeProbe(module)}`,
       'probe.js',
     );
     const resolved = { status: 0, output: fakeHome };
@@ -202,8 +202,7 @@ describe('source refusal in a test process', () => {
     }
     assert.deepEqual(readdirSync(fakeHome), []);
 
-    const compiled = fixture(homeProbe.replace(JSON.stringify(HOME_MODULE), JSON.stringify(join(ROOT, 'dist-test', 'src', 'home.js'))), 'compiled.js');
-    const compiledRefusal = launch(['--require', account, compiled]).output;
+    const compiledRefusal = launch(['--require', account, fixture(homeProbe(COMPILED_FOR_TESTS))]).output;
     assert.match(compiledRefusal, /refusing the real home: this code was compiled for tests \(dist-test\/src\)/);
     assert.doesNotMatch(compiledRefusal, /NODE_TEST_CONTEXT/);
   });
@@ -235,18 +234,16 @@ describe('direct Keychain CLI calls', () => {
 // What a bare `node --test` runs: kDefaultPattern in Node 22's lib/internal/test_runner/utils.js, type stripping on.
 // https://nodejs.org/docs/latest-v22.x/api/test.html#running-tests-from-the-command-line
 const NODE_TEST_PATTERN = '**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}';
-const HELPER = /^(?:dist-test\/)?test\/(?:support|fixtures)\//;
 
 function discoverTestFiles(root: string): string[] {
   return globSync(NODE_TEST_PATTERN, { cwd: root, exclude: (name) => name === 'node_modules' })
-    .map((file) => file.split(sep).join('/'))
-    .filter((file) => !HELPER.test(file) || readFileSync(join(root, file), 'utf8').includes('node:test'));
+    .map((file) => file.split(sep).join('/'));
 }
 
 function loadsGuardFirst(root: string, file: string): boolean {
   const source = readFileSync(join(root, file), 'utf8');
   const compiled = file.startsWith('dist-test/');
-  const path = posix.relative(posix.dirname(file), `${compiled ? 'dist-test/' : ''}test/support/test-runtime`);
+  const path = posix.relative(posix.dirname(file), `${compiled ? 'dist-test/' : ''}test-support/runtime-guard`);
   const guard = path.startsWith('.') ? path : `./${path}`;
   if (compiled) return /\brequire\("([^"]+)"\)/.exec(source)?.[1] === guard;
   return source.replace(/^(?:\s+|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)+/, '').startsWith(`import '${guard}';`);

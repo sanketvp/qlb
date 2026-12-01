@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
 import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { MockKeychain } from '../src/keychain';
 import { openStore } from '../src/store';
-import { credential as buildCredential, twoSlotFixture } from './support/claude-fixtures';
+import { credential as buildCredential, twoSlotFixture } from '../test-support/claude-fixtures';
 
 const SLOT_NOW = 1_000_000;
 const ACCOUNT = 'fixture-user';

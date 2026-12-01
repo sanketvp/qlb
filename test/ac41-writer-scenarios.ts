@@ -4,14 +4,14 @@
  * artifacts that writer actually persisted or printed. Callers assert on those
  * artifacts; nothing here calls a redactor.
  */
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { credentialWithFixtureAccess } from './support/claude-fixtures';
+import { credentialWithFixtureAccess } from '../test-support/claude-fixtures';
 
 import { runExecutingCommand } from '../src/app';
 import { runAuto } from '../src/auto';

@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { beginCutover } from '../src/lifecycle';
 import { Migration, PI_POOL_STORE, type MigrationConfig } from '../src/migration';
 import { runPiGate } from '../src/pi-gate';
 import { openStore, type Store } from '../src/store';
-import { seedActiveSlots } from './support/adoption-slots';
+import { seedActiveSlots } from '../test-support/adoption-slots';
 
 const NOW = 1_700_000_000_000;
 const SLOT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

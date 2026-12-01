@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -14,7 +14,7 @@ import { resolvePiPackageRoot } from '../src/pi-integration';
 // one the user runs). CI has no Pi; `qlb doctor --live` covers the seam there.
 const ROOT = join(__dirname, '..', '..');
 const PI_GLOBAL_ROOT = process.env.QLB_TEST_PI_ROOT ?? resolvePiPackageRoot() ?? '/nonexistent-pi';
-const FIXTURES = join(ROOT, 'test', 'fixtures', 'qlb-pi-smoke');
+const FIXTURES = join(ROOT, 'test-support', 'fixtures', 'qlb-pi-smoke');
 const piAvailable = existsSync(join(PI_GLOBAL_ROOT, 'node_modules', 'jiti', 'lib', 'jiti.mjs'));
 
 interface SmokeResult {

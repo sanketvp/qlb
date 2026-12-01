@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,7 +26,7 @@ import { MockKeychain } from '../src/keychain';
 import { Migration, PI_POOL_STORE, type MigrationConfig } from '../src/migration';
 import { runPiGate } from '../src/pi-gate';
 import { openStore, type Store } from '../src/store';
-import { credential as claudeCredential } from './support/claude-fixtures';
+import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
 const NOW = 1_700_000_000_000;
 const SLOT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

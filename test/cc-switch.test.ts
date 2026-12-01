@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -21,7 +21,7 @@ import {
   switchClaude,
   type ClaudeSwitchDeps,
 } from '../src/cc-switch';
-import { credential as buildCredential } from './support/claude-fixtures';
+import { credential as buildCredential } from '../test-support/claude-fixtures';
 
 const NOW = 1_000_000;
 const HOME = '/fixture/home';

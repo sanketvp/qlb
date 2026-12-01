@@ -6,7 +6,7 @@
 // composer, auth resolution and request runtime, which the jiti fixture in
 // qlb-pi-default-export.test.ts bypasses. Skipped when Pi is not installed.
 
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ const ROOT = join(__dirname, '..', '..');
 const PI_ROOT = process.env.QLB_TEST_PI_ROOT ?? resolvePiPackageRoot() ?? '/nonexistent-pi';
 const PI_CLI = join(PI_ROOT, 'dist', 'cli.js');
 const piAvailable = existsSync(PI_CLI);
-const FAKE_QLB = join(ROOT, 'test', 'fixtures', 'qlb-pi-owned', 'fake-qlb.js');
+const FAKE_QLB = join(ROOT, 'test-support', 'fixtures', 'qlb-pi-owned', 'fake-qlb.js');
 
 type Provider = 'xai' | 'kimi-coding' | 'openrouter';
 /** Ids from Pi 1.6.0's built-in catalog; each provider's models.json baseUrl reroutes them. */

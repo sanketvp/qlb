@@ -1,6 +1,6 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) —
 // tests/test_switcher.py::{TestProvenanceGuard,TestSelfSwitchProvenance,TestUuidConflictClassification,TestDegradedReadProvenance}
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
@@ -12,7 +12,7 @@ import {
   type ClassifyClaudeSlot,
   type PrefetchedLiveIdentity,
 } from '../src/cc-classify';
-import { credential } from './support/claude-fixtures';
+import { credential } from '../test-support/claude-fixtures';
 
 const accountA: ClassifyClaudeSlot = {
   accountId: 'uuid-a', email: 'a@example.test', orgUuid: 'org-a', credential: credential('a'),

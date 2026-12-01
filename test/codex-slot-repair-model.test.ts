@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ import { repairCodexSlot, type CodexRepairCheckpoint } from '../src/codex-repair
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { openStore } from '../src/store';
-import { codexDocument } from './support/codex-documents';
+import { codexDocument } from '../test-support/codex-documents';
 
 type ModelItem =
   | { kind: 'missing' }

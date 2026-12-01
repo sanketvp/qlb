@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { ANTHROPIC_OAUTH_PROFILE_URL, ANTHROPIC_USAGE_URL } from '../src/anthropic-oauth';
 import { Migration, PI_POOL_STORE, anthropicPoolFetchTransport, stagingOwnerPath } from '../src/migration';
 import { openStore, type Store } from '../src/store';
-import { seedActiveSlots } from './support/adoption-slots';
+import { seedActiveSlots } from '../test-support/adoption-slots';
 
 const PROVED_AT = 1_700_000_000_000;
 const EMAIL = 'ada@example.com';

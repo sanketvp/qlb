@@ -1,4 +1,4 @@
-import './support/test-runtime';
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,7 +19,7 @@ import { defaultConfig } from '../src/config';
 import { MockKeychain, platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import type { CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
-import { codexDocument } from './support/codex-documents';
+import { codexDocument } from '../test-support/codex-documents';
 
 const S = 's:account';
 const item = (slotId = S) => qlbKeychainService('openai-codex', slotId);
