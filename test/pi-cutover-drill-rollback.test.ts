@@ -189,7 +189,7 @@ describe('TB-A2: Pi provider rollback drill', () => {
     assert.deepEqual(ownerClaims(fx), ['anthropic', 'xai']);
     const served = await gate(fx, 'xai');
     assert.notEqual(served.code, 0);
-    assert.ok(served.stderr.includes('placeholder-replaced'), served.stderr.join('\n'));
+    assert.ok(served.stderr.includes('migration-unfinished'), served.stderr.join('\n'));
     assertAnthropicUntouched();
   });
 

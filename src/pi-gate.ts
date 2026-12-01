@@ -6,10 +6,12 @@ import type { DatabaseSync } from 'node:sqlite';
 import { tokenCallAllowed } from './token-guard';
 import { resolveCswapCheck } from './cc-resync';
 import type { CswapProcess } from './cswap-processes';
+import { errno } from './fsutil';
 import { loadGate } from './gate';
 import { assertAdmittedInConnection } from './lifecycle';
 import { genericAuthJsonKey } from './migration';
-import { readPiAuthState } from './pi-placeholder';
+import { defaultPiMigratePaths } from './pi-migrate';
+import { classifyPiPlaceholder, piOwnershipSettled, readPiAuthState, type PiPlaceholderFacts, type PiPlaceholderVerdict } from './pi-placeholder';
 import {
   isPiQlbOwnerEntry,
   PI_GATE_PROVIDERS,
@@ -103,6 +105,8 @@ export interface PiGateDeps {
   store?: Pick<Store, 'recordLineage' | 'recordRelogin'>;
   /** Command dispatch supplies the configured Pi agent directory. */
   piAgentDir?: string;
+  /** Command dispatch supplies the home that holds `.qlb`. */
+  qlbHome?: string;
   /** Non-secret access fingerprint supplied by `gate --retry-after-401`. */
   retryAfter401Fp?: string;
   /** Bounded Anthropic smoke. Refuses refresh, unknown expiry, and 401 retry. */
@@ -150,7 +154,13 @@ function legacyOwnerEntry(owner: Record<string, unknown>, provider: PiGateProvid
 
 /** Returns every writer format in this file that claims this provider. */
 function ownerFormatsIn(path: string, provider: PiGateProvider): OwnerFormat[] {
-  const owner = validatePiOwnerDocument(parsedObject(path, 'owner-file-malformed'));
+  let owner: Record<string, unknown>;
+  try {
+    owner = validatePiOwnerDocument(JSON.parse(readFileSync(path, 'utf8')));
+  } catch (error) {
+    if (errno(error) === 'ENOENT') return [];
+    throw new GateFailure('owner-file-malformed');
+  }
   const formats: OwnerFormat[] = [];
   if ('providers' in owner && isPiQlbOwnerEntry((owner.providers as Record<string, unknown>)[provider])) {
     formats.push('v2');
@@ -159,21 +169,46 @@ function ownerFormatsIn(path: string, provider: PiGateProvider): OwnerFormat[] {
   return formats;
 }
 
-export function piOwnerFormats(agentDir: string, provider: PiGateProvider): OwnerFormat[] {
+function piOwnerFormats(agentDir: string, provider: PiGateProvider): OwnerFormat[] {
   return ['qlb-owner.json', `qlb-owner-${provider}.json`]
-    .map((name) => join(agentDir, name))
-    .flatMap((path) => existsSync(path) ? ownerFormatsIn(path, provider) : []);
+    .flatMap((name) => ownerFormatsIn(join(agentDir, name), provider));
 }
 
-export function piGateAuthKey(db: DatabaseSync, provider: PiGateProvider): string {
+function piGateAuthKey(db: DatabaseSync, provider: PiGateProvider): string {
   let detailJson: string | undefined;
   try {
     const row = db.prepare('SELECT detail_json FROM migrations WHERE store = ?').get(`pi-${provider}`) as { detail_json?: unknown } | undefined;
     detailJson = typeof row?.detail_json === 'string' ? row.detail_json : undefined;
-  } catch {
-    return provider;
+  } catch (error) {
+    if (!/no such table/.test((error as Error).message)) throw error;
   }
   return genericAuthJsonKey(provider, detailJson);
+}
+
+function ownerClaim(agentDir: string, provider: PiGateProvider): PiPlaceholderFacts['owner'] {
+  let formats: OwnerFormat[];
+  try { formats = piOwnerFormats(agentDir, provider); } catch { return 'malformed'; }
+  if (formats.includes('v1')) return 'v1';
+  return formats.includes('v2') ? 'v2' : 'none';
+}
+
+export interface PiPlaceholderReading {
+  owner: PiPlaceholderFacts['owner'];
+  verdict: PiPlaceholderVerdict;
+  key: string;
+  auth: Record<string, unknown>;
+  bytes: Buffer;
+}
+
+/** The one reading of a provider's placeholder: the gate, doctor and repair all act on its verdict. */
+export function readPiPlaceholder(
+  db: DatabaseSync, provider: PiGateProvider, agentDir: string, journalDir: string, authPath = join(agentDir, 'auth.json'),
+): PiPlaceholderReading {
+  const key = piGateAuthKey(db, provider);
+  const { fault, auth, bytes } = readPiAuthState(authPath, key);
+  const owner = ownerClaim(agentDir, provider);
+  const settled = piOwnershipSettled(db, provider, journalDir);
+  return { owner, verdict: classifyPiPlaceholder({ owner, settled, fault }), key, auth, bytes };
 }
 
 function holdsShadowLogin(authPath: string, provider: PiGateProvider): boolean {
@@ -183,8 +218,10 @@ function holdsShadowLogin(authPath: string, provider: PiGateProvider): boolean {
     && typeof (entry as Record<string, unknown>).refresh === 'string';
 }
 
-function defaultPrerequisites(provider: PiGateProvider, db: DatabaseSync, dbPath: string, piAgentDir?: string): void {
-  const agentDir = piAgentDir ?? join(dirname(dbPath), '..', '.pi', 'agent');
+function defaultPrerequisites(
+  provider: PiGateProvider, db: DatabaseSync, { dbPath, qlbHome = join(dirname(dbPath), '..'), piAgentDir }: PiGateDeps,
+): void {
+  const agentDir = piAgentDir ?? join(qlbHome, '.pi', 'agent');
   const formats = piOwnerFormats(agentDir, provider);
   const state = db.prepare('SELECT value FROM config WHERE key = ?').get(`pi.${provider}.state`) as { value?: unknown } | undefined;
   if (formats.length === 0) {
@@ -199,12 +236,13 @@ function defaultPrerequisites(provider: PiGateProvider, db: DatabaseSync, dbPath
   // entry to replace. Static-key OpenRouter has no auth.json entry either.
   if (provider === 'openrouter' || (provider === 'anthropic' && formats.includes('v1'))) return;
 
-  const authPath = join(agentDir, 'auth.json');
-  if (formats.includes('v2')) {
-    const { fault } = readPiAuthState(authPath, piGateAuthKey(db, provider));
-    if (fault === null) return;
-    if (!formats.includes('v1')) throw new GateFailure(fault);
+  if (!formats.includes('v1')) {
+    const { verdict } = readPiPlaceholder(db, provider, agentDir, defaultPiMigratePaths(qlbHome).journalPath);
+    if (verdict.kind !== 'present') throw new GateFailure(verdict.code);
+    return;
   }
+  const authPath = join(agentDir, 'auth.json');
+  if (formats.includes('v2') && readPiAuthState(authPath, piGateAuthKey(db, provider)).fault === null) return;
   if (!holdsShadowLogin(authPath, provider)) throw new GateFailure('shadow-login-missing');
 }
 
@@ -341,7 +379,7 @@ export async function runPiGate(providerName: string, deps: PiGateDeps): Promise
     }
 
     const gate = deps.provider ?? loadedProvider(providerName, deps.loadGate);
-    await (deps.prerequisites ?? ((name, connection) => defaultPrerequisites(name, connection, deps.dbPath, deps.piAgentDir)))(providerName, db);
+    await (deps.prerequisites ?? ((name, connection) => defaultPrerequisites(name, connection, deps)))(providerName, db);
     await gate.context?.({
       dbPath: deps.dbPath,
       env: deps.env,

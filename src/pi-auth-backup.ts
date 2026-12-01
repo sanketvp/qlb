@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import { atomicWriteBytes, atomicWriteText, fsyncDirSync } from './fsutil';
@@ -102,9 +102,9 @@ export function keepReplacedPiAuth(key: string, bytes: Buffer, home = qlbHomeDir
   const dir = replacedPiAuthDir(home);
   const path = join(dir, `${key}.${digest}.json`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  atomicWriteBytes(path, bytes, { mode: 0o600 });
-  if (!readFileSync(path).equals(bytes)) throw new Error('replaced Pi auth.json was not kept');
+  const inode = atomicWriteBytes(path, bytes, { mode: 0o600, followSymlinks: false, requireSync: true });
   for (const synced of [dir, dirname(dir), join(home, '.qlb'), home]) fsyncDirSync(synced);
+  if (lstatSync(path).ino !== inode || !readFileSync(path).equals(bytes)) throw new Error('replaced Pi auth.json was not kept');
   return path;
 }
 

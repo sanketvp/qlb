@@ -5,7 +5,7 @@ import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions, type HeldProperLockfile, withProperLockfile } from './cc-locks';
 import { consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck } from './codex-consume';
-import { fsyncDirSync, atomicWriteText, publishTarget } from './fsutil';
+import { fsyncDirIfSupported, atomicWriteText, publishTarget } from './fsutil';
 import { qlbHomeDir } from './home';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { admitCodexAction, deriveLatch } from './codex-stage';
@@ -433,7 +433,7 @@ export async function publishCodexAuth(path: string, doc: CodexAuthDocument): Pr
   try {
     // The atomic write follows a final-path symlink, so the rename lands beside
     // the resolved target; that is the directory entry to make durable.
-    fsyncDirSync(dirname(publishTarget(path)));
+    fsyncDirIfSupported(dirname(publishTarget(path)));
     return { stage: 'published', inode };
   } catch (dirFsyncError: unknown) {
     return { stage: 'published', inode, dirFsyncError };
@@ -988,7 +988,7 @@ function persistCodexSwitchJournal(journal: CodexSwitchJournal, options: CodexSw
   const path = codexSwitchJournalPath(options);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   atomicWriteText(path, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false });
-  (options.fsyncDirectory ?? fsyncDirSync)(dirname(path));
+  (options.fsyncDirectory ?? fsyncDirIfSupported)(dirname(path));
 }
 
 /** The attempt's own write: atomic mode-0600 bytes plus a dir fsync, and registers the attempt as executing. */
@@ -1055,7 +1055,7 @@ export function deleteCodexSwitchJournalIf(journalDir: string, attemptId: string
   const current = readCodexSwitchJournal(resolved);
   if (current.state !== 'ok' || current.journal.attemptId !== attemptId) return false;
   unlinkSync(codexSwitchJournalPath(resolved));
-  (options.fsyncDirectory ?? fsyncDirSync)(journalDir);
+  (options.fsyncDirectory ?? fsyncDirIfSupported)(journalDir);
   return true;
 }
 

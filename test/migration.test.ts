@@ -539,7 +539,7 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
         provider: { read: () => ({ token: 'anthropic-token', accountId: 'anthropic-default', source: 'fixture' }) },
       });
       assert.equal(refused, 1);
-      assert.deepEqual(stderr, ['placeholder-replaced']);
+      assert.deepEqual(stderr, ['migration-unfinished']);
       const authBefore = readFileSync(h.authPath);
       assert.throws(() => h.mig.resume(), (error: unknown) => error instanceof Error
         && error.message === 'source-witness-unavailable');

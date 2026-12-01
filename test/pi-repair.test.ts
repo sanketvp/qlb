@@ -18,9 +18,10 @@ import { MockKeychain, platformKeychain, qlbKeychainService } from '../src/keych
 import { phase, PHASE_RULES, transition } from '../src/lifecycle';
 import { Migration, PI_POOL_STORE, preQlbPath, sidecarPath, stagingOwnerPath } from '../src/migration';
 import { piAuthBackupPath } from '../src/pi-auth-backup';
-import { runPiGate } from '../src/pi-gate';
+import { runPiGate, type PiGateDeps } from '../src/pi-gate';
 import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider } from '../src/pi-migrate';
-import { decidePiRepair, piRepairPaths, repairPiPlaceholder } from '../src/pi-repair';
+import { classifyPiPlaceholder } from '../src/pi-placeholder';
+import { piRepairPaths, repairPiPlaceholder } from '../src/pi-repair';
 import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStoreConnection } from '../src/store';
 import { ANTHROPIC_POOL_HISTORY, installHistoricalPoolArtifact, type HistoricalPoolArtifact } from './fixtures/anthropic-pool-history';
@@ -418,6 +419,24 @@ describe('qlb pi repair', () => {
       const refused = await qlb('pi', 'repair', 'xai');
       assert.deepEqual([refused.code, existsSync(fx.agentDir)], [3, false]);
       assert.match(refused.err, /refused: owner-entry-missing/);
+    });
+
+    it('when an owner file, or the directory that holds it, exists but cannot be read', async () => {
+      for (const unreadable of ['qlb-owner-xai.json', 'qlb-owner.json']) {
+        own('xai', LOGIN);
+        rmSync(join(fx.agentDir, unreadable), { force: true });
+        symlinkSync(unreadable, join(fx.agentDir, unreadable));
+        assert.equal(await gateCode('xai'), 'owner-file-malformed', unreadable);
+        assert.deepEqual((await placeholderRows()).find((row) => row.name === 'pi:placeholder:xai')?.level, 'WARN');
+        assert.match(await refusal('xai'), /refused: owner-file-malformed/);
+        rmSync(join(fx.agentDir, unreadable));
+      }
+      rmSync(fx.agentDir, { recursive: true });
+      symlinkSync('agent', fx.agentDir);
+      assert.equal(await gateCode('xai'), 'owner-file-malformed');
+      const refused = await qlb('pi', 'repair', 'xai');
+      assert.deepEqual([refused.code, readlinkSync(fx.agentDir)], [3, 'agent']);
+      assert.match(refused.err, /refused: owner-file-malformed/);
     });
 
     it('when either owner file is malformed', async () => {
@@ -879,30 +898,29 @@ describe('qlb pi repair', () => {
   });
 });
 
-describe('the repair decision', () => {
-  it('covers every owner, settled, fault and exact combination', () => {
-    const written = { 'auth-json-missing': 'write', 'placeholder-missing': 'write', 'placeholder-replaced': 'write' } as const;
-    const faults = [null, 'auth-json-missing', 'auth-json-malformed', 'placeholder-missing', 'placeholder-replaced'] as const;
-    const faultFacts = faults.flatMap((fault) => [[fault, true], [fault, false]] as const);
+describe('the placeholder verdict', () => {
+  it('covers every owner, settled and fault combination', () => {
+    const faults = [null, 'auth-json-missing', 'auth-json-malformed', 'auth-json-number-inexact', 'placeholder-missing', 'placeholder-replaced'] as const;
     let rows = 0;
     for (const owner of ['malformed', 'none', 'v1', 'v2'] as const) {
       for (const settled of [true, false]) {
-        for (const [fault, exact] of faultFacts) {
+        for (const fault of faults) {
           rows += 1;
-          const decision = decidePiRepair({ owner, settled, fault, exact });
-          const actual = decision.kind === 'refuse' ? decision.code : decision.kind;
-          const expected = owner === 'malformed' ? 'owner-file-malformed'
-            : owner === 'none' ? 'owner-entry-missing'
-              : owner === 'v1' ? 'owner-file-legacy-v1'
+          const verdict = classifyPiPlaceholder({ owner, settled, fault });
+          const actual = verdict.kind === 'present' ? 'present' : `${verdict.kind} ${verdict.code}`;
+          const expected = owner === 'malformed' ? 'refused owner-file-malformed'
+            : owner === 'none' ? 'refused owner-entry-missing'
+              : owner === 'v1' ? 'refused owner-file-legacy-v1'
                 : fault === null ? 'present'
-                  : fault === 'auth-json-malformed' ? 'auth-json-malformed'
-                    : !settled ? 'migration-unfinished'
-                      : exact ? written[fault] : 'auth-json-number-inexact';
-          assert.equal(actual, expected, `${owner} ${settled} ${fault} ${exact}`);
+                  : fault === 'auth-json-malformed' ? 'refused auth-json-malformed'
+                    : !settled ? 'refused migration-unfinished'
+                      : fault === 'auth-json-number-inexact' ? 'refused auth-json-number-inexact'
+                        : `repairable ${fault}`;
+          assert.equal(actual, expected, `${owner} ${settled} ${fault}`);
         }
       }
     }
-    assert.equal(rows, 80);
+    assert.equal(rows, 48);
   });
 
   it('is admitted in exactly the phases that admit the gate', () => {
@@ -1026,6 +1044,19 @@ describe('the documented procedure for migration-unfinished', () => {
 });
 
 describe('gate, doctor and repair name one cause', () => {
+  it('the gate command reads the migration journal doctor and repair read', async (t) => {
+    const core = require('../src/pi-gate') as { runPiGate: typeof runPiGate };
+    const run = core.runPiGate;
+    t.mock.method(core, 'runPiGate', (provider: string, deps: PiGateDeps) => run(provider, {
+      ...deps, guard: () => true, cswapProcesses: () => [], provider: { read: () => ({ token: 'fixture-token', accountId: 'fixture', source: 'fixture' }) },
+    }));
+    own('xai', LOGIN);
+    assert.equal((await qlb('gate', 'xai')).err, 'placeholder-replaced');
+    UNSETTLED[0]![1]('xai');
+    assert.equal((await qlb('gate', 'xai')).err, 'migration-unfinished');
+    assert.equal((await placeholderRow('xai')).code, 'migration-unfinished');
+  });
+
   const INEXACT: Array<[string, (provider: Provider) => string]> = [
     ['in another entry', (p) => `{"${p}":${JSON.stringify(LOGIN)},"other":{"n":9007199254740993}}`],
     ['in the replaced entry', (p) => `{"${p}":{"type":"oauth","expires":1e999}}`],

@@ -462,6 +462,11 @@ describe('qlb gate core (S30/S54)', () => {
     const LOGIN = { type: 'oauth', access: 'native-access', refresh: 'native-refresh', expires: 4_102_444_800_000 };
     const v2 = (provider: string) => ({ providers: { [provider]: { mode: 'qlb', since: 1 } } });
     const v1 = (provider: string) => ({ owner: 'qlb', accounts: [{ provider }] });
+    const settled = (provider: string) => (dbPath: string) => {
+      const store = openStore(dbPath);
+      store.upsertMigration(provider === 'anthropic' ? 'pi-pool' : `pi-${provider}`, 'QLB_OWNED', '{}');
+      store.close();
+    };
 
     async function gateWith(provider: string, owner: unknown, auth: string | null, prepareDb?: (dbPath: string) => void): Promise<string> {
       const agentDir = mkdtempSync(join(tmpdir(), 'qlb-gate-entry-'));
@@ -496,8 +501,10 @@ describe('qlb gate core (S30/S54)', () => {
           ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, refresh: 'native-refresh' } })],
         ];
         for (const [expected, auth] of cases) {
-          assert.equal(await gateWith(provider, v2(provider), auth), expected, `${provider} ${auth}`);
+          assert.equal(await gateWith(provider, v2(provider), auth, settled(provider)), expected, `${provider} ${auth}`);
         }
+        assert.equal(await gateWith(provider, v2(provider), JSON.stringify({ [provider]: PLACEHOLDER })), 'served');
+        assert.equal(await gateWith(provider, v2(provider), '{}'), 'migration-unfinished');
       });
     }
 

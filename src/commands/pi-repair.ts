@@ -12,10 +12,13 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
     return 2;
   }
 
-  const refuse = (code: string, message: string): number => {
-    if (json) ctx.stdout(JSON.stringify({ ok: false, provider, code, message }));
-    else ctx.stderr(`qlb pi repair: refused: ${code}: ${message}`);
-    return 3;
+  const refuse = (code: string, message: string, keptAt?: string): number => {
+    if (json) ctx.stdout(JSON.stringify({ ok: false, provider, code, message, keptAt }));
+    else {
+      ctx.stderr(`qlb pi repair: refused: ${code}: ${message}`);
+      if (keptAt !== undefined) ctx.stderr(`A copy of the auth.json it read is kept whole, logins included, at ${keptAt}.`);
+    }
+    return keptAt === undefined ? 3 : 1;
   };
 
   let result: PiRepairResult;
@@ -29,7 +32,7 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
     db.close();
   }
 
-  if (result.state === 'refused') return refuse(result.code, piRepairAdvice(result.code, provider));
+  if (result.state === 'refused') return refuse(result.code, piRepairAdvice(result.code, provider), result.keptAt);
   if (json) ctx.stdout(JSON.stringify({ ok: true, provider, ...result }));
   else if (result.state === 'present') ctx.stdout(`${provider}: placeholder already in auth.json; nothing changed`);
   else {

@@ -42,6 +42,10 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
+  /** Fail when the content cannot be synced, even where the filesystem does not support it. */
+  requireSync?: boolean;
+  /** Runs when only the rename is left; throwing leaves the destination untouched. */
+  beforeRename?: () => void;
 };
 
 export function errno(error: unknown): string | undefined {
@@ -178,7 +182,7 @@ function writeAll(fd: number, data: Uint8Array): void {
  * the directory's business and is not promised.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true } = options;
+  const { mode = 0o600, followSymlinks = true, requireSync = false, beforeRename } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
@@ -189,11 +193,12 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     try {
       fsyncSync(fd);
     } catch (error) {
-      if (!FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
+      if (requireSync || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
     }
     const inode = fstatSync(fd).ino;
     closeSync(fd);
     fd = -1;
+    beforeRename?.();
     renameSync(temp.path, target);
     return inode;
   } catch (error) {
@@ -215,26 +220,25 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
 
 /**
  * Request durability for prior directory-entry updates. Call this after an
- * atomic rename when recovery depends on its ordering. On macOS this is best
- * effort rather than a power-loss guarantee because Node exposes no
- * F_FULLFSYNC.
+ * atomic rename when recovery depends on its ordering. Every error is thrown.
+ * On macOS this is best effort rather than a power-loss guarantee because Node
+ * exposes no F_FULLFSYNC.
  */
 export function fsyncDirSync(dir: string): void {
-  let fd: number;
+  const fd = openSync(dir, constants.O_RDONLY);
   try {
-    fd = openSync(dir, constants.O_RDONLY);
-  } catch (error) {
-    if (isUnsupportedDirectoryFsync(error)) return;
-    throw error;
-  }
-  try {
-    try {
-      fsyncSync(fd);
-    } catch (error) {
-      if (!isUnsupportedDirectoryFsync(error)) throw error;
-    }
+    fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** For callers that accept no durability where directories cannot be synced. */
+export function fsyncDirIfSupported(dir: string): void {
+  try {
+    fsyncDirSync(dir);
+  } catch (error) {
+    if (!isUnsupportedDirectoryFsync(error)) throw error;
   }
 }
 

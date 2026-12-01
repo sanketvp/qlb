@@ -12,6 +12,7 @@ import { createAnthropicSource } from '../extensions/qlb-pi/providers/anthropic'
 import { createOpenAICodexSource, gateCause } from '../extensions/qlb-pi/providers/openai-codex';
 import { runExecutingCommand } from '../src/app';
 import { beginCutover, transition } from '../src/lifecycle';
+import { REPAIRABLE_PI_FAULTS } from '../src/pi-placeholder';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
 
@@ -121,7 +122,7 @@ const UNLISTED_STDERR = [
   'Bearer fixture-token',
 ] as const;
 
-const REPAIRABLE_CODES: readonly string[] = ['auth-json-missing', 'placeholder-missing', 'placeholder-replaced'];
+const REPAIRABLE_CODES: readonly string[] = REPAIRABLE_PI_FAULTS;
 
 function shownCause(provider: PiProvider, cause: string): string {
   const message = qlbUnavailable(provider, cause).error.errorMessage;

@@ -1,8 +1,6 @@
 import { PHASE_RULES, type LifecycleState } from '../lifecycle';
-import {
-  decidePiRepair, PI_REPAIR_PROVIDERS, piRepairAdvice, readPiRepairState,
-  type PiRepairFacts, type PiRepairPaths, type PiRepairProvider,
-} from '../pi-repair';
+import { readPiPlaceholder, type PiPlaceholderReading } from '../pi-gate';
+import { PI_REPAIR_PROVIDERS, piPlaceholderFix, piRepairAdvice, type PiRepairPaths, type PiRepairProvider } from '../pi-repair';
 import { openStoreConnection } from '../store';
 import { check, guardCheck } from './_check';
 import type { HealthCheck } from './claude-slots';
@@ -18,7 +16,7 @@ export function piPlaceholderChecks(dbPath: string, phase: string, paths: PiRepa
   const summary = guardCheck(NAME, () => {
     const db = openStoreConnection(dbPath, true);
     try {
-      rows = PI_REPAIR_PROVIDERS.flatMap((provider) => placeholderRow(provider, readPiRepairState(db, provider, paths)));
+      rows = PI_REPAIR_PROVIDERS.flatMap((provider) => placeholderRow(provider, readPiPlaceholder(db, provider, paths.agentDir, paths.journalDir)));
     } finally {
       db.close();
     }
@@ -27,17 +25,19 @@ export function piPlaceholderChecks(dbPath: string, phase: string, paths: PiRepa
   return rows.length > 0 ? rows : [summary];
 }
 
-function placeholderRow(provider: PiRepairProvider, facts: PiRepairFacts): HealthCheck[] {
+function placeholderRow(provider: PiRepairProvider, { owner, verdict }: PiPlaceholderReading): HealthCheck[] {
   const name = `${NAME}:${provider}`;
-  const decision = decidePiRepair(facts);
-  const fix = decision.kind === 'refuse' ? piRepairAdvice(decision.code, provider) : `qlb pi repair ${provider}`;
-  if (facts.owner === 'malformed') {
-    return [{ name, level: 'WARN', code: 'owner-file-malformed', message: 'Pi owner file is malformed; placeholder not evaluated', detail: { fix } }];
+  if (owner === 'malformed') {
+    return [{
+      name, level: 'WARN', code: 'owner-file-malformed', message: 'Pi owner file is malformed; placeholder not evaluated',
+      detail: { fix: piRepairAdvice('owner-file-malformed', provider) },
+    }];
   }
-  if (facts.owner !== 'v2') return [];
-  if (facts.fault === null) return [{ name, level: 'PASS', message: 'Pi auth.json holds the QLB placeholder' }];
+  if (owner !== 'v2') return [];
+  if (verdict.kind === 'present') return [{ name, level: 'PASS', message: 'Pi auth.json holds the QLB placeholder' }];
+  const fix = piPlaceholderFix(verdict, provider);
   return [{
-    name, level: 'FAIL', code: facts.fault, detail: { fix },
-    message: `Pi auth.json does not hold the QLB placeholder (${facts.fault}), so Pi requests to ${provider} fail; next: ${fix}`,
+    name, level: 'FAIL', code: verdict.code, detail: { fix },
+    message: `Pi auth.json does not hold the QLB placeholder (${verdict.code}), so Pi requests to ${provider} fail; next: ${fix}`,
   }];
 }

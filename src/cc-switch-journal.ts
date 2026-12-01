@@ -7,7 +7,7 @@ import { type ClaudeCredentialClassificationKind } from './cc-classify';
 import { type ClaudeSlot, type ClaudeSlotBackend } from './cc-slots';
 import { withProperLockfile, type HeldProperLockfile } from './cc-locks';
 import { isCredentialNotFound } from './credential-backends';
-import { atomicWriteText, errno, fsyncDirSync } from './fsutil';
+import { atomicWriteText, errno, fsyncDirIfSupported } from './fsutil';
 import { qlbHomeDir } from './home';
 import { QLB_KEYCHAIN_ACCOUNT } from './keychain';
 
@@ -230,7 +230,7 @@ function persistClaudeSwitchJournal(journal: ClaudeSwitchJournal, options: Claud
   const path = claudeSwitchJournalPath({ ...options, journalDir: dir });
   assertNotSymlink(path, 'Claude switch journal path');
   atomicWriteText(path, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false });
-  (options.fsyncDirectory ?? fsyncDirSync)(dirname(path));
+  (options.fsyncDirectory ?? fsyncDirIfSupported)(dirname(path));
 }
 
 /** Create a new journal without ever replacing an existing entry. */
@@ -259,7 +259,7 @@ export function createClaudeSwitchJournal(journal: ClaudeSwitchJournal, options:
     if (fd !== undefined) closeSync(fd);
     try { unlinkSync(temporary); } catch (error) { if (errno(error) !== 'ENOENT') throw error; }
   }
-  (options.fsyncDirectory ?? fsyncDirSync)(dirname(path));
+  (options.fsyncDirectory ?? fsyncDirIfSupported)(dirname(path));
 }
 
 /** Read a journal without treating corrupt, mismatched, or obsolete records as absent. */
@@ -328,7 +328,7 @@ export function deleteClaudeSwitchJournal(held: HeldClaudeSwitchJournalOwner, op
     if (errno(error) !== 'ENOENT') throw error;
   }
   if (deleted) {
-    try { (options.fsyncDirectory ?? fsyncDirSync)(claudeSwitchJournalDir(options)); } catch { /* best-effort durability */ }
+    try { (options.fsyncDirectory ?? fsyncDirIfSupported)(claudeSwitchJournalDir(options)); } catch { /* best-effort durability */ }
   }
 }
 
