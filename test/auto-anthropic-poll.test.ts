@@ -514,6 +514,7 @@ describe('auto anthropic poll (G8)', () => {
       { name: 'that was logged out', live: JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0 } }), getProfile: profileDown, tried: true, status: 'ok' },
       { name: 'that was logged out but still has an expiry', live: JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: (NOW + 3600) * 1000 } }), getProfile: profileDown, tried: true, status: 'ok' },
       { name: 'with no OAuth section', live: '{}', getProfile: profileDown, tried: true, status: 'ok' },
+      { name: 'that is an API key', live: 'sk-ant-api03-fixture', getProfile: profileDown, tried: true, status: 'ok' },
       { name: 'that cannot be parsed', live: 'not json', getProfile: profileDown, tried: false, status: 'consume-busy' },
       { name: 'that has expired and belongs to the active slot', live: credential('active', EXPIRED), getProfile: profileDown, tried: true, status: 'ok' },
       { name: 'that has expired and nothing identifies', live: credential('rotated-from-rt2', EXPIRED), getProfile: profileDown, tried: false, status: 'consume-dead' },
