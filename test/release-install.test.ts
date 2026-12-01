@@ -95,6 +95,14 @@ function compiledSource(dir: string, sha: string): string {
   return source;
 }
 
+function openStoreInChild(root: string, dbPath: string) {
+  return spawnSync(process.execPath, ['-e', 'require(process.argv[1]).openStore(process.argv[2]).close()',
+    join(__dirname, '..', 'src', 'store.js'), dbPath], {
+    encoding: 'utf8',
+    env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+  });
+}
+
 describe('release install (AC45)', () => {
   it('reads no helper pin from a missing database without creating it', () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-release-recorded-config-missing-'));
@@ -365,6 +373,76 @@ describe('release install (AC45)', () => {
     assert.equal(readlinkSync(installed.currentPath), 'test-sha');
     assert.notEqual(claimRow(dbPath), undefined);
     assert.equal(claimRow(installed.backupPath!), undefined);
+  });
+
+  it('lets a Store open while a later install backs up a database that holds only the helper pin', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-pin-only-'));
+    const sourceDir = sourceBuild(root);
+    const helper = join(sourceDir, 'native', 'keychain-helper', 'build', 'qlb-keychain-helper');
+    const dbPath = join(root, 'qlb.db');
+    mkdirSync(dirname(helper), { recursive: true });
+    writeFileSync(helper, 'fake helper bytes\n');
+    const options = {
+      sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath, ...validHelperVerifier,
+      verifyHelperIdentity: () => ({ trusted: true as const }),
+    };
+    const first = await installRelease(options);
+    assert.equal(first.backupPath, undefined, 'the first install creates the database');
+
+    const opens: Array<ReturnType<typeof openStoreInChild>> = [];
+    const second = await installRelease({
+      ...options,
+      backup: (path) => backupBeforeMigrate(path, undefined, (source, copy) => {
+        opens.push(openStoreInChild(root, path));
+        return verifyBackup(source, copy);
+      }),
+    });
+
+    assert.deepEqual(opens.map(({ status }) => status), [0], opens.map(({ stderr }) => stderr).join('\n'));
+    const restored = new DatabaseSync(second.backupPath!, { readOnly: true });
+    try {
+      assert.deepEqual(
+        restored.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(({ name }) => name),
+        ['config'],
+      );
+    } finally {
+      restored.close();
+    }
+  });
+
+  it('refuses a rollback-journal database without copying it, and installs once a Store has opened it', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-rollback-journal-'));
+    const sourceDir = sourceBuild(root);
+    const appDir = join(root, 'app');
+    const dbPath = join(root, 'qlb.db');
+    const seeded = new DatabaseSync(dbPath);
+    seeded.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)');
+    seeded.close();
+    const options = { sourceDir, appDir, sha: 'test-sha', dbPath };
+
+    await assert.rejects(installRelease(options), /qlb\.db is not in WAL mode; run `qlb why` once to convert it, then retry/);
+    assert.equal(existsSync(join(root, 'backups')), false);
+    assert.equal(existsSync(join(appDir, 'current')), false);
+
+    const opened = openStoreInChild(root, dbPath);
+    assert.equal(opened.status, 0, opened.stderr);
+    await installRelease(options);
+    assert.equal(readlinkSync(join(appDir, 'current')), 'test-sha');
+  });
+
+  it('installs while a Store open has created the database file but not yet written to it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-empty-database-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const opening = new DatabaseSync(dbPath);
+    try {
+      const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      assert.equal(installed.backupPath, undefined);
+    } finally {
+      opening.close();
+    }
   });
 
   it('ships a present Keychain helper byte-for-byte, executable, and attested', async () => {
