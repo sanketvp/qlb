@@ -1,0 +1,155 @@
+import { existsSync } from 'node:fs';
+
+import { ClaudeCodeLockTimeout } from '../cc-locks';
+import { codexIdentity, readCodexAuthStable, type CodexAuthStableResult } from '../codex-auth';
+import { withCodexSlotLocks } from '../codex-consume';
+import {
+  classifyCodexSlotItem,
+  readCodexSlotItem,
+  repairCodexSlot,
+  type CodexRepairRefusal,
+  type CodexRepairResult,
+  type CodexSlotItemState,
+} from '../codex-repair';
+import { codexRecoveryFenceState, codexSwitchJournalDir, type CodexRecoveryFenceState } from '../codex-switch';
+import { platformKeychain, type KeychainBackend } from '../keychain';
+import { assertAdmitted, assertAdmittedInConnection } from '../lifecycle';
+import type { CommandContext, CommandDefinition } from '../registry';
+import { openStore, openStoreConnection } from '../store';
+
+export interface CodexRepairCommandDeps {
+  keychain?: Pick<KeychainBackend, 'getSync' | 'setSync'>;
+  readLive?: (path: string) => Promise<CodexAuthStableResult>;
+}
+
+type Parsed = { mode: 'repair'; slotId: string } | { mode: 'check'; json: boolean };
+
+function parse(args: string[]): Parsed | null {
+  if (args[0] === '--check') {
+    if (args.length === 1) return { mode: 'check', json: false };
+    return args.length === 2 && args[1] === '--json' ? { mode: 'check', json: true } : null;
+  }
+  const [slotId] = args;
+  return args.length === 1 && slotId && !slotId.startsWith('-') ? { mode: 'repair', slotId } : null;
+}
+
+const REFUSAL_GUIDANCE: Record<CodexRepairRefusal, string> = {
+  'slot-not-found': 'no managed Codex slot has that id; add the account with qlb codex add',
+  'slot-present': 'the Keychain item is valid and at the recorded head; nothing to repair',
+  'slot-diverged': 'the Keychain item is a valid login at another fingerprint; it is not repairable here',
+  'slot-unreadable': 'the Keychain could not be read (locked, or its helper failed); retry',
+  'live-not-slot': 'log in to Codex as this account (codex login), then rerun',
+  'slot-changed': 'the Keychain item changed during the repair; nothing was written; rerun',
+};
+
+function checkAdvice(state: CodexSlotItemState, slotId: string, liveIsSlot: boolean, refused: string | null): string {
+  switch (state) {
+    case 'missing':
+    case 'malformed':
+      if (refused !== null) return `qlb codex repair is refused in this phase (${refused})`;
+      return liveIsSlot
+        ? `the live Codex login is this account: run qlb codex repair ${slotId}`
+        : `log in to Codex as this account first (codex login), then run qlb codex repair ${slotId}`;
+    case 'unreadable':
+      return 'retry; the Keychain is locked or its helper failed';
+    case 'present':
+      return 'nothing to repair';
+    case 'diverged':
+      return 'a valid login of this account at another fingerprint; no qlb command resolves this yet, so leave the item as it is';
+    case 'no-slot':
+      return 'add the account with qlb codex add';
+  }
+}
+
+function fenceLine(reason: string): string {
+  return `switch recovery is fenced (${reason}); run qlb codex latch clear to re-check it`;
+}
+
+async function check(json: boolean, ctx: CommandContext, keychain: Pick<KeychainBackend, 'getSync'>, readLive: (path: string) => Promise<CodexAuthStableResult>): Promise<number> {
+  if (!existsSync(ctx.config.dbPath)) {
+    ctx.stdout(json ? JSON.stringify({ slots: [], fence: null }) : 'no managed Codex slots');
+    return 0;
+  }
+  const db = openStoreConnection(ctx.config.dbPath, true);
+  let rows: Array<{ slotId: string; fingerprint: string | null }>;
+  let fence: CodexRecoveryFenceState;
+  let refused: string | null;
+  try {
+    const admission = assertAdmittedInConnection(db, 'codex-repair');
+    refused = admission.ok ? null : `${admission.code}`;
+    rows = db.prepare('SELECT account_id AS slotId, fingerprint FROM codex_slots WHERE archived_at IS NULL ORDER BY account_id')
+      .all() as typeof rows;
+    const config = (key: string) => (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
+    fence = codexRecoveryFenceState(codexSwitchJournalDir({ env: ctx.env }), {
+      getConfig: config,
+      hasConfig: (key) => config(key) !== null,
+    });
+  } finally {
+    db.close();
+  }
+  const live = await readLive(ctx.config.codexAuthJsonPath);
+  const liveId = live.status === 'ok' ? codexIdentity(live.doc) : null;
+  const slots = rows.map(({ slotId, fingerprint }) => {
+    const state = classifyCodexSlotItem(slotId, { fingerprint }, readCodexSlotItem(keychain, slotId));
+    return { slotId, state, advice: checkAdvice(state, slotId, liveId === slotId, refused) };
+  });
+  const fenceReason = fence.state === 'fenced' ? fence.reason : null;
+  if (json) {
+    ctx.stdout(JSON.stringify({ slots, fence: fenceReason }));
+  } else {
+    for (const slot of slots) ctx.stdout(`${slot.slotId} ${slot.state} → ${slot.advice}`);
+    if (fenceReason !== null) ctx.stdout(fenceLine(fenceReason));
+  }
+  if (slots.some((slot) => slot.state === 'unreadable')) return 1;
+  return slots.every((slot) => slot.state === 'present') ? 0 : 3;
+}
+
+async function repair(slotId: string, ctx: CommandContext, keychain: Pick<KeychainBackend, 'getSync' | 'setSync'>, readLive: (path: string) => Promise<CodexAuthStableResult>): Promise<number> {
+  const store = openStore(ctx.config.dbPath);
+  try {
+    const admission = assertAdmitted(store, 'codex-repair');
+    if (!admission.ok) {
+      ctx.stderr(`codex repair refused: ${admission.code}`);
+      return 3;
+    }
+    let result: CodexRepairResult;
+    try {
+      result = await repairCodexSlot(slotId, {
+        dbPath: store.dbPath,
+        keychain,
+        now: Date.now,
+        readLive: () => readLive(ctx.config.codexAuthJsonPath),
+        withLocks: (id, fn) => withCodexSlotLocks(store.dbPath, id, { home: ctx.home, env: ctx.env }, fn),
+      });
+    } catch (error) {
+      ctx.stderr(error instanceof ClaudeCodeLockTimeout
+        ? 'codex repair refused: codex-lock-busy; retry'
+        : 'codex repair failed before it finished; run qlb codex repair --check, then rerun');
+      return 1;
+    }
+    if (!result.ok) {
+      ctx.stderr(`codex repair refused: ${result.refusal}; ${REFUSAL_GUIDANCE[result.refusal]}`);
+      return result.refusal === 'slot-unreadable' ? 1 : 3;
+    }
+    ctx.stdout(`repaired ${slotId} from the live Codex login`);
+    const fence = codexRecoveryFenceState(codexSwitchJournalDir({ env: ctx.env }), store);
+    if (fence.state === 'fenced') ctx.stdout(fenceLine(fence.reason));
+    return 0;
+  } finally {
+    store.close();
+  }
+}
+
+export async function runCodexRepairCommand(args: string[], ctx: CommandContext, deps: CodexRepairCommandDeps = {}): Promise<number> {
+  const parsed = parse(args);
+  if (!parsed) {
+    ctx.stderr('usage: qlb codex repair <slot-id> | qlb codex repair --check [--json]');
+    return 2;
+  }
+  const keychain = deps.keychain ?? platformKeychain;
+  const readLive = deps.readLive ?? ((path: string) => readCodexAuthStable(path));
+  return parsed.mode === 'check' ? check(parsed.json, ctx, keychain, readLive) : repair(parsed.slotId, ctx, keychain, readLive);
+}
+
+const command: CommandDefinition = { name: 'codex repair', execute: runCodexRepairCommand };
+export default command;

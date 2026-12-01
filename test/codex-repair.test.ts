@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, it } from 'node:test';
+
+import { ClaudeCodeLockTimeout, withCodexAuthLock } from '../src/cc-locks';
+import { addCodexAccount, CodexAddError, productionCodexAddDeps } from '../src/codex-add';
+import { codexFingerprint, type CodexAuthStableResult } from '../src/codex-auth';
+import { withCodexConsumeThenSwitchLocks } from '../src/codex-consume';
+import { classifyCodexSlotItem } from '../src/codex-repair';
+import { importActiveCodexSlot } from '../src/codex-slots';
+import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
+import { runCodexRepairCommand } from '../src/commands/codex-repair';
+import { defaultConfig } from '../src/config';
+import { MockKeychain, platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import type { CommandContext } from '../src/registry';
+import { openStore } from '../src/store';
+import { codexDocument } from './support/codex-documents';
+
+const S = 's:account';
+const item = (slotId = S) => qlbKeychainService('openai-codex', slotId);
+
+class RecordingKeychain extends MockKeychain {
+  readonly writes: string[] = [];
+  readonly unreadable = new Set<string>();
+  setError: Error | null = null;
+
+  override getSync(service: string, account: string): string {
+    if (this.unreadable.has(service)) throw new Error('keychain helper failed');
+    return super.getSync(service, account);
+  }
+
+  override setSync(service: string, account: string, value: string): void {
+    this.writes.push(service);
+    if (this.setError) throw this.setError;
+    super.setSync(service, account, value);
+  }
+}
+
+function harness(phase = 'cutover') {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-codex-repair-'));
+  const home = join(root, 'home');
+  const qlbHome = join(root, 'qlb');
+  for (const dir of [home, qlbHome]) mkdirSync(dir);
+  const dbPath = join(qlbHome, 'qlb.db');
+  const keychain = new RecordingKeychain();
+  const head = codexDocument('s', 'head');
+  const store = openStore(dbPath);
+  try {
+    importActiveCodexSlot(head, { store, keychain, now: () => 1 });
+  } finally {
+    store.close();
+  }
+  const sql = (statement: string, ...params: Array<string | number | null>) => {
+    const db = new DatabaseSync(dbPath);
+    try { db.prepare(statement).run(...params); } finally { db.close(); }
+  };
+  sql('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, 1, 2)', phase);
+  keychain.writes.length = 0;
+  const authPath = join(home, 'auth.json');
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const config = { ...defaultConfig(home), dbPath, codexAuthJsonPath: authPath };
+  const ctx: CommandContext = {
+    stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+    env: { QLB_TEST_MODE: '1', HOME: home, QLB_HOME: qlbHome },
+    config, loadConfig: () => config, home,
+    registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+  };
+  const query = <T>(statement: string, ...params: string[]): T[] => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try { return (db.prepare(statement).all(...params) as T[]).map((row) => ({ ...row })); } finally { db.close(); }
+  };
+  return {
+    root, home, dbPath, keychain, head, authPath, stdout, stderr, ctx, sql, query,
+    run: (args: string[], readLive?: () => Promise<CodexAuthStableResult>) =>
+      runCodexRepairCommand(args, ctx, { keychain, ...(readLive ? { readLive } : {}) }),
+    close: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+type Harness = ReturnType<typeof harness>;
+
+const live = (doc: ReturnType<typeof codexDocument>) => async (): Promise<CodexAuthStableResult> => ({ status: 'ok', doc });
+
+function snapshot(h: Harness): string {
+  const tables = h.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name");
+  return JSON.stringify(tables.map(({ name }) => [name, h.query(`SELECT * FROM "${name}"`)]));
+}
+
+function files(h: Harness): string[] {
+  const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return entry.name === 'locks' || entry.name.endsWith('.lock') ? [] : walk(path);
+    return /-(wal|shm)$/.test(entry.name) ? [] : [relative(h.root, path)];
+  });
+  return walk(h.root).sort();
+}
+
+function slotRow(h: Harness, slotId = S) {
+  return h.query<{ fingerprint: string; prev_fingerprint: string | null; last_refresh: string | null }>(
+    'SELECT fingerprint, prev_fingerprint, last_refresh FROM codex_slots WHERE account_id = ?', slotId)[0];
+}
+
+function restores(h: Harness) {
+  return h.query("SELECT from_fp, to_fp, by, evidence FROM lineage_log WHERE cause = 'slot-restore'");
+}
+
+describe('codex repair: classifier (T1)', () => {
+  const head = codexDocument('s', 'head');
+  const row = { fingerprint: codexFingerprint(head) };
+  const value = (text: string) => ({ kind: 'value' as const, text });
+  const cases: Array<[string, Parameters<typeof classifyCodexSlotItem>[1], Parameters<typeof classifyCodexSlotItem>[2], string]> = [
+    ['tokens empty', row, value(JSON.stringify({ tokens: {} })), 'malformed'],
+    ['same fingerprint, no identity', row, value(JSON.stringify({ ...head, tokens: { ...head.tokens, id_token: 'x.e30.sig', account_id: '' } })), 'malformed'],
+  ];
+  for (const [name, slot, read, expected] of cases) {
+    it(name, () => assert.equal(classifyCodexSlotItem(S, slot, read), expected));
+  }
+});
+
+describe('qlb codex repair', () => {
+  it('restores a missing item from a live login at the head and leaves the row as it was (T2, T9)', async () => {
+    const h = harness();
+    try {
+      h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+      writeFileSync(h.authPath, JSON.stringify(h.head));
+      const before = { row: slotRow(h), files: files(h), relogins: h.query('SELECT * FROM relogin_events') };
+      assert.equal(await h.run([S]), 0);
+      assert.deepEqual(h.stdout, [`repaired ${S} from the live Codex login`]);
+      assert.deepEqual(h.keychain.writes, [item()]);
+      assert.deepEqual(JSON.parse(h.keychain.getSync(item(), QLB_KEYCHAIN_ACCOUNT)), h.head);
+      assert.deepEqual(slotRow(h), before.row);
+      assert.deepEqual(restores(h), [{ from_fp: null, to_fp: codexFingerprint(h.head), by: 'qlb-cli', evidence: 'repair' }]);
+      assert.deepEqual(h.query('SELECT * FROM relogin_events'), before.relogins);
+      assert.deepEqual(h.query('SELECT * FROM codex_stage_events'), []);
+      assert.deepEqual(files(h), before.files);
+      assert.equal(readFileSync(h.authPath, 'utf8'), JSON.stringify(h.head));
+    } finally { h.close(); }
+  });
+
+  it('restores a missing or malformed item from a later login of the account and moves the head to it (T3)', async () => {
+    const malformed = JSON.stringify(codexDocument('other', 'head'));
+    for (const [name, seed] of [['missing', undefined], ['malformed', malformed]] as const) {
+      const h = harness();
+      try {
+        if (seed === undefined) h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+        else h.keychain.setSync(item(), QLB_KEYCHAIN_ACCOUNT, seed);
+        h.sql("UPDATE codex_slots SET dead = 1, dead_reason = 'invalid_grant', dead_at = 5, healed_at = 4, pending_adopt = 1 WHERE account_id = ?", S);
+        h.keychain.writes.length = 0;
+        const later = { ...codexDocument('s', 'later'), last_refresh: '2023-11-01T00:00:00.000Z' };
+        assert.equal(await h.run([S], live(later)), 0, name);
+        assert.deepEqual(h.keychain.writes, [item()], name);
+        assert.deepEqual(JSON.parse(h.keychain.getSync(item(), QLB_KEYCHAIN_ACCOUNT)), later, name);
+        const row = slotRow(h)!;
+        assert.deepEqual([row.fingerprint, row.prev_fingerprint, row.last_refresh],
+          [codexFingerprint(later), null, '2023-11-01T00:00:00.000Z'], name);
+        assert.deepEqual(h.query('SELECT dead, dead_reason, dead_at, healed_at, pending_adopt FROM codex_slots WHERE account_id = ?', S),
+          [{ dead: 0, dead_reason: null, dead_at: null, healed_at: null, pending_adopt: 0 }], name);
+        assert.deepEqual(restores(h), [{ from_fp: null, to_fp: codexFingerprint(later), by: 'qlb-cli', evidence: 'repair' }], name);
+      } finally { h.close(); }
+    }
+  });
+
+  it('refuses with zero writes for every state and live login it cannot repair from (T4-T8)', async () => {
+    const other = codexDocument('other', 'head');
+    const cases: Array<{ name: string; setup: (h: Harness) => void; readLive?: () => Promise<CodexAuthStableResult>; exit: number; refusal: string }> = [
+      { name: 'present', setup: () => {}, exit: 3, refusal: 'slot-present' },
+      { name: 'diverged', setup: (h) => h.keychain.setSync(item(), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(codexDocument('s', 'other'))), exit: 3, refusal: 'slot-diverged' },
+      { name: 'unreadable', setup: (h) => h.keychain.unreadable.add(item()), exit: 1, refusal: 'slot-unreadable' },
+      { name: 'deleted row', setup: (h) => h.sql('DELETE FROM codex_slots WHERE account_id = ?', S), exit: 3, refusal: 'slot-not-found' },
+      { name: 'archived row', setup: (h) => { h.sql('UPDATE codex_slots SET archived_at = 5 WHERE account_id = ?', S); h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT); }, exit: 3, refusal: 'slot-not-found' },
+      { name: 'live missing', setup: (h) => h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT),
+        readLive: async () => ({ status: 'missing' }), exit: 3, refusal: 'live-not-slot' },
+      { name: 'live another account', setup: (h) => h.keychain.setSync(item(), QLB_KEYCHAIN_ACCOUNT, '{not json'), readLive: live(other), exit: 3, refusal: 'live-not-slot' },
+    ];
+    for (const c of cases) {
+      const h = harness();
+      try {
+        c.setup(h);
+        h.keychain.writes.length = 0;
+        const before = { db: snapshot(h), files: files(h) };
+        assert.equal(await h.run([S], c.readLive ?? live(h.head)), c.exit, c.name);
+        assert.match(h.stderr.join('\n'), new RegExp(`^codex repair refused: ${c.refusal};`), c.name);
+        assert.deepEqual(h.keychain.writes, [], c.name);
+        assert.equal(snapshot(h), before.db, c.name);
+        assert.deepEqual(files(h), before.files, c.name);
+      } finally { h.close(); }
+    }
+  });
+
+  it('is admitted where codex add is, including retired, and refused elsewhere', async () => {
+    for (const [phase, exit] of [['cutting-over', 0], ['cutover', 0], ['retired', 0], ['pre-cutover', 3], ['rolled-back', 3]] as const) {
+      const h = harness(phase);
+      try {
+        h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+        assert.equal(await h.run(['--check'], live(h.head)), 3, phase);
+        assert.equal(h.stdout.pop(), exit === 0
+          ? `${S} missing → the live Codex login is this account: run qlb codex repair ${S}`
+          : `${S} missing → qlb codex repair is refused in this phase (phase=${phase})`, phase);
+        assert.equal(await h.run([S], live(h.head)), exit, phase);
+        if (exit === 3) assert.deepEqual(h.stderr, [`codex repair refused: phase=${phase}`], phase);
+      } finally { h.close(); }
+    }
+  });
+
+  it('holds the consume, switch and auth locks, so no QLB writer of the slot can run during a repair (T11c)', async () => {
+    const h = harness();
+    try {
+      h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+      let entered!: () => void;
+      let release!: () => void;
+      const inside = new Promise<void>((resolve) => { entered = resolve; });
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const repair = h.run([S], async () => { entered(); await held; return { status: 'ok', doc: h.head }; });
+      await inside;
+      await assert.rejects(withCodexConsumeThenSwitchLocks(h.dbPath, S, () => undefined, { timeoutMs: 50 }), ClaudeCodeLockTimeout);
+      await assert.rejects(withCodexAuthLock({ home: h.home, env: h.ctx.env, timeoutMs: 50, retryMinMs: 1, retryJitterMs: 1 }, () => undefined),
+        ClaudeCodeLockTimeout);
+      release();
+      assert.equal(await repair, 0);
+    } finally { h.close(); }
+  });
+
+  it('never prints credential bytes from the old item, the live login or a Keychain error (T16)', async () => {
+    const h = harness();
+    try {
+      const canary = 'CANARY-7f3a';
+      const login = codexDocument('s', `${canary}-refresh`);
+      login.tokens.access_token = `${canary}-access`;
+      h.keychain.setSync(item(), QLB_KEYCHAIN_ACCOUNT, `{"tokens":"${canary}-old"`);
+      const readLive = live(login);
+      for (const args of [['--check'], ['--check', '--json']]) await h.run(args, readLive);
+      h.keychain.setError = new Error(`keychain set failed: ${canary}-error`);
+      assert.equal(await h.run([S], readLive), 1);
+      assert.equal(h.stderr.at(-1), 'codex repair failed before it finished; run qlb codex repair --check, then rerun');
+      h.keychain.setError = null;
+      assert.equal(await h.run([S], readLive), 0);
+      for (const args of [[S], ['--check', '--json']]) await h.run(args, readLive);
+      const output = [...h.stdout, ...h.stderr].join('\n');
+      assert.equal(output.includes(canary), false);
+    } finally { h.close(); }
+  });
+
+  it('--check reports each slot, its advice and the fence, writes nothing, and exits 1 over 3 over 0 (T17)', async () => {
+    const h = harness();
+    try {
+      const store = openStore(h.dbPath);
+      try {
+        for (const user of ['d', 'f', 'm', 'u']) importActiveCodexSlot(codexDocument(user, 'head'), { store, keychain: h.keychain, now: () => 1 });
+      } finally { store.close(); }
+      h.keychain.setSync(item('d:account'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(codexDocument('d', 'other')));
+      h.keychain.setSync(item('f:account'), QLB_KEYCHAIN_ACCOUNT, 'garbage');
+      h.keychain.deleteSync(item('m:account'), QLB_KEYCHAIN_ACCOUNT);
+      h.keychain.unreadable.add(item('u:account'));
+      h.sql("INSERT INTO config (key, value) VALUES ('codex.recoveryFence', ?)", JSON.stringify({ v: 1, switchId: 1, attempt: 'fixture',
+        from: 'a:account', to: S, publishedAt: 1, reason: 'slot-split', involvedAccounts: [S], since: 1 }));
+      h.keychain.writes.length = 0;
+      const before = snapshot(h);
+      const onM = live(codexDocument('m', 'head'));
+
+      assert.equal(await h.run(['--check'], onM), 1);
+      assert.deepEqual(h.stdout, [
+        'd:account diverged → a valid login of this account at another fingerprint; no qlb command resolves this yet, so leave the item as it is',
+        'f:account malformed → log in to Codex as this account first (codex login), then run qlb codex repair f:account',
+        'm:account missing → the live Codex login is this account: run qlb codex repair m:account',
+        `${S} present → nothing to repair`,
+        'u:account unreadable → retry; the Keychain is locked or its helper failed',
+        'switch recovery is fenced (slot-split); run qlb codex latch clear to re-check it',
+      ]);
+      h.stdout.length = 0;
+      assert.equal(await h.run(['--check', '--json'], onM), 1);
+      const report = JSON.parse(h.stdout[0]!) as { slots: Array<{ slotId: string; state: string }>; fence: string | null };
+      assert.deepEqual(report.slots.map(({ slotId, state }) => [slotId, state]),
+        [['d:account', 'diverged'], ['f:account', 'malformed'], ['m:account', 'missing'], [S, 'present'], ['u:account', 'unreadable']]);
+      assert.equal(report.fence, 'slot-split');
+      assert.equal(snapshot(h), before);
+
+      h.keychain.unreadable.clear();
+      h.sql("DELETE FROM codex_slots WHERE account_id = 'u:account'");
+      assert.equal(await h.run(['--check'], onM), 3);
+      h.sql("DELETE FROM codex_slots WHERE account_id <> ?", S);
+      assert.equal(await h.run(['--check'], onM), 0);
+      assert.deepEqual(h.keychain.writes, []);
+
+      h.stdout.length = 0;
+      h.ctx.config.dbPath = join(h.root, 'absent', 'qlb.db');
+      assert.equal(await h.run(['--check', '--json'], onM), 0);
+      assert.deepEqual(JSON.parse(h.stdout[0]!), { slots: [], fence: null });
+    } finally { h.close(); }
+  });
+
+  it('rejects a missing id, an extra argument and --check with an id', async () => {
+    for (const args of [[], [S, 'extra'], ['--check', S], ['--json'], ['--check', '--json', 'x']]) {
+      const h = harness();
+      try {
+        assert.equal(await h.run(args), 2, JSON.stringify(args));
+      } finally { h.close(); }
+    }
+  });
+});
