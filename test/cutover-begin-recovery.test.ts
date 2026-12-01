@@ -48,16 +48,16 @@ describe('interrupted cutover begin (SAN-237)', () => {
     };
   }
 
-  function childArgs(args: string[], behaviors: Behaviors): string[] {
-    return ['--no-warnings', CHILD, JSON.stringify({ root, args, behaviors })];
+  function childArgs(args: string[], behaviors: Behaviors, boot?: string | null): string[] {
+    return ['--no-warnings', CHILD, JSON.stringify({ root, args, behaviors, boot })];
   }
 
   function childEnvironment(path = process.env.PATH): NodeJS.ProcessEnv {
     return { PATH: path, QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root };
   }
 
-  function runChild(args: string[], behaviors: Behaviors, path?: string): { code: number | null; signal: string | null; output: string; steps: string[] } {
-    const child = spawnSync(process.execPath, childArgs(args, behaviors), { encoding: 'utf8', env: childEnvironment(path), timeout: 30_000 });
+  function runChild(args: string[], behaviors: Behaviors, path?: string, boot?: string | null): { code: number | null; signal: string | null; output: string; steps: string[] } {
+    const child = spawnSync(process.execPath, childArgs(args, behaviors, boot), { encoding: 'utf8', env: childEnvironment(path), timeout: 30_000 });
     const steps = child.stderr.split('\n').filter((line) => line.startsWith('agent:')).map((line) => line.slice('agent:'.length));
     return { code: child.status, signal: child.signal, output: child.stdout, steps };
   }
@@ -353,6 +353,74 @@ describe('interrupted cutover begin (SAN-237)', () => {
     assert.deepEqual(recovered.steps, ['bootout', 'restorePlist']);
     assert.equal(current().state, 'aborted');
   });
+
+  it('recovers in a later boot when the pid of a begin that could not read its boot is held by a process ps cannot date', () => {
+    crashBegin();
+    const owner = { lifecycleId: 1, pid: process.pid, lstart: OTHER_START };
+    setOwner(JSON.stringify(owner));
+    const path = pathWithPs(process.pid, 'exit 0');
+    const refuse = (command: string, boot: string | null) => {
+      const refused = runChild([command, '--json'], {}, path, boot);
+      assert.equal(refused.code, 3, refused.output);
+      assert.equal(JSON.parse(refused.output).code, CUTOVER_BEGIN_IN_PROGRESS);
+      assert.match(JSON.parse(refused.output).nextStep, /cannot tell whether process \d+ is still running.*or restart the Mac/);
+      assert.deepEqual(refused.steps, []);
+      assertFenced();
+    };
+
+    for (const boot of [null, 'unknown oid']) {
+      refuse('abort', boot);
+      assert.deepEqual(ownerRows(), [JSON.stringify(owner)]);
+    }
+    for (const command of ['begin', 'abort']) {
+      refuse(command, FIRST_BOOT);
+      assert.deepEqual(ownerRows(), [JSON.stringify({ ...owner, seenInBoot: FIRST_BOOT })]);
+    }
+
+    const recovered = runChild(['abort', '--json'], {}, path, SECOND_BOOT);
+    assert.equal(recovered.code, 0, recovered.output);
+    assert.deepEqual(recovered.steps, ['bootout', 'restorePlist']);
+    assert.equal(current().state, 'aborted');
+    assert.deepEqual(ownerRows(), []);
+  });
+
+  it('never records the boot over a record that changed since it was read', async () => {
+    crashBegin();
+    setOwner(JSON.stringify({ lifecycleId: 1, pid: process.pid, lstart: 'Fri Jan 1 00:00:00 2100' }));
+    const claimed = JSON.stringify({ lifecycleId: 1, pid: 1, lstart: OTHER_START });
+
+    const refused = await run(['abort', '--json'], {}, () => { setOwner(claimed); return FIRST_BOOT; });
+
+    assert.deepEqual(JSON.parse(refused.output), { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS });
+    assert.deepEqual(refused.steps, []);
+    assert.deepEqual(ownerRows(), [claimed]);
+  });
+
+  for (const [drain, state] of [[{ ok: true }, 'cutting-over'], [{ ok: false, code: 'cswap-survivor 1' }, 'aborted']] as const) {
+    it(`a live begin that could not read its boot still ends ${state} after another command saw it`, async () => {
+      const { agent } = recordingAgent();
+      const refusals: ReturnType<typeof runChild>[] = [];
+      const recorded: unknown[] = [];
+      const result = await cutoverBegin(dbPath, {
+        ...agent,
+        drain: () => {
+          refusals.push(runChild(['abort', '--json'], {}, pathWithPs(process.pid, 'exit 0'), FIRST_BOOT));
+          recorded.push(JSON.parse(String(ownerRows()[0])).seenInBoot);
+          refusals.push(runChild(['abort', '--json'], {}, undefined, SECOND_BOOT));
+          return drain;
+        },
+      }, () => null);
+
+      assert.deepEqual(refusals.map(({ code, steps }) => ({ code, steps })), [{ code: 3, steps: [] }, { code: 3, steps: [] }]);
+      assert.deepEqual(recorded, [FIRST_BOOT]);
+      assert.deepEqual(JSON.parse(refusals[1].output), { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS });
+      assert.equal(result.ok, drain.ok, JSON.stringify(result));
+      assert.equal(result.state, state);
+      assert.equal(current().state, state);
+      assert.notEqual(current().note, CUTOVER_BEGIN_IN_PROGRESS);
+      assert.deepEqual(ownerRows(), []);
+    });
+  }
 
   it('never recovers a live begin, whatever boot it names', async () => {
     const begin = await hangingBegin('drain');
@@ -666,18 +734,22 @@ describe('interrupted cutover begin (SAN-237)', () => {
   });
 
   for (const drain of [{ ok: true }, { ok: false, code: 'cswap-survivor 1' }]) {
-    it(`a displaced begin cannot ${drain.ok ? 'complete' : 'abort'}`, async () => {
-      const { agent } = recordingAgent();
-      const result = await cutoverBegin(dbPath, {
-        ...agent,
-        drain: () => {
-          setOwner(JSON.stringify({ lifecycleId: 1, pid: 1, lstart: 'another process' }));
-          return drain;
-        },
+    for (const [name, change] of [
+      ['another pid', { pid: 1 }], ['another start time', { lstart: OTHER_START }], ['another row', { lifecycleId: 99 }], ['no pid', { pid: undefined }],
+    ] as const) {
+      it(`a begin whose record names ${name} cannot ${drain.ok ? 'complete' : 'abort'}`, async () => {
+        const { agent } = recordingAgent();
+        const result = await cutoverBegin(dbPath, {
+          ...agent,
+          drain: () => {
+            setOwner(JSON.stringify({ ...JSON.parse(String(ownerRows()[0])), ...change }));
+            return drain;
+          },
+        });
+        assert.equal(result.ok, false);
+        assertFenced();
       });
-      assert.equal(result.ok, false);
-      assertFenced();
-    });
+    }
   }
 
   it('leaves a begun cutover and an aborted row to their own commands', async () => {
