@@ -42,8 +42,8 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
-  /** Fail when the content cannot be synced, even where the filesystem does not support it. */
-  requireSync?: boolean;
+  /** Also report a content sync the filesystem does not support, and a temporary file that could not be removed. */
+  strict?: boolean;
   /** Runs when only the rename is left; throwing leaves the destination untouched. */
   beforeRename?: () => void;
 };
@@ -182,7 +182,7 @@ function writeAll(fd: number, data: Uint8Array): void {
  * the directory's business and is not promised.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true, requireSync = false, beforeRename } = options;
+  const { mode = 0o600, followSymlinks = true, strict = false, beforeRename } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
@@ -193,7 +193,7 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     try {
       fsyncSync(fd);
     } catch (error) {
-      if (requireSync || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
+      if (strict || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
     }
     const inode = fstatSync(fd).ino;
     closeSync(fd);
@@ -211,8 +211,11 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     }
     try {
       unlinkSync(temp.path);
-    } catch {
+    } catch (cleanup) {
       // It may already have been removed by a failed or successful rename.
+      if (strict && errno(cleanup) !== 'ENOENT') {
+        throw new Error(`${(error as Error).message}; its temporary file is left at ${temp.path}`, { cause: error });
+      }
     }
     throw error;
   }
@@ -225,20 +228,23 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
  * exposes no F_FULLFSYNC.
  */
 export function fsyncDirSync(dir: string): void {
-  const fd = openSync(dir, constants.O_RDONLY);
-  try {
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
+  syncDir(dir, () => false);
 }
 
 /** For callers that accept no durability where directories cannot be synced. */
 export function fsyncDirIfSupported(dir: string): void {
+  syncDir(dir, isUnsupportedDirectoryFsync);
+}
+
+function syncDir(dir: string, tolerated: (error: unknown) => boolean): void {
+  let fd: number | undefined;
   try {
-    fsyncDirSync(dir);
+    fd = openSync(dir, constants.O_RDONLY);
+    fsyncSync(fd);
   } catch (error) {
-    if (!isUnsupportedDirectoryFsync(error)) throw error;
+    if (!tolerated(error)) throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 

@@ -1,5 +1,5 @@
-import { lstatSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { errno, isAbsent } from './fsutil';
@@ -64,17 +64,34 @@ export interface PiAuthState {
   bytes: Buffer;
 }
 
-function isSymlink(path: string): boolean {
-  try { return lstatSync(path).isSymbolicLink(); } catch { return false; }
+export interface PiAuthLocation {
+  link: string;
+  target: string;
+}
+
+/**
+ * Where auth.json is, with no link left to follow, so that both paths Pi may
+ * lock are known. Null when that cannot be established, even if the file can
+ * be read.
+ */
+export function locatePiAuth(authPath: string): PiAuthLocation | null {
+  try {
+    const link = join(realpathSync.native(dirname(authPath)), basename(authPath));
+    const linked = !isAbsent(link) && lstatSync(link).isSymbolicLink();
+    return { link, target: linked ? realpathSync.native(link) : link };
+  } catch {
+    return null;
+  }
 }
 
 export function readPiAuthState(authPath: string, key: string): PiAuthState {
   const unreadable = { auth: {}, bytes: Buffer.alloc(0) };
+  const located = locatePiAuth(authPath) !== null;
   let bytes: Buffer;
   try {
     bytes = readFileSync(authPath);
   } catch (error) {
-    const missing = errno(error) === 'ENOENT' && !isSymlink(authPath);
+    const missing = located && errno(error) === 'ENOENT';
     return { fault: missing ? 'auth-json-missing' : 'auth-json-malformed', ...unreadable };
   }
   const text = bytes.toString('utf8');
@@ -87,6 +104,7 @@ export function readPiAuthState(authPath: string, key: string): PiAuthState {
   if (!isObject(auth)) return { fault: 'auth-json-malformed', ...unreadable };
   const present = Object.prototype.hasOwnProperty.call(auth, key);
   if (present && isPiPlaceholder(auth[key])) return { fault: null, auth, bytes };
+  if (!located) return { fault: 'auth-json-malformed', ...unreadable };
   if (!numbersSurviveRewrite(text)) return { fault: 'auth-json-number-inexact', auth, bytes };
   return { fault: present ? 'placeholder-replaced' : 'placeholder-missing', auth, bytes };
 }

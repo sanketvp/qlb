@@ -12,11 +12,12 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
     return 2;
   }
 
+  const nameKept = (keptAt: string): void => ctx.stderr(`A copy of the auth.json it read is kept whole, logins included, at ${keptAt}.`);
   const refuse = (code: string, message: string, keptAt?: string): number => {
     if (json) ctx.stdout(JSON.stringify({ ok: false, provider, code, message, keptAt }));
     else {
       ctx.stderr(`qlb pi repair: refused: ${code}: ${message}`);
-      if (keptAt !== undefined) ctx.stderr(`A copy of the auth.json it read is kept whole, logins included, at ${keptAt}.`);
+      if (keptAt !== undefined) nameKept(keptAt);
     }
     return keptAt === undefined ? 3 : 1;
   };
@@ -26,8 +27,10 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
   try {
     result = repairPiPlaceholder(db, provider, piRepairPaths(ctx.config.piAuthJsonPath, qlbHomeDir(ctx.env)));
   } catch (error) {
-    if ((error as { code?: unknown }).code !== 'pi-auth-locked') throw error;
-    return refuse('pi-auth-locked', 'Pi or another QLB run holds the auth lock; try again');
+    const { code, keptAt } = error as { code?: unknown; keptAt?: string };
+    if (code === 'pi-auth-locked') return refuse('pi-auth-locked', 'Pi or another QLB run holds the auth lock; try again');
+    if (keptAt !== undefined) nameKept(keptAt);
+    throw error;
   } finally {
     db.close();
   }

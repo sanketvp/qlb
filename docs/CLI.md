@@ -1071,7 +1071,7 @@ For a provider a v2 owner entry claims, other than OpenRouter, the gate also req
 | `auth-json-missing` | is missing | run `qlb pi repair <provider>` |
 | `placeholder-missing` | has no entry for the provider | run `qlb pi repair <provider>` |
 | `placeholder-replaced` | has another entry for the provider, such as a login | run `qlb pi repair <provider>` |
-| `auth-json-malformed` | cannot be read as a JSON object, or is a link that cannot be resolved | run `qlb doctor` |
+| `auth-json-malformed` | cannot be read as a JSON object, or its path cannot be resolved | run `qlb doctor` |
 | `auth-json-number-inexact` | lacks the placeholder and holds a number that a rewrite would change | run `qlb doctor` |
 | `migration-unfinished` | lacks the placeholder while a migration or rollback of the provider is part way | run `qlb doctor` |
 
@@ -1125,20 +1125,20 @@ xai: placeholder restored (placeholder-replaced)
 The auth.json it changed is kept whole, logins included, at ~/.qlb/backups/pi-replaced/xai.<digest>.json; delete that file when you no longer need it.
 ```
 
-The command works under Pi's auth lock. It resolves `auth.json` once, locks that file, and reads and replaces only that file: if the name leads elsewhere after the lock is taken, or the bytes are no longer the ones it read, it refuses with `auth-json-changed`. It changes only that provider's entry, reads no Keychain item and starts no login. Before it replaces an entry it copies the whole `auth.json`, byte for byte, to a mode-0600 file, reads the copy back, and syncs the file and its directories to disk. The copy can hold live logins, those of other providers included. Nothing reads it later.
+The command works under Pi's auth lock. It resolves `auth.json` once, locks that file, and reads and replaces only that file. If the path cannot be resolved it locks and writes nothing. Otherwise, if the name leads elsewhere after the lock is taken, or the bytes are no longer the ones it read, it refuses with `auth-json-changed`. It changes only that provider's entry, reads no Keychain item and starts no login. Before it replaces an entry it copies the whole `auth.json`, byte for byte, to a mode-0600 file, reads the copy back, and syncs the file and its directories to disk. The copy can hold live logins, those of other providers included. Nothing reads it later.
 
 The command parses `auth.json` and writes it back with two-space indentation, as Pi itself does for every login, refresh and logout. Formatting can change, of two entries with one name only the last remains, and bytes that are not UTF-8 are replaced. A number that JavaScript cannot keep, such as `1e999` or `9007199254740993`, stops the repair instead. A second run changes nothing. `--json` prints `{ "ok", "provider", "state", "fault", "keptAt" }` with `state` `repaired` or `present`, or `{ "ok": false, "provider", "code", "message" }` for a refusal in the table below, with `keptAt` when a copy was already kept.
 
 A later `qlb migrate rollback` or `qlb pi rollback` restores what it would have restored without the overwrite. The exception: if `qlb native-resync` copied the replacing login into QLB's Keychain item before the repair, a later rollback may restore the login from commit time, or the replacing login's own lineage if QLB has refreshed it since. The replacing login stays in the kept file.
 
-Exit `0` repaired or already present, `2` usage, `3` refused with nothing written. A lock that another run takes over, and `auth-json-changed`, exit `3` before the first write and `1` after a copy was kept. A copy or a new `auth.json` that cannot be synced to disk, for any reason, exits `1` with `auth.json` unchanged. Refusals:
+Exit `0` repaired or already present, `2` usage, `3` refused with nothing written. A lock that another run takes over, and `auth-json-changed`, exit `3` before the first write and `1` after a copy was kept. A copy or a new `auth.json` that cannot be synced to disk, for any reason, exits `1` with `auth.json` unchanged. A temporary file that cannot be removed exits `1` and is named. Every failure after a copy was kept names the copy. Refusals:
 
 | Code | Meaning |
 | --- | --- |
 | `owner-entry-missing` | QLB does not own the provider in Pi. |
 | `owner-file-malformed` | A Pi owner file exists but cannot be read or is not valid. Restore a valid one. |
 | `owner-file-legacy-v1` | A v1 owner claim has no placeholder. For `shadow-login-missing`, run `pi --no-extensions`, then `/login`. |
-| `auth-json-malformed` | Restore a valid `auth.json`, then run the command again. |
+| `auth-json-malformed` | Restore a valid `auth.json` at a path that can be resolved, then run the command again. |
 | `migration-unfinished` | A migration or rollback of the provider is part way. Finish it first. |
 | `auth-json-number-inexact` | A rewrite would change a number in `auth.json`. Correct that number, then run the command again. |
 | `auth-json-changed` | `auth.json` moved, or a writer that ignores the lock changed it, during the repair. It was not written. Run the command again. |
