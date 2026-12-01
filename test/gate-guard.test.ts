@@ -494,6 +494,9 @@ describe('qlb gate core (S30/S54)', () => {
           ['placeholder-replaced', JSON.stringify({ [provider]: LOGIN })],
           ['placeholder-replaced', JSON.stringify({ [provider]: { type: 'api_key', key: 'typed' } })],
           ['placeholder-replaced', JSON.stringify({ [provider]: null })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, type: 'api_key' } })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, access: 'native-access' } })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, refresh: 'native-refresh' } })],
         ];
         for (const [expected, auth] of cases) {
           assert.equal(await gateWith(provider, v2(provider), auth), expected, `${provider} ${auth}`);

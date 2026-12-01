@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -209,6 +209,35 @@ describe('qlb pi repair', () => {
     const refused = await qlb('pi', 'repair', 'kimi-coding', '--json');
     assert.equal(refused.code, 3);
     assert.deepEqual((({ ok, provider, code }) => ({ ok, provider, code }))(JSON.parse(refused.out)), { ok: false, provider: 'kimi-coding', code: 'owner-entry-missing' });
+    setEntry('xai', LOGIN);
+    mkdirSync(`${fx.authJsonPath}.lock`);
+    const locked = await qlb('pi', 'repair', 'xai', '--json');
+    assert.equal(locked.code, 3);
+    assert.deepEqual((({ ok, provider, code }) => ({ ok, provider, code }))(JSON.parse(locked.out)), { ok: false, provider: 'xai', code: 'pi-auth-locked' });
+  });
+
+  it('stops before it writes when the replaced entry cannot be kept exactly', async () => {
+    own('xai');
+    writeFileSync(fx.authJsonPath, '{"xai":{"type":"oauth","access":"replacing-access","expires":1e999}}');
+    const before = readFileSync(fx.authJsonPath, 'utf8');
+    const failed = await qlb('pi', 'repair', 'xai');
+    assert.equal(failed.code, 1);
+    assert.match(failed.err, /was not kept/);
+    assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+  });
+
+  it('prints none of auth.json when a writer that ignores the lock changes it', async (t) => {
+    own('xai', LOGIN);
+    const read = fs.readFileSync;
+    let reads = 0;
+    t.mock.method(fs, 'readFileSync', ((path: string, ...rest: unknown[]) => {
+      if (path !== fx.authJsonPath) return (read as (...args: unknown[]) => unknown)(path, ...rest);
+      reads += 1;
+      return reads === 1 ? (read as (...args: unknown[]) => unknown)(path, ...rest) : 'replacing-secret';
+    }) as typeof fs.readFileSync);
+    const result = await qlb('pi', 'repair', 'xai');
+    assert.ok(reads > 0);
+    assert.doesNotMatch(result.out + result.err, /replacing-/);
   });
 
   it('a rerun after a crash between keeping and writing converges on one kept file', async () => {
@@ -284,6 +313,21 @@ describe('qlb pi repair', () => {
       }
     });
 
+    it('when auth.json exists but cannot be read', async () => {
+      own('xai');
+      rmSync(fx.authJsonPath);
+      mkdirSync(fx.authJsonPath);
+      assert.match(await refusal('xai'), /refused: auth-json-malformed/);
+    });
+
+    it('when the journal directory cannot be read', async () => {
+      own('xai', LOGIN);
+      mkdirSync(join(home, '.qlb'), { recursive: true });
+      rmSync(journalDir(), { recursive: true, force: true });
+      writeFileSync(journalDir(), '');
+      assert.match(await refusal('xai'), /refused: migration-unfinished/);
+    });
+
     for (const [name, apply] of UNSETTLED) {
       it(`with ${name}`, async () => {
         for (const provider of PROVIDERS) {
@@ -327,6 +371,9 @@ describe('qlb pi repair', () => {
   });
 
   describe('the Pi auth lock', () => {
+    // Pi treats its lock as live for 30 s. The repair waits about 5 s, so this lock passes that age while it waits.
+    const HELD_TO_PI_LIMIT_MS = 26_000;
+
     async function refusedWhileHeld(lock: string, ageMs = 0): Promise<void> {
       mkdirSync(lock);
       const at = new Date(Date.now() - ageMs);
@@ -338,7 +385,20 @@ describe('qlb pi repair', () => {
 
     it('a live Pi lock refuses the repair, even at an age QLB used to treat as stale', async () => {
       own('xai', LOGIN);
-      await refusedWhileHeld(`${fx.authJsonPath}.lock`, 12_000);
+      await refusedWhileHeld(`${fx.authJsonPath}.lock`, HELD_TO_PI_LIMIT_MS);
+    });
+
+    it('decides on what it reads under the lock', () => {
+      own('xai', LOGIN);
+      const native = readFileSync(fx.authJsonPath, 'utf8');
+      const now = () => { rmSync(fx.ownerPath, { force: true }); return Date.now(); };
+      const db = openStoreConnection(fx.dbPath, true);
+      try {
+        assert.deepEqual(repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }), { state: 'refused', code: 'owner-entry-missing' });
+      } finally {
+        db.close();
+      }
+      assert.equal(readFileSync(fx.authJsonPath, 'utf8'), native);
     });
 
     it('a lock no Pi can still hold is taken over', async () => {
@@ -349,28 +409,37 @@ describe('qlb pi repair', () => {
       assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
     });
 
-    it('a lock lost before the first write exits 3 and after it exits 1, with auth.json unchanged', () => {
-      for (const [loseAtClockRead, exitCode, kept] of [[3, 3, 0], [5, 1, 1]] as const) {
-        own('xai', LOGIN);
-        const before = readFileSync(fx.authJsonPath, 'utf8');
-        let reads = 0;
+    it('a lost lock exits 3 when nothing was written and 1 when the replaced entry was kept, with auth.json unchanged', () => {
+      const outcomes = new Set<string>();
+      for (const entry of ['replaced', 'missing']) {
         // Each lock refresh reads the clock twice; the first refresh is the acquisition.
-        const now = () => {
-          reads += 1;
-          if (reads === loseAtClockRead) writeFileSync(join(`${fx.authJsonPath}.lock`, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
-          return Date.now();
-        };
-        const db = openStoreConnection(fx.dbPath, true);
-        try {
-          assert.throws(() => repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }),
-            (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === exitCode);
-        } finally {
-          db.close();
+        for (const loseAtClockRead of [3, 4, 5, 6]) {
+          own('xai', LOGIN);
+          if (entry === 'missing') writeAuthEntry(fx, 'xai', undefined);
+          rmSync(keptDir(), { recursive: true, force: true });
+          const before = readFileSync(fx.authJsonPath, 'utf8');
+          let reads = 0;
+          const now = () => {
+            reads += 1;
+            if (reads === loseAtClockRead) writeFileSync(join(`${fx.authJsonPath}.lock`, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
+            return Date.now();
+          };
+          const db = openStoreConnection(fx.dbPath, true);
+          try {
+            repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now });
+            outcomes.add(`${entry} repaired`);
+          } catch (error) {
+            const { code, exitCode } = error as { code?: unknown; exitCode?: unknown };
+            assert.deepEqual([code, exitCode], ['pi-auth-lock-lost', keptFiles().length > 0 ? 1 : 3], `${entry} ${loseAtClockRead}`);
+            assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
+            outcomes.add(`${entry} ${exitCode}`);
+          } finally {
+            db.close();
+          }
+          rmSync(`${fx.authJsonPath}.lock`, { recursive: true, force: true });
         }
-        assert.equal(readFileSync(fx.authJsonPath, 'utf8'), before);
-        assert.equal(keptFiles().length, kept);
-        rmSync(`${fx.authJsonPath}.lock`, { recursive: true });
       }
+      assert.deepEqual([...outcomes].sort(), ['missing 3', 'missing repaired', 'replaced 1', 'replaced 3']);
     });
 
     it('losing the lock on either path of a symlinked auth.json stops the repair before it writes', () => {
@@ -411,7 +480,7 @@ describe('qlb pi repair', () => {
       rmSync(fx.authJsonPath);
       symlinkSync(target, fx.authJsonPath);
       await refusedWhileHeld(`${fx.authJsonPath}.lock`);
-      await refusedWhileHeld(`${target}.lock`);
+      await refusedWhileHeld(`${target}.lock`, HELD_TO_PI_LIMIT_MS);
 
       assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
 
@@ -590,7 +659,7 @@ describe('the pi:placeholder doctor row', () => {
         fault.apply(provider);
         const row = await placeholderRow(provider);
         assert.deepEqual([row.level, row.code, row.detail?.fix], ['FAIL', fault.code, `qlb pi repair ${provider}`]);
-        assert.ok(row.message.includes(fault.code), row.message);
+        assert.ok(row.message.includes(fault.code) && row.message.includes(`qlb pi repair ${provider}`), row.message);
         assert.doesNotMatch(JSON.stringify(row), /replacing-/);
         if (fault.code === 'auth-json-missing') writeFileSync(fx.authJsonPath, '{}');
       }
@@ -614,6 +683,7 @@ describe('the pi:placeholder doctor row', () => {
     const row = await placeholderRow('xai');
     assert.deepEqual([row.level, row.code], ['FAIL', 'auth-json-malformed']);
     assert.match(row.detail?.fix ?? '', /restore a valid .*auth\.json.*qlb pi repair xai/);
+    assert.ok(row.message.includes(row.detail!.fix!), row.message);
   });
 
   it('a v1 claim and OpenRouter have no placeholder, so no row of their own', async () => {
@@ -636,6 +706,15 @@ describe('the pi:placeholder doctor row', () => {
     assert.equal(transition(fx.store, 'undoing').ok, true);
     assert.equal(phase(fx.store).state, 'undoing');
     assert.deepEqual((await placeholderRows()).map((row) => [row.name, row.level]), [['pi:placeholder', 'N/A']]);
+  });
+
+  it('says it cannot evaluate when the lifecycle phase is unavailable', async () => {
+    own('xai', LOGIN);
+    const report = await doctorQlb({ ...defaultConfig(home), dbPath: join(home, 'missing.db'), piAuthJsonPath: fx.authJsonPath }, {
+      command: () => '', hostCommand: () => '', keychain: new MockKeychain(), piProcessList: () => '',
+      cswapAgentStatus: () => 'not-loaded', cswapProcesses: () => [],
+    });
+    assert.deepEqual(report.checks.filter((row) => row.name.startsWith('pi:placeholder')).map((row) => [row.name, row.level]), [['pi:placeholder', 'WARN']]);
   });
 
   it('reads only', async () => {
