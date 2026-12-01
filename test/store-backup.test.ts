@@ -80,7 +80,7 @@ describe('store backup before migration (AC45)', () => {
     source.close();
     const target = join(dir, 'backup.sqlite');
     await assert.rejects(() => backupBeforeMigrate(path, target, (backupSource, copy) => {
-      backupSource.exec('BEGIN; CREATE INDEX rows_id ON rows(id)');
+      backupSource.exec('CREATE INDEX rows_id ON rows(id)');
       try {
         return verifyBackup(backupSource, copy);
       } finally {

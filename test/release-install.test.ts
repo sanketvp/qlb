@@ -592,7 +592,7 @@ describe('release install (AC45)', () => {
     mkdirSync(dirname(helper), { recursive: true });
     writeFileSync(helper, 'fake helper bytes\n');
     const seeded = new DatabaseSync(dbPath);
-    seeded.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 5');
+    seeded.exec('PRAGMA journal_mode = WAL; CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 5');
     seeded.close();
 
     const migrator = spawn(process.execPath, ['-e', `
