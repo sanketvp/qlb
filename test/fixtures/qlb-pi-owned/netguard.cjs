@@ -1,11 +1,10 @@
-// Node preload: refuse and record every connection that leaves this machine.
 const { appendFileSync } = require('node:fs');
 const net = require('node:net');
 
 const connect = net.Socket.prototype.connect;
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 
-net.Socket.prototype.connect = function (...args) {
+net.Socket.prototype.connect = function refuseNonLoopback(...args) {
   const first = Array.isArray(args[0]) ? args[0][0] : args[0];
   const options = first && typeof first === 'object'
     ? first

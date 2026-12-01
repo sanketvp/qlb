@@ -1,4 +1,5 @@
-// TB-A1b (T-B plan): the real Pi request path for QLB-owned providers. Runs the installed Pi CLI (`pi -p`) in an isolated agent dir
+// TB-A1b (T-B plan): the real Pi request path for QLB-owned anthropic, xai,
+// kimi-coding and openrouter. Runs the installed Pi CLI (`pi -p`) in an isolated agent dir
 // with the production qlb-pi extension laid out the way `qlb pi deploy`
 // installs it, a fake `qlb` on PATH, and each provider's models.json baseUrl
 // pointed at a local stub server. This goes through Pi's own provider
@@ -43,21 +44,16 @@ interface PiRun {
   authorizations: Array<string | null>;
   gateCalls: string[][];
   nativeKeyCommandRan: boolean;
-  /** Non-loopback connections Pi attempted; every one is refused by netguard.cjs. */
-  blocked: string[];
-  /** auth.json after the run, or `{}` when Pi left no file. */
-  auth: unknown;
+  blockedConnections: string[];
+  authJsonAfter: unknown;
   output: string;
 }
 
 interface PiRunOptions {
   refuse?: boolean;
-  /** Pi's whole auth.json, or null for no file. Default: the placeholder for owned, a native login otherwise. */
   auth?: Record<string, unknown> | null;
-  /** Let Pi choose its own initial model. */
-  defaultModel?: boolean;
-  /** Load a second extension that adds a header to `provider` at session start. */
-  headerExtension?: boolean;
+  letPiChooseModel?: boolean;
+  otherExtensionAddsHeader?: boolean;
 }
 
 function removeHome(home: string): void {
@@ -77,8 +73,7 @@ function nativeEntry(provider: OAuthProvider) {
   return { type: 'oauth', access: `${provider}-native-access`, refresh: `${provider}-native-refresh`, expires: Date.now() + 3_600_000 };
 }
 
-/** An isolated home with the deployed extension, a fake `qlb`, and network off except loopback. */
-function fixtureHome(owned: Provider[], authOverride?: Record<string, unknown> | null) {
+function isolatedHome(owned: Provider[], authOverride?: Record<string, unknown> | null) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-pi-owned-'));
   const agentDir = join(home, '.pi', 'agent');
   const extensionDir = join(agentDir, 'extensions', 'qlb-pi');
@@ -120,13 +115,8 @@ function fixtureHome(owned: Provider[], authOverride?: Record<string, unknown> |
   };
 }
 
-/**
- * One Pi turn on `provider`. `owned` lists the providers the fixture v2 owner
- * document claims; Pi's auth.json holds the placeholder for owned OAuth
- * providers and a native login otherwise.
- */
 async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions = {}): Promise<PiRun> {
-  const { home, agentDir, extensionDir, blockedLog, env } = fixtureHome(owned, opts.auth);
+  const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome(owned, opts.auth);
   const keyCommandMarker = join(home, 'native-key-command-ran');
 
   const authorizations: Array<string | null> = [];
@@ -154,9 +144,9 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
   try {
     const child = spawn(process.execPath, [
       PI_CLI, '-p', '--no-session', '--offline', '--no-extensions', '-e', join(extensionDir, 'index.ts'),
-      ...(opts.headerExtension ? ['-e', headerExtension] : []),
+      ...(opts.otherExtensionAddsHeader ? ['-e', headerExtension] : []),
       '--no-mcp', '--no-skills', '-nc', '-na', '-nt',
-      ...(opts.defaultModel ? [] : ['--model', `${provider}/${MODELS[provider]}`]), 'reply ok',
+      ...(opts.letPiChooseModel ? [] : ['--model', `${provider}/${MODELS[provider]}`]), 'reply ok',
     ], {
       env: { ...env, OWNED_REFUSE: opts.refuse ? '1' : '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -176,8 +166,8 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
       authorizations,
       gateCalls: qlbCalls.filter((call) => call[0] === 'gate'),
       nativeKeyCommandRan: existsSync(keyCommandMarker),
-      blocked: lines(blockedLog),
-      auth: readAuth(agentDir),
+      blockedConnections: lines(blockedLog),
+      authJsonAfter: readAuth(agentDir),
       output,
     };
   } finally {
@@ -216,7 +206,6 @@ describe('TB-A1b: real Pi 1.6.0 request path for QLB-owned providers', { skip: p
   }
 });
 
-/** Pi's own login for one provider, and the auth it resolves, through the session runtime Pi's `/login` uses. */
 const LOGIN = String.raw`
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -247,17 +236,17 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
     const expired = { [provider]: { ...nativeEntry(provider), expires: 1 } };
     const states: Array<[string, PiRunOptions & { auth: Record<string, unknown> | null }]> = [
       ['an expired native login stored', { auth: expired }],
-      ['an expired native login stored and another extension adding headers', { auth: expired, headerExtension: true }],
-      ['the placeholder stored and no --model', { auth: placeholder, defaultModel: true }],
-      ['no entry stored and no --model', { auth: {}, defaultModel: true }],
-      ['no auth.json and no --model', { auth: null, defaultModel: true }],
+      ['an expired native login stored and another extension adding headers', { auth: expired, otherExtensionAddsHeader: true }],
+      ['the placeholder stored and no --model', { auth: placeholder, letPiChooseModel: true }],
+      ['no entry stored and no --model', { auth: {}, letPiChooseModel: true }],
+      ['no auth.json and no --model', { auth: null, letPiChooseModel: true }],
     ];
     for (const [name, opts] of states) {
       it(`${provider}, ${name}: the request goes through the gate, Pi contacts nobody and auth.json keeps its values`, async () => {
         const run = await runPi(provider, [provider], opts);
-        assert.deepEqual(run.blocked, [], run.output);
+        assert.deepEqual(run.blockedConnections, [], run.output);
         assert.deepEqual(run.gateCalls, [['gate', provider, '--json']], run.output);
-        assert.deepEqual(run.auth, opts.auth ?? {}, run.output);
+        assert.deepEqual(run.authJsonAfter, opts.auth ?? {}, run.output);
         assert.equal(run.authorizations.length, 1, run.output);
         assert.match(run.authorizations[0] ?? '', new RegExp(`GATE-SENTINEL-${provider}$`));
       });
@@ -265,12 +254,12 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
 
     it(`${provider} not owned, expired native login: Pi does refresh it (the block above would show it)`, async () => {
       const run = await runPi(provider, ['openrouter'], { auth: expired });
-      assert.notDeepEqual(run.blocked, [], run.output);
+      assert.notDeepEqual(run.blockedConnections, [], run.output);
       assert.deepEqual(run.gateCalls, [], run.output);
     });
 
     it(`${provider} owned: Pi refuses its OAuth /login, never hands out the stored login, and auth.json keeps its bytes`, async () => {
-      const { home, agentDir, extensionDir, blockedLog, env } = fixtureHome([provider], { [provider]: nativeEntry(provider) });
+      const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome([provider], { [provider]: nativeEntry(provider) });
       try {
         const before = readFileSync(join(agentDir, 'auth.json'));
         const child = spawn(process.execPath, [

@@ -4,11 +4,8 @@ import { QLB_RUNTIME_AUTH_SENTINEL } from "./providers/openai-codex.js";
 export type QlbOwnedAuth = ReturnType<typeof qlbOwnedAuth>;
 
 /**
- * Registration fields that keep Pi's own login for a QLB-owned provider out of use.
- *
  * Pi merges a name/config registration into its built-in provider, so omitting
- * `oauth` keeps Pi's handler: it would refresh, and rewrite, the auth.json entry
- * that holds QLB's placeholder. `apiKey` keeps a provider with no entry
+ * `oauth` keeps Pi's handler. `apiKey` keeps a provider with no entry
  * configured, so the request reaches the gate instead of another provider.
  */
 export function qlbOwnedAuth(provider: PiProvider) {
@@ -23,7 +20,7 @@ export function qlbOwnedAuth(provider: PiProvider) {
         );
       },
       // Pi stores what this returns. Throwing would hide the gate's cause behind
-      // "OAuth refresh failed"; the stored entry is the gate's to judge.
+      // "OAuth refresh failed".
       async refreshToken<Credential>(credential: Credential): Promise<Credential> {
         return credential;
       },

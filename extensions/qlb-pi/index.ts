@@ -593,15 +593,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       setRuntimeAnthropicSentinel(ctx);
     });
   } else {
+    const rehearsalOnly = modeInput!.owner === "absent";
+    const ownedAuth = rehearsalOnly ? {} : qlbOwnedAuth("anthropic");
     try {
       builtin = await resolveBuiltinAnthropicStreamSimple();
     } catch (err) {
       console.error("[qlb-pi] could not resolve builtin anthropic transport:", err);
-      // Never leave Pi's native Anthropic provider active when QLB owns it.
       pi.unregisterProvider("anthropic");
       pi.registerProvider("anthropic", {
         api: "anthropic-messages",
-        ...qlbOwnedAuth("anthropic"),
+        ...ownedAuth,
         streamSimple: (model) => {
           const output = createAssistantMessageEventStream();
           output.push(qlbUnavailable("anthropic", "unknown", model) as never);
@@ -627,7 +628,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     pi.unregisterProvider("anthropic");
     pi.registerProvider("anthropic", {
       api: "anthropic-messages",
-      ...qlbOwnedAuth("anthropic"),
+      ...ownedAuth,
       streamSimple: (model, context, options) => {
         const output = createAssistantMessageEventStream();
         void (async () => {
