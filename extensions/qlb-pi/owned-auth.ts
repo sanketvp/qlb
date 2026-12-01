@@ -26,3 +26,8 @@ export function qlbOwnedAuth(provider: PiProvider) {
     },
   };
 }
+
+/** With `authHeader` in models.json, Pi puts its own key in an Authorization header. */
+export function withoutAuthorization<Value>(headers: Record<string, Value> | undefined): Record<string, Value> | undefined {
+  return headers && Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== "authorization"));
+}

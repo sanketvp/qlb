@@ -63,7 +63,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { validatePiOwnerDocument } from "../../src/pi-owner-document.js";
 import { ownedSmokeResync, streamWithAuthRetry } from "./auth-retry.js";
 import { qlbUnavailable, type PiProvider } from "./active-access.js";
-import { qlbOwnedAuth } from "./owned-auth.js";
+import { qlbOwnedAuth, withoutAuthorization } from "./owned-auth.js";
 import { createAnthropicSource } from "./providers/anthropic.js";
 import {
   composeOpenRouterModels,
@@ -388,11 +388,10 @@ async function resolveBuiltinAnthropicStreamSimple(): Promise<StreamSimple> {
 
 /**
  * Pi's RuntimeCredentials answers with this non-secret key before it reads
- * auth.json, so Pi never refreshes an expired entry. QLB's own stream replaces it.
+ * auth.json, so Pi never refreshes an expired entry.
  */
 function holdRuntimeSentinel(pi: ExtensionAPI, provider: PiProvider): void {
   pi.on("session_start", (_event, ctx) => {
-    // "runtime" here is the operator's own --api-key.
     if (ctx.modelRegistry.getProviderAuthStatus(provider).source === "runtime") return;
     const { runtime } = ctx.modelRegistry as unknown as { runtime?: { setRuntimeApiKey?: (provider: string, key: string) => void | Promise<void> } };
     callRuntimeApiKey(() => runtime?.setRuntimeApiKey?.(provider, QLB_RUNTIME_AUTH_SENTINEL));
@@ -401,10 +400,10 @@ function holdRuntimeSentinel(pi: ExtensionAPI, provider: PiProvider): void {
 
 /**
  * Pi sends a models.json model whose API differs from the registered one to its
- * global API table, with the provider's key. Refuse owned providers there.
+ * global API table, with the provider's key.
  */
 async function refuseUnservedApis(pi: ExtensionAPI, owned: ReadonlySet<string>): Promise<void> {
-  const { getApiProvider, getApiProviders, registerApiProvider } = await import("@earendil-works/pi-ai/compat");
+  const { getApiProviders } = await import("@earendil-works/pi-ai/compat");
   const guarded = new WeakSet<object>();
   const refuseOwned = (model: Model<Api>) => {
     if (owned.has(model.provider)) {
@@ -412,25 +411,27 @@ async function refuseUnservedApis(pi: ExtensionAPI, owned: ReadonlySet<string>):
     }
   };
   const guard = () => {
-    for (const original of getApiProviders()) {
-      if (guarded.has(original)) continue;
-      registerApiProvider({
-        api: original.api,
-        stream: (model, context, options) => {
-          refuseOwned(model);
-          return original.stream(model, context, options);
-        },
-        streamSimple: (model, context, options) => {
-          refuseOwned(model);
-          return original.streamSimple(model, context, options);
-        },
-      });
-      guarded.add(getApiProvider(original.api)!);
+    for (const entry of getApiProviders()) {
+      if (guarded.has(entry)) continue;
+      guarded.add(entry);
+      const { stream, streamSimple } = entry;
+      // In place: Pi compares its built-in entries by identity, and a new
+      // registration would lose the owning extension's source id.
+      entry.stream = (model, context, options) => {
+        refuseOwned(model);
+        return stream(model, context, options);
+      };
+      entry.streamSimple = (model, context, options) => {
+        refuseOwned(model);
+        return streamSimple(model, context, options);
+      };
     }
   };
   guard();
-  // Extensions loaded after this one can add APIs.
+  // Extensions loaded after this one can add APIs, and another session's reload
+  // in this process replaces the entries.
   pi.on("session_start", guard);
+  pi.on("turn_start", guard);
 }
 
 /** Install xAI only after its owner entry exists; a compat failure still replaces native auth. */
@@ -715,6 +716,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               startStream: (token) =>
                 builtin(model, context, {
                   ...options,
+                  headers: withoutAuthorization(options?.headers),
                   apiKey: token,
                   onPayload,
                   // SAN-211: a message-thread continue drops `system`, where

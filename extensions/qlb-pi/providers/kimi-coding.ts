@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { qlbUnavailable, type ActiveAccess } from '../active-access.js';
 import { decidePiMode, ownerStateForProvider, readPiOwnerFile } from '../consume.js';
-import { qlbOwnedAuth, type QlbOwnedAuth } from '../owned-auth.js';
+import { qlbOwnedAuth, withoutAuthorization, type QlbOwnedAuth } from '../owned-auth.js';
 
 const PROVIDER = 'kimi-coding';
 const OWNER_FILE = join(homedir(), '.pi', 'agent', 'qlb-owner.json');
@@ -215,16 +215,13 @@ function qlbOwnsKimiCoding(): boolean {
 }
 
 function qlbRequestOptions(options: Record<string, unknown> | undefined, token: string): Record<string, unknown> {
-  const inheritedHeaders = options?.headers;
-  const headers = inheritedHeaders && typeof inheritedHeaders === 'object' && !Array.isArray(inheritedHeaders)
-    ? Object.fromEntries(Object.entries(inheritedHeaders).filter(([name]) => name.toLowerCase() !== 'authorization'))
-    : {};
-  // Pi resolves native Kimi OAuth before this source. openai-completions merges
-  // request headers last, so retain no inherited Authorization value here.
+  const headers = withoutAuthorization(options?.headers as Record<string, unknown> | undefined);
+  // openai-completions merges request headers last, so retain no inherited
+  // Authorization value here.
   return { ...options, apiKey: token, headers: { ...headers, Authorization: `Bearer ${token}` } };
 }
 
-/** Installs a fail-closed Kimi source, when QLB owns it, without ever consulting Pi's stored OAuth grant. */
+/** Installs a fail-closed Kimi source without ever consulting Pi's stored OAuth grant. */
 export function registerKimiCodingProvider(
   pi: {
     unregisterProvider(name: string): void;
