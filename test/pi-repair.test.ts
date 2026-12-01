@@ -206,6 +206,26 @@ describe('qlb pi repair', () => {
     const repaired = await qlb('pi', 'repair', 'xai');
     assert.equal(repaired.code, 0, repaired.err);
     assert.deepEqual(readFileSync(join(keptDir(), keptFiles()[0]!)), original);
+
+    const otherByte = Buffer.from(original);
+    otherByte[otherByte.indexOf(0xff)] = 0xfe;
+    writeFileSync(fx.authJsonPath, otherByte);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal(keptFiles().length, 2);
+  });
+
+  it('a copy that does not read back byte for byte stops the repair with auth.json unchanged', async (t) => {
+    own('xai', LOGIN);
+    const before = readFileSync(fx.authJsonPath, 'utf8');
+    const read = fs.readFileSync as (...args: unknown[]) => unknown;
+    t.mock.method(fs, 'readFileSync', ((path: unknown, ...rest: unknown[]) => {
+      const bytes = read(path, ...rest);
+      return String(path).startsWith(keptDir()) ? Buffer.alloc((bytes as Buffer).length) : bytes;
+    }) as typeof fs.readFileSync);
+    const failed = await qlb('pi', 'repair', 'xai');
+    assert.equal(failed.code, 1);
+    assert.match(failed.err, /was not kept/);
+    assert.equal(read(fx.authJsonPath, 'utf8'), before);
   });
 
   it('syncs the kept file and every directory above it before it touches auth.json', async (t) => {
@@ -270,8 +290,13 @@ describe('qlb pi repair', () => {
 
   it('a number that is written differently but keeps its value does not stop the repair', async () => {
     own('xai');
+    const longEscaped = `"${'\\\\'.repeat(4_000_000)}"`;
+    writeFileSync(fx.authJsonPath, `{"other":{"type":"api_key","key":${longEscaped}}}`);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal((await placeholderRow('xai')).level, 'PASS');
+
     const numbers = '[1.0,-0,0.0,1e3,1E+2,0.5e-3,1764547200000.0,9007199254740992,1e21,123456789012345680000,5e-324]';
-    writeFileSync(fx.authJsonPath, `{"other":{"type":"api_key","key":"1e999","n":${numbers}}}`);
+    writeFileSync(fx.authJsonPath, `{"other":{"type":"api_key","key":"1e999","k":"\\\\\\" 1e999","n":${numbers}}}`);
     const repaired = await qlb('pi', 'repair', 'xai');
     assert.equal(repaired.code, 0, repaired.err);
     assert.deepEqual(readJson<Record<string, { n: number[] }>>(fx.authJsonPath).other!.n.map(String), JSON.parse(numbers).map(String));
@@ -372,9 +397,13 @@ describe('qlb pi repair', () => {
     });
 
     it('when auth.json is a link that cannot be resolved', async () => {
-      for (const target of ['auth.json', '../agent/auth.json', 'owner.json/auth.json']) {
+      const unresolvable = [
+        'auth.json', '../agent/auth.json', 'owner.json/auth.json', 'absent/../real.json', 'absent/real.json', 'absent.json', 'x'.repeat(300),
+      ];
+      for (const target of unresolvable) {
         own('xai');
         writeFileSync(join(fx.agentDir, 'owner.json'), '{}');
+        writeFileSync(join(fx.agentDir, 'real.json'), JSON.stringify({ xai: LOGIN, other: { type: 'api_key', key: 'sibling' } }));
         rmSync(fx.authJsonPath);
         symlinkSync(target, fx.authJsonPath);
         assert.equal(await gateCode('xai'), 'auth-json-malformed', target);
@@ -385,6 +414,29 @@ describe('qlb pi repair', () => {
         rmSync(fx.authJsonPath);
         writeFileSync(fx.authJsonPath, '{}');
       }
+    });
+
+    it('when a link that could not be resolved is repointed while it waits, at a file Pi holds', () => {
+      own('xai', LOGIN);
+      const target = join(fx.agentDir, 'real.json');
+      writeFileSync(target, readFileSync(fx.authJsonPath));
+      mkdirSync(`${target}.lock`);
+      rmSync(fx.authJsonPath);
+      symlinkSync('auth.json', fx.authJsonPath);
+      const now = () => {
+        rmSync(fx.authJsonPath);
+        symlinkSync(target, fx.authJsonPath);
+        return Date.now();
+      };
+      const before = readFileSync(target, 'utf8');
+      const db = openStoreConnection(fx.dbPath, true);
+      try {
+        assert.deepEqual(repairPiPlaceholder(db, 'xai', piRepairPaths(fx.authJsonPath, home), { now }), { state: 'refused', code: 'auth-json-malformed' });
+      } finally {
+        db.close();
+      }
+      assert.equal(readFileSync(target, 'utf8'), before);
+      assert.deepEqual(keptFiles(), []);
     });
 
     it('when rewriting auth.json would change a number in it', async () => {
