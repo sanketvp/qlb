@@ -345,7 +345,7 @@ export async function processLstart(pid: number, options: CodexSessionsOptions =
   }
 }
 
-export type ProcessLiveness = 'alive' | 'dead' | 'unknown';
+type ProcessLiveness = 'alive' | 'dead' | 'unknown';
 
 export function startTime(lstart: string): number | null {
   const match = /^(\w{3}) (\w{3}) (\d{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(lstart);

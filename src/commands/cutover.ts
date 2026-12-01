@@ -124,6 +124,8 @@ async function recoverInterruptedBegin(
     const owner = await provenLiveness(record);
     if (owner === 'alive') return refused;
     if (owner === 'unknown' && !bootEnded) {
+      if (record.seenInBoot === undefined && isBootSession(boot)
+        && !replaceCutoverBeginRecord(store, row.id, raw, { ...record, seenInBoot: boot })) return refused;
       return { ...refused, nextStep: `QLB cannot tell whether process ${record.pid} is still running. Make sure it has stopped, or restart the Mac, then run the same command again.` };
     }
   } else if (!bootEnded) {

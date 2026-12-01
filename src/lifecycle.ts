@@ -429,9 +429,9 @@ export async function withRetirementMutationLock<T>(
   }
 }
 
-export interface CutoverBeginSighting { seenInBoot: string }
+interface CutoverBeginSighting { seenInBoot: string }
 export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'> & Partial<CutoverBeginSighting>;
-export type CutoverBeginRecord = CutoverBeginOwner | CutoverBeginSighting;
+type CutoverBeginRecord = CutoverBeginOwner | CutoverBeginSighting;
 
 export function isBootSession(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(value);
@@ -485,7 +485,10 @@ export function replaceCutoverBeginRecord(store: Store, id: number, previousRaw:
 function endCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, update: (db: DatabaseSync) => number | bigint): boolean {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
-    if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== recordValue(id, owner) || update(db) !== 1) return false;
+    const record = parseRecord(configValue(db, CUTOVER_BEGIN_OWNER_KEY), id);
+    // A refused command may have added seenInBoot to the record of this owner.
+    if (record === null || !('pid' in record) || record.pid !== owner.pid || record.lstart !== owner.lstart) return false;
+    if (update(db) !== 1) return false;
     db.prepare('DELETE FROM config WHERE key = ?').run(CUTOVER_BEGIN_OWNER_KEY);
     return true;
   });
