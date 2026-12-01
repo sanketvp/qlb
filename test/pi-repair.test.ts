@@ -1,0 +1,555 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+
+import { runExecutingCommand } from '../src/app';
+import { strayTempDirectories } from '../src/checks/fs-stray-temps';
+import { productionDependencies } from '../src/commands/retire-cswap';
+import { defaultConfig } from '../src/config';
+import { doctorQlb, type DoctorCheck } from '../src/diagnostics';
+import { MockKeychain, platformKeychain, qlbKeychainService } from '../src/keychain';
+import { phase, transition } from '../src/lifecycle';
+import { Migration, PI_POOL_STORE, preQlbPath, sidecarPath, stagingOwnerPath } from '../src/migration';
+import { piAuthBackupPath } from '../src/pi-auth-backup';
+import { runPiGate } from '../src/pi-gate';
+import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider } from '../src/pi-migrate';
+import { resolveCommand, type CommandContext } from '../src/registry';
+import { ANTHROPIC_POOL_HISTORY, installHistoricalPoolArtifact, type HistoricalPoolArtifact } from './fixtures/anthropic-pool-history';
+import {
+  createDrillFixture, cutOver, gate, nativeGrant, ownerClaims, PLACEHOLDER, readJson, stageAndRehearse, writeAuthEntry, type DrillFixture,
+} from './support/pi-rollback-scenarios';
+
+const PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
+type Provider = (typeof PROVIDERS)[number];
+
+const LOGIN = { type: 'oauth', access: 'replacing-access', refresh: 'replacing-refresh', expires: 4_102_444_800_000 };
+const UNFINISHED = (provider: string) => `a migration or rollback of ${provider} is unfinished; finish it first (docs/CLI.md, qlb pi repair)`;
+
+let home: string;
+let previousHome: string | undefined;
+let fx: DrillFixture;
+
+beforeEach(() => {
+  previousHome = process.env.QLB_HOME;
+  home = mkdtempSync(join(tmpdir(), 'qlb-pi-repair-home-'));
+  process.env.QLB_HOME = home;
+  fx = createDrillFixture();
+});
+afterEach(() => {
+  fx.close();
+  process.env.QLB_HOME = previousHome;
+});
+
+const journalDir = () => join(home, '.qlb', 'journal');
+const keptDir = () => join(home, '.qlb', 'backups', 'pi-replaced');
+const keptFiles = () => existsSync(keptDir()) ? readdirSync(keptDir()) : [];
+
+function context(out: string[], err: string[]): CommandContext {
+  return {
+    stdout: (line) => out.push(line),
+    stderr: (line) => err.push(line),
+    env: process.env,
+    config: { ...defaultConfig(home), dbPath: fx.dbPath, piAuthJsonPath: fx.authJsonPath },
+    loadConfig: () => { throw new Error('not used'); },
+    home,
+    registerSecret: () => undefined,
+    deliverSecret: () => undefined,
+    knownSecrets: () => [],
+  };
+}
+
+async function qlb(...argv: string[]): Promise<{ code: number; out: string; err: string }> {
+  const match = resolveCommand(argv);
+  assert.ok(match, `qlb ${argv.join(' ')}: no such command`);
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await runExecutingCommand(match, context(out, err));
+  return { code, out: out.join('\n'), err: err.join('\n') };
+}
+
+/** Every file below the agent directory and the QLB home, except the SQLite store. */
+function snapshot(): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (root: string, dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      const name = relative(root, path);
+      if (entry.isDirectory()) { files[`${name}/`] = 'dir'; walk(root, path); }
+      else files[name] = entry.isSymbolicLink() ? `-> ${readlinkSync(path)}` : readFileSync(path, 'utf8');
+    }
+  };
+  walk(fx.agentDir, fx.agentDir);
+  walk(home, home);
+  return files;
+}
+
+async function assertChangesNothing(run: () => Promise<{ code: number; out: string; err: string }>): Promise<{ code: number; out: string; err: string }> {
+  const before = snapshot();
+  const result = await run();
+  assert.deepEqual(snapshot(), before);
+  return result;
+}
+
+function genericRow(provider: Provider): string {
+  return provider === 'anthropic' ? PI_POOL_STORE : `pi-${provider}`;
+}
+
+/** A v2 claim and a finished commit for one provider, without running its migration. */
+function own(provider: Provider, entry: unknown = PLACEHOLDER): void {
+  writeFileSync(fx.ownerPath, JSON.stringify({ providers: { [provider]: { mode: 'qlb', since: 1 } } }));
+  fx.store.upsertMigration(genericRow(provider), 'QLB_OWNED', '{}');
+  setEntry(provider, entry);
+}
+
+function setEntry(provider: string, entry: unknown): void {
+  writeFileSync(fx.authJsonPath, JSON.stringify({ ...readJson(fx.authJsonPath), [provider]: entry }));
+}
+
+async function gateCode(provider: string): Promise<string> {
+  const stderr: string[] = [];
+  const code = await runPiGate(provider, {
+    dbPath: fx.dbPath, env: { QLB_PI_TOKEN_CALL: '1' }, deliver: () => undefined, stderr: (line) => stderr.push(line),
+    guard: () => true, admitted: () => ({ ok: true }), piAgentDir: fx.agentDir, cswapProcesses: () => [],
+    provider: { read: () => ({ token: 'fixture-token', accountId: 'fixture', source: 'fixture' }) },
+  });
+  return code === 0 ? 'served' : stderr.join('|');
+}
+
+async function placeholderRows(): Promise<DoctorCheck[]> {
+  const report = await doctorQlb({ ...defaultConfig(home), dbPath: fx.dbPath, piAuthJsonPath: fx.authJsonPath }, {
+    command: () => '', hostCommand: () => '', keychain: new MockKeychain(), piProcessList: () => '',
+    cswapAgentStatus: () => 'not-loaded', cswapProcesses: () => [],
+  });
+  assert.equal(report.checks.find((row) => row.name === 'doctor:registry')?.level, 'PASS');
+  return report.checks.filter((row) => row.name === 'pi:placeholder' || row.name.startsWith('pi:placeholder:'));
+}
+
+async function placeholderRow(provider: Provider): Promise<DoctorCheck & { code?: string; detail?: { fix?: string } }> {
+  const rows = await placeholderRows();
+  assert.deepEqual(rows.map((row) => row.name), [`pi:placeholder:${provider}`]);
+  return rows[0] as DoctorCheck & { code?: string; detail?: { fix?: string } };
+}
+
+const FAULTS: Array<{ code: string; apply: (provider: Provider) => void }> = [
+  { code: 'auth-json-missing', apply: () => rmSync(fx.authJsonPath) },
+  { code: 'placeholder-missing', apply: (provider) => { const auth = readJson(fx.authJsonPath); delete auth[provider]; writeFileSync(fx.authJsonPath, JSON.stringify(auth)); } },
+  { code: 'placeholder-replaced', apply: (provider) => setEntry(provider, LOGIN) },
+];
+
+const UNSETTLED: Array<[string, (provider: Provider) => void]> = [
+  ['a pi migrate journal', (p) => { mkdirSync(journalDir(), { recursive: true }); writeFileSync(join(journalDir(), `pi-migrate-${p}.json`), '{}'); }],
+  ['a rollback intent', (p) => fx.store.upsertMigration(genericRow(p), 'QLB_OWNED', '{"intent":"rollback"}')],
+  ['a rollback decision', (p) => fx.store.upsertMigration(genericRow(p), 'QLB_OWNED', '{"rollbackDecision":{"kind":"keychain"}}')],
+  ['a pending hand-back', (p) => fx.store.upsertMigration(genericRow(p), 'QLB_OWNED', '{"handback":{"stage":"S1"}}')],
+  ['an unreadable journal row', (p) => fx.store.upsertMigration(genericRow(p), 'QLB_OWNED', '{')],
+  ['a journal row that is not an object', (p) => fx.store.upsertMigration(genericRow(p), 'QLB_OWNED', '[]')],
+  ['an uncommitted migration', (p) => fx.store.upsertMigration(genericRow(p), 'VALIDATED', '{}')],
+  ['a finished rollback', (p) => fx.store.upsertMigration(genericRow(p), 'NATIVE', '{}')],
+  ['a provider skipped by pi migrate', (p) => { fx.store.upsertMigration(genericRow(p), 'NATIVE', '{}'); fx.store.setConfig(`pi.${p}.state`, 'not-applicable'); }],
+];
+
+describe('qlb pi repair', () => {
+  for (const provider of PROVIDERS) {
+    for (const fault of FAULTS) {
+      it(`${provider}: restores the placeholder after ${fault.code}, and the gate serves again`, async () => {
+        own(provider);
+        fault.apply(provider);
+        assert.equal(await gateCode(provider), fault.code);
+        const siblings = existsSync(fx.authJsonPath) ? readJson(fx.authJsonPath) : {};
+        delete siblings[provider];
+
+        const repaired = await qlb('pi', 'repair', provider);
+
+        assert.equal(repaired.code, 0, repaired.err);
+        assert.equal(await gateCode(provider), 'served');
+        const { [provider]: entry, ...others } = readJson(fx.authJsonPath);
+        assert.equal((entry as { access?: unknown }).access, 'qlb-managed');
+        assert.deepEqual(others, siblings);
+        assert.equal(statSync(fx.authJsonPath).mode & 0o777, 0o600);
+        assert.equal(existsSync(`${fx.authJsonPath}.lock`), false);
+        assert.equal(keptFiles().length, fault.code === 'placeholder-replaced' ? 1 : 0);
+
+        const again = await assertChangesNothing(() => qlb('pi', 'repair', provider));
+        assert.equal(again.code, 0);
+        assert.match(again.out, /already/);
+      });
+    }
+  }
+
+  it('keeps the entry it replaces, private and complete, and prints its path but no credential', async () => {
+    for (const entry of [LOGIN, { type: 'api_key', key: 'replacing-key' }, null]) {
+      own('xai', entry);
+      rmSync(keptDir(), { recursive: true, force: true });
+
+      const repaired = await qlb('pi', 'repair', 'xai');
+
+      assert.equal(repaired.code, 0, repaired.err);
+      const [name] = keptFiles();
+      const path = join(keptDir(), name!);
+      assert.ok(repaired.out.includes(path), repaired.out);
+      assert.doesNotMatch(repaired.out + repaired.err, /replacing-/);
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+      assert.equal(statSync(keptDir()).mode & 0o777, 0o700);
+      const kept = readJson(path);
+      assert.deepEqual([kept.authPath, kept.key, kept.entry], [fx.authJsonPath, 'xai', entry]);
+    }
+  });
+
+  it('--json reports the repair and the refusal', async () => {
+    own('xai', LOGIN);
+    const repaired = await qlb('pi', 'repair', 'xai', '--json');
+    assert.deepEqual(JSON.parse(repaired.out), {
+      ok: true, provider: 'xai', state: 'repaired', fault: 'placeholder-replaced', keptAt: join(keptDir(), keptFiles()[0]!),
+    });
+    assert.deepEqual(JSON.parse((await qlb('pi', 'repair', 'xai', '--json')).out), { ok: true, provider: 'xai', state: 'present' });
+    const refused = await qlb('pi', 'repair', 'kimi-coding', '--json');
+    assert.equal(refused.code, 3);
+    assert.deepEqual((({ ok, provider, code }) => ({ ok, provider, code }))(JSON.parse(refused.out)), { ok: false, provider: 'kimi-coding', code: 'owner-entry-missing' });
+  });
+
+  it('a rerun after a crash between keeping and writing converges on one kept file', async () => {
+    own('xai', LOGIN);
+    const crashed = readFileSync(fx.authJsonPath);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    writeFileSync(fx.authJsonPath, crashed);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal(keptFiles().length, 1);
+
+    setEntry('xai', { ...LOGIN, refresh: 'another-login' });
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal(keptFiles().length, 2);
+  });
+
+  it('repairs the auth key the migration staged', async () => {
+    own('xai');
+    fx.store.upsertMigration('pi-xai', 'QLB_OWNED', '{"authJsonKey":"grok"}');
+    setEntry('grok', LOGIN);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal(await gateCode('xai'), 'served');
+    assert.equal(readJson<{ key: string }>(join(keptDir(), keptFiles()[0]!)).key, 'grok');
+  });
+
+  it('usage errors exit 2', async () => {
+    for (const argv of [[], ['openrouter'], ['xai', 'kimi-coding'], ['xai', '--force']]) {
+      assert.equal((await qlb('pi', 'repair', ...argv)).code, 2, argv.join(' '));
+    }
+  });
+
+  describe('refuses and changes nothing', () => {
+    async function refusal(provider: Provider): Promise<string> {
+      const refused = await assertChangesNothing(() => qlb('pi', 'repair', provider));
+      assert.equal(refused.code, 3, refused.out);
+      assert.equal(refused.out, '');
+      return refused.err;
+    }
+
+    it('when QLB does not own the provider', async () => {
+      own('xai', LOGIN);
+      writeFileSync(fx.ownerPath, JSON.stringify({ providers: { anthropic: { mode: 'qlb', since: 1 } } }));
+      assert.match(await refusal('xai'), /refused: owner-entry-missing/);
+      rmSync(fx.ownerPath);
+      assert.match(await refusal('xai'), /refused: owner-entry-missing/);
+    });
+
+    it('when either owner file is malformed', async () => {
+      own('xai', LOGIN);
+      writeFileSync(join(fx.agentDir, 'qlb-owner-xai.json'), '{');
+      assert.match(await refusal('xai'), /refused: owner-file-malformed/);
+    });
+
+    it('for a v1 claim, alone or beside a v2 claim', async () => {
+      own('xai', LOGIN);
+      writeFileSync(join(fx.agentDir, 'qlb-owner-xai.json'), JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'xai' }] }));
+      assert.match(await refusal('xai'), /refused: owner-file-legacy-v1.*shadow-login-missing.*pi --no-extensions.*\/login/);
+      rmSync(fx.ownerPath);
+      assert.match(await refusal('xai'), /refused: owner-file-legacy-v1/);
+    });
+
+    it('when auth.json is malformed', async () => {
+      own('xai');
+      for (const text of ['{', '[]', '']) {
+        writeFileSync(fx.authJsonPath, text);
+        assert.match(await refusal('xai'), /refused: auth-json-malformed/);
+      }
+    });
+
+    for (const [name, apply] of UNSETTLED) {
+      it(`with ${name}`, async () => {
+        for (const provider of PROVIDERS) {
+          own(provider, LOGIN);
+          apply(provider);
+          const message = await refusal(provider);
+          assert.ok(message.includes(`refused: migration-unfinished: ${UNFINISHED(provider)}`), message);
+          rmSync(join(journalDir(), `pi-migrate-${provider}.json`), { force: true });
+        }
+      });
+    }
+
+    it('with no migration record at all', async () => {
+      writeFileSync(fx.ownerPath, JSON.stringify({ providers: { 'openai-codex': { mode: 'qlb', since: 1 } } }));
+      setEntry('openai-codex', LOGIN);
+      assert.match(await refusal('openai-codex'), /refused: migration-unfinished/);
+    });
+
+    it('in a phase that does not admit the gate', async () => {
+      own('xai', LOGIN);
+      assert.equal(transition(fx.store, 'undoing').ok, true);
+      assert.match(await refusal('xai'), /refused: undo-in-progress/);
+      assert.equal(transition(fx.store, 'aborted').ok, true);
+      assert.match(await refusal('xai'), /refused: phase=aborted/);
+    });
+  });
+
+  it('repairs after a finished pi migrate, a commit intent and a retired migration', async () => {
+    const settled: Array<[string, () => void]> = [
+      ['pi migrate', () => { fx.store.upsertMigration('pi-xai', 'NATIVE', '{}'); fx.store.setConfig('pi.xai.state', 'migrated'); }],
+      ['commit intent', () => fx.store.upsertMigration('pi-xai', 'QLB_OWNED', '{"intent":"commit"}')],
+      ['retired', () => fx.store.upsertMigration('pi-xai', 'RETIRED', '{}')],
+    ];
+    for (const [name, apply] of settled) {
+      own('xai', LOGIN);
+      fx.store.setConfig('pi.xai.state', '');
+      apply();
+      const repaired = await qlb('pi', 'repair', 'xai');
+      assert.equal(repaired.code, 0, `${name}: ${repaired.err}`);
+    }
+  });
+
+  describe('the Pi auth lock', () => {
+    async function refusedWhileHeld(lock: string, ageMs = 0): Promise<void> {
+      mkdirSync(lock);
+      const at = new Date(Date.now() - ageMs);
+      utimesSync(lock, at, at);
+      const refused = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
+      assert.deepEqual([refused.code, refused.err], [3, 'pi-auth-locked']);
+      rmSync(lock, { recursive: true });
+    }
+
+    it('a live Pi lock refuses the repair, even at an age QLB used to treat as stale', async () => {
+      own('xai', LOGIN);
+      await refusedWhileHeld(`${fx.authJsonPath}.lock`, 12_000);
+    });
+
+    it('a lock no Pi can still hold is taken over', async () => {
+      own('xai', LOGIN);
+      mkdirSync(`${fx.authJsonPath}.lock`);
+      const at = new Date(Date.now() - 60_000);
+      utimesSync(`${fx.authJsonPath}.lock`, at, at);
+      assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    });
+
+    it('a symlinked auth.json is locked at the link and at its target, then written through', async () => {
+      own('xai', LOGIN);
+      const target = join(mkdtempSync(join(tmpdir(), 'qlb-pi-repair-target-')), 'real.json');
+      writeFileSync(target, readFileSync(fx.authJsonPath));
+      rmSync(fx.authJsonPath);
+      symlinkSync(target, fx.authJsonPath);
+      await refusedWhileHeld(`${fx.authJsonPath}.lock`);
+      await refusedWhileHeld(`${target}.lock`);
+
+      assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+
+      assert.equal(readlinkSync(fx.authJsonPath), target);
+      assert.equal(readJson<Record<string, { access: string }>>(target).xai!.access, 'qlb-managed');
+      assert.deepEqual([existsSync(`${fx.authJsonPath}.lock`), existsSync(`${target}.lock`)], [false, false]);
+    });
+  });
+
+  it('keeps the replaced login through qlb retire cswap, and doctor sweeps its directory for stray temps', async () => {
+    own('xai', LOGIN);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.ok(strayTempDirectories(home).includes(keptDir()));
+    const baselines = defaultPiMigratePaths(home, fx.authJsonPath).baselineDir;
+    mkdirSync(baselines, { recursive: true });
+
+    await productionDependencies(fx.store, context([], []), undefined, () => []).effects.deletePiBaselines();
+
+    assert.equal(existsSync(baselines), false);
+    assert.equal(keptFiles().length, 1);
+  });
+});
+
+describe('a rollback after qlb pi repair restores what it would have without the overwrite', () => {
+  const piPaths = () => defaultPiMigratePaths(home, fx.authJsonPath);
+  const migrateDeps = () => ({ store: fx.store, keychain: platformKeychain });
+
+  it('xai after qlb migrate', async () => {
+    const native = readJson(fx.authJsonPath).xai;
+    await cutOver(fx, 'xai');
+    writeAuthEntry(fx, 'xai', LOGIN);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal((await gate(fx, 'xai')).code, 0);
+    fx.migration('xai').rollback();
+    assert.deepEqual(readJson(fx.authJsonPath).xai, native);
+    assert.deepEqual(ownerClaims(fx), ['anthropic']);
+  });
+
+  it('xai after qlb pi migrate', async () => {
+    const native = readJson(fx.authJsonPath).xai;
+    migratePiSingleProvider('xai', piPaths(), migrateDeps());
+    writeAuthEntry(fx, 'xai', LOGIN);
+    assert.equal((await qlb('pi', 'repair', 'xai')).code, 0);
+    assert.equal((await gate(fx, 'xai')).code, 0);
+    rollbackPiSingleProvider('xai', piPaths(), migrateDeps());
+    assert.deepEqual(readJson(fx.authJsonPath).xai, native);
+    assert.deepEqual(ownerClaims(fx), ['anthropic']);
+  });
+
+  it('the Anthropic pool', async () => {
+    const pool = installPool(ANTHROPIC_POOL_HISTORY.rollbackWithSibling);
+    setEntry('anthropic', LOGIN);
+    assert.equal((await qlb('pi', 'repair', 'anthropic')).code, 0);
+    pool.rollback();
+    const repaired = readJson(fx.authJsonPath);
+    installPool(ANTHROPIC_POOL_HISTORY.rollbackWithSibling).rollback();
+    assert.deepEqual(repaired, readJson(fx.authJsonPath));
+    assert.equal((repaired.anthropic as { access: string }).access, 'native-access');
+  });
+});
+
+/** The committed Anthropic pool state an older QLB left, in this fixture's agent directory. */
+function installPool(artifact: HistoricalPoolArtifact): Migration {
+  const poolPath = join(fx.agentDir, 'anthropic-pool.json');
+  installHistoricalPoolArtifact(artifact, {
+    owner: fx.ownerPath, pool: poolPath, prePool: preQlbPath(poolPath), sidecar: sidecarPath(poolPath),
+    staging: stagingOwnerPath(fx.ownerPath), auth: fx.authJsonPath, backup: piAuthBackupPath(fx.authJsonPath, 'anthropic'),
+  }, (state, detail) => fx.store.upsertMigration(PI_POOL_STORE, state, detail));
+  const keychain = new MockKeychain();
+  for (const [id, label] of [['acct-a', 'Account A'], ['acct-b', 'Account B']] as const) {
+    keychain.setSync(qlbKeychainService('anthropic', id), label, JSON.stringify({
+      type: 'oauth', access: `sk-ant-oat-fake-${id.at(-1)}`, refresh: `sk-ant-ort-fake-${id.at(-1)}`, expires: 4_102_444_800_000,
+    }));
+  }
+  return new Migration(fx.store, keychain, poolPath, fx.ownerPath, undefined, { authJsonPath: fx.authJsonPath });
+}
+
+describe('the documented procedure for migration-unfinished', () => {
+  const piPaths = () => defaultPiMigratePaths(home, fx.authJsonPath);
+  const migrateDeps = () => ({ store: fx.store, keychain: platformKeychain });
+  const crashAt = (point: string) => ({
+    afterWrite: (at: string) => { if (at === point) throw new Error('crash'); },
+    afterStep: (at: string) => { if (at === point) throw new Error('crash'); },
+  });
+
+  /** docs/CLI.md, qlb pi repair: resume; if it refuses, remove the entry; then the rollback the refusal selects. */
+  function follow(provider: 'xai' | 'kimi-coding'): string {
+    try {
+      fx.migration(provider).resume();
+      return 'resumed';
+    } catch (error) {
+      writeAuthEntry(fx, provider, undefined);
+      if (/owned-by-pi-migrate|owner-file-orphan/.test((error as Error).message)) {
+        rollbackPiSingleProvider(provider, piPaths(), migrateDeps());
+        return 'pi rollback';
+      }
+      fx.migration(provider).rollback();
+      return 'migrate rollback';
+    }
+  }
+
+  async function assertUnfinished(provider: 'xai' | 'kimi-coding'): Promise<void> {
+    const refused = await qlb('pi', 'repair', provider);
+    assert.equal(refused.code, 3);
+    assert.ok(refused.err.includes(UNFINISHED(provider)), refused.err);
+  }
+
+  it('a commit that crashed before the placeholder, then a login over the entry', async () => {
+    const native = readJson(fx.authJsonPath).xai as { refresh: string };
+    await stageAndRehearse(fx.migration('xai'));
+    assert.throws(() => fx.migration('xai', crashAt('owner-entry')).commit(), /crash/);
+    writeAuthEntry(fx, 'xai', LOGIN);
+    await assertUnfinished('xai');
+    assert.equal(follow('xai'), 'migrate rollback');
+    assert.equal((readJson(fx.authJsonPath).xai as { refresh: string }).refresh, native.refresh);
+    assert.deepEqual(ownerClaims(fx), ['anthropic']);
+  });
+
+  it('a rollback that crashed half way', async () => {
+    const native = readJson(fx.authJsonPath)['kimi-coding'] as { refresh: string };
+    await cutOver(fx, 'kimi-coding');
+    assert.throws(() => fx.migration('kimi-coding', crashAt('S2')).rollback(), /crash/);
+    writeAuthEntry(fx, 'kimi-coding', undefined);
+    await assertUnfinished('kimi-coding');
+    assert.equal(follow('kimi-coding'), 'resumed');
+    assert.equal((readJson(fx.authJsonPath)['kimi-coding'] as { refresh: string }).refresh, native.refresh);
+    assert.deepEqual(ownerClaims(fx), ['anthropic']);
+  });
+
+  it('a pi migrate that crashed before it committed, then a login over the entry', async () => {
+    const native = readJson(fx.authJsonPath).xai as { refresh: string };
+    assert.throws(() => migratePiSingleProvider('xai', piPaths(), { ...migrateDeps(), ...crashAt('before-committed') }), /crash/);
+    writeAuthEntry(fx, 'xai', LOGIN);
+    await assertUnfinished('xai');
+    assert.equal(follow('xai'), 'pi rollback');
+    assert.equal((readJson(fx.authJsonPath).xai as { refresh: string }).refresh, native.refresh);
+    assert.deepEqual(ownerClaims(fx), ['anthropic']);
+  });
+});
+
+describe('the pi:placeholder doctor row', () => {
+  for (const provider of PROVIDERS) {
+    it(`${provider}: PASS with the placeholder, FAIL naming the fault and the repair`, async () => {
+      own(provider);
+      assert.equal((await placeholderRow(provider)).level, 'PASS');
+      for (const fault of FAULTS) {
+        own(provider);
+        fault.apply(provider);
+        const row = await placeholderRow(provider);
+        assert.deepEqual([row.level, row.code, row.detail?.fix], ['FAIL', fault.code, `qlb pi repair ${provider}`]);
+        assert.ok(row.message.includes(fault.code), row.message);
+        assert.doesNotMatch(JSON.stringify(row), /replacing-/);
+        if (fault.code === 'auth-json-missing') writeFileSync(fx.authJsonPath, '{}');
+      }
+    });
+  }
+
+  it('an unfinished migration points at the procedure and names no ownership command', async () => {
+    for (const [name, apply] of UNSETTLED) {
+      own('xai', LOGIN);
+      fx.store.setConfig('pi.xai.state', '');
+      apply('xai');
+      const row = await placeholderRow('xai');
+      assert.deepEqual([row.level, row.code, row.detail?.fix], ['FAIL', 'placeholder-replaced', UNFINISHED('xai')], name);
+      rmSync(join(journalDir(), 'pi-migrate-xai.json'), { force: true });
+    }
+  });
+
+  it('a malformed auth.json asks for a valid file first', async () => {
+    own('xai');
+    writeFileSync(fx.authJsonPath, '{');
+    const row = await placeholderRow('xai');
+    assert.deepEqual([row.level, row.code], ['FAIL', 'auth-json-malformed']);
+    assert.match(row.detail?.fix ?? '', /restore a valid .*auth\.json.*qlb pi repair xai/);
+  });
+
+  it('a v1 claim and OpenRouter have no placeholder, so no row of their own', async () => {
+    writeFileSync(fx.ownerPath, JSON.stringify({ providers: { openrouter: { mode: 'qlb', since: 1 } }, owner: 'qlb', accounts: [{ provider: 'xai' }] }));
+    const rows = await placeholderRows();
+    assert.deepEqual(rows.map((row) => [row.name, row.level]), [['pi:placeholder', 'N/A']]);
+  });
+
+  it('a malformed owner file cannot be evaluated, and says so', async () => {
+    own('xai');
+    writeFileSync(join(fx.agentDir, 'qlb-owner-kimi-coding.json'), '{');
+    const rows = await placeholderRows();
+    assert.deepEqual(rows.map((row) => [row.name, row.level]), [['pi:placeholder:xai', 'PASS'], ['pi:placeholder:kimi-coding', 'WARN']]);
+  });
+
+  it('is N/A when nothing is owned and in a phase that does not admit the gate', async () => {
+    rmSync(fx.ownerPath);
+    assert.deepEqual((await placeholderRows()).map((row) => [row.name, row.level]), [['pi:placeholder', 'N/A']]);
+    own('xai', LOGIN);
+    assert.equal(transition(fx.store, 'undoing').ok, true);
+    assert.equal(phase(fx.store).state, 'undoing');
+    assert.deepEqual((await placeholderRows()).map((row) => [row.name, row.level]), [['pi:placeholder', 'N/A']]);
+  });
+
+  it('reads only', async () => {
+    own('xai', LOGIN);
+    const before = snapshot();
+    await placeholderRows();
+    assert.deepEqual(snapshot(), before);
+  });
+});
