@@ -65,6 +65,8 @@ const AUDITED_GATE_REFUSAL_CODES = [
   'anthropic-pool-present',
   'auth-json-missing',
   'auth-json-malformed',
+  'auth-json-number-inexact',
+  'migration-unfinished',
   'placeholder-missing',
   'placeholder-replaced',
   'shadow-login-missing',
