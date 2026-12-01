@@ -577,6 +577,7 @@ describe('single-account consume gate', () => {
             assert.ok(lease, 'P13 holds a live refresh lease during its POST');
             assert.match(lease.holder_id, /:/);
             assert.equal(lease.generation, 0);
+            assert.ok(lease.until - Date.now() > DEFAULT_HEARTBEAT_MS, 'the lease outlasts the heartbeat interval');
             return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
           },
         });
@@ -655,11 +656,41 @@ describe('single-account consume gate', () => {
             return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
           },
         });
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        await new Promise((resolve) => setTimeout(resolve, 250));
         assert.equal(posts, 0);
         store.releaseRefreshLease(accountId, 'other-holder');
         await pending;
         assert.equal(posts, 1);
+      } finally { store.close(); await rm(home, { recursive: true, force: true }); }
+    });
+
+    it(`P13 returns the lease holder's committed grant without waiting for the lease to lapse [${provider}]`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      const keychain = new MockKeychain();
+      const store = new Store(':memory:');
+      const accountId = ADAPTER_ACCOUNT_IDS[provider];
+      const service = qlbKeychainService(provider, 'default');
+      store.upsertAccount(accountId, provider, provider);
+      store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 }));
+      assert.equal(store.acquireRefreshLease(accountId, 'other-holder', process.pid, 0, 15_000), 'acquired');
+      let posts = 0;
+      try {
+        const pending = consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            posts += 1;
+            return { kind: 'success', credential: oauthCredential('spent-twice', 'refresh-spent-twice', NOW + 3_600_000) };
+          },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('winner', 'refresh-winner', NOW + 3_600_000), generation: 1 }));
+        assert.equal(store.bumpGrantGeneration(accountId, 0), 1);
+        const result = await pending;
+        assert.ok((store.getLease(refreshLeaseName(accountId))?.until ?? 0) > Date.now(), 'the waiter returns while the lease is still live');
+        assert.equal(result.outcome, 'winner');
+        assert.equal(result.credential.access, 'winner');
+        assert.equal(posts, 0);
       } finally { store.close(); await rm(home, { recursive: true, force: true }); }
     });
 
