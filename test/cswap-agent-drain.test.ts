@@ -1068,6 +1068,25 @@ test('restorePlist does not report a C-swap that launchctl did not enable as res
   assert.deepEqual(calls, ['enable']);
 });
 
+for (const bootstrap of ['works', 'fails'] as const) {
+  test(`restorePlist never takes an unknown launchctl print for a loaded C-swap (bootstrap ${bootstrap})`, async () => {
+    const calls: string[] = [];
+    const agent = launchctlCswapAgent({
+      exec: (_file, [verb]) => {
+        calls.push(verb!);
+        if (verb === 'print') throw Object.assign(new Error('launchctl: required configuration not found'), { status: 1 });
+        if (verb === 'bootstrap' && bootstrap === 'fails') throw Object.assign(new Error('Bootstrap failed: 5: Input/output error'), { status: 5 });
+      },
+      fs: { exists: () => true, mkdir: () => {}, readFile: () => '', rename: () => {} },
+      uid: () => 501, home: () => '/fixture-home', qlbHome: () => '/fixture-home',
+      tryAcquireLock: () => () => {}, kill: () => {}, now: () => 0, sleep: async () => {},
+    });
+
+    assert.deepEqual(await agent.restorePlist(), bootstrap === 'works' ? { ok: true } : { ok: false, code: 'cswap-agent-error' });
+    assert.deepEqual(calls.slice(0, 3), ['enable', 'print', 'bootstrap']);
+  });
+}
+
 test('restorePlist accepts a bootstrap EIO only when launchd reports the service loaded', async () => {
   const root = '/fixture-home';
   const source = `${root}/Library/LaunchAgents/com.cswap.auto.plist`;
