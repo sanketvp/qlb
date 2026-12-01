@@ -37,7 +37,6 @@ const MODELS: Partial<Record<Provider, string>> = {
   'kimi-coding': 'k3',
   openrouter: '~deepseek/deepseek-flash-latest',
 };
-/** Pi APIs the owned registration does not serve. */
 const UNSERVED_APIS: Record<OAuthProvider, readonly string[]> = {
   anthropic: ['openai-completions', 'openai-responses', 'google-generative-ai', 'mistral-conversations', 'azure-openai-responses', 'openai-codex-responses', 'pi-messages', 'google-vertex', 'bedrock-converse-stream', 'late-api'],
   xai: ['openai-completions'],
@@ -62,11 +61,9 @@ interface PiRunOptions {
   auth?: Record<string, unknown> | null;
   letPiChooseModel?: boolean;
   otherExtensionAddsHeader?: boolean;
-  /** Runs a models.json model of this API under the provider instead of a built-in one. */
   customApi?: string;
   modelHeaders?: Record<string, string>;
   operatorKey?: boolean;
-  /** The owner file's content, or null for no owner file. */
   ownerFile?: string | null;
   authHeader?: boolean;
   env?: Record<string, string>;
@@ -290,24 +287,31 @@ const requests = [];
 const server = createServer((req, res) => { requests.push(req.headers); req.resume(); res.writeHead(400); res.end('{}'); });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const baseUrl = 'http://127.0.0.1:' + server.address().port + '/v1';
+const lateApi = (model, context, options) => { throw new Error('late-api got ' + options.apiKey); };
 const start = async (additionalExtensionPaths) => {
   const modelRuntime = await pi.ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json') });
   const settingsManager = pi.SettingsManager.create(process.cwd(), agentDir);
   const resourceLoader = new pi.DefaultResourceLoader({ cwd: process.cwd(), agentDir, settingsManager, noExtensions: true, additionalExtensionPaths });
   await resourceLoader.reload();
+  compat.registerApiProvider({ api: 'late-api', stream: lateApi, streamSimple: lateApi });
   const { session } = await pi.createAgentSession({ cwd: process.cwd(), agentDir, modelRuntime, resourceLoader, settingsManager, sessionManager: pi.SessionManager.inMemory() });
   await session.bindExtensions({});
   return { session, modelRuntime };
 };
 const parent = await start([extension]);
 const prompt = { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] };
+const lateModel = { ...parent.modelRuntime.getModels('anthropic').find((model) => model.id === 'custom'), api: 'late-api' };
+const beforeFirstTurn = (await parent.modelRuntime.completeSimple(lateModel, prompt)).errorMessage;
 const opencode = builtinModels().getProvider('opencode').getModels()[0];
 await compat.completeSimple({ ...opencode, baseUrl }, prompt, { apiKey: 'OWN', sessionId: 'sess-1' });
 const unownedSessionHeader = requests.pop()?.['x-opencode-session'];
 await (await start([])).session.reload();
 const custom = { ...parent.modelRuntime.getModels('anthropic').find((model) => model.id === 'custom'), baseUrl };
 const afterReload = (await parent.modelRuntime.completeSimple(custom, prompt)).errorMessage;
-console.log(JSON.stringify({ unownedSessionHeader, afterReload, requests: requests.length }));
+await parent.session.setModel(custom);
+await parent.session.prompt('hi');
+const nextTurn = parent.session.messages.at(-1).errorMessage;
+console.log(JSON.stringify({ beforeFirstTurn, unownedSessionHeader, afterReload, nextTurn, requests: requests.length }));
 process.exit(0);
 `;
 
@@ -405,7 +409,7 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
     });
   }
 
-  it('unowned providers keep their own stream, and the key stays unsendable after a sub-session resets the API table', async () => {
+  it('in one process: an API added after load is refused, unowned providers keep their own stream, and a sub-session reset of the API table sends nothing', async () => {
     const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome(['anthropic'], { anthropic: PLACEHOLDER });
     try {
       writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { anthropic: { models: [customModel('openai-completions', 'http://127.0.0.1:9')] } } }));
@@ -414,8 +418,10 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
       child.stdout.on('data', (chunk: Buffer) => { output += chunk.toString('utf8'); });
       await new Promise((resolve) => child.on('close', resolve));
       const result = JSON.parse(output.trim().split('\n').pop() ?? '');
+      assert.match(result.beforeFirstTurn, /QLB owns anthropic in Pi and does not serve its late-api models/);
       assert.equal(result.unownedSessionHeader, 'sess-1');
       assert.match(result.afterReload, /QLB manages this provider in Pi/);
+      assert.match(result.nextTurn, /QLB owns anthropic in Pi and does not serve its openai-completions models/);
       assert.equal(result.requests, 0);
       assert.deepEqual(lines(blockedLog), []);
     } finally {
