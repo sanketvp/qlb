@@ -703,6 +703,37 @@ describe('auto anthropic poll (G8)', () => {
       }
     }
 
+    it('judges a token that was adopted after the poll read the slot', async () => {
+      const f = await rejectedSlot(['refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive');
+      await f.setLive(credential('rotated-from-rt2'));
+      let adopted = false;
+      await f.poll(undefined, profile('inactive'), {
+        withConsumeLock: async (fn) => {
+          if (!adopted) {
+            adopted = true;
+            await f.slots.adoptIdentityStash('foreign-stash', 'inactive', credentialLineage(credential('rt1', EXPIRED))!);
+          }
+          return fn();
+        },
+      });
+      assert.deepEqual(f.posted, []);
+      assert.equal(f.status(), 'consume-busy');
+      assert.equal(await f.slotToken(), 'refresh-rt2');
+    });
+
+    it('spends a successor of its own lineage while nobody can identify Claude Code\'s login', async () => {
+      const f = await rejectedSlot(['refresh-next']);
+      await f.stash('own-successor', 'next', 'inactive', credentialLineage(credential('rt1', EXPIRED))!, EXPIRED + 1);
+      await f.poll(() => ({ status: 503, body: '' }));
+      assert.equal(await f.slotToken(), 'refresh-next');
+      f.backoffOver();
+      await f.setLive(credential('relogin', LATER));
+      await f.poll(undefined, profileDown);
+      assert.deepEqual(f.posted, ['refresh-next', 'refresh-next']);
+      assert.equal(await f.slotToken(), 'next-refresh-next');
+    });
+
     it('tries the next stash when a token an earlier poll left in the slot is rejected', async () => {
       const f = await rejectedSlot(['refresh-older']);
       await f.stash('older', 'older', 'inactive');
