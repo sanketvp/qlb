@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
-import { redactError, redactEvent, redactJson, redactKeyValueText, redactSecrets } from '../src/redact';
+import { dataProperty, isInstanceOf, redactError, redactEvent, redactJson, redactKeyValueText, redactSecrets } from '../src/redact';
 import {
   AC41_BODY, AC41_FIXTURES, leakedFixtures, runAutoThrownTick, runDoctorClaudeActive, runDoctorJournalInProgress, runDoctorSwitchJournal,
   runDoctorUndoIncomplete, runDoctorUndoLineage, runDoctorUnpersistedToken, runPoll4xx, runReportCutover, runStatusHistory, runSwitchStep7,
@@ -828,5 +828,106 @@ describe('proxy-safe error classification (TC-14, A12b)', () => {
       },
     });
     assert.deepEqual(JSON.parse(redactJson({ a: rejecting, b: rejecting }, [])), { a: '[redacted]', b: '[redacted]' });
+  });
+});
+
+describe('bounded classification exports (TC-14)', () => {
+  class Base extends Error {}
+  class Derived extends Base {}
+
+  /** A value whose chain holds `total` objects, the last being Error.prototype. */
+  function errorAtDepth(total: number, message: string): object {
+    let proto: object = Error.prototype;
+    for (let index = 0; index < total - 2; index += 1) proto = Object.create(proto);
+    return Object.create(proto, { message: { value: message } });
+  }
+
+  it('isInstanceOf matches instanceof for ordinary values', () => {
+    assert.equal(isInstanceOf(new Derived(), Derived), true);
+    assert.equal(isInstanceOf(new Derived(), Base), true);
+    assert.equal(isInstanceOf(new Derived(), Error), true);
+    assert.equal(isInstanceOf(new Base(), Derived), false);
+    assert.equal(isInstanceOf(new Date(), Date), true);
+    assert.equal(isInstanceOf(new Date(), Object), true);
+    assert.equal(isInstanceOf(new Date(), Error), false);
+    assert.equal(isInstanceOf(Derived.prototype, Derived), false);
+    assert.equal(isInstanceOf(Object.create(null), Object), false);
+    for (const primitive of [undefined, null, 0, 'text', true, 1n, Symbol('s')]) {
+      assert.equal(isInstanceOf(primitive, Object), false);
+    }
+  });
+
+  it('isInstanceOf never runs Symbol.hasInstance', () => {
+    let ran = false;
+    class Hooked {
+      static [Symbol.hasInstance](): boolean { ran = true; return true; }
+    }
+    assert.equal(isInstanceOf({}, Hooked), false);
+    assert.equal(ran, false);
+  });
+
+  it('dataProperty reads own and inherited data properties', () => {
+    const error = Object.assign(new Error('x'), { exitCode: 3 });
+    assert.equal(dataProperty(error, 'exitCode'), 3);
+    assert.equal(dataProperty(error, 'message'), 'x');
+    assert.equal(dataProperty(Object.create({ code: 'inherited' }), 'code'), 'inherited');
+    assert.equal(dataProperty(new Error('x'), 'missing'), undefined);
+    assert.equal(dataProperty('text', 'length'), undefined);
+    assert.equal(dataProperty(null, 'code'), undefined);
+  });
+
+  it('dataProperty never runs an accessor', () => {
+    let ran = 0;
+    const value = Object.defineProperty({}, 'exitCode', { get() { ran += 1; return 3; } });
+    assert.equal(dataProperty(value, 'exitCode'), undefined);
+    const inherited = Object.create(value);
+    assert.equal(dataProperty(inherited, 'exitCode'), undefined);
+    assert.equal(ran, 0);
+  });
+
+  it('a cyclic or endless prototype proxy is opaque within the bound', () => {
+    let steps = 0;
+    const cyclic: object = new Proxy({}, {
+      getPrototypeOf() {
+        steps += 1;
+        if (steps > 1000) throw new Error('unbounded prototype walk');
+        return cyclic;
+      },
+    });
+    assert.equal(isInstanceOf(cyclic, Error), false);
+    assert.equal(dataProperty(cyclic, 'exitCode'), undefined);
+    assert.ok(steps <= 2 * 32, `cyclic walk took ${steps} steps`);
+
+    steps = 0;
+    const handler: ProxyHandler<object> = {
+      getPrototypeOf() {
+        steps += 1;
+        if (steps > 1000) throw new Error('unbounded prototype walk');
+        return new Proxy({}, handler);
+      },
+    };
+    const endless = new Proxy({}, handler);
+    assert.equal(isInstanceOf(endless, Error), false);
+    assert.equal(dataProperty(endless, 'exitCode'), undefined);
+    assert.ok(steps <= 2 * 32, `endless walk took ${steps} steps`);
+  });
+
+  it('throwing traps never escape', () => {
+    let gets = 0;
+    const hostile = new Proxy({}, {
+      getPrototypeOf() { throw new Error('getPrototypeOf trap'); },
+      getOwnPropertyDescriptor() { throw new Error('getOwnPropertyDescriptor trap'); },
+      get() { gets += 1; throw new Error('get trap'); },
+    });
+    assert.equal(isInstanceOf(hostile, Object), false);
+    assert.equal(dataProperty(hostile, 'exitCode'), undefined);
+    assert.equal(gets, 0);
+  });
+
+  it('redactError keeps its Error.prototype boundary at depth 32', () => {
+    assert.equal(redactError(errorAtDepth(32, 'deep'), []), 'deep');
+    assert.equal(redactError(errorAtDepth(33, 'too deep'), []), '[unreadable]');
+    assert.equal(isInstanceOf(errorAtDepth(32, 'deep'), Error), true);
+    assert.equal(isInstanceOf(errorAtDepth(33, 'too deep'), Error), false);
   });
 });

@@ -400,6 +400,34 @@ function domExceptionText(value: object): { message: string; name: string } | un
   }
 }
 
+interface PrototypeWalk {
+  chain: object[];
+  /** True when the walk stopped at `stop`, false when it reached null. */
+  stopped: boolean;
+}
+
+/**
+ * Walks at most MAX_PROTOTYPE_STEPS objects, starting at the value itself,
+ * until `stop` or the end of the chain. Returns undefined when the value is
+ * opaque: a cycle, a throwing trap, or a chain longer than the bound.
+ */
+function boundedChain(value: object, stop?: object): PrototypeWalk | undefined {
+  const chain: object[] = [];
+  let target: object | null = value;
+  try {
+    for (let step = 0; step < MAX_PROTOTYPE_STEPS; step += 1) {
+      if (target === null) return { chain, stopped: false };
+      if (chain.includes(target)) return undefined;
+      chain.push(target);
+      if (target === stop) return { chain, stopped: true };
+      target = Object.getPrototypeOf(target);
+    }
+  } catch {
+    // Proxies can reject prototype inspection.
+  }
+  return undefined;
+}
+
 /**
  * Walks at most MAX_PROTOTYPE_STEPS prototypes in place of `instanceof Error`.
  * Returns the chain from the value up to Error.prototype, null when the chain
@@ -407,18 +435,48 @@ function domExceptionText(value: object): { message: string; name: string } | un
  * throwing trap, or a chain longer than the bound.
  */
 function errorChain(value: object): object[] | null | undefined {
-  const chain: object[] = [];
-  let target: object | null = value;
+  const walk = boundedChain(value, ERROR_PROTOTYPE);
+  if (walk === undefined) return undefined;
+  return walk.stopped ? walk.chain : null;
+}
+
+function isObjectLike(value: unknown): value is object {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+/**
+ * Bounded `value instanceof ctor` for classifying thrown values. It never runs
+ * a getter, `Symbol.hasInstance` or an unbounded walk, and never throws: an
+ * opaque value (a cycle, a throwing trap, or a chain longer than
+ * MAX_PROTOTYPE_STEPS) is not an instance.
+ */
+export function isInstanceOf(value: unknown, ctor: abstract new (...args: never[]) => unknown): boolean {
+  if (!isObjectLike(value)) return false;
+  const prototype: unknown = ctor.prototype;
+  if (!isObjectLike(prototype)) return false;
+  const walk = boundedChain(value, prototype);
+  // instanceof starts at the value's prototype, so the prototype itself is not an instance.
+  return walk !== undefined && walk.stopped && walk.chain.length > 1;
+}
+
+/**
+ * Bounded property read for classifying thrown values: the value of the first
+ * data descriptor for `key` on the value's bounded prototype chain. It never
+ * runs a getter or throws; an accessor, an opaque value or a missing key reads
+ * as undefined.
+ */
+export function dataProperty(value: unknown, key: PropertyKey): unknown {
+  if (!isObjectLike(value)) return undefined;
+  const walk = boundedChain(value);
+  if (walk === undefined) return undefined;
   try {
-    for (let step = 0; step < MAX_PROTOTYPE_STEPS; step += 1) {
-      if (target === null) return null;
-      if (chain.includes(target)) return undefined;
-      chain.push(target);
-      if (target === ERROR_PROTOTYPE) return chain;
-      target = Object.getPrototypeOf(target);
+    for (const target of walk.chain) {
+      const descriptor = Object.getOwnPropertyDescriptor(target, key);
+      if (!descriptor) continue;
+      return 'value' in descriptor ? descriptor.value : undefined;
     }
   } catch {
-    // Proxies can reject prototype inspection.
+    // Proxies can reject descriptor inspection.
   }
   return undefined;
 }

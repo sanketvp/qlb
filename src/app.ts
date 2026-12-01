@@ -12,7 +12,7 @@ import { qlbHomeDir } from './home';
 import { hasLegacyPiOwnerEntry, readPiOwnerProviders } from './pi-migrate';
 import { discoverCommands, resolveCommand, type CommandContext, type CommandDefinition } from './registry';
 import { runCodexProbeClaims } from './commands/codex-probe-claims';
-import { redactError, redactSecrets } from './redact';
+import { dataProperty, isInstanceOf, redactError, redactSecrets } from './redact';
 import { reloginsInWindow, type ReloginEvent } from './relogin';
 import { doctorQlb, initializeQlb, listCheckNames, type DoctorReport, type InitReport } from './diagnostics';
 import {
@@ -2277,8 +2277,9 @@ export async function dispatchCommand(
 }
 
 export function exitCodeForError(err: unknown): number {
-  if (err instanceof MigratePathError) return 2;
-  return typeof err === 'object' && err !== null && (err as { exitCode?: unknown }).exitCode === 3 ? 3 : 1;
+  // Bounded reads: a thrown proxy must not hang or crash classification (TC-14).
+  if (isInstanceOf(err, MigratePathError)) return 2;
+  return dataProperty(err, 'exitCode') === 3 ? 3 : 1;
 }
 
 function readOnlyLifecycleOperation(operation: LifecycleOperation): boolean {
