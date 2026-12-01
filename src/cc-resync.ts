@@ -818,7 +818,7 @@ export function resolvedMatchesSlotIdentity(
  */
 export async function cacheProfileVerdict(
   deps: Pick<ResyncRotatedBackupDeps, 'getProfile' | 'verdicts'>,
-  input: ResyncRotatedBackupInput,
+  input: Pick<ResyncRotatedBackupInput, 'accountId' | 'email' | 'orgUuid' | 'creds'>,
 ): Promise<boolean | null> {
   const servedFp = credentialLineage(input.creds);
   const accessToken = extractAccessToken(input.creds);

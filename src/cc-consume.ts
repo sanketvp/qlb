@@ -20,7 +20,7 @@ import {
   type HttpRequestDescription,
 } from './anthropic-oauth';
 import { withClaudeConsumeLock, withClaudeSwitchLock } from './cc-locks';
-import { ClaudeSlots, type ReadClaudeSlot } from './cc-slots';
+import { ClaudeSlots, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
 
 export interface RefreshHttpResponse {
   status: number;
@@ -43,6 +43,7 @@ export interface ConsumeGateResult {
   kind: ConsumeGateKind;
   credential?: string;
   consumedFp?: string;
+  deadReason?: ClaudeSlotStrike['reason'];
   stashed?: boolean;
   /** A non-secret typed explanation when an issued successor could not be stashed. */
   successorFailure?: { kind: 'successor-unpersisted'; stashFailure: string };
@@ -67,6 +68,8 @@ export interface ConsumeClaudeSlotInput {
   accountId: string;
   /** Credential read by the caller before it entered the consume gate. */
   snapshot: string;
+  /** Lineages this caller already saw rejected; they are dead without another POST. */
+  rejected?: ReadonlySet<string>;
 }
 
 function slotMissing(error: unknown): boolean {
@@ -139,8 +142,9 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       // a concurrent access-token/expiry update may retain the refresh token.
       const consumedContentFingerprint = reread.contentFingerprint;
       const request = buildRefreshRequest(reread.credential);
-      if (request.kind === 'no_refresh_token') return { kind: 'dead', consumedFp };
+      if (request.kind === 'no_refresh_token') return { kind: 'dead', consumedFp, deadReason: 'no_refresh_token' };
       if (request.kind !== 'request') return { kind: 'transient', consumedFp };
+      if (input.rejected?.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
 
       let response: RefreshHttpResponse;
       // Keep a pre-POST clock fallback so a faulty injected clock cannot
@@ -152,7 +156,7 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       } catch { return { kind: 'transient', consumedFp }; }
       try { issuedAt = now(); } catch { /* Preserve the safe pre-POST fallback. */ }
       const classified = classifyRefreshResponse(response.status, response.body);
-      if (classified.kind === 'dead') return { kind: 'dead', consumedFp };
+      if (classified.kind === 'dead') return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
       if (classified.kind === 'invalid_client') return { kind: 'systemic', consumedFp };
       if (classified.kind !== 'success') return { kind: 'transient', consumedFp };
       const issued = refreshedCredential(reread.credential, classified, issuedAt);
@@ -247,5 +251,38 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
     }
     // The outer lock is solely local serialization before a successor exists.
     return { kind: 'busy' };
+  }
+}
+
+/** Whether a stash may replace a rejected token now, on a later attempt, or not without the owner. */
+export type StashAdoption = 'now' | 'later' | 'never';
+
+/**
+ * Spend the slot's token and, each time the server rejects one, the newest
+ * unused stash proven to be this account's. `dead` means none is left to spend.
+ */
+export async function consumeClaudeSlotOrStash(
+  deps: ConsumeGateDeps & { stashAdoption: (credential: string) => Promise<StashAdoption> },
+  input: Omit<ConsumeClaudeSlotInput, 'rejected'>,
+): Promise<ConsumeGateResult> {
+  const consumeLock = deps.withConsumeLock ?? ((fn) => withClaudeConsumeLock(input.accountId, fn));
+  const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
+  const rejected = new Set<string>();
+  for (;;) {
+    const result = await consumeClaudeSlot(deps, { ...input, rejected });
+    const rejectedFp = result.consumedFp;
+    if (result.kind !== 'dead' || !rejectedFp) return result;
+    rejected.add(rejectedFp);
+    try {
+      const stash = await deps.slots.newestIdentityStash(input.accountId);
+      if (stash === null) return result;
+      const adoption = await deps.stashAdoption(stash.credential);
+      if (adoption === 'never') return result;
+      if (adoption === 'later') return { kind: 'busy', consumedFp: rejectedFp };
+      await consumeLock(() => switchLock(() => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, rejectedFp)));
+    } catch (error) {
+      const unreadable = error instanceof Error && /unclaimed credential unavailable/.test(error.message);
+      return { kind: unreadable ? 'stash-unreadable' : 'transient', consumedFp: rejectedFp };
+    }
   }
 }
