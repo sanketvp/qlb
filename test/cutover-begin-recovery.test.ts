@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, uptime } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +10,7 @@ import { runExecutingCommand } from '../src/app';
 import { createCutoverCommand, cutoverBegin } from '../src/commands/cutover';
 import lifecycleCommand from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
-import type { CswapAgent, CswapAgentResult } from '../src/cswap-agent';
+import { launchctlCswapAgent, type CswapAgent, type CswapAgentResult } from '../src/cswap-agent';
 import {
   CUTOVER_BEGIN_IN_PROGRESS, abortCutoverBegin, beginCutover, claimCutoverBegin, phase, readCutoverBeginOwner, startCutoverBegin,
 } from '../src/lifecycle';
@@ -100,6 +100,43 @@ describe('interrupted cutover begin (SAN-237)', () => {
     try { return phase(store); } finally { store.close(); }
   }
 
+  function pathWithPs(pid: number, answer: string): string {
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ps'), `#!/bin/sh\ncase " $* " in *" ${pid} "*) ${answer};; esac\nexec /bin/ps "$@"\n`);
+    chmodSync(join(bin, 'ps'), 0o755);
+    return `${bin}:${process.env.PATH}`;
+  }
+
+  /** The production adapter over a launchd whose bootout returns at once and finishes later. */
+  function simulatedLaunchd(teardownMs: number): { agent: CswapAgent; bootstraps(): number; loaded(): boolean; wait(ms: number): void } {
+    const plist = join(root, 'Library', 'LaunchAgents', 'com.cswap.auto.plist');
+    mkdirSync(join(root, 'Library', 'LaunchAgents'), { recursive: true });
+    writeFileSync(plist, '');
+    let clock = 0;
+    let goneAt = Infinity;
+    let bootstraps = 0;
+    const loaded = () => clock < goneAt;
+    const agent = launchctlCswapAgent({
+      exec: (_file, [verb]) => {
+        if (verb === 'print' && !loaded()) throw Object.assign(new Error('Could not find service'), { status: 113 });
+        if (verb === 'bootout') {
+          if (!loaded()) throw Object.assign(new Error('Boot-out failed: 3: No such process'), { status: 3 });
+          if (goneAt === Infinity) goneAt = clock + teardownMs;
+        }
+        if (verb === 'bootstrap') { bootstraps += 1; goneAt = Infinity; }
+      },
+      fs: {
+        exists: existsSync, readFile: (path) => readFileSync(path, 'utf8'), rename: renameSync,
+        mkdir: (path) => { mkdirSync(path, { recursive: true }); },
+      },
+      uid: () => 501, home: () => root, qlbHome: () => root,
+      listProcesses: () => [], listSignalTargets: () => [],
+      tryAcquireLock: () => () => {}, kill: () => {}, now: () => clock, sleep: async (ms) => { clock += ms; },
+    });
+    return { agent, bootstraps: () => bootstraps, loaded, wait: (ms) => { clock += ms; } };
+  }
+
   function sql(statement: string, ...values: Array<string | number>): void {
     const db = new DatabaseSync(dbPath);
     try { db.prepare(statement).run(...values); } finally { db.close(); }
@@ -107,6 +144,11 @@ describe('interrupted cutover begin (SAN-237)', () => {
 
   function setOwner(value: string): void {
     sql('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', OWNER_KEY, value);
+  }
+
+  /** This process ran the command, so its pid is alive. Another start time stands for its exit. */
+  function ownerDies(): void {
+    setOwner(JSON.stringify({ lifecycleId: current().id, pid: process.pid, lstart: 'Sat Oct 25 12:00:00 2025' }));
   }
 
   function ownerRows(): unknown[] {
@@ -225,18 +267,69 @@ describe('interrupted cutover begin (SAN-237)', () => {
     await assertAbortRecovers();
   });
 
-  it('refuses when it cannot tell whether the owner lives', () => {
-    crashBegin();
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    writeFileSync(join(bin, 'ps'), '#!/bin/sh\nexit 2\n');
-    chmodSync(join(bin, 'ps'), 0o755);
+  for (const [name, answer] of [
+    ['prints nothing', 'exit 0'],
+    ['exits 1', 'exit 1'],
+    ['exits 2', 'exit 2'],
+    ['prints something else', 'echo unavailable; exit 0'],
+  ] as const) {
+    it(`never recovers a live begin when ps ${name} for it`, async () => {
+      const begin = await hangingBegin('drain');
+      const path = pathWithPs(begin.pid!, answer);
+      try {
+        for (const command of ['abort', 'begin']) {
+          const refused = runChild([command, '--json'], {}, path);
+          assert.deepEqual(refused.steps, [], refused.output);
+          assert.equal(refused.code, 3, refused.output);
+          assert.equal(JSON.parse(refused.output).code, CUTOVER_BEGIN_IN_PROGRESS);
+        }
+        assertFenced();
+      } finally { await kill(begin); }
 
-    const abort = runChild(['abort', '--json'], {}, `${bin}:${process.env.PATH}`);
+      const abort = runChild(['abort', '--json'], {}, path);
+      assert.equal(abort.code, 0, abort.output);
+      assert.equal(current().state, 'aborted');
+    });
+  }
 
-    assert.notEqual(abort.code, 0);
-    assert.deepEqual(abort.steps, []);
+  it('never recovers a live begin that left no owner record, whatever the clock says', async () => {
+    const begin = await hangingBegin('drain');
+    const now = Date.now;
+    try {
+      sql('DELETE FROM config WHERE key = ?', OWNER_KEY);
+      Date.now = () => now() + 10 * 365 * 24 * 60 * 60 * 1000;
+
+      for (const command of ['abort', 'begin']) {
+        const refused = await run([command, '--json']);
+        assert.deepEqual(refused.steps, [], refused.output);
+        assert.equal(refused.code, 3, refused.output);
+        assert.equal(JSON.parse(refused.output).code, CUTOVER_BEGIN_IN_PROGRESS);
+      }
+      assertFenced();
+    } finally {
+      Date.now = now;
+      await kill(begin);
+    }
+  });
+
+  it('keeps the marker until launchd has finished a slow teardown, then puts C-swap back', async () => {
+    const launchd = simulatedLaunchd(150_000);
+
+    const begin = await runWith(launchd.agent, ['begin', '--json']);
+    assert.equal(begin.code, 3);
+    assert.equal(JSON.parse(begin.output).code, 'cswap-bootout-timeout');
+    assert.equal(JSON.parse(begin.output).state, 'cutting-over');
+    assert.equal(launchd.bootstraps(), 0);
     assertFenced();
+    assert.equal(ownerRows().length, 1);
+
+    ownerDies();
+    const abort = await runWith(launchd.agent, ['abort', '--json']);
+    assert.equal(abort.code, 0, abort.output);
+    assert.equal(current().state, 'aborted');
+    assert.equal(launchd.bootstraps(), 1);
+    launchd.wait(600_000);
+    assert.equal(launchd.loaded(), true);
   });
 
   for (const [name, value] of [

@@ -3,13 +3,13 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 
-import { cooperativeDrain as runCooperativeDrain, FLOCK_HELPER, FlockHelperExitedError, launchctlCswapAgent, productionTryAcquireLock, runRetirementDrain, type CswapAgent, type CswapDrainOptions, type LaunchctlCswapAgentDependencies } from '../src/cswap-agent';
+import { cooperativeDrain as runCooperativeDrain, FLOCK_HELPER, FlockHelperExitedError, launchctlCswapAgent, productionLaunchctlCswapAgent, productionTryAcquireLock, runRetirementDrain, type CswapAgent, type CswapDrainOptions, type LaunchctlCswapAgentDependencies } from '../src/cswap-agent';
 import { listCswapProcesses, listCswapProcessesAsync, listCswapProcessesToSignal, listCswapProcessesToSignalAsync } from '../src/cswap-processes';
 import { cutoverBegin } from '../src/commands/cutover';
 import { phase } from '../src/lifecycle';
 import { openStore } from '../src/store';
 import { join } from 'node:path';
-import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 function helperEnv(home: string): NodeJS.ProcessEnv {
@@ -957,11 +957,16 @@ test('launchctlCswapAgent issues bootout, disable and plist move with the exact 
   ]);
 });
 
-function tearingDownAgent(print: (poll: number) => void): { agent: CswapAgent; polls: () => number; sleptMs: () => number } {
+function tearingDownAgent(
+  print: (poll: number) => void, bootout: () => void = () => {},
+): { agent: CswapAgent; polls: () => number; sleptMs: () => number } {
   let polls = 0;
   let sleptMs = 0;
   const agent = launchctlCswapAgent({
-    exec: (_file, args) => { if (args[0] === 'print') print(++polls); },
+    exec: (_file, args) => {
+      if (args[0] === 'print') print(++polls);
+      if (args[0] === 'bootout') bootout();
+    },
     fs: { exists: () => true, mkdir: () => {}, readFile: () => JSON.stringify({ sequence: [] }), rename: () => {} },
     uid: () => 501, home: () => '/fixture-home', qlbHome: () => '/fixture-home',
     tryAcquireLock: () => () => {}, kill: () => {}, now: () => 0, sleep: async (ms) => { sleptMs += ms; },
@@ -984,6 +989,31 @@ test('bootout fails after 90 seconds when the job never goes away', async () => 
 
   assert.deepEqual(await agent.bootout(), { ok: false, code: 'cswap-bootout-timeout' });
   assert.equal(sleptMs(), 90_000);
+});
+
+test('a bootout that launchctl refuses is done only if launchd no longer lists the job', async () => {
+  const refuse = () => { throw Object.assign(new Error('Boot-out failed: 5: Input/output error'), { status: 5 }); };
+  const gone = tearingDownAgent(() => { throw Object.assign(new Error('Could not find service'), { status: 113 }); }, refuse);
+  assert.deepEqual(await gone.agent.bootout(), { ok: true });
+
+  for (const print of [() => {}, () => { throw new Error('print failed'); }]) {
+    const listed = tearingDownAgent(print, refuse);
+    assert.deepEqual(await listed.agent.bootout(), { ok: false, code: 'cswap-agent-error' });
+    assert.equal(listed.sleptMs(), 0);
+  }
+});
+
+test('restorePlist does not call a plist it cannot look up missing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-cswap-unreadable-'));
+  try {
+    mkdirSync(join(root, '.qlb', 'backups'), { recursive: true });
+    symlinkSync('cswap-plist', join(root, '.qlb', 'backups', 'cswap-plist'));
+    const agent = productionLaunchctlCswapAgent(root, root, undefined, (deps) => launchctlCswapAgent({
+      ...deps, exec: () => { throw new Error('launchctl must not run'); },
+    }));
+
+    assert.deepEqual(await agent.restorePlist(), { ok: false, code: 'cswap-agent-error ELOOP' });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('restorePlist accepts a bootstrap EIO only when launchd reports the service loaded', async () => {
