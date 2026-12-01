@@ -74,7 +74,7 @@ const native = new Map(names.map((name) => [name, {
   },
   ...(name !== 'openrouter' ? { auth: { oauth: {
     toAuth() { oauth.resolve += 1; return { apiKey: 'native' }; },
-    refresh() { oauth.refresh += 1; return {}; },
+    async refresh() { oauth.refresh += 1; return {}; },
   } } } : {}),
 }]));
 const providers = new Map(native);
@@ -124,7 +124,9 @@ if (process.env.RELOAD_INERT === '1') {
 // What Pi does with a stored, expired OAuth entry before it calls streamSimple.
 for (const name of (process.env.RESOLVE_OAUTH || '').split(',').filter(Boolean)) {
   const handler = providers.get(name).auth?.oauth;
-  await handler?.toAuth(await handler.refresh({ type: 'oauth', access: 'a', refresh: 'r', expires: 1 }));
+  const credential = { type: 'oauth', access: 'a', refresh: 'r', expires: 1 };
+  await handler.refresh(credential).catch(() => undefined);
+  await handler.toAuth(credential);
 }
 const events = [];
 if (process.env.CALL_ANTHROPIC === '1') {

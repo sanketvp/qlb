@@ -29,9 +29,9 @@ const NETGUARD = join(ROOT, 'test', 'fixtures', 'qlb-pi-owned', 'netguard.cjs');
 
 const OAUTH_PROVIDERS = ['anthropic', 'xai', 'kimi-coding'] as const;
 type OAuthProvider = (typeof OAUTH_PROVIDERS)[number];
-type Provider = OAuthProvider | 'openrouter';
+type Provider = OAuthProvider | 'openrouter' | 'openai-codex';
 /** Ids from Pi's built-in catalog; each provider's models.json baseUrl reroutes them. */
-const MODELS: Record<Provider, string> = {
+const MODELS: Partial<Record<Provider, string>> = {
   anthropic: 'claude-opus-4-5',
   xai: 'grok-4.6',
   'kimi-coding': 'k3',
@@ -39,7 +39,7 @@ const MODELS: Record<Provider, string> = {
 };
 /** Pi APIs the owned registration does not serve. */
 const UNSERVED_APIS: Record<OAuthProvider, readonly string[]> = {
-  anthropic: ['openai-completions', 'openai-responses', 'google-generative-ai', 'mistral-conversations', 'azure-openai-responses', 'openai-codex-responses', 'pi-messages'],
+  anthropic: ['openai-completions', 'openai-responses', 'google-generative-ai', 'mistral-conversations', 'azure-openai-responses', 'openai-codex-responses', 'pi-messages', 'google-vertex', 'bedrock-converse-stream', 'late-api'],
   xai: ['openai-completions'],
   'kimi-coding': ['anthropic-messages'],
 };
@@ -64,6 +64,9 @@ interface PiRunOptions {
   otherExtensionAddsHeader?: boolean;
   /** Runs a models.json model of this API under the provider instead of a built-in one. */
   customApi?: string;
+  modelHeaders?: Record<string, string>;
+  operatorKey?: boolean;
+  malformedOwner?: boolean;
 }
 
 function removeHome(home: string): void {
@@ -82,6 +85,10 @@ function readAuth(agentDir: string): unknown {
 function authBytes(agentDir: string): string {
   const path = join(agentDir, 'auth.json');
   return existsSync(path) ? readFileSync(path, 'utf8') : '{}';
+}
+
+function customModel(api: string, baseUrl: string) {
+  return { id: 'custom', api, baseUrl, contextWindow: 100_000, maxTokens: 1000 };
 }
 
 function nativeEntry(provider: OAuthProvider) {
@@ -132,6 +139,7 @@ function isolatedHome(owned: Provider[], authOverride?: Record<string, unknown> 
 
 async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions = {}): Promise<PiRun> {
   const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome(owned, opts.auth);
+  if (opts.malformedOwner) writeFileSync(join(agentDir, 'qlb-owner.json'), '{');
   const keyCommandMarker = join(home, 'native-key-command-ran');
 
   const authorizations: Array<string | null> = [];
@@ -148,7 +156,7 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
   const providerConfig: Record<string, unknown> = opts.customApi === undefined
     ? { baseUrl }
-    : { models: [{ id: 'custom', api: opts.customApi, baseUrl, contextWindow: 100_000, maxTokens: 1000 }] };
+    : { models: [{ ...customModel(opts.customApi, baseUrl), headers: opts.modelHeaders }] };
   const model = opts.customApi === undefined ? MODELS[provider] : 'custom';
   const bytesBefore = authBytes(agentDir);
   if (provider === 'openrouter') {
@@ -157,14 +165,21 @@ async function runPi(provider: Provider, owned: Provider[], opts: PiRunOptions =
   }
   writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { [provider]: providerConfig } }));
 
+  const lateApi = join(home, 'late-api.mjs');
+  writeFileSync(lateApi, `import { registerApiProvider } from '@earendil-works/pi-ai/compat';
+const stream = (model, _context, options) => { throw new Error('late-api got ' + options.apiKey); };
+export default () => registerApiProvider({ api: 'late-api', stream, streamSimple: stream });
+`);
   const headerExtension = join(home, 'header-extension.mjs');
   writeFileSync(headerExtension, `export default (pi) => pi.on('session_start', () => pi.registerProvider(${JSON.stringify(provider)}, { headers: { 'x-other-extension': '1' } }));\n`);
 
   try {
     const child = spawn(process.execPath, [
       PI_CLI, '-p', '--no-session', '--offline', '--no-extensions', '-e', join(extensionDir, 'index.ts'),
+      '-e', lateApi,
       ...(opts.otherExtensionAddsHeader ? ['-e', headerExtension] : []),
       '--no-mcp', '--no-skills', '-nc', '-na', '-nt',
+      ...(opts.operatorKey ? ['--api-key', 'OPERATOR-KEY'] : []),
       ...(opts.letPiChooseModel ? [] : ['--model', `${provider}/${model}`]), 'reply ok',
     ], {
       env: { ...env, OWNED_REFUSE: opts.refuse ? '1' : '0' },
@@ -239,6 +254,8 @@ await resourceLoader.reload();
 const { session } = await pi.createAgentSession({ cwd: process.cwd(), agentDir, modelRuntime, resourceLoader, settingsManager, sessionManager: pi.SessionManager.inMemory() });
 let beforeSessionStart;
 try { beforeSessionStart = (await modelRuntime.getAuth(provider))?.auth.apiKey; } catch (error) { beforeSessionStart = error?.cause?.message; }
+const custom = modelRuntime.getModels(provider).find((model) => model.id === 'custom');
+const unserved = (await modelRuntime.completeSimple(custom, { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] })).errorMessage;
 await session.bindExtensions({});
 const native = () => { throw new Error('native login started'); };
 let login = 'logged in';
@@ -248,7 +265,7 @@ try {
   login = String(error?.cause?.message ?? error?.message);
 }
 const apiKey = (await modelRuntime.getAuth(provider))?.auth.apiKey;
-console.log(JSON.stringify({ beforeSessionStart, login, apiKey }));
+console.log(JSON.stringify({ beforeSessionStart, unserved, login, apiKey }));
 process.exit(0);
 `;
 
@@ -285,11 +302,21 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
           assert.deepEqual(run.blockedConnections, [], run.output);
           assert.deepEqual(run.gateCalls, [], run.output);
           assert.notEqual(run.code, 0, run.output);
-          assert.match(run.output, /QLB manages this provider in Pi/);
+          assert.match(run.output, new RegExp(`QLB owns ${provider} in Pi and does not serve its ${customApi} models`));
           assert.equal(run.authJsonBytesKept, true, JSON.stringify(run.authJsonAfter));
         });
       }
     }
+
+    it(`${provider}, a custom model with its own key in models.json headers and --api-key: fails closed and sends nothing`, async () => {
+      for (const opts of [{ modelHeaders: { Authorization: 'Bearer OWN', 'x-api-key': 'OWN', 'x-goog-api-key': 'OWN' } }, { operatorKey: true }]) {
+        for (const customApi of UNSERVED_APIS[provider].filter((api) => ['openai-completions', 'anthropic-messages', 'google-generative-ai', 'pi-messages'].includes(api))) {
+          const run = await runPi(provider, [provider], { auth: placeholder, customApi, ...opts });
+          assert.deepEqual(run.authorizations, [], run.output);
+          assert.match(run.output, new RegExp(`QLB owns ${provider} in Pi and does not serve its ${customApi} models`));
+        }
+      }
+    });
 
     it(`${provider} not owned, a custom model: Pi does send it (the stub above would show it)`, async () => {
       const run = await runPi(provider, ['openrouter'], { auth: apiKeyEntry, customApi: UNSERVED_APIS[provider][0] });
@@ -311,6 +338,8 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
     ] as const) it(`${provider} owned, ${name} stored: Pi refuses its OAuth /login, never hands out the stored login, and auth.json keeps its bytes`, async () => {
       const { home, agentDir, extensionDir, blockedLog, env } = isolatedHome([provider], auth);
       try {
+        const customApi = UNSERVED_APIS[provider][0];
+        writeFileSync(join(agentDir, 'models.json'), JSON.stringify({ providers: { [provider]: { models: [customModel(customApi, 'http://127.0.0.1:9')] } } }));
         const before = readFileSync(join(agentDir, 'auth.json'));
         const child = spawn(process.execPath, [
           '--input-type=module', '-e', LOGIN, PI_ROOT, join(extensionDir, 'index.ts'), provider,
@@ -320,6 +349,9 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
         await new Promise((resolve) => child.on('close', resolve));
         assert.deepEqual(JSON.parse(output.trim().split('\n').pop() ?? ''), {
           beforeSessionStart,
+          unserved: beforeSessionStart === refused
+            ? `OAuth refresh failed for ${provider}: ${refused}`
+            : `QLB owns ${provider} in Pi and does not serve its ${customApi} models`,
           login: `QLB owns ${provider} in Pi. To log in natively, start pi --no-extensions, or restart Pi if QLB no longer owns it.`,
           apiKey: QLB_RUNTIME_AUTH_SENTINEL,
         });
@@ -330,4 +362,16 @@ describe('SAN-230: Pi cannot refresh or replace the login of a QLB-owned provide
       }
     });
   }
+
+  it('anthropic with a malformed owner file, a custom openai-completions model: fails closed with a QLB error and sends nothing', async () => {
+    const run = await runPi('anthropic', ['anthropic'], { auth: { anthropic: PLACEHOLDER }, customApi: 'openai-completions', malformedOwner: true });
+    assert.deepEqual(run.authorizations, [], run.output);
+    assert.match(run.output, /QLB owns anthropic in Pi and does not serve its openai-completions models/);
+  });
+
+  it('openai-codex, a custom openai-completions model: fails closed with a QLB error and sends nothing', async () => {
+    const run = await runPi('openai-codex', ['openai-codex'], { auth: { 'openai-codex': PLACEHOLDER }, customApi: 'openai-completions' });
+    assert.deepEqual(run.authorizations, [], run.output);
+    assert.match(run.output, /QLB owns openai-codex in Pi and does not serve its openai-completions models/);
+  });
 });
