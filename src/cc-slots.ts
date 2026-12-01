@@ -1300,11 +1300,8 @@ export class ClaudeSlots {
         const slot = this.options.repository.getSlot(accountId);
         if (!slot) throw new Error('Claude slot not found');
         const successor = Boolean(record.consumedFp) && record.consumedFp === slot.fingerprint;
-        if (!successor) {
-          const entry = (await this.unclaimedEntries()).find(({ stashId }) => stashId === timestamp);
-          if (!entry || !this.unusedIdentityStash(record, entry.createdAt, accountId) || !await acceptsIdentity(slot)) {
-            throw new Error('unclaimed lineage mismatch');
-          }
+        if (!successor && (!entry || !this.unusedIdentityStash(record, entry.createdAt, accountId) || !await acceptsIdentity(slot))) {
+          throw new Error('unclaimed lineage mismatch');
         }
         await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence: successor ? 'lineage' : 'identity' }, onRollback);
       });
