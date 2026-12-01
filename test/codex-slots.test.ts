@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
 import { createCodexAdapter } from '../src/adapters/codex';
@@ -25,6 +26,7 @@ import {
 } from '../src/codex-slots';
 import { snapshotsFromStore } from '../src/resolve';
 import { openStore } from '../src/store';
+import { recordStash } from '../src/unclaimed-index';
 
 function jwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
@@ -909,4 +911,148 @@ describe('Codex slots and import-active', () => {
       rmSync(codexHome, { recursive: true, force: true });
     }
   });
+});
+
+describe('Codex stash file fallback durability', () => {
+  class RefusingKeychain extends MockKeychain {
+    beforeRefusal?: () => void;
+
+    override setSync(): void {
+      this.beforeRefusal?.();
+      throw new Error('fixture Keychain write refused');
+    }
+  }
+
+  const successor = parsedDocument('successor');
+  const successorFp = codexFingerprint(successor);
+  const accountId = planImportActiveCodex(successor).slotId;
+
+  const fallbackWriters = [
+    {
+      name: 'a new stash',
+      stashId: 'new-stash',
+      reserve: async (_root: string) => {},
+      write: (slots: CodexSlots) => slots.stashUnclaimedDurably('new-stash', successor, successorFp, accountId),
+    },
+    {
+      name: 'a reserved stash',
+      stashId: 'reserved-stash-unknown',
+      reserve: async (root: string) => {
+        await recordStash(root, {
+          provider: 'openai-codex', accountId, stashId: 'reserved-stash-unknown', consumedFp: successorFp,
+          location: 'file', createdAt: 1,
+        });
+      },
+      write: (slots: CodexSlots) => slots.ensureUnclaimedStash(successor, 2),
+    },
+  ];
+  const writers = [
+    ...fallbackWriters,
+    {
+      name: 'an emergency stash',
+      reserve: async (_root: string) => {},
+      write: (slots: CodexSlots) => slots.stashSuccessorEmergency(accountId, successor, successorFp, 2),
+    },
+  ];
+
+  async function withRefusingKeychain(
+    run: (h: { root: string; keychain: RefusingKeychain; slots: CodexSlots }) => Promise<void>,
+  ): Promise<void> {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-stash-fallback-'));
+    const keychain = new RefusingKeychain();
+    try {
+      await run({ root, keychain, slots: new CodexSlots({ keychain, stashDir: root }) });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  async function beforeEachSync(t: TestContext, root: string, hook: (inode: number) => void): Promise<void> {
+    const handle = await open(root, 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = prototype.sync;
+    t.mock.method(prototype, 'sync', async function (this: FileHandle) {
+      hook(fstatSync(this.fd).ino);
+      await sync.call(this);
+    });
+  }
+
+  function bodyFiles(root: string): string[] {
+    return readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => entry.name);
+  }
+
+  async function assertOnlyReadableBody(root: string, slots: CodexSlots): Promise<string> {
+    const [name, ...others] = bodyFiles(root);
+    assert.deepEqual(others, []);
+    assert.match(name, /\.json$/);
+    assert.equal((await slots.readUnclaimedDurable(name.slice(0, -'.json'.length))).fingerprint, successorFp);
+    return join(root, name);
+  }
+
+  for (const writer of writers) {
+    it(`${writer.name} reaches disk whole before its name exists, and its name before success`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        const bodySyncs: { inode: number; size: number; published: boolean }[] = [];
+        const namesAtRootSync: string[][] = [];
+        await beforeEachSync(t, root, (inode) => {
+          const names = bodyFiles(root);
+          if (inode === statSync(root).ino) namesAtRootSync.push(names);
+          const synced = names.map((name) => statSync(join(root, name))).find((body) => body.ino === inode);
+          if (synced) {
+            bodySyncs.push({ inode, size: synced.size, published: names.some((name) => name.endsWith('.json')) });
+          }
+        });
+
+        await writer.write(slots);
+
+        const body = await assertOnlyReadableBody(root, slots);
+        const { ino, size, mode } = statSync(body);
+        assert.deepEqual(bodySyncs[0], { inode: ino, size, published: false });
+        assert.deepEqual(namesAtRootSync, [[basename(body)]]);
+        assert.equal(mode & 0o777, 0o600);
+      });
+    });
+
+    it(`${writer.name} whose body sync fails is not reported stashed, but its only copy is kept`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        await beforeEachSync(t, root, (inode) => {
+          if (bodyFiles(root).some((name) => statSync(join(root, name)).ino === inode)) {
+            throw new Error('fixture body sync failed');
+          }
+        });
+
+        await assert.rejects(writer.write(slots));
+        await assertOnlyReadableBody(root, slots);
+      });
+    });
+
+    it(`${writer.name} whose name cannot reach disk is not reported stashed, but its only copy is kept`, async (t) => {
+      await withRefusingKeychain(async ({ root, slots }) => {
+        await writer.reserve(root);
+        await beforeEachSync(t, root, (inode) => {
+          if (inode === statSync(root).ino) throw new Error('fixture directory sync failed');
+        });
+
+        await assert.rejects(writer.write(slots));
+        await assertOnlyReadableBody(root, slots);
+      });
+    });
+  }
+
+  for (const writer of fallbackWriters) {
+    it(`${writer.name} never overwrites a body that appears first, nor reports it as its own`, async () => {
+      await withRefusingKeychain(async ({ root, keychain, slots }) => {
+        const body = join(root, `${writer.stashId}.json`);
+        await writer.reserve(root);
+        keychain.beforeRefusal = () => writeFileSync(body, 'first writer', { mode: 0o600 });
+
+        await assert.rejects(writer.write(slots), /unable to persist unclaimed credential/);
+        assert.equal(readFileSync(body, 'utf8'), 'first writer');
+        assert.deepEqual(bodyFiles(root), [`${writer.stashId}.json`]);
+      });
+    });
+  }
 });
