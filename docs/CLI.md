@@ -1071,7 +1071,7 @@ For a provider a v2 owner entry claims, other than OpenRouter, the gate also req
 | `auth-json-missing` | is missing | run `qlb pi repair <provider>` |
 | `placeholder-missing` | has no entry for the provider | run `qlb pi repair <provider>` |
 | `placeholder-replaced` | has another entry for the provider, such as a login | run `qlb pi repair <provider>` |
-| `auth-json-malformed` | cannot be read as a JSON object | run `qlb doctor` |
+| `auth-json-malformed` | cannot be read as a JSON object, or is a link that cannot be resolved | run `qlb doctor` |
 
 A v1 owner claim has no placeholder; Pi keeps its own login. When that login is missing the gate refuses with `shadow-login-missing`: run `pi --no-extensions`, then `/login`.
 

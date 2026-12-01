@@ -1,8 +1,8 @@
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { atomicWriteText, errno, publishTarget } from './fsutil';
+import { atomicWriteText, isAbsent, publishTarget } from './fsutil';
 import { qlbHomeDir } from './home';
 import { keepReplacedPiAuth } from './pi-auth-backup';
 import { piGateAuthKey, piOwnerFormats } from './pi-gate';
@@ -71,7 +71,7 @@ function decimalValue(number: string): string {
 }
 
 function numbersSurviveRewrite(json: string): boolean {
-  const tokens = json.match(/"[^"\\]*(?:\\.[^"\\]*)*"|-?\d[\d.eE+-]*/g) ?? [];
+  const tokens = json.replace(/\\./g, '').match(/"[^"]*"|-?\d[\d.eE+-]*/g) ?? [];
   return tokens.every((token) => token.startsWith('"') || decimalValue(token) === decimalValue(JSON.stringify(Number(token))));
 }
 
@@ -80,10 +80,6 @@ function ownerClaim(agentDir: string, provider: PiRepairProvider): PiRepairFacts
   try { formats = piOwnerFormats(agentDir, provider); } catch { return 'malformed'; }
   if (formats.includes('v1')) return 'v1';
   return formats.includes('v2') ? 'v2' : 'none';
-}
-
-function isAbsent(path: string): boolean {
-  try { lstatSync(path); return false; } catch (error) { return errno(error) === 'ENOENT'; }
 }
 
 export function piOwnershipSettled(db: DatabaseSync, provider: PiRepairProvider, journalDir: string): boolean {
@@ -119,17 +115,16 @@ export function readPiRepairState(
   };
 }
 
-function lockTarget(authPath: string): string {
-  try { return publishTarget(authPath); } catch { return authPath; }
+function isUnresolvable(path: string): boolean {
+  return !isAbsent(path) && !existsSync(path);
 }
 
 /**
  * Pi 1.4.0 locks the auth.json path and later versions lock its link target, so
  * a symlinked file needs both. Pi treats its own lock as live for 30 s.
  */
-function withPiAuthLocks<T>(authPath: string, fn: (refresh: () => void) => T, timing: AuthLockTiming): T {
+function withPiAuthLocks<T>(authPath: string, target: string, fn: (refresh: () => void) => T, timing: AuthLockTiming): T {
   const held = { staleMs: 35_000, ...timing };
-  const target = lockTarget(authPath);
   return withPiAuthLock(authPath, (refreshLink) => target === authPath
     ? fn(refreshLink)
     : withPiAuthLock(target, (refreshTarget) => fn(() => { refreshLink(); refreshTarget(); }), held), held);
@@ -144,9 +139,10 @@ export function repairPiPlaceholder(
   db: DatabaseSync, provider: PiRepairProvider, paths: PiRepairPaths, timing: AuthLockTiming = {},
 ): PiRepairResult {
   if (!existsSync(paths.agentDir)) return { state: 'refused', code: 'owner-entry-missing' };
-  return underAuthLock((path, fn) => withPiAuthLocks(path, fn, timing), paths.authPath, (refresh) => {
+  const target = isUnresolvable(paths.authPath) ? null : publishTarget(paths.authPath);
+  return underAuthLock((path, fn) => withPiAuthLocks(path, target ?? path, fn, timing), paths.authPath, (refresh) => {
     const { key, auth, bytes, ...facts } = readPiRepairState(db, provider, paths);
-    const decision = decidePiRepair(facts);
+    const decision = decidePiRepair(target === null ? { ...facts, fault: 'auth-json-malformed' } : facts);
     if (decision.kind === 'refuse') return { state: 'refused', code: decision.code };
     if (decision.kind === 'present') return { state: 'present' };
 

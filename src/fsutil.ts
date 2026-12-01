@@ -50,6 +50,10 @@ export function errno(error: unknown): string | undefined {
     : undefined;
 }
 
+export function isAbsent(path: string): boolean {
+  try { lstatSync(path); return false; } catch (error) { return errno(error) === 'ENOENT'; }
+}
+
 /** Windows and some filesystems cannot open or fsync directory handles. */
 export function isUnsupportedDirectoryFsync(error: unknown): boolean {
   const code = errno(error);
