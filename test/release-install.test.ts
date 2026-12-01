@@ -264,36 +264,28 @@ describe('release install (AC45)', () => {
     assert.equal(await writerExit, 0, 'no writer may fail because install holds the lock');
   });
 
-  it('waits for a writer that already holds the database lock', { timeout: 30_000 }, async () => {
+  it('installs while another process holds the write lock throughout', { timeout: 30_000 }, async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-release-held-lock-'));
     const sourceDir = sourceBuild(root);
     const dbPath = join(root, 'qlb.db');
     const seeded = new DatabaseSync(dbPath);
-    seeded.exec('PRAGMA journal_mode = WAL; CREATE TABLE rows (id INTEGER)');
+    seeded.exec('PRAGMA journal_mode = WAL; CREATE TABLE rows (id INTEGER); INSERT INTO rows VALUES (1)');
     seeded.close();
-    const holder = spawn(process.execPath, ['-e', `
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(process.argv[1]);
-      db.exec('BEGIN IMMEDIATE; INSERT INTO rows VALUES (1)');
-      process.stdout.write('lock held\\n');
-      setTimeout(() => { db.exec('COMMIT'); db.close(); }, 1500);
-    `, dbPath], {
-      env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
-    });
-    const holderExit = new Promise<number | null>((resolve, reject) => {
-      holder.once('error', reject);
-      holder.once('exit', resolve);
-    });
-    await new Promise<void>((resolve) => holder.stdout.once('data', () => resolve()));
-
-    const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
-
-    assert.equal(await holderExit, 0);
-    const restored = new DatabaseSync(installed.backupPath!, { readOnly: true });
+    const holder = new DatabaseSync(dbPath);
+    holder.exec('BEGIN IMMEDIATE; INSERT INTO rows VALUES (2)');
     try {
-      assert.equal((restored.prepare('SELECT count(*) AS n FROM rows').get() as { n: number }).n, 1);
+      const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      const restored = new DatabaseSync(installed.backupPath!, { readOnly: true });
+      try {
+        assert.equal((restored.prepare('SELECT count(*) AS n FROM rows').get() as { n: number }).n, 1);
+      } finally {
+        restored.close();
+      }
     } finally {
-      restored.close();
+      holder.exec('ROLLBACK');
+      holder.close();
     }
   });
 
