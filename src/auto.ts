@@ -134,6 +134,7 @@ export function productionRequest(description: HttpRequestDescription): Promise<
     method: description.method,
     headers: description.headers,
     ...(description.body === undefined ? {} : { body: description.body }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(description.timeoutMs),
   }).then(async (response) => {
     const retryAfterS = retryAfterSeconds(response.headers.get('Retry-After'));
