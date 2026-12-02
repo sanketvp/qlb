@@ -172,6 +172,16 @@ function statusSnapshot(
   };
 }
 
+function freshNoFiveHourLimit(
+  stored: Record<string, BucketReading>,
+  row: AnthropicUsagePollRow | undefined,
+  nowS: number,
+): boolean {
+  if (stored['5h'] !== undefined || row?.lastStatus !== 'ok' || row.lastFetchAt == null) return false;
+  const ageS = nowS - row.lastFetchAt;
+  return ageS >= 0 && ageS <= STALE_OK_S;
+}
+
 function hasPollsForLiveSlots(
   slots: readonly AnthropicUsageSlot[],
   polls: Record<string, AnthropicUsagePollRow>,
@@ -209,14 +219,17 @@ export function anthropicStoreSnapshots(
           nowS,
         );
       }
-      const observed = currentProviderObservation(store.getAllSnapshots(slot.accountId));
+      const stored = store.getAllSnapshots(slot.accountId);
+      const observed = currentProviderObservation(stored);
       const buckets = projectAnthropicUsageReadings(observed, row, nowS);
+      const noFiveHourLimit = freshNoFiveHourLimit(stored, row, nowS);
       return statusSnapshot(
         slot,
-        Object.keys(buckets).length > 0
+        Object.keys(buckets).length > 0 || noFiveHourLimit
           ? {
             accountId: slot.accountId, provider: 'anthropic', label, buckets,
             ...(failedProviderAttemptAfterReadings(observed, row) ? { failed: true } : {}),
+            ...(noFiveHourLimit ? { noFiveHourLimit: true as const } : {}),
           }
           : { accountId: slot.accountId, provider: 'anthropic', label, buckets: {}, error: 'unavailable' },
         row,
@@ -237,6 +250,7 @@ function hasFreshAnthropicUsagePoll(
     const row = polls[slot.accountId];
     if (row === undefined) return false;
     const snapshot = store.getAllSnapshots(slot.accountId);
+    if (freshNoFiveHourLimit(snapshot, row, nowS)) return true;
     const newest = newestFetchedAt(snapshot, () => true);
     const snapshotResetAt = earliestResetAt(snapshot, () => true, newest);
     return Object.values(projectAnthropicUsageReadings(snapshot, row, nowS))
@@ -256,6 +270,7 @@ function readOnlyStoreData(dbPath: string): {
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('BEGIN');
     const pollRows = db.prepare(`SELECT account_id, last_fetch_at, last_attempt_at, next_due_at,
       poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until
       FROM usage_polls WHERE provider = 'anthropic'`).all() as Array<Record<string, unknown>>;
@@ -275,7 +290,7 @@ function readOnlyStoreData(dbPath: string): {
       FROM claude_slots`).all() as Array<Record<string, unknown>>;
     const snapshots = new Map<string, Record<string, BucketReading>>();
     const snapshotRows = db.prepare(`SELECT account_id, bucket, used_pct, used, limit_val, remaining,
-      reset_at, fetched_at, source, confidence FROM snapshots WHERE source IN ('poll', 'provider-poll')`).all() as Array<Record<string, unknown>>;
+      reset_at, fetched_at, source, confidence FROM snapshots`).all() as Array<Record<string, unknown>>;
     for (const row of snapshotRows) {
       const accountId = String(row.account_id);
       const reading: BucketReading = {
@@ -292,6 +307,7 @@ function readOnlyStoreData(dbPath: string): {
       accountSnapshots[String(row.bucket)] = reading;
       snapshots.set(accountId, accountSnapshots);
     }
+    db.exec('COMMIT');
     return {
       slots: slots.map((row) => ({
         accountId: String(row.account_id),

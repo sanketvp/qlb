@@ -60,7 +60,7 @@ export type RefreshClassification =
   | { kind: 'transient' };
 
 export interface UsageBucket {
-  usedPct: number;
+  usedPct: number | null;
   resetsAt?: string;
 }
 
@@ -375,18 +375,14 @@ function addUsageBucket(
   value: unknown,
 ): void {
   // build_usage_result only skips Python-falsy windows; a truthy malformed
-  // window raises. A present non-numeric utilization is retained upstream but
-  // filtered later by relevant_windows, so omit only that unusable bucket here.
+  // window raises.
   if (isPythonFalsy(value)) return;
   if (!isObject(value) || !Object.hasOwn(value, 'utilization')) {
     throw new TypeError(`${key} usage window lacks utilization`);
   }
   const resetsAt = validatedResetAt(value.resets_at);
-  const usedPct = usableUsagePct(value.utilization);
-  if (usedPct === undefined) return;
-  const bucket: UsageBucket = { usedPct };
-  if (resetsAt !== undefined) bucket.resetsAt = resetsAt;
-  buckets[key] = bucket;
+  const usedPct = usableUsagePct(value.utilization) ?? null;
+  buckets[key] = resetsAt === undefined ? { usedPct } : { usedPct, resetsAt };
 }
 
 /**
@@ -399,7 +395,11 @@ export function parseUsageResponse(data: unknown): ParsedUsageResponse {
   if (!isObject(data)) throw new TypeError('usage response must be an object');
   const buckets: Record<string, UsageBucket> = {};
 
-  addUsageBucket(buckets, FIVE_HOUR_LABEL, data.five_hour);
+  // Only an explicit `five_hour: null` (no 5-hour limit) leaves no 5h bucket.
+  if (data.five_hour !== null) {
+    buckets[FIVE_HOUR_LABEL] = { usedPct: null };
+    addUsageBucket(buckets, FIVE_HOUR_LABEL, data.five_hour);
+  }
   addUsageBucket(buckets, '7d', data.seven_day);
 
   if (Array.isArray(data.limits)) {
@@ -416,8 +416,8 @@ export function parseUsageResponse(data: unknown): ParsedUsageResponse {
       // Preserve display names verbatim. Duplicate names cannot both be keys,
       // so retain the binding (highest-use) window and its corresponding reset.
       const key = `7d:${name}`;
-      const existing = buckets[key];
-      if (!existing || bucket.usedPct > existing.usedPct) buckets[key] = bucket;
+      const existing = buckets[key]?.usedPct;
+      if (existing == null || usedPct > existing) buckets[key] = bucket;
     }
   }
   return { buckets };

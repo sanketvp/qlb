@@ -131,8 +131,8 @@ describe('qlb auto and dead Claude slots (SAN-232, SAN-233)', () => {
     const resources = await makeProductionSwitchDeps({
       processLstart: async () => '',
       fetchFn: async (url) => /token/.test(new URL(url).pathname)
-        ? { status: 400, text: async () => '{"error":"invalid_grant"}' }
-        : { status: 401, text: async () => '{"error":"unauthorized"}' },
+        ? { status: 400, headers: new Headers(), text: async () => '{"error":"invalid_grant"}' }
+        : { status: 401, headers: new Headers(), text: async () => '{"error":"unauthorized"}' },
     }, { env: testVars, home, config: { ...defaultConfig(home), dbPath } } as never, store, () => {}, 'qlb-auto');
     const { slots, afterSwitch } = resources.deps;
     try {

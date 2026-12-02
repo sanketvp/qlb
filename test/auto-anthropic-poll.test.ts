@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 
 import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
-import { anthropicTick, pollAnthropic } from '../src/auto/anthropic';
+import { anthropicTick, freshAnthropicAccounts, pollAnthropic } from '../src/auto/anthropic';
 import { anthropicStoreSnapshots } from '../src/anthropic-usage-view';
 import type { ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeCodeLockTimeout, claudeLockPaths } from '../src/cc-locks';
@@ -16,6 +16,7 @@ import { credentialLineage, ProbeVerdictMemo, type FetchActiveUsageDeps, type Li
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { qlbHomeDir } from '../src/home';
 import { MockKeychain } from '../src/keychain';
+import { statusRowsForAccount } from '../src/dashboard';
 import { CANDIDATE_DEFAULT_INTERVAL_S, JITTER_FRAC, MIN_INTERVAL_S } from '../src/poll-policy';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
@@ -1461,4 +1462,137 @@ describe('auto anthropic poll (G8)', () => {
     await pollAnthropic(f.deps());
     assert.equal(f.calls().gets, 1);
   });
+});
+
+describe('the five_hour window of a Claude usage response', () => {
+  const resetsAt = new Date((NOW + 3600) * 1000).toISOString();
+
+  async function afterPoll(body: unknown) {
+    const f = await fixture();
+    f.response({ status: 200, body: JSON.stringify(body) });
+    await pollAnthropic(f.deps());
+    const status = anthropicStoreSnapshots(f.slots.listSlots(), f.store, NOW).snapshots.find((snapshot) => snapshot.accountId === 'active');
+    assert.ok(status);
+    const { decision } = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+    return { status, fiveHour: statusRowsForAccount(status, NOW * 1000)[0], decision };
+  }
+
+  it('reads five_hour: null as an account with no 5-hour limit', async () => {
+    const { status, fiveHour, decision } = await afterPoll({ five_hour: null, seven_day: { utilization: 40, resets_at: resetsAt } });
+    assert.equal(status.noFiveHourLimit, true);
+    assert.equal(fiveHour?.window, '5h');
+    assert.equal(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+    assert.equal(decision.kind, 'stay');
+    if (decision.kind === 'stay') assert.equal(decision.reason, 'below-threshold');
+  });
+
+  it('reads utilization: null as unknown usage, never as 0%', async () => {
+    const { status, fiveHour, decision } = await afterPoll({ five_hour: { utilization: null, resets_at: resetsAt } });
+    assert.equal(status.noFiveHourLimit, undefined);
+    assert.equal(status.buckets['5h']?.usedPct, null);
+    assert.equal(fiveHour?.used, 'unknown');
+    assert.match(fiveHour?.detail ?? '', /^unknown used {2}unknown left/);
+    assert.equal(decision.kind, 'stay');
+    if (decision.kind === 'stay') assert.equal(decision.reason, 'unknown');
+  });
+
+  it('shows a measured 5-hour window as its percentage', async () => {
+    const { status, fiveHour } = await afterPoll({ five_hour: { utilization: 12, resets_at: resetsAt }, seven_day: { utilization: 40, resets_at: resetsAt } });
+    assert.equal(status.noFiveHourLimit, undefined);
+    assert.equal(fiveHour?.used, '12%');
+  });
+
+  for (const [name, body] of [
+    ['a malformed utilization', { five_hour: { utilization: '12' }, seven_day: { utilization: 40 } }],
+    ['an empty window', { five_hour: {}, seven_day: { utilization: 40 } }],
+    ['no five_hour key', { seven_day: { utilization: 40 } }],
+  ] as const) {
+    it(`reads ${name} as unknown 5-hour usage, never as no limit`, async () => {
+      const { status, fiveHour } = await afterPoll(body);
+      assert.equal(status.noFiveHourLimit, undefined);
+      assert.equal(fiveHour?.used, 'unknown');
+    });
+  }
+
+  async function pollAt(f: Awaited<ReturnType<typeof fixture>>, atS: number, response: { status: number; body: string }) {
+    f.now(atS);
+    f.response(response);
+    f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: atS, pollIntervalS: 300 } });
+    await pollAnthropic(f.deps());
+  }
+
+  function current(f: Awaited<ReturnType<typeof fixture>>) {
+    const status = anthropicStoreSnapshots(f.slots.listSlots(), f.store, NOW).snapshots.find((snapshot) => snapshot.accountId === 'active');
+    assert.ok(status);
+    const auto = freshAnthropicAccounts(f.slots.listSlots(), f.store, f.store.listUsagePolls('anthropic'), NOW, [])
+      .find((account) => account.accountId === 'active');
+    return { status, fiveHour: statusRowsForAccount(status, NOW * 1000)[0], auto };
+  }
+
+  for (const [name, earlierS] of [['a later second', NOW - 60], ['the same second', NOW]] as const) {
+    it(`lets a no-limit poll in ${name} replace every earlier window`, async () => {
+      const f = await fixture();
+      await pollAt(f, earlierS, { status: 200, body: JSON.stringify({ five_hour: { utilization: 80 }, seven_day: { utilization: 40 } }) });
+      await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: null }) });
+      const { status, fiveHour, auto } = current(f);
+      assert.deepEqual(status.buckets, {});
+      assert.equal(status.error, undefined);
+      assert.equal(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+      assert.deepEqual(auto?.buckets, {});
+    });
+  }
+
+  it('lets an unknown 5-hour reading in the same second replace a measured one', async () => {
+    const f = await fixture();
+    await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: 95 } }) });
+    await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: null } }) });
+    const { fiveHour, auto } = current(f);
+    assert.equal(fiveHour?.used, 'unknown');
+    assert.deepEqual(auto?.buckets, {});
+  });
+
+  it('does not show no limit once a later poll of the account fails', async () => {
+    const f = await fixture();
+    await pollAt(f, NOW - 30, { status: 200, body: JSON.stringify({ five_hour: null, seven_day: { utilization: 40 } }) });
+    await pollAt(f, NOW, { status: 500, body: '' });
+    const { status, fiveHour } = current(f);
+    assert.equal(status.noFiveHourLimit, undefined);
+    assert.notEqual(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+  });
+
+  async function racePolls(firstStartS: number, secondStartS: number) {
+    const f = await fixture();
+    f.store.writeUsagePollPlans('anthropic', {
+      active: { nextDueAt: firstStartS, pollIntervalS: 300 },
+      inactive: { nextDueAt: NOW + 3600, pollIntervalS: 300 },
+    });
+    let releaseFirst!: (value: { status: number; body: string }) => void;
+    let firstAwaitsUsage!: () => void;
+    const awaitingUsage = new Promise<void>((resolve) => { firstAwaitsUsage = resolve; });
+    f.now(firstStartS);
+    const firstDeps = f.deps();
+    firstDeps.getUsage = async () => {
+      firstAwaitsUsage();
+      return new Promise((resolve) => { releaseFirst = resolve; });
+    };
+    const first = pollAnthropic(firstDeps);
+    await awaitingUsage;
+    f.now(secondStartS);
+    f.response({ status: 200, body: JSON.stringify({ five_hour: null, seven_day: { utilization: 30 } }) });
+    await pollAnthropic(f.deps());
+    const committed = f.store.listUsagePolls('anthropic').active;
+    releaseFirst({ status: 200, body: JSON.stringify({ five_hour: { utilization: 80 }, seven_day: { utilization: 10 } }) });
+    await first;
+    return { f, committed };
+  }
+
+  for (const [name, firstStartS] of [['an earlier second', NOW - 1], ['the same second', NOW]] as const) {
+    it(`keeps a newer poll when one started in ${name} completes late`, async () => {
+      const { f, committed } = await racePolls(firstStartS, NOW);
+      assert.deepEqual(f.store.listUsagePolls('anthropic').active, committed);
+      assert.deepEqual(Object.keys(f.store.getAllSnapshots('active')), ['7d']);
+      assert.equal(f.store.getAllSnapshots('active')['7d']?.usedPct, 30);
+      assert.equal(current(f).fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+    });
+  }
 });
