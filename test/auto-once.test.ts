@@ -60,23 +60,19 @@ async function waitForFile(path: string): Promise<void> {
   throw new Error(`lock was not created: ${path}`);
 }
 
-function waitForOutput(child: ChildProcess, marker: string, timeoutMs = 30_000): Promise<void> {
+function waitForOutput(child: ChildProcess, marker: string): Promise<void> {
   return new Promise((resolve, reject) => {
     let output = '';
-    const timer = setTimeout(() => settle(new Error(`no ${marker} on stderr within ${timeoutMs} ms`)), timeoutMs);
-    const settle = (error?: Error): void => {
-      clearTimeout(timer);
-      child.stderr?.off('data', onData);
-      if (error) reject(error);
-      else resolve();
-    };
     const onData = (chunk: string): void => {
       output += chunk;
-      if (output.includes(marker)) settle();
+      if (output.includes(marker)) {
+        child.stderr?.off('data', onData);
+        resolve();
+      }
     };
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', onData);
-    child.once('close', (code, signal) => settle(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
+    child.once('close', (code, signal) => reject(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
   });
 }
 

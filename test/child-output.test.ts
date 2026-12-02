@@ -40,8 +40,10 @@ process.exit(3);`);
     child.stdout?.resume();
     child.stderr?.resume();
     await once(child, 'close');
-    const outcome = await collectChild(child, { deadlineMs: 1_000 });
+    const started = performance.now();
+    const outcome = await collectChild(child, { graceMs: 3_000, deadlineMs: 3_000 });
     assert.equal(outcome.code, 2);
+    assert.ok(performance.now() - started < 1_000, 'settled at once, not after the grace');
   });
 
   it('returns the same outcome to a second caller', { timeout: 4_000 }, async () => {
