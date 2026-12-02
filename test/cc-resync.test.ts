@@ -1523,6 +1523,46 @@ describe('Claude active refresh orders the live login and the slot by lineage, n
     });
   }
 
+  for (const { name, liveMs, keychainMs } of [
+    { name: '10 s and 30 s left', liveMs: 10_000, keychainMs: 30_000 },
+    { name: '30 min and 10 min left', liveMs: 30 * 60_000, keychainMs: 10 * 60_000 },
+  ]) {
+    it(`changes neither the live login nor a slot Keychain copy ahead of its row when the lineage log records them in both orders (${name})`, async () => {
+      const fixture = await refreshFixture();
+      const predecessor = credential('predecessor', NOW + liveMs);
+      await fixture.slots.writeSlot('account-a', predecessor, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+      await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', predecessor);
+      const successor = credential('successor', NOW + keychainMs);
+      await crashAfterSlotKeychainWrite(fixture, predecessor, successor);
+      recordSuccessor(fixture, predecessor, successor);
+      recordSuccessor(fixture, successor, predecessor);
+      const posted: string[] = [];
+      const warnings: string[] = [];
+      const result = await refresh(fixture, { postRefresh: postsSpent('refresh-predecessor', posted), warn: (message) => warnings.push(message) }, { creds: predecessor });
+      assert.deepEqual(posted, []);
+      assert.deepEqual(result, { outcome: 'deferred', deferReason: 'live-unattributed-newer' });
+      assert.equal(warnings.filter((warning) => warning.includes('qlb claude add --replace account-a')).length, 1);
+      assert.equal(await slotItem(fixture), successor);
+      assert.equal(await readLive(fixture), predecessor);
+      assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+    });
+  }
+
+  it('neither uses nor sends a fresh unordered login that replaced the observed one while the refresh waited for its locks', async () => {
+    const fixture = await refreshFixture();
+    const observed = credential('slot');
+    const rotated = credential('rotated', NOW + 60 * 60_000);
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', rotated);
+    const posted: string[] = [];
+    const warnings: string[] = [];
+    const result = await refresh(fixture, { postRefresh: postsSpent('refresh-slot', posted), warn: (message) => warnings.push(message) }, { creds: observed });
+    assert.deepEqual(posted, []);
+    assert.deepEqual(result, { outcome: 'deferred', deferReason: 'live-unattributed-newer' });
+    assert.equal(warnings.filter((warning) => warning.includes('qlb claude add --replace account-a')).length, 1);
+    assert.equal(await readLive(fixture), rotated);
+    assert.equal((await fixture.slots.readSlot('account-a')).credential, observed);
+  });
+
   for (const forced of [false, true]) {
     it(`never sends a live login that lineage records as spent by the slot row, while the slot Keychain copy is ahead of that row (${forced ? 'after a usage 401' : 'expired'})`, async () => {
       const fixture = await refreshFixture();
