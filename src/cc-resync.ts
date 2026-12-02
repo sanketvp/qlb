@@ -650,7 +650,10 @@ export async function refreshActiveLogin(
       const publish = async (working: string, mergeLive: boolean): Promise<void> => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;
         const target = shared ? mergeSharedCredentialFields(working, shared) : working;
-        await configLock(() => writeLiveClaudeCredentials(target, liveOptions, heldLocks));
+        await configLock(async () => {
+          if (await readLiveClaudeCredentials(liveOptions) !== live) throw new Error('Claude login changed before it was published');
+          await writeLiveClaudeCredentials(target, liveOptions, heldLocks);
+        });
       };
 
       let choice = decide();
