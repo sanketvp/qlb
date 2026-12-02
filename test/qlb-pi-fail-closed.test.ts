@@ -12,6 +12,7 @@ import { createAnthropicSource } from '../extensions/qlb-pi/providers/anthropic'
 import { createOpenAICodexSource, gateCause } from '../extensions/qlb-pi/providers/openai-codex';
 import { runExecutingCommand } from '../src/app';
 import { beginCutover, transition } from '../src/lifecycle';
+import { REPAIRABLE_PI_FAULTS } from '../src/pi-placeholder';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
 
@@ -63,7 +64,14 @@ const AUDITED_GATE_REFUSAL_CODES = [
   'provider-not-applicable',
   'owner-entry-missing',
   'anthropic-pool-present',
+  'auth-json-missing',
+  'auth-json-malformed',
+  'auth-json-in-backup-dir',
+  'auth-json-number-inexact',
+  'migration-unfinished',
   'placeholder-missing',
+  'placeholder-replaced',
+  'shadow-login-missing',
   'missing-provider-gate',
   'credential-unavailable',
   'phase=pre-cutover',
@@ -116,9 +124,12 @@ const UNLISTED_STDERR = [
   'Bearer fixture-token',
 ] as const;
 
-function doctorCause(provider: PiProvider, cause: string): string {
+const REPAIRABLE_CODES: readonly string[] = REPAIRABLE_PI_FAULTS;
+
+function shownCause(provider: PiProvider, cause: string): string {
   const message = qlbUnavailable(provider, cause).error.errorMessage;
-  const prefix = `QLB unavailable for ${provider} — run qlb doctor (`;
+  const command = REPAIRABLE_CODES.includes(cause) ? `qlb pi repair ${provider}` : 'qlb doctor';
+  const prefix = `QLB unavailable for ${provider} — run ${command} (`;
   assert.equal(message, `${prefix}${message.slice(prefix.length, -1)})`);
   return message.slice(prefix.length, -1);
 }
@@ -175,12 +186,12 @@ describe('qlb-pi gate refusal causes', () => {
     });
     await assert.rejects(anthropic.read(), (error: unknown) => {
       assert.equal(causeCode(error), 'token-call-refused');
-      assert.equal(doctorCause('anthropic', causeCode(error)), 'token-call-refused');
+      assert.equal(shownCause('anthropic', causeCode(error)), 'token-call-refused');
       return true;
     });
     await assert.rejects(codex.read(), (error: unknown) => {
       assert.equal(causeCode(error), 'token-call-refused');
-      assert.equal(doctorCause('openai-codex', causeCode(error)), 'token-call-refused');
+      assert.equal(shownCause('openai-codex', causeCode(error)), 'token-call-refused');
       return true;
     });
   });
@@ -189,13 +200,13 @@ describe('qlb-pi gate refusal causes', () => {
     for (const code of AUDITED_GATE_REFUSAL_CODES) {
       assert.equal(gateCause(code), code, code);
       assert.equal(gateCause(`qlb gate: refused: ${code}`), code, code);
-      assert.equal(doctorCause('anthropic', gateCause(code)), code, code);
-      assert.equal(doctorCause('openai-codex', code), code, code);
+      assert.equal(shownCause('anthropic', gateCause(code)), code, code);
+      assert.equal(shownCause('openai-codex', code), code, code);
     }
     for (const raw of UNLISTED_STDERR) {
       const parsed = gateCause(raw);
-      assert.equal(doctorCause('anthropic', parsed), 'unknown', raw);
-      assert.equal(doctorCause('openai-codex', raw), 'unknown', raw);
+      assert.equal(shownCause('anthropic', parsed), 'unknown', raw);
+      assert.equal(shownCause('openai-codex', raw), 'unknown', raw);
       const message = qlbUnavailable('anthropic', raw).error.errorMessage;
       assert.equal(message.includes('sk-ant'), false, raw);
       assert.equal(message.includes('/Users'), false, raw);
@@ -213,7 +224,7 @@ describe('qlb-pi gate refusal causes', () => {
       const message = error instanceof Error ? error.message : '';
       assert.equal(message, 'QLB gate anthropic unavailable');
       assert.equal(causeCode(error), 'unknown');
-      assert.equal(doctorCause('anthropic', causeCode(error)), 'unknown');
+      assert.equal(shownCause('anthropic', causeCode(error)), 'unknown');
       assert.equal(`${message} ${causeCode(error)}`.includes('must-not-leak'), false);
       return true;
     });

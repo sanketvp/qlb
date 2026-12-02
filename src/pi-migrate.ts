@@ -13,6 +13,7 @@ import { isCredentialNotFound } from './credential-backends';
 import { isNativeOpenRouterKeyNotFound, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { qlbHomeDir } from './home';
 import { isValidEntry } from './pi-handback-source';
+import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
 import { genericHoldsSharedItem, resolveSingleGrantKeychain, sharedSingleGrantCoords, singleJournalAccount } from './single-grant-ownership';
 import type { Store } from './store';
 
@@ -76,7 +77,6 @@ export function defaultPiMigratePaths(home: string = qlbHomeDir(), authJsonPath 
     disabledExtensionsDir: join(dirname(extensionsDir), 'extensions-disabled-by-qlb'),
   };
 }
-export function piPlaceholder(now = Date.now()): JsonObject { return { type: 'oauth', access: 'qlb-managed', refresh: '', expires: now + 10 * 365 * 24 * 60 * 60 * 1000 }; }
 function asObject(value: unknown, message: string): JsonObject { if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(message); return value as JsonObject; }
 function readAuth(path: string): JsonObject { return existsSync(path) ? asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi auth.json is not an object') : {}; }
 export class PiOwnerLegacyError extends Error {
@@ -189,7 +189,6 @@ function canonicalJson(value: unknown): string {
 }
 function managedService(provider: PiMigrateProvider): string { return qlbKeychainService(provider, 'default'); }
 function parseOAuth(entry: unknown, provider: OAuthProvider): JsonObject { const credential = asObject(entry, `Pi auth.json has no ${provider} credential`); if (typeof credential.access !== 'string' || !credential.access || typeof credential.refresh !== 'string' || !credential.refresh || typeof credential.expires !== 'number' || !Number.isFinite(credential.expires)) throw new Error(`Pi auth.json ${provider} credential is invalid`); return credential; }
-export function isPiPlaceholder(entry: unknown): boolean { return !!entry && typeof entry === 'object' && !Array.isArray(entry) && (entry as JsonObject).access === 'qlb-managed' && (entry as JsonObject).refresh === '' && (entry as JsonObject).type === 'oauth'; }
 
 function sleepSync(ms: number): void { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 function lockedError(): Error { return Object.assign(new Error('pi-auth-locked'), { code: 'pi-auth-locked', name: 'PiAuthLockedError' }); }
@@ -198,10 +197,10 @@ function lockLostError(detail = '', cause?: Error): Error { return Object.assign
  * P7a-r-Q2: run fn under the auth lock; a lost lock exits 3 before the run's first write and 1 once a write may have landed.
  * Every write is preceded by a passing refresh(), so "a refresh passed" over-reports writes, never under-reports them.
  */
-function underAuthLock(lock: NonNullable<PiMigrateDeps['withAuthLock']>, authPath: string, fn: (refresh: () => void) => void): void {
+export function underAuthLock<T>(lock: NonNullable<PiMigrateDeps['withAuthLock']>, authPath: string, fn: (refresh: () => void) => T): T {
   let wrote = false;
   try {
-    lock(authPath, (refresh) => fn(() => { refresh(); wrote = true; }));
+    return lock(authPath, (refresh) => fn(() => { refresh(); wrote = true; }));
   } catch (error) {
     if ((error as { code?: unknown }).code === 'pi-auth-lock-lost') Object.assign(error as object, { exitCode: wrote ? 1 : 3 });
     throw error;

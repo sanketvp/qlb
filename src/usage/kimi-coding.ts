@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { KeychainBackend } from '../keychain';
-import { isPiPlaceholder } from '../pi-migrate';
+import { isPiPlaceholder } from '../pi-placeholder';
 import { resolve } from '../token/kimi-coding';
 
 export const KIMI_USAGE_URL = 'https://api.kimi.com/coding/v1/usages';

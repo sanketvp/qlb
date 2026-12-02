@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { promisify } from 'node:util';
 import { codexIdentityKey, type CodexIdentity } from './codex-auth';
-import { readCodexSwitchJournal } from './codex-switch';
+import { readCodexSwitchJournal } from './codex-switch-journal';
 
 const execFileAsync = promisify(execFile);
 

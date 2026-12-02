@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { claudeConfigHome } from '../cc-paths';
 import { listStrayTemps } from '../fsutil';
 import { qlbHomeDir } from '../home';
+import { replacedPiAuthDir } from '../pi-auth-backup';
 import { check } from './_check';
 
 export default check('fs:stray-temps');
@@ -31,6 +32,7 @@ export function strayTempDirectories(home = qlbHomeDir()): string[] {
     join(home, '.codex'),
     join(home, '.pi', 'agent'),
     backupDir,
+    replacedPiAuthDir(home),
   ];
   try {
     if (lstatSync(backupRoot).isDirectory()) {

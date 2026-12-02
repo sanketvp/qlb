@@ -1356,7 +1356,7 @@ export class ClaudeSlots {
           // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
           const rotated = this.fingerprint(record.credential) !== currentFingerprint;
           const successorExpiry = credentialExpiry(record.credential);
-          if (!rotated && successorExpiry != null && currentExpiry != null && successorExpiry <= currentExpiry) {
+          if (!rotated && (successorExpiry == null || (currentExpiry != null && successorExpiry <= currentExpiry))) {
             await this.deleteUnclaimed(entry.stashId);
             await removeStash(this.indexRoot(), entry, this.indexOptions());
             this.warn(`stash-obsolete ${entry.stashId} not-newer-than-primary`);
