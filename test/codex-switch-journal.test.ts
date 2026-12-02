@@ -48,6 +48,19 @@ describe('Codex switch journal symlink refusal (SAN-239)', () => {
     });
   });
 
+  it('a symlinked journal directory named with a trailing slash is still refused', async () => {
+    await withRoot(async (root) => {
+      const target = join(root, 'journal-target');
+      mkdirSync(target);
+      const link = join(root, 'journal');
+      symlinkSync(target, link);
+      const journalDir = `${link}/`;
+      assert.throws(() => writeCodexSwitchJournal(journal, { journalDir }));
+      await assert.rejects(withCodexSwitchJournalOwner({ journalDir }, () => undefined));
+      assert.deepEqual(readdirSync(target), []);
+    });
+  });
+
   it('a journal path that is a symlink is not followed and the link target is untouched', async () => {
     await withRoot((root) => {
       const journalDir = join(root, 'journal');
