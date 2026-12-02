@@ -119,13 +119,12 @@ import {
   mkdirSync,
   lstatSync,
   openSync,
-  realpathSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assessAnthropicAdoption, planAnthropicAdoption } from './anthropic-adoption';
 import {
@@ -273,12 +272,6 @@ export function defaultOwnerFileFor(_provider: MigrateProvider): string {
   return DEFAULT_OWNER_FILE;
 }
 
-export function defaultNativePathFor(provider: MigrateProvider): string {
-  if (provider === 'anthropic') return DEFAULT_POOL_FILE;
-  if (provider === 'openrouter') return '';
-  return DEFAULT_AUTH_JSON;
-}
-
 export type MigrationState =
   | 'NATIVE'
   | 'MIRRORED'
@@ -377,8 +370,6 @@ export interface MigrationConfig {
   beforeFinalPublicationAdmission?: () => void;
   /** Test-only seam after custom conversion writes v2 and before it unlinks v1. */
   beforePoolLegacyUnlink?: () => void;
-  /** Test-only barrier after staging validation and immediately before the commit rename. */
-  beforeOwnerFileRename?: () => void;
   /** Test-only barrier immediately before single-grant stage takes Pi's auth lock. */
   beforeOwnershipLock?: () => void;
   /** Test-only directory durability seam for S6b cleanup. */
@@ -441,34 +432,6 @@ const STATE_RANK: Record<MigrationState, number> = {
   QLB_OWNED: 3,
   RETIRED: 4,
 };
-
-export function realPiAgentDir(): string {
-  return resolve(dirname(config.piAuthJsonPath));
-}
-
-/**
- * Resolve existing symlinks, retaining missing trailing segments for safe containment checks.
- * Known gap: `..` after a symlink and dangling symlinks are not resolved like the kernel;
- * the restricted migrate-path design (contract rows P7g-*) replaces this.
- */
-function realpathWithMissingTail(p: string): string {
-  let current = resolve(p);
-  const tail: string[] = [];
-  while (!existsSync(current)) {
-    const parent = dirname(current);
-    if (parent === current) break;
-    tail.unshift(basename(current));
-    current = parent;
-  }
-  return resolve(realpathSync(current), ...tail);
-}
-
-/** True if `p` is the live Pi agent dir or a file inside it. */
-export function isRealPiAgentPath(p: string): boolean {
-  const resolved = realpathWithMissingTail(p);
-  const root = realpathWithMissingTail(realPiAgentDir());
-  return resolved === root || resolved.startsWith(root + sep);
-}
 
 export function fingerprintRefresh(refreshToken: string): string {
   return createHash('sha256').update(refreshToken, 'utf8').digest('hex');
@@ -967,7 +930,6 @@ export class Migration {
   private readonly beforeFinalPublicationAdmission: (() => void) | undefined;
   private ownerMapLockDepth = 0;
   private readonly beforePoolLegacyUnlink: (() => void) | undefined;
-  private readonly beforeOwnerFileRename: (() => void) | undefined;
   private readonly beforeOwnershipLock: (() => void) | undefined;
   private readonly afterStep: ((point: MigrationCrashPoint) => void) | undefined;
   private readonly afterWrite: ((point: MigrationWritePoint) => void) | undefined;
@@ -1004,7 +966,6 @@ export class Migration {
     this.beforePoolCommitLock = config.beforePoolCommitLock;
     this.beforeFinalPublicationAdmission = config.beforeFinalPublicationAdmission;
     this.beforePoolLegacyUnlink = config.beforePoolLegacyUnlink;
-    this.beforeOwnerFileRename = config.beforeOwnerFileRename;
     this.beforeOwnershipLock = config.beforeOwnershipLock;
     this.afterStep = config.afterStep;
     this.afterWrite = config.afterWrite;
@@ -2307,8 +2268,8 @@ export class Migration {
   }
 
   /**
-   * C + H1 + H2. The rename of .staging → owner IS the commit; native
-   * rename is hygiene afterwards.
+   * C + H1 + H2. Writing the v2 owner entry is the commit; native
+   * hygiene follows.
    */
   commit(): MigrationStatus {
     if (this.kind === 'single-grant') {
@@ -2359,57 +2320,44 @@ export class Migration {
       return this.finishHygiene();
     }
 
-    if (this.kind === 'single-grant') {
-      // Never fold a legacy v1 Anthropic document into the shared v2 map.
-      // This check precedes every publication write, including the backup.
-      readPiOwnerProviders(this.ownerMapPath);
-      const account = Array.isArray(current.detail.accounts) ? current.detail.accounts[0] : null;
-      if (this.provider === 'xai' || this.provider === 'kimi-coding') {
-        const coords = resolveSingleGrantKeychain(this.provider, account);
-        const shared = sharedSingleGrantCoords(this.provider);
-        if (coords.service !== shared.service || coords.account !== shared.account) {
-          throw Object.assign(new Error('staged-under-legacy-keychain'), {
-            code: 'staged-under-legacy-keychain',
-            exitCode: 3,
-          });
-        }
+    // Never fold a legacy v1 Anthropic document into the shared v2 map.
+    // This check precedes every publication write, including the backup.
+    readPiOwnerProviders(this.ownerMapPath);
+    const account = Array.isArray(current.detail.accounts) ? current.detail.accounts[0] : null;
+    if (this.provider === 'xai' || this.provider === 'kimi-coding') {
+      const coords = resolveSingleGrantKeychain(this.provider, account);
+      const shared = sharedSingleGrantCoords(this.provider);
+      if (coords.service !== shared.service || coords.account !== shared.account) {
+        throw Object.assign(new Error('staged-under-legacy-keychain'), {
+          code: 'staged-under-legacy-keychain',
+          exitCode: 3,
+        });
       }
-      const id = isObjectRecord(account) && typeof account.id === 'string' ? account.id : null;
-      const generation = id ? this.store.getGrantGeneration(id) : null;
-      if (generation === null) throw new Error('single-grant commit has no account generation');
-      const authKey = this.singleGrantAuthKey();
-      const stagedFingerprint = isObjectRecord(account) && typeof account.fingerprint === 'string'
-        ? account.fingerprint
-        : null;
-      const auth = this.readSingleGrantAuth();
-      const native = auth[authKey];
-      if (!isObjectRecord(native) || typeof native.refresh !== 'string' || !stagedFingerprint
-        || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
-        throw this.nativeEntryChangedSinceStage();
-      }
-      // `commitGeneration` remains the C5 crash classifier. The ordered
-      // publication below is backup → v2 owner entry → Pi placeholder.
-      this.journal(current.state, { commitGeneration: generation });
-      const cycle = this.ensureAuthBackupCycle();
-      writePiAuthBackup(this.poolFilePath, authKey, cycle);
-      this.afterWrite?.('backup');
-      this.withOwnerMapLockUnlessHeld(() => writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), true));
-      this.afterWrite?.('owner-entry');
-      this.writeSingleGrantPlaceholder(authKey);
-      this.afterWrite?.('placeholder');
-      unlinkIfExists(staging);
-      return this.finishHygiene();
     }
-
-    // C — THE ONLY COMMIT POINT (atomic rename on APFS/POSIX).
-    this.beforeOwnerFileRename?.();
-    renameSync(staging, this.ownerFilePath);
-    // The staging pathname is not covered by either migration lock. Re-open
-    // the newly published destination without following links, then validate
-    // the exact descriptor before its best-effort permission hardening.
-    if (!this.revalidateAndSecureCommittedOwnerFile()) {
-      throw this.invalidPublishedOwnerError();
+    const id = isObjectRecord(account) && typeof account.id === 'string' ? account.id : null;
+    const generation = id ? this.store.getGrantGeneration(id) : null;
+    if (generation === null) throw new Error('single-grant commit has no account generation');
+    const authKey = this.singleGrantAuthKey();
+    const stagedFingerprint = isObjectRecord(account) && typeof account.fingerprint === 'string'
+      ? account.fingerprint
+      : null;
+    const auth = this.readSingleGrantAuth();
+    const native = auth[authKey];
+    if (!isObjectRecord(native) || typeof native.refresh !== 'string' || !stagedFingerprint
+      || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
+      throw this.nativeEntryChangedSinceStage();
     }
+    // `commitGeneration` remains the C5 crash classifier. The ordered
+    // publication below is backup → v2 owner entry → Pi placeholder.
+    this.journal(current.state, { commitGeneration: generation });
+    const cycle = this.ensureAuthBackupCycle();
+    writePiAuthBackup(this.poolFilePath, authKey, cycle);
+    this.afterWrite?.('backup');
+    this.withOwnerMapLockUnlessHeld(() => writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), true));
+    this.afterWrite?.('owner-entry');
+    this.writeSingleGrantPlaceholder(authKey);
+    this.afterWrite?.('placeholder');
+    unlinkIfExists(staging);
     return this.finishHygiene();
   }
 
@@ -3889,27 +3837,4 @@ export function createStaticKeyMigration(
     migrationStoreNameFor(provider),
     { kind: 'static-key', provider, readNativeKey },
   );
-}
-
-/**
- * Stage one OAuth grant from a named top-level key in auth.json into the
- * QLB Keychain. Native auth.json is never written. Same crash-safe S2 as
- * the Anthropic pool path.
- */
-export function stageGenericGrant(
-  store: Store,
-  keychain: KeychainBackend,
-  provider: SingleGrantProvider,
-  authJsonPath: string,
-  keyName: string,
-  ownerFilePath: string,
-): MigrationStatus {
-  return createSingleGrantMigration(
-    store,
-    keychain,
-    provider,
-    authJsonPath,
-    ownerFilePath,
-    keyName,
-  ).stage();
 }
