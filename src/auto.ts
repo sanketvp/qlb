@@ -10,7 +10,7 @@ import { claudeSwitchJournalPath } from './cc-switch-journal';
 import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
-import { makeProductionSwitchDeps } from './commands/switch-anthropic';
+import { makeProductionSwitchDeps, sendClaudeRequest } from './commands/switch-anthropic';
 import { resolveConfig, type QlbConfig } from './config';
 import type { CswapProcess } from './cswap-processes';
 import { qlbHomeDir } from './home';
@@ -129,17 +129,10 @@ export function operatorAnthropicModelScope(value: string): readonly string[] | 
   return ANTHROPIC_MODEL_NAME.test(model) ? [model] : null;
 }
 
-export function productionRequest(description: HttpRequestDescription): Promise<RefreshHttpResponse & { retryAfterS?: number }> {
-  return fetch(description.url, {
-    method: description.method,
-    headers: description.headers,
-    ...(description.body === undefined ? {} : { body: description.body }),
-    redirect: 'manual',
-    signal: AbortSignal.timeout(description.timeoutMs),
-  }).then(async (response) => {
-    const retryAfterS = retryAfterSeconds(response.headers.get('Retry-After'));
-    return { status: response.status, body: await response.text(), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
-  });
+export async function productionRequest(description: HttpRequestDescription): Promise<RefreshHttpResponse & { retryAfterS?: number }> {
+  const response = await sendClaudeRequest(fetch, description);
+  const retryAfterS = retryAfterSeconds(response.headers.get('Retry-After'));
+  return { status: response.status, body: await response.text(), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
 
 export function autoReconcileStillTheSameProcess(
