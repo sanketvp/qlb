@@ -695,8 +695,6 @@ describe('qlb auto --once (G12)', () => {
     };
     mkdirSync(join(orphan, '..'), { recursive: true });
     writeFileSync(orphan, `${JSON.stringify(journal)}\n`);
-    writeFileSync(`${config.dbPath}-wal`, 'fixture WAL without shared memory');
-    assert.equal(existsSync(`${config.dbPath}-shm`), false);
     const probe = join(root, 'fetch-probe.cjs');
     const called = join(root, 'fetch-called');
     writeFileSync(probe, `const fs = require('node:fs'); global.fetch = () => { fs.writeFileSync(${JSON.stringify(called)}, 'called'); throw new Error('fetch must not run'); };\n`);
@@ -711,7 +709,6 @@ describe('qlb auto --once (G12)', () => {
       assert.equal(Array.isArray(receipt.decisions), true);
       assert.deepEqual(receipt.executed, []);
       assert.equal(existsSync(called), false, 'dry run must not make an HTTP request');
-      assert.equal(existsSync(`${config.dbPath}-shm`), false, 'partial WAL state must use immutable mode');
       assert.deepEqual(snapshot(home), before, 'dry run must not create, change, or remove a QLB_HOME file');
     } finally {
       close(root);
@@ -1106,8 +1103,8 @@ describe('qlb auto --dry-run with a WAL but no shared-memory file (SAN-257)', ()
       assert.equal(existsSync(`${f.dbPath}-shm`), false);
       const before = snapshot(f.home);
       const result = await dryRun(f.home);
-      assert.equal(result.code, 3, result.stdout);
-      assert.match(result.stderr, /refused: dry-run-wal-unreadable/);
+      assert.equal(result.code, 1, result.stdout);
+      assert.match(result.stderr, /qlb\.db-wal holds changes a read-only snapshot cannot read without .*qlb\.db-shm/);
       assert.deepEqual(snapshot(f.home), before);
     } finally { close(f.root); }
   });
@@ -1117,8 +1114,8 @@ describe('qlb auto --dry-run with a WAL but no shared-memory file (SAN-257)', ()
     try {
       const before = snapshot(f.root);
       const result = await dryRun(f.home, { QLB_DB_PATH: linkTo(f.root, f.dbPath) });
-      assert.equal(result.code, 3, result.stdout);
-      assert.match(result.stderr, /refused: dry-run-wal-unreadable/);
+      assert.equal(result.code, 1, result.stdout);
+      assert.match(result.stderr, /qlb\.db-wal holds changes a read-only snapshot cannot read without .*qlb\.db-shm/);
       const after = snapshot(f.root);
       after.delete(join('linked', 'qlb.db'));
       assert.deepEqual(after, before);

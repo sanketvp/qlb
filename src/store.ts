@@ -3,7 +3,7 @@
 // better-sqlite3 for the same synchronous BEGIN IMMEDIATE style; node:sqlite
 // provides that without a native addon, so we use it instead of adding a
 // dependency. If `node:sqlite` is ever unavailable, switch to `better-sqlite3`.
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { assertStoredReloginFields, isReloginEvidenceClass, reloginDetailFingerprint, reloginDetailValue } from './relogin-fields';
@@ -456,15 +456,32 @@ export function openStoreConnection(dbPath: string, readOnly = false): DatabaseS
   }
 }
 
+function sidecarSize(path: string): number | null {
+  try {
+    return lstatSync(path).size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+const WAL_HEADER_BYTES = 32;
+
 /**
  * Opens a read-only connection that leaves no file behind. SQLite creates
  * -wal/-shm sidecars even for a read-only open; a live WAL is readable only
  * with its shared-memory companion, so immutable mode is used unless both
- * exist.
+ * exist. Immutable mode reads only the checkpoint, so a WAL holding frames
+ * without its -shm is refused. SQLite keeps the sidecars beside the real file.
  */
 export function openStoreSnapshot(dbPath: string): DatabaseSync {
-  const liveWal = existsSync(`${dbPath}-wal`) && existsSync(`${dbPath}-shm`);
-  return openStoreConnection(liveWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`, true);
+  const real = realpathSync(dbPath);
+  const wal = sidecarSize(`${real}-wal`);
+  const shm = sidecarSize(`${real}-shm`);
+  if (wal !== null && shm === null && wal > WAL_HEADER_BYTES) {
+    throw new Error(`${real}-wal holds changes a read-only snapshot cannot read without ${real}-shm; open the store once with a normal qlb command, such as qlb why, then retry`);
+  }
+  return openStoreConnection(wal !== null && shm !== null ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`, true);
 }
 
 function ensurePrivateDir(dir: string): void {
