@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { CREDENTIALS_STALENESS_MS, withProperLockfile } from './cc-locks';
-import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from './keychain';
+import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { ADAPTER_ACCOUNT_IDS } from './migration';
 import {
   DEFAULT_HEARTBEAT_MS,
@@ -41,7 +41,7 @@ export type SingleRefreshResult = OAuthRefreshResult;
 export type CredentialSnapshot = Pick<OAuthCredential, 'access' | 'expires'>;
 
 export class SingleConsumeFailure extends Error {
-  constructor(readonly code: 'credential-unavailable' | 'refresh-dead' | 'refresh-failed' | 'persist-failed' | 'cas-conflict' | 'stash-unreadable' | 'successor-unpersisted' | 'generic-ownership-unreadable' | 'generic-ownership-marker' | 'dual-ownership') {
+  constructor(readonly code: 'credential-unavailable' | 'refresh-dead' | 'refresh-failed' | 'persist-failed' | 'cas-conflict' | 'stash-unreadable' | 'successor-unpersisted' | 'generic-ownership-unreadable' | 'generic-ownership-marker' | 'dual-ownership' | 'helper-unusable') {
     super(code);
     this.name = 'SingleConsumeFailure';
   }
@@ -64,8 +64,10 @@ type RefreshLeaseStore = Required<Pick<SingleConsumeStore,
   | 'releaseRefreshLease' | 'deleteLeaseIfHolder'
 >>;
 
+type SingleConsumeKeychain = SingleStashKeychain & Pick<KeychainBackend, 'assertHelperUsable'>;
+
 export interface SingleConsumeDeps {
-  keychain?: SingleStashKeychain;
+  keychain?: SingleConsumeKeychain;
   /** The ownership authority for the shared item. */
   store: SingleConsumeStore;
   /** P7a's journal directory; its presence is an ownership fact. */
@@ -80,7 +82,7 @@ export interface SingleConsumeDeps {
    * Executes the provider POST; never supplied by production tests without a fake.
    * The signal aborts when a generic-held POST loses its refresh lease.
    */
-  refresh: (credential: OAuthCredential, opts?: { signal?: AbortSignal }) => Promise<SingleRefreshResult>;
+  refresh: (credential: OAuthCredential, opts?: { signal?: AbortSignal; beforeRetry?: () => void }) => Promise<SingleRefreshResult>;
   /** Best-effort audit edge, called only after the replacement is durable. */
   onLineage?: (row: { provider: SingleConsumeProvider; fromFp: string; toFp: string }) => void;
   onDead?: (provider: SingleConsumeProvider) => void;
@@ -317,6 +319,9 @@ export async function consumeSingleCredential(
   const now = deps.now ?? Date.now;
   const lock = deps.lock ?? defaultSingleConsumeLock(home);
   const dueWithinMs = deps.dueWithinMs ?? GATE_FRESHEN_MS;
+  const assertHelperUsable = (): void => {
+    try { keychain.assertHelperUsable?.(); } catch { throw new SingleConsumeFailure('helper-unusable'); }
+  };
   return lock.withLock(provider, async () => {
     for (;;) {
     // A generic-held item may not spend a refresh token unless W2 admits it.
@@ -410,7 +415,8 @@ export async function consumeSingleCredential(
     let result: SingleConsumeResult | typeof RELOOP;
     try {
     result = await deferTermination(async (): Promise<SingleConsumeResult | typeof RELOOP> => {
-      const refreshed = await deps.refresh(current.credential, { signal: leaseAbort.signal });
+      assertHelperUsable();
+      const refreshed = await deps.refresh(current.credential, { signal: leaseAbort.signal, beforeRetry: assertHelperUsable });
       if (refreshed.kind === 'dead') {
         // invalid_grant after the lease was lost or G moved is a lost race, not a revocation.
         if (holding.owner === 'generic' && (leaseAbort.signal.aborted
@@ -467,7 +473,7 @@ export async function consumeSingleCredential(
 async function fetchTransport(request: { url: string; method: 'POST'; headers: Record<string, string>; body: string; signal?: AbortSignal }): Promise<{ status: number; body: unknown }> {
   const timeout = AbortSignal.timeout(30_000);
   const response = await fetch(request.url, {
-    method: request.method, headers: request.headers, body: request.body,
+    method: request.method, headers: request.headers, body: request.body, redirect: 'manual',
     signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
   });
   let body: unknown = null;
@@ -521,7 +527,7 @@ export async function consumeKimiCodingCredential(
     keychain,
     refresh: (credential, opts) => refreshKimiCodingCredential(credential, {
       transport: deps.transport ?? { request: fetchTransport }, now: deps.now, sleep: deps.sleep, signal: opts?.signal,
-      oauthHost: env.KIMI_CODE_OAUTH_HOST ?? env.KIMI_OAUTH_HOST,
+      beforeRetry: opts?.beforeRetry, oauthHost: env.KIMI_CODE_OAUTH_HOST ?? env.KIMI_OAUTH_HOST,
     }),
   }));
 }

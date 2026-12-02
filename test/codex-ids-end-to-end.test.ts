@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';

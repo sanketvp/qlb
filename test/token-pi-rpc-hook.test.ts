@@ -4,6 +4,7 @@
  * enough: the RPC guard still requires Pi's env signals, an RPC entry, and the
  * lsof text executable.
  */
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

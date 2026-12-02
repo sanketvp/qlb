@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { beginCutover } from '../src/lifecycle';
 import { PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
 import { piPlaceholder } from '../src/pi-placeholder';
 import { piAuthBackupPath, writePiAuthBackup } from '../src/pi-auth-backup';
-import { ANTHROPIC_POOL_HISTORY, NATIVE_AUTH, NATIVE_AUTH_WITH_XAI, type HistoricalPoolArtifact, installHistoricalPoolArtifact } from './fixtures/anthropic-pool-history';
+import { ANTHROPIC_POOL_HISTORY, NATIVE_AUTH, NATIVE_AUTH_WITH_XAI, type HistoricalPoolArtifact, installHistoricalPoolArtifact } from '../test-support/fixtures/anthropic-pool-history';
 import { runPiGate } from '../src/pi-gate';
 import {
   Migration,
@@ -24,8 +25,8 @@ import {
 } from '../src/migration';
 import { parseGrant } from '../src/refresh-lease';
 import { openStore } from '../src/store';
-import { seedActiveSlots } from './support/adoption-slots';
-import { uuidPoolTransport } from './support/anthropic-pool-rehearse';
+import { seedActiveSlots } from '../test-support/adoption-slots';
+import { uuidPoolTransport } from '../test-support/anthropic-pool-rehearse';
 
 const FIXTURE_ACCOUNTS = [
   {

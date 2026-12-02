@@ -1,5 +1,6 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) — test_usage_store.py TestDueCandidate.
 
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs';

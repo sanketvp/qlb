@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { KEYCHAIN_LOCKF_BIN } from '../../src/keychain-client';
+import { KEYCHAIN_LOCKF_BIN } from '../src/keychain-client';
 
 /**
  * Ubuntu 26.04's `date` is uutils. `%3N` strips leading zeros from the 9-digit

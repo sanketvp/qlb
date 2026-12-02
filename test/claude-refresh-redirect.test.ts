@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,8 +11,8 @@ import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
 import { sendRefresh } from '../src/gate/anthropic';
 import { openStore } from '../src/store';
-import { credential } from './support/claude-fixtures';
-import { redirectingTokenServer } from './support/redirecting-token-server';
+import { credential } from '../test-support/claude-fixtures';
+import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
 function refreshRequest(url: string): HttpRequestDescription {
   const built = buildRefreshRequest(credential('slot', { expiresAt: 1 }));

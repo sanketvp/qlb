@@ -20,7 +20,7 @@
   "scripts": {
     "build": "node scripts/clean-registry-output.cjs && tsc && node scripts/check-doctor-registry-manifest.cjs && node scripts/write-build-stamp.cjs",
     "start": "node dist/cli.js",
-    "test": "export QLB_TEST_MODE=1 QLB_HOME=\"$(mktemp -d)\"; unset CODEX_HOME; npm run build && node scripts/clean-registry-output.cjs dist-test/src && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "test": "export QLB_TEST_MODE=1 QLB_HOME=\"$(mktemp -d)\"; unset CODEX_HOME; npm run build && node scripts/clean-registry-output.cjs dist-test/src && rm -rf dist-test/test && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
     "typecheck:pi": "tsc && node scripts/typecheck-pi.js",
     "build:helper": "node scripts/build-helper.mjs"
   },

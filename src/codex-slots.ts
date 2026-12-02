@@ -23,7 +23,7 @@ const BASELINE_CONSUMED_BY_KEY = 'pi.openai-codex.baselineConsumedBy';
 
 type SqlStore = Pick<Store, 'dbPath'>;
 type Keychain = Pick<KeychainBackend, 'getSync' | 'setSync'>;
-type SlotKeychain = Keychain & Pick<KeychainBackend, 'deleteSync'>;
+type SlotKeychain = Keychain & Pick<KeychainBackend, 'deleteSync' | 'assertHelperUsable'>;
 type JsonObject = Record<string, unknown>;
 
 const DISPLAY_CACHE_TTL_MS = 60_000;
@@ -105,6 +105,10 @@ export class CodexSlots {
   constructor(private readonly options: CodexSlotsOptions) {
     this.now = options.now ?? Date.now;
     this.backoff = options.readBackoff ?? new KeychainReadBackoff({ now: this.now });
+  }
+
+  assertHelperUsable(): void {
+    this.options.keychain.assertHelperUsable?.();
   }
 
   readSlot(accountId: string, options: ReadCodexSlotOptions = {}): ReadCodexSlot {
