@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { link, open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -1212,6 +1212,29 @@ describe('Codex stash file fallback durability', () => {
     });
   });
 
+  it('a temp older than any live write is recovered even when its pid now names a live process', async (t) => {
+    await withRefusingKeychain(async ({ root, keychain, slots }) => {
+      failPublication(t, root);
+      await assert.rejects(slots.stashUnclaimedDurably('stale-stash', successor, successorFp, accountId));
+      t.mock.restoreAll();
+      const unrelated = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+      try {
+        const [left] = bodyFiles(root);
+        const temporary = join(root, left.replace(`.tmp.${process.pid}.`, `.tmp.${unrelated.pid}.`));
+        renameSync(join(root, left), temporary);
+        const longAgo = new Date(Date.now() - 5 * 60_000);
+        utimesSync(temporary, longAgo, longAgo);
+
+        const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp);
+
+        assert.equal(found?.stashId, 'stale-stash');
+        assert.deepEqual(bodyFiles(root), ['stale-stash.json']);
+      } finally {
+        unrelated.kill();
+      }
+    });
+  });
+
   it('a stash whose writer is still running keeps its row and temp, and the successor search fails closed', async (t) => {
     await withRefusingKeychain(async ({ root, keychain, slots }) => {
       failPublication(t, root);
@@ -1242,6 +1265,9 @@ describe('Codex stash file fallback durability', () => {
 
         await assert.rejects(writer.write(slots), /unable to persist unclaimed credential/);
         assert.equal(readFileSync(first, 'utf8'), 'first writer');
+        assertOnlyUnpublishedBody(root, body, [basename(first)]);
+
+        assert.equal(await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, 'sha256:another-lineage'), null);
         assertOnlyUnpublishedBody(root, body, [basename(first)]);
       });
     });
