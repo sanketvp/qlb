@@ -1,8 +1,10 @@
 // Durable, non-secret discovery index for unclaimed credential stashes.
 // The credential bytes remain in the Keychain or the S36 fallback file.
 
-import { chmod, link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
+import { link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+
+import { chmodBestEffort } from './fsutil';
 
 /**
  * Exact name of a Codex lock-loss emergency stash: defaultCodexStashId(now)
@@ -84,7 +86,7 @@ function parseEntry(text: string): UnclaimedIndexEntry {
 
 async function privateDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
-  await chmod(path, 0o700);
+  chmodBestEffort(path, 0o700);
 }
 
 export interface UnclaimedIndexWriteOptions {
@@ -128,7 +130,7 @@ async function writeEntry(path: string, contents: string, options: UnclaimedInde
   try {
     if (options.replace) await rename(temporary, path);
     else await link(temporary, path);
-    await chmod(path, 0o600);
+    chmodBestEffort(path, 0o600);
     await syncRowDirectories(dir, options);
   } catch (error) {
     const foundExistingRow = (error as NodeJS.ErrnoException).code === 'EEXIST';

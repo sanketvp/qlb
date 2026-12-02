@@ -3064,13 +3064,20 @@ export class Migration {
     const src = this.pathPresent(paths.src);
     const dst = this.pathPresent(paths.dst);
     if (src && dst) throw this.poolAdmissionError('anthropic-pool-dir-ambiguous');
-    if (src && !dst) {
+    if (!src && !dst) return 'absent';
+    if (src) {
       mkdirSync(dirname(paths.dst), { recursive: true, mode: 0o700 });
       renameSync(paths.src, paths.dst);
-      this.fsyncDirectory(dirname(paths.src));
-      this.fsyncDirectory(dirname(paths.dst));
     }
-    return src || dst ? 'disabled' : 'absent';
+    this.syncAnthropicPoolExtensionMove(paths);
+    return 'disabled';
+  }
+
+  /** Every attempt re-syncs, so a retry finishes a move whose sync an earlier attempt failed. */
+  private syncAnthropicPoolExtensionMove(paths: { src: string; dst: string }): void {
+    for (const dir of [dirname(this.poolFilePath), dirname(paths.src), dirname(paths.dst)]) {
+      if (this.pathPresent(dir)) this.fsyncDirectory(dir);
+    }
   }
 
   private recordAnthropicPoolExtension(disposition: 'disabled' | 'absent' | 'restored'): void {
@@ -3104,9 +3111,8 @@ export class Migration {
     if (!src && dst) {
       mkdirSync(dirname(paths.src), { recursive: true, mode: 0o700 });
       renameSync(paths.dst, paths.src);
-      this.fsyncDirectory(dirname(paths.dst));
-      this.fsyncDirectory(dirname(paths.src));
     }
+    this.syncAnthropicPoolExtensionMove(paths);
     this.recordAnthropicPoolExtension('restored');
   }
 

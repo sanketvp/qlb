@@ -593,7 +593,7 @@ describe('qlb retire cswap (AC22 retire)', () => {
         if (existsSync(path)) durablePhases.push((JSON.parse(readFileSync(path, 'utf8')) as { phase: string }).phase);
       };
       assert.equal((await retireCswap(f.store, f.deps)).ok, true);
-      assert.deepEqual(durableDirs, Array(9).fill([f.deps.journalDir, f.root]).flat());
+      assert.deepEqual(durableDirs, Array(9).fill([f.root, f.deps.journalDir]).flat());
       assert.deepEqual(durablePhases, [
         'started', 'drain-cswap', 'archive', 'delete-cswap-items', 'uninstall-cswap',
         'remove-launch-artifacts', 'delete-pi-baselines', 'archive-stash', 'committed',

@@ -2054,9 +2054,10 @@ describe('switchCodex landed and not-landed — C6-18', () => {
   it('a journal delete that fails after the commit returns the committed outcome, never commit-failed', async () => {
     const h = switchHarness();
     try {
-      const journalPath = codexSwitchJournalPath({ journalDir: join(h.root, 'journal') });
-      const result = await h.runWith({ journalOptions: { fsyncDirectory: () => {
-        if (!existsSync(journalPath)) throw Object.assign(new Error('fixture EIO'), { code: 'EIO' });
+      const journalDir = join(h.root, 'journal');
+      const journalPath = codexSwitchJournalPath({ journalDir });
+      const result = await h.runWith({ journalOptions: { fsyncDirectory: (dir) => {
+        if (dir === journalDir && !existsSync(journalPath)) throw Object.assign(new Error('fixture EIO'), { code: 'EIO' });
       } } });
       assert.equal(result.outcome, 'ok'); assert.equal(result.reason, undefined); assert.equal(result.watch?.state, 'pending');
       assert.equal(scalarCount(h.db, `SELECT COUNT(*) AS count FROM switch_log WHERE outcome = 'ok'`), 1);

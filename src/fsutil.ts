@@ -7,12 +7,14 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   constants,
   fchmodSync,
   fstatSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readlinkSync,
   readdirSync,
@@ -42,6 +44,8 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
+  /** `best-effort` publishes at the temp's private creation mode when the filesystem refuses chmod. */
+  chmod?: 'required' | 'best-effort';
   beforeRename?: () => void;
 } & (
   | { reportEveryFailure?: boolean; syncDirectory?: undefined }
@@ -180,14 +184,19 @@ function writeAll(fd: number, data: Uint8Array): void {
  * private temporary file.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true, reportEveryFailure = false, beforeRename, syncDirectory } = options;
+  const { mode = 0o600, followSymlinks = true, chmod = 'required', reportEveryFailure = false, beforeRename, syncDirectory } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
 
   try {
     writeAll(fd, data);
-    fchmodSync(fd, mode);
+    try {
+      fchmodSync(fd, mode);
+    } catch (error) {
+      if (chmod === 'required') throw error;
+      warnChmodRefused(target, error);
+    }
     try {
       fsyncSync(fd);
     } catch (error) {
@@ -224,6 +233,43 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
 export function fsyncDirSync(dir: string, platform: NodeJS.Platform = process.platform): void {
   if (platform === 'win32') return;
   syncDir(dir, () => false);
+}
+
+/**
+ * Create `dir` and sync the parent of every level it creates. The parent of
+ * `dir` is synced on every call, so a retry finishes a sync an earlier attempt
+ * failed.
+ */
+export function mkdirDurable(dir: string, mode: number, syncDirectory: (dir: string) => void = fsyncDirSync): void {
+  const target = resolve(dir);
+  const firstCreated = mkdirSync(target, { recursive: true, mode });
+  const outermost = dirname(firstCreated ?? target);
+  for (let parent = dirname(target); ; parent = dirname(parent)) {
+    syncDirectory(parent);
+    if (parent === outermost || parent === dirname(parent)) return;
+  }
+}
+
+export function fsyncFileSync(path: string): void {
+  const fd = openSync(path, constants.O_RDONLY);
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** For a mode-tightening step on an entry QLB created private; some filesystems refuse chmod. */
+export function chmodBestEffort(path: string, mode: number): void {
+  try {
+    chmodSync(path, mode);
+  } catch (error) {
+    warnChmodRefused(path, error);
+  }
+}
+
+function warnChmodRefused(path: string, error: unknown): void {
+  console.warn(`qlb: the filesystem refused chmod on ${path} (${errno(error) ?? 'unknown error'}); it keeps the private mode it was created with`);
 }
 
 export function fsyncDirIfSupported(dir: string): void {

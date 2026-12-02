@@ -217,7 +217,9 @@ export function ensurePrivateDir(dir: string): void {
 
 function atomicWritePrivate(path: string, contents: string): void {
   ensurePrivateDir(dirname(path));
-  atomicWriteText(path, contents, { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: fsyncDirSync });
+  atomicWriteText(path, contents, {
+    mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: fsyncDirSync,
+  });
 }
 
 abstract class SyncCredentialBackend implements CredentialBackend {

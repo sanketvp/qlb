@@ -450,8 +450,13 @@ export class LoopbackProxy {
       startedBy: this.startedBy,
       lstart,
     };
-    mkdirSync(dirname(this.infoPath), { recursive: true, mode: 0o700 });
-    atomicWriteText(this.infoPath, JSON.stringify(this.info), { mode: 0o600, followSymlinks: false });
+    try {
+      mkdirSync(dirname(this.infoPath), { recursive: true, mode: 0o700 });
+      atomicWriteText(this.infoPath, JSON.stringify(this.info), { mode: 0o600, followSymlinks: false, chmod: 'best-effort' });
+    } catch (error) {
+      await this.closeListener();
+      throw error;
+    }
     this.armIdle();
     return this.info;
   }
@@ -472,17 +477,21 @@ export class LoopbackProxy {
   async stop(): Promise<void> {
     this.stopped = true;
     this.clearIdle();
+    await this.closeListener();
+    try {
+      if (existsSync(this.infoPath)) unlinkSync(this.infoPath);
+    } catch {
+      // best-effort
+    }
+  }
+
+  private async closeListener(): Promise<void> {
     const server = this.server;
     this.server = null;
     if (server) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
-    }
-    try {
-      if (existsSync(this.infoPath)) unlinkSync(this.infoPath);
-    } catch {
-      // best-effort
     }
   }
 

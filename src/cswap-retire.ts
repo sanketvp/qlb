@@ -1,10 +1,10 @@
 // C-swap retirement (§4.11). First-run gates are pure; this module writes a
 // journal and retirement fence only after that gate record is approved.
 
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { atomicWriteText, fsyncDirSync } from './fsutil';
+import { atomicWriteText, fsyncDirSync, fsyncFileSync, mkdirDurable } from './fsutil';
 import { codexL13ReceiptAt, safeNonNegativeInt } from './codex-l13-receipt';
 import { hasRecentPiService, receiptHealthHistory } from './receipt-gates';
 import { isSuccessor } from './lineage-log';
@@ -180,20 +180,14 @@ function readJournal(dir: string): RetireJournal | null {
 }
 
 function writeJournal(dir: string, journal: RetireJournal, fsyncJournalDir: (dir: string) => void): void {
-  const firstCreated = mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (firstCreated !== undefined) {
-    // mkdirSync reports the first newly-created directory. Sync every parent
-    // entry it created, deepest first, before publishing the journal there.
-    const firstCreatedParent = dirname(firstCreated);
-    for (let parent = dirname(dir); ; parent = dirname(parent)) {
-      fsyncJournalDir(parent);
-      if (parent === firstCreatedParent) break;
-    }
-  }
-  atomicWriteText(journalPath(dir), `${JSON.stringify(journal)}\n`, { mode: 0o600 });
+  mkdirDurable(dir, 0o700, fsyncJournalDir);
+  atomicWriteText(journalPath(dir), `${JSON.stringify(journal)}\n`, { mode: 0o600, reportEveryFailure: true, syncDirectory: fsyncJournalDir });
+}
+
+/** An earlier run may have published this checkpoint and crashed before syncing it. */
+function syncJournal(dir: string, fsyncJournalDir: (dir: string) => void): void {
+  fsyncFileSync(journalPath(dir));
   fsyncJournalDir(dir);
-  // Persist journalDir's entry after every journal rename. This also closes
-  // a prior crash between a rename and its parent-directory sync.
   fsyncJournalDir(dirname(dir));
 }
 
@@ -361,6 +355,7 @@ export async function retireCswap(store: Store, dependencies: CswapRetireDepende
       } catch {
         return retireRefusal('retirement-journal-malformed');
       }
+      if (journal) syncJournal(dependencies.journalDir, fsyncJournalDir);
 
       const admission = assertAdmitted(store, journal ? 'retire-cswap:resume' : 'retire-cswap');
       if (!admission.ok) return retireRefusal(admission.code ?? 'not-admitted');

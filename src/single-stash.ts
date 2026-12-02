@@ -2,11 +2,11 @@
 // Credential bytes are stored only in the injected Keychain or a private file.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, link, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { link, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isCredentialNotFound } from './credential-backends';
-import { fsyncDirSync } from './fsutil';
+import { chmodBestEffort, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import {
@@ -119,7 +119,7 @@ async function ensureStashFileDirectory(
 ): Promise<string> {
   const directory = stashFileDirectory(root, provider);
   const created = await mkdir(directory, { recursive: true, mode: 0o700 });
-  await chmod(directory, 0o700);
+  chmodBestEffort(directory, 0o700);
   // recordStash creates root before this point. Persist its new child entry too.
   if (created !== undefined) await fsyncDirectory(root, directorySync);
   return directory;

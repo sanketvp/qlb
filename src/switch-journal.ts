@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { withProperLockfile } from './cc-locks';
-import { atomicWriteText, errno, fsyncDirSync } from './fsutil';
+import { atomicWriteText, errno, fsyncDirSync, mkdirDurable } from './fsutil';
 import { qlbHomeDir } from './home';
 
 const ownerHandle = Symbol('switch-journal-owner');
@@ -84,11 +84,12 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
   const persist = (journal: J, options: O): J => {
     const parsed = spec.parse(journal, options);
     if (parsed === null) throw new Error(`Invalid ${spec.label}`);
+    const syncDirectory = options.fsyncDirectory ?? fsyncDirSync;
+    mkdirDurable(assertDir(options), 0o700, syncDirectory);
     const journalDir = ensureDir(options);
     const target = path({ ...options, journalDir });
     assertNotSymlink(target, `${spec.label} path`);
-    atomicWriteText(target, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false });
-    fsync({ ...options, journalDir });
+    atomicWriteText(target, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory });
     return parsed;
   };
 
