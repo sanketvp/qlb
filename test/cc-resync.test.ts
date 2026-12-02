@@ -828,6 +828,22 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     }
   }
 
+  it('keeps a newer login written while a restore waited for Claude Code\'s config lock', async () => {
+    const fixture = await refreshFixture();
+    await fixture.slots.writeSlot('account-a', credential('slot', NOW + 60 * 60_000), { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    const oldLive = credential('old', NOW - 1);
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', oldLive);
+    const login = credential('newer-login', NOW + 2 * 60 * 60_000);
+    let posts = 0;
+    const result = await refresh(fixture, {
+      postRefresh: async () => { posts += 1; return issued; },
+      withConfigLock: async (fn) => { await takeOverAndLogIn(fixture, login); return fn(); },
+    }, { creds: oldLive });
+    assert.equal(posts, 0);
+    assert.deepEqual(result, { outcome: 'deferred', deferReason: 'unexpected' });
+    assert.equal(await readLive(fixture), login);
+  });
+
   for (const { name, relogin } of [
     { name: 'a new login', relogin: credential('relogin', NOW + 60 * 60_000) },
     { name: 'a renewed access token on the same refresh token', relogin: buildCredential('renewed', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 }) },
