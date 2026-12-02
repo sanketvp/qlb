@@ -36,7 +36,7 @@ export interface HttpRequestDescription {
 
 /** The pre-request outcomes from C-swap's `try_refresh_oauth_credentials`. */
 export type RefreshRequestClassification =
-  | { kind: 'request'; request: HttpRequestDescription }
+  | { kind: 'request'; request: HttpRequestDescription; refreshToken: string }
   | { kind: 'no_refresh_token' }
   | { kind: 'transient' };
 
@@ -60,7 +60,7 @@ export type RefreshClassification =
   | { kind: 'transient' };
 
 export interface UsageBucket {
-  usedPct: number;
+  usedPct: number | null;
   resetsAt?: string;
 }
 
@@ -144,6 +144,10 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+function isToken(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 function isPythonExpiryNumber(value: unknown): value is number | boolean {
   // `bool` is an `int` subclass in Python, so true is the epoch millisecond 1.
   return typeof value === 'boolean' || isFiniteNumber(value);
@@ -203,6 +207,7 @@ export function buildRefreshRequest(
   if (typeof refreshToken !== 'string') return { kind: 'transient' };
   return {
     kind: 'request',
+    refreshToken,
     request: {
       url: ANTHROPIC_OAUTH_TOKEN_URL,
       method: 'POST',
@@ -225,7 +230,7 @@ export function buildRefreshRequest(
  * 200–257 establish a missing refresh token or `invalid_grant` as permanently dead;
  * `invalid_client` is deterministic but systemic, and all other failures are transient.
  */
-export function classifyRefreshResponse(status: number | null | undefined, body: string): RefreshClassification {
+export function classifyRefreshResponse(status: number | null | undefined, body: string, sentRefreshToken: string): RefreshClassification {
   if (typeof status === 'number' && status >= 200 && status < 300) {
     try {
       const parsed: unknown = JSON.parse(body);
@@ -233,7 +238,9 @@ export function classifyRefreshResponse(status: number | null | undefined, body:
         return { kind: 'transient' };
       }
       if (parsed.scope != null && typeof parsed.scope !== 'string') return { kind: 'transient' };
-      if (parsed.refresh_token != null && typeof parsed.refresh_token !== 'string') return { kind: 'transient' };
+      if (parsed.refresh_token != null && !isToken(parsed.refresh_token)) return { kind: 'transient' };
+      const keepsRefreshToken = parsed.refresh_token == null || parsed.refresh_token === sentRefreshToken;
+      if (keepsRefreshToken && (!isToken(parsed.access_token) || parsed.expires_in <= 0)) return { kind: 'transient' };
       const expiresInMs = parsed.expires_in * 1000;
       if (!Number.isFinite(expiresInMs)) return { kind: 'transient' };
       const result: Extract<RefreshClassification, { kind: 'success' }> = {
@@ -368,18 +375,14 @@ function addUsageBucket(
   value: unknown,
 ): void {
   // build_usage_result only skips Python-falsy windows; a truthy malformed
-  // window raises. A present non-numeric utilization is retained upstream but
-  // filtered later by relevant_windows, so omit only that unusable bucket here.
+  // window raises.
   if (isPythonFalsy(value)) return;
   if (!isObject(value) || !Object.hasOwn(value, 'utilization')) {
     throw new TypeError(`${key} usage window lacks utilization`);
   }
   const resetsAt = validatedResetAt(value.resets_at);
-  const usedPct = usableUsagePct(value.utilization);
-  if (usedPct === undefined) return;
-  const bucket: UsageBucket = { usedPct };
-  if (resetsAt !== undefined) bucket.resetsAt = resetsAt;
-  buckets[key] = bucket;
+  const usedPct = usableUsagePct(value.utilization) ?? null;
+  buckets[key] = resetsAt === undefined ? { usedPct } : { usedPct, resetsAt };
 }
 
 /**
@@ -392,7 +395,11 @@ export function parseUsageResponse(data: unknown): ParsedUsageResponse {
   if (!isObject(data)) throw new TypeError('usage response must be an object');
   const buckets: Record<string, UsageBucket> = {};
 
-  addUsageBucket(buckets, FIVE_HOUR_LABEL, data.five_hour);
+  // Only an explicit `five_hour: null` (no 5-hour limit) leaves no 5h bucket.
+  if (data.five_hour !== null) {
+    buckets[FIVE_HOUR_LABEL] = { usedPct: null };
+    addUsageBucket(buckets, FIVE_HOUR_LABEL, data.five_hour);
+  }
   addUsageBucket(buckets, '7d', data.seven_day);
 
   if (Array.isArray(data.limits)) {
@@ -409,8 +416,8 @@ export function parseUsageResponse(data: unknown): ParsedUsageResponse {
       // Preserve display names verbatim. Duplicate names cannot both be keys,
       // so retain the binding (highest-use) window and its corresponding reset.
       const key = `7d:${name}`;
-      const existing = buckets[key];
-      if (!existing || bucket.usedPct > existing.usedPct) buckets[key] = bucket;
+      const existing = buckets[key]?.usedPct;
+      if (existing == null || usedPct > existing) buckets[key] = bucket;
     }
   }
   return { buckets };

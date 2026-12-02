@@ -80,6 +80,16 @@ export interface UsagePollResult {
   retryAfterS?: number;
   /** Finite redacted result from the explicitly authorized Codex usage refresh. */
   codexDiagnostic?: CodexUsageDiagnosticAttempt;
+  versionBeforeFetch?: number | null;
+}
+
+function isSupersededPoll(
+  stored: { rowid: number; last_fetch_at: number | null } | undefined,
+  result: UsagePollResult,
+): boolean {
+  if (stored?.last_fetch_at == null) return false;
+  return stored.last_fetch_at > result.attemptedAt
+    || (stored.last_fetch_at === result.attemptedAt && stored.rowid !== result.versionBeforeFetch);
 }
 
 /** Every differing provider and QLB percentage is a discrepancy. */
@@ -2407,14 +2417,20 @@ export class Store {
     return readUsagePolls(this.db, provider);
   }
 
+  usagePollVersion(provider: string, accountId: string): number | null {
+    const row = this.db.prepare('SELECT rowid FROM usage_polls WHERE provider = ? AND account_id = ?')
+      .get(provider, accountId) as { rowid: number } | undefined;
+    return row?.rowid ?? null;
+  }
+
   /** Atomically retain accepted readings or record a redacted failed attempt. */
-  recordUsagePollResult(provider: string, accountId: string, result: UsagePollResult): void {
+  recordUsagePollResult(provider: string, accountId: string, result: UsagePollResult): 'recorded' | 'superseded' {
     const status = redactSecrets(result.status, []);
     if (result.codexDiagnostic !== undefined) {
       if (provider !== 'openai-codex') throw new Error('Codex usage diagnostic requires openai-codex');
       assertCodexUsageDiagnosticAttempt(result.codexDiagnostic);
     }
-    this.runImmediate(() => {
+    return this.runImmediate(() => {
       if (result.status === 'codex-won') {
         // A Codex holder refreshed the credential; this coordination receipt is neither a usage fetch nor a failure.
         this.db.prepare(`INSERT INTO usage_polls (provider, account_id, last_attempt_at, last_status)
@@ -2423,6 +2439,12 @@ export class Store {
             last_status = excluded.last_status`)
           .run(provider, accountId, result.attemptedAt, status);
       } else if (result.readings) {
+        if (provider === 'anthropic') {
+          const stored = this.db.prepare('SELECT rowid, last_fetch_at FROM usage_polls WHERE provider = ? AND account_id = ?')
+            .get(provider, accountId) as { rowid: number; last_fetch_at: number | null } | undefined;
+          if (isSupersededPoll(stored, result)) return 'superseded';
+          this.db.prepare("DELETE FROM snapshots WHERE account_id = ? AND source = 'provider-poll'").run(accountId);
+        }
         for (const [bucket, reading] of Object.entries(result.readings)) {
           persistUsageObservation(this.db, accountId, bucket, reading);
         }
@@ -2432,6 +2454,10 @@ export class Store {
             last_attempt_at = excluded.last_attempt_at, last_status = excluded.last_status,
             consecutive_failures = 0, backoff_until = NULL,
             last_429_at = usage_polls.last_429_at`).run(provider, accountId, result.attemptedAt, result.attemptedAt, status);
+        if (provider === 'anthropic') {
+          this.db.prepare(`UPDATE usage_polls SET rowid = (SELECT max(rowid) + 1 FROM usage_polls)
+            WHERE provider = ? AND account_id = ?`).run(provider, accountId);
+        }
       } else {
         const prior = this.db.prepare('SELECT consecutive_failures FROM usage_polls WHERE provider = ? AND account_id = ?')
           .get(provider, accountId) as { consecutive_failures: number } | undefined;
@@ -2462,6 +2488,7 @@ export class Store {
           codex_diag_endpoint = NULL, codex_diag_fallback_attempted = NULL, codex_diag_parser_shape = NULL,
           codex_diag_entitlement_evidence = NULL WHERE provider = ? AND account_id = ?`).run(provider, accountId);
       }
+      return 'recorded';
     });
   }
 

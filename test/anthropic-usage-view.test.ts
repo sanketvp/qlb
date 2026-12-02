@@ -91,6 +91,25 @@ describe('QLB-owned Anthropic store projection', () => {
     assert.deepEqual(readAnthropicUsagePollFreshness(dbPath, NOW_S), { hasPolls: true, fresh: false });
   });
 
+  it('gives doctor and status the same answer for a fresh no-limit poll with no other window', () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'qlb-anthropic-freshness-')), 'qlb.db');
+    const store = openStore(dbPath);
+    try {
+      store.recordUsagePollResult('anthropic', 'ultra', { attemptedAt: NOW_S, status: 'ok', readings: {} });
+    } finally {
+      store.close();
+    }
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(`INSERT INTO claude_slots (account_id, slot_num, config_json, fingerprint, added_at)
+        VALUES ('ultra', 1, '{}', 'fp-ultra', 1)`).run();
+    } finally {
+      db.close();
+    }
+    assert.equal(readAnthropicStoreSnapshots(dbPath, NOW_S)?.snapshots[0]?.noFiveHourLimit, true);
+    assert.deepEqual(readAnthropicUsagePollFreshness(dbPath, NOW_S), { hasPolls: true, fresh: true });
+  });
+
   it('retains a backoff-protected poll as stale', () => {
     const store = openStore(':memory:');
     try {
@@ -214,6 +233,87 @@ describe('QLB-owned Anthropic store projection', () => {
     assert.equal(buckets['5h']?.usedPct, 20);
     assert.equal(buckets['7d:Fable'], undefined);
     assert.equal(buckets['7d:Sonnet']?.usedPct, 50);
+  });
+
+  it('marks no 5-hour limit only when the newest served poll has no 5h window', () => {
+    const store = openStore(':memory:');
+    try {
+      const poll = (accountId: string, atS: number, buckets: Record<string, number | null>) => store.recordUsagePollResult('anthropic', accountId, {
+        attemptedAt: atS,
+        status: 'ok',
+        readings: Object.fromEntries(Object.entries(buckets).map(([bucket, usedPct]) => [bucket, {
+          usedPct, fetchedAt: atS * 1000, source: 'provider-poll' as const, confidence: 'authoritative' as const,
+        }])),
+      });
+      poll('ultra', NOW_S, { '7d': 40 });
+      poll('changed', NOW_S - 60, { '5h': 30, '7d': 35 });
+      poll('changed', NOW_S, { '7d': 40 });
+      poll('unknown', NOW_S, { '5h': null, '7d': 40 });
+      poll('measured', NOW_S, { '5h': 12, '7d': 40 });
+      poll('expired', NOW_S - 7200, { '7d': 40 });
+      poll('reset', NOW_S - 60, { '7d': 40 });
+      store.upsertSnapshot('reset', '5h', {
+        usedPct: 90, resetAt: (NOW_S - 1) * 1000, fetchedAt: (NOW_S - 60) * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      poll('failed', NOW_S - 30, { '7d': 40 });
+      store.recordUsagePollResult('anthropic', 'failed', { attemptedAt: NOW_S, status: 'http-500' });
+      poll('stale', NOW_S - 301, { '7d': 40 });
+      store.upsertSnapshot('unpolled', '7d', {
+        usedPct: 40, fetchedAt: NOW_S * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      poll('only', NOW_S, {});
+      poll('older', NOW_S, { '7d': 40 });
+      store.upsertSnapshot('older', '5h', {
+        usedPct: 80, fetchedAt: (NOW_S - 60) * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      const ids = ['ultra', 'changed', 'unknown', 'measured', 'expired', 'reset', 'never', 'failed', 'stale', 'unpolled', 'only', 'older'];
+      const snapshots = anthropicStoreSnapshots(ids.map((id) => slot(id)), store, NOW_S).snapshots;
+      const flags = Object.fromEntries(snapshots.map((snapshot) => [snapshot.accountId, snapshot.noFiveHourLimit]));
+      assert.deepEqual(flags, {
+        ultra: true, changed: true, unknown: undefined, measured: undefined, expired: undefined, reset: undefined, never: undefined,
+        failed: undefined, stale: undefined, unpolled: undefined, only: true, older: undefined,
+      });
+      assert.equal(snapshots.find((snapshot) => snapshot.accountId === 'only')?.error, undefined);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('reads polls and snapshots from one committed state while a poll commits mid-read', () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'qlb-anthropic-skew-')), 'qlb.db');
+    const store = openStore(dbPath);
+    const reading = (usedPct: number, atS: number) => ({ usedPct, fetchedAt: atS * 1000, source: 'provider-poll' as const, confidence: 'authoritative' as const });
+    try {
+      store.recordUsagePollResult('anthropic', 'claude', { attemptedAt: NOW_S - 60, status: 'ok', readings: { '5h': reading(80, NOW_S - 60), '7d': reading(40, NOW_S - 60) } });
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.prepare(`INSERT INTO claude_slots (account_id, slot_num, config_json, fingerprint, added_at)
+          VALUES ('claude', 1, '{}', 'fp-claude', 1)`).run();
+      } finally {
+        db.close();
+      }
+      const before = readAnthropicStoreSnapshots(dbPath, NOW_S);
+      const prepare = DatabaseSync.prototype.prepare;
+      let committed = false;
+      DatabaseSync.prototype.prepare = function (this: DatabaseSync, sql: string) {
+        if (!committed && sql.includes('FROM snapshots')) {
+          committed = true;
+          store.recordUsagePollResult('anthropic', 'claude', { attemptedAt: NOW_S, status: 'ok', readings: { '7d': reading(30, NOW_S) } });
+        }
+        return prepare.call(this, sql);
+      } as typeof prepare;
+      let during;
+      try {
+        during = readAnthropicStoreSnapshots(dbPath, NOW_S);
+      } finally {
+        DatabaseSync.prototype.prepare = prepare;
+      }
+      assert.equal(committed, true);
+      assert.notDeepEqual(readAnthropicStoreSnapshots(dbPath, NOW_S), before);
+      assert.deepEqual(during, before);
+    } finally {
+      store.close();
+    }
   });
 
   it('excludes archived polls and C-swap import snapshots from persisted projections', () => {

@@ -108,6 +108,7 @@ const FIXED_CAUSE_CODES = new Set([
   "auth-json-number-inexact",
   "auth-json-unstable",
   "refresh-failed",
+  "refresh-held",
   "undo-in-progress",
   "codex-token-expired-renewer-idle",
   "provider-not-applicable",

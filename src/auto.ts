@@ -134,6 +134,7 @@ export function productionRequest(description: HttpRequestDescription): Promise<
     method: description.method,
     headers: description.headers,
     ...(description.body === undefined ? {} : { body: description.body }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(description.timeoutMs),
   }).then(async (response) => {
     const retryAfterS = retryAfterSeconds(response.headers.get('Retry-After'));
@@ -215,10 +216,11 @@ function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'ho
 /* A deliberately small read-only Store facade. anthropicTick's dry path calls
  * only these readers before returning, so this connection cannot persist state. */
 function readOnlyStore(db: DatabaseSync, dbPath: string): Store {
-  const store: Pick<Store, 'dbPath' | 'getConfig' | 'getAutoswitchSettings' | 'getActiveLogin' | 'getAllSnapshots'
+  const store: Pick<Store, 'dbPath' | 'getConfig' | 'hasConfig' | 'getAutoswitchSettings' | 'getActiveLogin' | 'getAllSnapshots'
     | 'listUsagePolls' | 'latestCommittedAnthropicAutoswitchAt' | 'listAnthropicAutoswitchBreakerRows'> = {
     dbPath,
     getConfig: (key) => readConfig(db, key),
+    hasConfig: (key) => db.prepare('SELECT 1 FROM config WHERE key = ?').get(key) !== undefined,
     getAutoswitchSettings: () => readAutoswitchSettings(db),
     getActiveLogin: (provider) => readActiveLogin(db, provider),
     getAllSnapshots: (accountId) => readAllSnapshots(db, accountId),

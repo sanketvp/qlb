@@ -1,5 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,6 +32,25 @@ function execute(dbPath: string, sql: string): void {
   const db = openStoreConnection(dbPath);
   try { db.exec(sql); } finally { db.close(); }
 }
+
+function spend(dbPath: string, accountId: string, slotToken: string, spentToken: string): void {
+  const lineage = (token: string): string => `sha256:${createHash('sha256').update(token).digest('hex')}`;
+  execute(dbPath, `UPDATE claude_slots SET fingerprint = '${lineage(slotToken)}' WHERE account_id = '${accountId}'`);
+  const repository = SqliteClaudeSlotRepository.open(dbPath);
+  try { repository.beginSpend(accountId, { fp: lineage(spentToken), at: NOW }); } finally { repository.close(); }
+}
+
+function activePolledOkAnHourAgo(store: Store, dbPath: string): void {
+  store.setConfig('autoswitch.unhealthyTicks', '1');
+  execute(dbPath, `UPDATE snapshots SET fetched_at = ${NOW - 3_600_000} WHERE account_id = 'active'`);
+  execute(dbPath, `INSERT INTO usage_polls (provider, account_id, last_attempt_at, last_status, consecutive_failures)
+    VALUES ('anthropic', 'active', ${NOW / 1000 - 3600}, 'ok', 0)`);
+}
+
+const failover: AutoswitchDecision = {
+  kind: 'switch', targetId: 'next', reason: 'failover', unhealthyTicks: 1, parkedUntilMs: undefined,
+  leftHeadroom: null, leftRecoveryAtMs: null, leftTrigger: 'failover',
+};
 
 function commitSwitch(store: Store, committedAt: number): void {
   store.recordSwitch({
@@ -64,6 +84,61 @@ const CASES: ParityCase[] = [
     name: 'ignores a dead slot',
     seed: (_store, dbPath) => { execute(dbPath, "UPDATE claude_slots SET dead = 1 WHERE account_id = 'next'"); },
     expected: { kind: 'stay', reason: 'no-candidates', unhealthyTicks: 0 },
+  },
+  {
+    name: 'does not switch to an account whose refresh token was sent with no known answer',
+    seed: (_store, dbPath) => { spend(dbPath, 'next', 'lineage-next', 'lineage-next'); },
+    expected: { kind: 'stay', reason: 'no-comparison', unhealthyTicks: 0 },
+  },
+  {
+    name: 'switches to an account whose unanswered send was an older token',
+    seed: (_store, dbPath) => { spend(dbPath, 'next', 'lineage-next', 'lineage-older'); },
+    expected: proactiveSwitch,
+  },
+  {
+    name: 'does not switch to an account whose spend record is unreadable',
+    seed: (store) => { store.setConfig('claude.spend.next', '{'); },
+    expected: { kind: 'stay', reason: 'no-comparison', unhealthyTicks: 0 },
+  },
+  {
+    name: 'does not switch to an account whose spend record is NULL',
+    seed: (_store, dbPath) => { execute(dbPath, "INSERT INTO config (key, value) VALUES ('claude.spend.next', NULL)"); },
+    expected: { kind: 'stay', reason: 'no-comparison', unhealthyTicks: 0 },
+  },
+  {
+    name: 'treats an hour-old ok active poll as a measurement gap',
+    seed: activePolledOkAnHourAgo,
+    expected: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 },
+  },
+  {
+    name: 'fails over from a held active account whose last poll was ok an hour ago',
+    seed: (store, dbPath) => { activePolledOkAnHourAgo(store, dbPath); spend(dbPath, 'active', 'lineage-active', 'lineage-active'); },
+    expected: failover,
+  },
+  {
+    name: 'fails over from an active account whose spend record is unreadable',
+    seed: (store, dbPath) => { activePolledOkAnHourAgo(store, dbPath); store.setConfig('claude.spend.active', '{'); },
+    expected: failover,
+  },
+  {
+    name: 'fails over from a held active account whose last poll failed',
+    seed: (store, dbPath) => {
+      store.setConfig('autoswitch.unhealthyTicks', '1');
+      execute(dbPath, `INSERT INTO usage_polls (provider, account_id, last_attempt_at, last_status, consecutive_failures)
+        VALUES ('anthropic', 'active', ${NOW / 1000 + 1}, 'http-500', 1)`);
+      spend(dbPath, 'active', 'lineage-active', 'lineage-active');
+    },
+    expected: failover,
+  },
+  {
+    name: 'fails over from a held active account whose access token expired, without waiting for Claude Code to renew it',
+    seed: (store, dbPath) => {
+      store.setConfig('autoswitch.unhealthyTicks', '1');
+      execute(dbPath, `INSERT INTO usage_polls (provider, account_id, last_attempt_at, last_status, consecutive_failures)
+        VALUES ('anthropic', 'active', ${NOW / 1000}, 'token-expired', 1)`);
+      spend(dbPath, 'active', 'lineage-active', 'lineage-active');
+    },
+    expected: failover,
   },
   {
     name: 'treats a failed active poll as a measurement gap',
