@@ -20,7 +20,7 @@ import { platformKeychain } from '../keychain';
 import { isCodexStopPointer, readBuildStamp } from '../codex-stop';
 import { assertAdmitted, phase } from '../lifecycle';
 import { openStore, type Store } from '../store';
-import { resolveCodexAuthPath } from './codex-import-active';
+import { resolveCodexAuthPath } from '../config';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 type ParsedArgs = { target: string; json: boolean };

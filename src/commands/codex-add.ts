@@ -1,4 +1,5 @@
 import { addCodexAccount, productionCodexAddDeps } from '../codex-add';
+import { resolveCodexAuthPath } from '../config';
 import { rekeyTextSuffix } from './codex-import-active';
 import { platformKeychain } from '../keychain';
 import { assertAdmitted } from '../lifecycle';
@@ -42,7 +43,7 @@ export async function runCodexAddCommand(
     }
     const result = await deps.add({
       home: ctx.home,
-      nativeAuthPath: ctx.config.codexAuthJsonPath,
+      nativeAuthPath: resolveCodexAuthPath(ctx.env, ctx.config),
       replace: parsed.replace,
     }, deps.productionDeps(store, platformKeychain, ctx.env));
     ctx.stdout(`${result.added ? `added ${result.slotId}` : `replaced ${result.slotId}`}${rekeyTextSuffix(result.rekey)}`);

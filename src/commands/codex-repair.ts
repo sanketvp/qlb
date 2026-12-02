@@ -16,7 +16,7 @@ import { platformKeychain, type KeychainBackend } from '../keychain';
 import { assertAdmitted, assertAdmittedInConnection } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStore, openStoreConnection } from '../store';
-import { resolveCodexAuthPath } from './codex-import-active';
+import { resolveCodexAuthPath } from '../config';
 
 export interface CodexRepairCommandDeps {
   keychain?: Pick<KeychainBackend, 'getSync' | 'setSync'>;
