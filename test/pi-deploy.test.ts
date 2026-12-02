@@ -365,30 +365,53 @@ describe('qlb pi deploy (P12)', () => {
   });
 
   it('refuses a deploy that overlaps another, so the record always describes the installed files', () => {
-    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-overlap-'));
-    const f = fixture(root);
-    const target = join(f.home, '.pi', 'agent', 'extensions', 'qlb-pi');
-    let overlapping: unknown = null;
-    const outer = deployPiExtension({
-      home: f.home, appDir: f.appDir, dbPath: f.dbPath,
-      deviceOf: (path) => {
-        if (overlapping === null) {
-          overlapping = 'started';
-          try {
-            deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath });
-            overlapping = 'completed';
-          } catch (error) {
-            overlapping = error;
+    for (const other of ['same database', 'another database']) {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-pi-overlap-'));
+      const f = fixture(root);
+      const otherDbPath = other === 'same database' ? f.dbPath : join(f.home, 'other', 'qlb.db');
+      const target = join(f.home, '.pi', 'agent', 'extensions', 'qlb-pi');
+      let overlapping: unknown = null;
+      const outer = deployPiExtension({
+        home: f.home, appDir: f.appDir, dbPath: f.dbPath,
+        deviceOf: (path) => {
+          if (overlapping === null) {
+            overlapping = 'started';
+            try {
+              deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: otherDbPath });
+              overlapping = 'completed';
+            } catch (error) {
+              overlapping = error;
+            }
           }
-        }
-        return statSync(path).dev;
+          return statSync(path).dev;
+        },
+      });
+      assert.match(String(overlapping), /another qlb pi deploy holds .*pi-deploy\.lock/, other);
+      const store = openStore(f.dbPath);
+      assert.equal(store.getConfig('pi.extensionHash'), outer.hash, other);
+      store.close();
+      assert.equal(readFileSync(join(target, 'index.ts'), 'utf8'), 'export const version = 1;\n', other);
+    }
+  });
+
+  it('never passes the stale-session check when a deploy changes the record while Pi processes are listed', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-scan-race-'));
+    const f = fixture(root);
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025 UTC') });
+    const piBetweenDeploys = '  301 Sun Oct 26 12:00:00 2025 pi\n';
+
+    const during = piStaleSessionsCheck({
+      dbPath: f.dbPath,
+      list: () => {
+        writeFileSync(join(f.extension, 'index.ts'), 'export const version = 2;\n');
+        deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Mon Oct 27 12:00:00 2025 UTC') });
+        return piBetweenDeploys;
       },
     });
-    assert.match(String(overlapping), /another qlb pi deploy holds .*pi-deploy\.lock/);
-    const store = openStore(f.dbPath);
-    assert.equal(store.getConfig('pi.extensionHash'), outer.hash);
-    store.close();
-    assert.equal(readFileSync(join(target, 'index.ts'), 'utf8'), 'export const version = 1;\n');
+    assert.equal(during.level, 'WARN');
+    assert.equal(during.detail, undefined);
+    assert.match(during.message, /^unknown: .*run .*again/);
+    assert.deepEqual(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => piBetweenDeploys }).detail, [{ pid: 301, startedAt: 'Sun Oct 26 12:00:00 2025' }]);
   });
 
   it('keeps the gate closed after a deploy is killed mid-publish, and the next deploy runs at once', () => {
