@@ -23,6 +23,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -824,10 +825,10 @@ function ownerIsAlive(ownedName: string): boolean {
   return match === null || processIsAlive(Number(match[1]));
 }
 
-function processStartTime(pid: number): string {
+function processIdentity(pid: number): string {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+    return `${readlinkSync('/proc/self/ns/pid')} ${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`;
   } catch {
     return '';
   }
@@ -843,8 +844,9 @@ function holderIsLive(holderPath: string): boolean {
     if (errno(err) === 'ENOENT') return false;
     throw err;
   }
-  const current = started === '' ? '' : processStartTime(Number(OWNED_NAME.exec(name)?.[1]));
-  return current === '' || current === started;
+  const [heldNs, heldStart] = started.split(' ');
+  const [currentNs, currentStart] = processIdentity(Number(OWNED_NAME.exec(name)?.[1])).split(' ');
+  return heldStart === undefined || currentStart === undefined || heldNs !== currentNs || heldStart === currentStart;
 }
 
 function removeDeadKeyLeftovers(keyPath: string): void {
@@ -867,7 +869,7 @@ function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   mkdirSync(staged, { mode: 0o700 });
   try {
     chmodPrivate(staged, 0o700);
-    writeFileSync(join(staged, owner), processStartTime(process.pid), { mode: 0o600 });
+    writeFileSync(join(staged, owner), processIdentity(process.pid), { mode: 0o600 });
     acquireKeyLock(staged, lock);
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });
@@ -903,7 +905,7 @@ function acquireKeyLock(staged: string, lock: string): void {
       continue;
     }
     if (performance.now() > deadline) {
-      throw new Error(`credential key lock ${lock} is still held by ${holders.join(', ')}`);
+      throw new Error(`credential key lock ${lock} is still held by ${holders.join(', ')}; if no QLB process is using ${dirname(lock)}, remove ${lock}`);
     }
     Atomics.wait(pause, 0, 0, KEY_LOCK_RETRY_MS);
   }
