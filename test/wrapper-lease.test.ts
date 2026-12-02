@@ -21,7 +21,7 @@ import { join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import type { AddressInfo } from 'node:net';
-import { collectChild } from '../test-support/child-output';
+import { startCollecting, type ChildCollector } from '../test-support/child-output';
 
 const ROOT = join(__dirname, '..', '..');
 const CLI = join(__dirname, '..', 'src', 'cli.js');
@@ -232,8 +232,11 @@ function envFor(home: string, port: number, fake: string, extra: NodeJS.ProcessE
   return env;
 }
 
-function spawnTracked(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string }): ChildProcess {
+const collectors = new Map<ChildProcess, ChildCollector>();
+
+function spawnTracked(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string; detached?: boolean }): ChildProcess {
   const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] });
+  collectors.set(child, startCollecting(child));
   children.push(child);
   return child;
 }
@@ -246,7 +249,7 @@ function collect(child: ChildProcess): { stdout: string; stderr: string } {
 }
 
 async function waitExit(child: ChildProcess, timeoutMs = 15_000): Promise<number> {
-  const { code } = await collectChild(child, { deadlineMs: timeoutMs, kill: reapChild });
+  const { code } = await collectors.get(child)!.result({ deadlineMs: timeoutMs, kill: reapChild });
   return code ?? 128;
 }
 
@@ -1023,8 +1026,7 @@ print('SECOND_ACQUIRED')
     const gate = join(dir, 'exit-gate');
     const lock = join(dir, 'proxy.lock');
     // Own process group, like a terminal foreground job, so the whole group can be signalled.
-    const w = spawn('/usr/bin/python3', [WRAPPER, '--exit-on-file', gate], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    children.push(w);
+    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit-on-file', gate], { env, detached: true });
     const out = collect(w);
     await waitFor(() => out.stdout.includes('ANTHROPIC_BASE_URL='), 12_000, 'child');
     const fifo = join(dir, 'hold-final.fifo');

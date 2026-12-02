@@ -22,7 +22,7 @@ import { runExecutingCommand } from '../src/app';
 import type { CommandContext } from '../src/registry';
 import { beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
-import { collectChild } from '../test-support/child-output';
+import { startCollecting, type ChildCollector } from '../test-support/child-output';
 import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from '../test-support/wal-store';
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
@@ -31,8 +31,8 @@ function testEnv(home: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv
   return { ...process.env, ...extra, QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
 }
 
-function start(args: string[], env: NodeJS.ProcessEnv, cwd?: string): ChildProcess {
-  return spawn(process.execPath, [CLI, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+function start(args: string[], env: NodeJS.ProcessEnv, cwd?: string): ChildCollector {
+  return startCollecting(spawn(process.execPath, [CLI, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }));
 }
 
 function snapshot(root: string, prefix = ''): Map<string, string> {
@@ -632,14 +632,14 @@ describe('qlb auto --once (G12)', () => {
     const first = start(['auto'], env);
     try {
       await waitForFile(join(home, '.qlb', 'locks', 'auto.lock'));
-      await waitForOutput(first, 'auto:');
-      const second = await collectChild(start(['auto', '--once'], env));
+      await waitForOutput(first.child, 'auto:');
+      const second = await start(['auto', '--once'], env).result();
       assert.equal(second.code, 3, second.stderr);
       assert.match(second.stderr, /auto-already-running/);
     } finally {
-      first.kill('SIGTERM');
-      await collectChild(first);
-      const later = await collectChild(start(['auto', '--once'], env));
+      first.child.kill('SIGTERM');
+      await first.result();
+      const later = await start(['auto', '--once'], env).result();
       assert.equal(later.code, 0, later.stderr);
       assert.equal(existsSync(join(home, '.qlb', 'locks', 'auto.lock')), true, 'release retains the lock file');
       close(root);
@@ -690,9 +690,9 @@ describe('qlb auto --once (G12)', () => {
     const before = snapshot(home);
     const contents = storeContents(config.dbPath);
     try {
-      const result = await collectChild(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, {
+      const result = await start(['auto', '--once', '--dry-run', '--json'], testEnv(home, {
         NODE_OPTIONS: `--require=${probe}`,
-      })));
+      })).result();
       assert.equal(result.code, 0, result.stderr);
       const receipt = JSON.parse(result.stdout) as { ticks: number; decisions: unknown[]; executed: unknown[] };
       assert.equal(receipt.ticks, 1);
@@ -758,7 +758,7 @@ describe('qlb auto --once (G12)', () => {
     assert.equal(transition(store, 'cutover', 2).ok, true);
     store.close();
     try {
-      const result = await collectChild(start(['auto', '--once'], testEnv(home), cwd));
+      const result = await start(['auto', '--once'], testEnv(home), cwd).result();
       assert.equal(result.code, 0, result.stderr);
       assert.equal(existsSync(marker), false, 'the planted fcntl module must not run');
     } finally {
@@ -1086,7 +1086,7 @@ describe('qlb auto --dry-run reads committed WAL changes and leaves the store un
   }
 
   async function predict(home: string, env: NodeJS.ProcessEnv = {}): Promise<{ kind: string; targetId?: string }> {
-    const result = await collectChild(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, env)));
+    const result = await start(['auto', '--once', '--dry-run', '--json'], testEnv(home, env)).result();
     assert.equal(result.code, 0, result.stderr);
     return (JSON.parse(result.stdout) as { decisions: Array<{ kind: string; targetId?: string }> }).decisions[0];
   }

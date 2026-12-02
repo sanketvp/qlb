@@ -19,7 +19,7 @@ import { MockKeychain } from '../src/keychain';
 import { reconcileClaudeSwitch } from '../src/journal';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
-import { collectChild, type ChildOutcome } from '../test-support/child-output';
+import { startCollecting, type ChildOutcome } from '../test-support/child-output';
 
 const decision = { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } as const;
 
@@ -72,7 +72,7 @@ function autoCli(home: string, args: string[]): Promise<ChildOutcome> {
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--require', join(__dirname, '..', 'test-support', 'frozen-now.js'), join(__dirname, '..', 'src', 'cli.js'), 'auto', ...args], {
     env: { QLB_TEST_MODE: '1', QLB_TEST_NOW: String(AUTO_NOW), QLB_HOME: home, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  return collectChild(child);
+  return startCollecting(child).result();
 }
 
 function dryRunCli(home: string): Promise<ChildOutcome> {
@@ -424,6 +424,7 @@ describe('auto once failover (G11)', () => {
     const child = spawn(process.execPath, ['-e', script], {
       env: { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const output = startCollecting(child);
     let seen = '';
     const signalOnce = (chunk: Buffer): void => {
       seen += chunk.toString('utf8');
@@ -432,7 +433,7 @@ describe('auto once failover (G11)', () => {
       child.kill('SIGTERM');
     };
     child.stdout.on('data', signalOnce);
-    const result = await collectChild(child);
+    const result = await output.result();
     assert.deepEqual([result.code, result.signal], [0, null], result.stdout);
     assert.match(result.stdout, /tick-finished/);
   });
