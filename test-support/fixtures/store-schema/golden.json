@@ -383,6 +383,18 @@
         0
       ],
       "refusalAfter": "throws: qlb.db schema user_version=7 is newer than this binary (6); upgrade qlb"
+    },
+    "v6-without-appended-columns": {
+      "refusalBefore": "schema-migration-required",
+      "openError": null,
+      "userVersion": 6,
+      "schema": "713751bff3ed7cab",
+      "rows": "0ecbd2d979842cc0",
+      "backups": [
+        1,
+        1
+      ],
+      "refusalAfter": null
     }
   },
   "schemas": {
@@ -3294,6 +3306,200 @@
         "name": "usage_polls",
         "tbl_name": "usage_polls",
         "sql": "CREATE TABLE usage_polls (\n        provider TEXT NOT NULL, account_id TEXT NOT NULL, last_fetch_at INTEGER, last_attempt_at INTEGER, next_due_at INTEGER,\n        last_status TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER, last_429_at INTEGER, held_until INTEGER, poll_interval_s REAL, unpersisted_at INTEGER, codex_diag_class TEXT CHECK (codex_diag_class IS NULL OR codex_diag_class IN ('preflight-no-bare-account-id','transport-failure','unauthorized','forbidden-or-provider-ineligible','rate-limited','http-other','provider-gauge','success-unrecognized-shape')), codex_diag_http_status INTEGER CHECK (codex_diag_http_status IS NULL OR codex_diag_http_status BETWEEN 100 AND 599), codex_diag_endpoint TEXT CHECK (codex_diag_endpoint IS NULL OR codex_diag_endpoint IN ('none','wham','codex-api')), codex_diag_fallback_attempted INTEGER CHECK (codex_diag_fallback_attempted IS NULL OR codex_diag_fallback_attempted IN (0,1)), codex_diag_parser_shape TEXT CHECK (codex_diag_parser_shape IS NULL OR codex_diag_parser_shape IN ('not-applicable','recognized-primary-or-secondary','unrecognized-success')), codex_diag_entitlement_evidence TEXT CHECK (codex_diag_entitlement_evidence IS NULL OR codex_diag_entitlement_evidence IN ('unknown','provider-gauge-recognized','provider-forbidden-or-ineligible')),\n        PRIMARY KEY (provider, account_id)\n      )"
+      }
+    ],
+    "713751bff3ed7cab": [
+      {
+        "type": "index",
+        "name": "codex_stage_events_latch_evidence",
+        "tbl_name": "codex_stage_events",
+        "sql": "CREATE UNIQUE INDEX codex_stage_events_latch_evidence\n      ON codex_stage_events(evidence) WHERE kind = 'latch-set'"
+      },
+      {
+        "type": "index",
+        "name": "lifecycle_one_open",
+        "tbl_name": "lifecycle",
+        "sql": "CREATE UNIQUE INDEX lifecycle_one_open ON lifecycle ((1))\n  WHERE state IN ('cutting-over','cutover','undoing','rolled-back','retired','aborted')"
+      },
+      {
+        "type": "index",
+        "name": "usage_discrepancies_dedupe",
+        "tbl_name": "usage_discrepancies",
+        "sql": "CREATE UNIQUE INDEX usage_discrepancies_dedupe ON usage_discrepancies(\n      account_id, bucket, source_class,\n      COALESCE(comparison_source_class, ''),\n      COALESCE(provider_value, 1e308),\n      COALESCE(comparison_value, 1e308),\n      resolution\n    )"
+      },
+      {
+        "type": "index",
+        "name": "usage_discrepancies_last_observed_at",
+        "tbl_name": "usage_discrepancies",
+        "sql": "CREATE INDEX usage_discrepancies_last_observed_at ON usage_discrepancies(last_observed_at)"
+      },
+      {
+        "type": "table",
+        "name": "accounts",
+        "tbl_name": "accounts",
+        "sql": "CREATE TABLE accounts (\n        id TEXT PRIMARY KEY,\n        provider TEXT,\n        label TEXT,\n        status TEXT,\n        created_at INTEGER\n      , grant_generation INTEGER DEFAULT 0)"
+      },
+      {
+        "type": "table",
+        "name": "active_login",
+        "tbl_name": "active_login",
+        "sql": "CREATE TABLE active_login (provider TEXT PRIMARY KEY, account_id TEXT, since INTEGER NOT NULL, set_by TEXT NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "claude_slots",
+        "tbl_name": "claude_slots",
+        "sql": "CREATE TABLE claude_slots (\n        account_id TEXT PRIMARY KEY, slot_num INTEGER UNIQUE, email TEXT, alias TEXT, org_uuid TEXT,\n        config_json TEXT NOT NULL, fingerprint TEXT, prev_fingerprint TEXT, threshold REAL,\n        dead INTEGER NOT NULL DEFAULT 0, dead_reason TEXT, dead_at INTEGER, healed_at INTEGER,\n        added_at INTEGER NOT NULL, last_active_at INTEGER, source TEXT, archived_at INTEGER)"
+      },
+      {
+        "type": "table",
+        "name": "codex_live_observations",
+        "tbl_name": "codex_live_observations",
+        "sql": "CREATE TABLE codex_live_observations (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, identity TEXT, lineage_fp TEXT, by TEXT NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "codex_slots",
+        "tbl_name": "codex_slots",
+        "sql": "CREATE TABLE codex_slots (\n        account_id TEXT PRIMARY KEY, chatgpt_user_id TEXT NOT NULL, chatgpt_account_id TEXT NOT NULL,\n        email TEXT, alias TEXT, fingerprint TEXT, prev_fingerprint TEXT, threshold REAL, last_refresh TEXT,\n        dead INTEGER NOT NULL DEFAULT 0, dead_reason TEXT, dead_at INTEGER, healed_at INTEGER,\n        added_at INTEGER NOT NULL, last_active_at INTEGER, source TEXT, pending_adopt INTEGER NOT NULL DEFAULT 0, archived_at INTEGER)"
+      },
+      {
+        "type": "table",
+        "name": "codex_stage_events",
+        "tbl_name": "codex_stage_events",
+        "sql": "CREATE TABLE codex_stage_events (\n      id INTEGER PRIMARY KEY AUTOINCREMENT,\n      kind TEXT NOT NULL,\n      recorded_at INTEGER NOT NULL,\n      lifecycle_id INTEGER,\n      build_stamp TEXT,\n      flag_enabled INTEGER,\n      stage INTEGER,\n      evidence TEXT,\n      through_id INTEGER,\n      reason TEXT,\n      detail_json TEXT\n    )"
+      },
+      {
+        "type": "table",
+        "name": "codex_watch",
+        "tbl_name": "codex_watch",
+        "sql": "CREATE TABLE codex_watch (switch_id INTEGER PRIMARY KEY, provider TEXT NOT NULL, outgoing TEXT NOT NULL, target TEXT NOT NULL, next_at INTEGER NOT NULL, until INTEGER NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "codex_watch_verdicts",
+        "tbl_name": "codex_watch_verdicts",
+        "sql": "CREATE TABLE codex_watch_verdicts (\n      switch_id INTEGER PRIMARY KEY,\n      verdict TEXT NOT NULL,\n      recorded_at INTEGER NOT NULL,\n      detail_json TEXT\n    )"
+      },
+      {
+        "type": "table",
+        "name": "config",
+        "tbl_name": "config",
+        "sql": "CREATE TABLE config (\n        key TEXT PRIMARY KEY,\n        value TEXT\n      )"
+      },
+      {
+        "type": "table",
+        "name": "decisions",
+        "tbl_name": "decisions",
+        "sql": "CREATE TABLE decisions (\n        id INTEGER PRIMARY KEY AUTOINCREMENT,\n        ts INTEGER,\n        session TEXT,\n        harness TEXT,\n        requested_model TEXT,\n        effort TEXT,\n        served_model TEXT,\n        account_id TEXT,\n        mode TEXT,\n        reason TEXT,\n        snapshot_json TEXT\n      , strategy TEXT, provider TEXT)"
+      },
+      {
+        "type": "table",
+        "name": "health_log",
+        "tbl_name": "health_log",
+        "sql": "CREATE TABLE health_log (\n        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, phase TEXT NOT NULL, overall TEXT NOT NULL,\n        failing_json TEXT NOT NULL, dead_slots_json TEXT NOT NULL, release_sha TEXT\n      )"
+      },
+      {
+        "type": "table",
+        "name": "import_runs",
+        "tbl_name": "import_runs",
+        "sql": "CREATE TABLE import_runs (run_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, committed_at INTEGER)"
+      },
+      {
+        "type": "table",
+        "name": "leases",
+        "tbl_name": "leases",
+        "sql": "CREATE TABLE leases (\n        name TEXT PRIMARY KEY,\n        holder_pid INTEGER,\n        holder_id TEXT,\n        until INTEGER,\n        generation INTEGER\n      )"
+      },
+      {
+        "type": "table",
+        "name": "lifecycle",
+        "tbl_name": "lifecycle",
+        "sql": "CREATE TABLE lifecycle (\n        id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT NOT NULL, began_at INTEGER NOT NULL, cutover_at INTEGER, window_end INTEGER,\n        extended_at INTEGER, undo_began_at INTEGER, rollback_at INTEGER, retired_at INTEGER, closed_at INTEGER,\n        release_sha TEXT, drill_done_at INTEGER, note TEXT, drill_began_at INTEGER, pre_fence_state TEXT)"
+      },
+      {
+        "type": "table",
+        "name": "lineage_log",
+        "tbl_name": "lineage_log",
+        "sql": "CREATE TABLE lineage_log (\n        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, provider TEXT NOT NULL, account_id TEXT NOT NULL,\n        from_fp TEXT, to_fp TEXT NOT NULL, cause TEXT NOT NULL, by TEXT NOT NULL, evidence TEXT)"
+      },
+      {
+        "type": "table",
+        "name": "migrations",
+        "tbl_name": "migrations",
+        "sql": "CREATE TABLE migrations (\n          store TEXT PRIMARY KEY,\n          state TEXT NOT NULL,\n          updated_at INTEGER NOT NULL,\n          detail_json TEXT\n        )"
+      },
+      {
+        "type": "table",
+        "name": "overrides",
+        "tbl_name": "overrides",
+        "sql": "CREATE TABLE overrides (\n        kind TEXT,\n        account_id TEXT,\n        session TEXT,\n        until INTEGER\n      )"
+      },
+      {
+        "type": "table",
+        "name": "pi_export_inventories",
+        "tbl_name": "pi_export_inventories",
+        "sql": "CREATE TABLE pi_export_inventories (provider TEXT PRIMARY KEY, recorded_at INTEGER NOT NULL, complete INTEGER NOT NULL)"
+      },
+      {
+        "type": "table",
+        "name": "pi_export_inventory_members",
+        "tbl_name": "pi_export_inventory_members",
+        "sql": "CREATE TABLE pi_export_inventory_members (provider TEXT NOT NULL, target TEXT NOT NULL, slot_account_id TEXT, PRIMARY KEY (provider, target))"
+      },
+      {
+        "type": "table",
+        "name": "pi_export_targets",
+        "tbl_name": "pi_export_targets",
+        "sql": "CREATE TABLE pi_export_targets (provider TEXT NOT NULL, target TEXT NOT NULL, slot_account_id TEXT NOT NULL, lineage_fp TEXT NOT NULL, recorded_at INTEGER NOT NULL, recorded_by TEXT NOT NULL DEFAULT 'pool-inventory', PRIMARY KEY (provider, target))"
+      },
+      {
+        "type": "table",
+        "name": "policies",
+        "tbl_name": "policies",
+        "sql": "CREATE TABLE policies (\n          harness TEXT,\n          virtual_model TEXT,\n          real_model TEXT,\n          effort TEXT,\n          fallback_json TEXT,\n          session_mode TEXT,\n          created_at INTEGER,\n          PRIMARY KEY (harness, virtual_model)\n        )"
+      },
+      {
+        "type": "table",
+        "name": "poll_claims",
+        "tbl_name": "poll_claims",
+        "sql": "CREATE TABLE poll_claims (\n        account_id TEXT PRIMARY KEY,\n        holder_id TEXT,\n        claimed_at INTEGER,\n        until INTEGER\n      )"
+      },
+      {
+        "type": "table",
+        "name": "relogin_events",
+        "tbl_name": "relogin_events",
+        "sql": "CREATE TABLE relogin_events (\n        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, provider TEXT NOT NULL, account_id TEXT,\n        kind TEXT NOT NULL, detail TEXT, evidence TEXT, user_denied_at INTEGER)"
+      },
+      {
+        "type": "table",
+        "name": "snapshots",
+        "tbl_name": "snapshots",
+        "sql": "CREATE TABLE snapshots (\n        account_id TEXT,\n        bucket TEXT,\n        used_pct REAL,\n        used REAL,\n        limit_val REAL,\n        remaining REAL,\n        reset_at INTEGER,\n        fetched_at INTEGER,\n        source TEXT,\n        confidence TEXT,\n        PRIMARY KEY (account_id, bucket)\n      )"
+      },
+      {
+        "type": "table",
+        "name": "sqlite_sequence",
+        "tbl_name": "sqlite_sequence",
+        "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+      },
+      {
+        "type": "table",
+        "name": "switch_log",
+        "tbl_name": "switch_log",
+        "sql": "CREATE TABLE switch_log (\n        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, provider TEXT NOT NULL, from_account TEXT, to_account TEXT NOT NULL,\n        trigger TEXT NOT NULL, outcome TEXT NOT NULL, outgoing_kind TEXT, binding_json TEXT, steps_json TEXT, open_sessions_json TEXT, error TEXT, injected INTEGER NOT NULL DEFAULT 0, detail TEXT, published_at INTEGER, committed_at INTEGER)"
+      },
+      {
+        "type": "table",
+        "name": "usage_discrepancies",
+        "tbl_name": "usage_discrepancies",
+        "sql": "CREATE TABLE usage_discrepancies (\n      id INTEGER PRIMARY KEY AUTOINCREMENT,\n      observed_at INTEGER NOT NULL,\n      last_observed_at INTEGER NOT NULL,\n      account_id TEXT NOT NULL,\n      bucket TEXT NOT NULL,\n      source_class TEXT NOT NULL CHECK (source_class IN ('provider-direct','local','import','advisory')),\n      comparison_source_class TEXT CHECK (comparison_source_class IS NULL OR comparison_source_class IN ('provider-direct','local','import','advisory')),\n      provider_observed_at INTEGER,\n      comparison_observed_at INTEGER,\n      provider_value REAL,\n      comparison_value REAL,\n      tolerance REAL NOT NULL,\n      resolution TEXT NOT NULL CHECK (resolution IN ('provider-wins-discrepancy','provider-anomaly-unavailable'))\n    )"
+      },
+      {
+        "type": "table",
+        "name": "usage_polls",
+        "tbl_name": "usage_polls",
+        "sql": "CREATE TABLE usage_polls (\n        provider TEXT NOT NULL, account_id TEXT NOT NULL, last_fetch_at INTEGER, last_attempt_at INTEGER, next_due_at INTEGER,\n        last_status TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER, last_429_at INTEGER, held_until INTEGER, unpersisted_at INTEGER, poll_interval_s REAL, codex_diag_class TEXT CHECK (codex_diag_class IS NULL OR codex_diag_class IN ('preflight-no-bare-account-id','transport-failure','unauthorized','forbidden-or-provider-ineligible','rate-limited','http-other','provider-gauge','success-unrecognized-shape')), codex_diag_http_status INTEGER CHECK (codex_diag_http_status IS NULL OR codex_diag_http_status BETWEEN 100 AND 599), codex_diag_endpoint TEXT CHECK (codex_diag_endpoint IS NULL OR codex_diag_endpoint IN ('none','wham','codex-api')), codex_diag_fallback_attempted INTEGER CHECK (codex_diag_fallback_attempted IS NULL OR codex_diag_fallback_attempted IN (0,1)), codex_diag_parser_shape TEXT CHECK (codex_diag_parser_shape IS NULL OR codex_diag_parser_shape IN ('not-applicable','recognized-primary-or-secondary','unrecognized-success')), codex_diag_entitlement_evidence TEXT CHECK (codex_diag_entitlement_evidence IS NULL OR codex_diag_entitlement_evidence IN ('unknown','provider-gauge-recognized','provider-forbidden-or-ineligible')),\n        PRIMARY KEY (provider, account_id)\n      )"
       }
     ]
   }

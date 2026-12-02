@@ -132,6 +132,28 @@ function walStoreFrom(sql: string, extra: string): string {
   return dbPath;
 }
 
+const APPENDED_COLUMNS: Record<string, string[]> = {
+  decisions: ['strategy', 'provider'],
+  usage_polls: ['poll_interval_s', 'codex_diag_class', 'codex_diag_http_status', 'codex_diag_endpoint', 'codex_diag_fallback_attempted', 'codex_diag_parser_shape', 'codex_diag_entitlement_evidence'],
+  claude_slots: ['archived_at'],
+  codex_slots: ['pending_adopt', 'archived_at'],
+  switch_log: ['injected', 'detail', 'published_at', 'committed_at'],
+  relogin_events: ['evidence', 'user_denied_at'],
+  lineage_log: ['evidence'],
+  lifecycle: ['drill_began_at', 'pre_fence_state'],
+  pi_export_targets: ['recorded_by'],
+};
+
+function withoutAppendedColumns(sql: string): string {
+  const dbPath = storeFrom(sql);
+  const db = new DatabaseSync(dbPath);
+  for (const [table, columns] of Object.entries(APPENDED_COLUMNS)) {
+    for (const column of columns) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+  }
+  db.close();
+  return dbPath;
+}
+
 const fixtureSql = (name: string): string => readFileSync(join(fixtures, `${name}.sql`), 'utf8');
 const fixtureNames = readdirSync(fixtures).filter((name) => name.endsWith('.sql')).map((name) => name.slice(0, -4)).sort();
 const latest = (version: string): string => fixtureNames.filter((name) => name.startsWith(`${version}-`)).at(-1)!;
@@ -144,6 +166,7 @@ const cases: Array<[string, () => string]> = [
   ['wal-v6', () => walStoreFrom(fixtureSql(latest('v6')), WAL_ROWS)],
   ['wal-v5', () => walStoreFrom(fixtureSql(latest('v5')), WAL_ROWS)],
   ['newer-v7', () => storeFrom(fixtureSql(latest('v6')).replace('PRAGMA user_version = 6;', 'PRAGMA user_version = 7;'))],
+  ['v6-without-appended-columns', () => withoutAppendedColumns(fixtureSql(latest('v6')))],
 ];
 
 describe('every store QLB can meet opens to the recorded schema and data', () => {
