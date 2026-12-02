@@ -27,6 +27,7 @@ import { defaultConfig } from '../src/config';
 import { openStore } from '../src/store';
 import { KeychainClientNotStarted, KeychainRequestStillWaiting, keychainRequestFromArgv, runKeychainClientSync } from '../src/keychain-client';
 import { portableLockf } from './support/portable-lockf';
+import { CREDENTIALS_STALENESS_MS } from '../src/cc-locks';
 
 describe('Swift Keychain helper trust path', () => {
   it('creates a large payload through security with both required trusted applications', () => {
@@ -636,6 +637,22 @@ describe('Swift Keychain helper trust path', () => {
       assert.deepEqual(calls, [[
         '--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, helper,
       ]]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('treats a codesign that hangs as untrusted well inside the consume lock staleness window', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-codesign-hang-'));
+    const helper = join(dir, 'qlb-keychain-helper');
+    writeFileSync(helper, 'fixture helper');
+    const hangingCodesign = (_command: string, _args: string[], options: { encoding: 'utf8' }) =>
+      spawnSync('/bin/sleep', [String(CREDENTIALS_STALENESS_MS / 1000 + 5)], options);
+    try {
+      const started = performance.now();
+      assert.deepEqual(verifyHelperIdentity(helper, 'c'.repeat(40), hangingCodesign), {
+        trusted: false, reason: 'pinned leaf certificate did not verify',
+      });
+      assert.equal(inspectHelperSigning(helper, hangingCodesign), null);
+      assert.ok(performance.now() - started < CREDENTIALS_STALENESS_MS / 2);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
