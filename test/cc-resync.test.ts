@@ -29,6 +29,7 @@ import { OAUTH_EXPIRY_BUFFER_MS } from '../src/anthropic-oauth';
 import { CREDENTIALS_STALENESS_MS, ClaudeCodeLockTimeout, claudeLockPaths, withClaudeConfigPathLock, withClaudeCredentialLocks } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
+import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { openStore } from '../src/store';
 import { listReloginEvents } from '../src/relogin';
 import { sendRefresh } from '../src/gate/anthropic';
@@ -1491,6 +1492,55 @@ describe('Claude active refresh orders the live login and the slot by lineage, n
     assert.equal(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued');
     assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
   });
+
+  const slotItem = (fixture: RefreshFixture) => fixture.backend.get(qlbKeychainService('anthropic', 'account-a'), QLB_KEYCHAIN_ACCOUNT);
+  const crashAfterSlotKeychainWrite = async (fixture: RefreshFixture, predecessor: string, successor: string) => {
+    await fixture.backend.set(qlbKeychainService('anthropic', 'account-a:prev'), QLB_KEYCHAIN_ACCOUNT, predecessor);
+    await fixture.backend.set(qlbKeychainService('anthropic', 'account-a'), QLB_KEYCHAIN_ACCOUNT, successor);
+  };
+  const postsSpent = (spent: string, posted: string[]) => async (request: { body?: string }) => {
+    const token = JSON.parse(request.body!).refresh_token as string;
+    posted.push(token);
+    if (token === spent) return { status: 400, body: '{"error":"invalid_grant"}' };
+    return { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+  };
+
+  for (const spendRecorded of [true, false]) for (const attributed of [false, true]) {
+    it(`changes neither the live login nor a slot Keychain copy ahead of its row when no lineage orders them (spend ${spendRecorded ? 'recorded' : 'absent'}, live ${attributed ? 'attributed' : 'unattributed'})`, async () => {
+      const fixture = await refreshFixture();
+      const spent = credential('slot');
+      const successor = credential('successor', NOW + 60 * 60_000);
+      if (spendRecorded) await fixture.slots.beginSpend('account-a', credentialLineage(spent)!, NOW);
+      await crashAfterSlotKeychainWrite(fixture, spent, successor);
+      if (attributed) fixture.deps.verdicts.set('account-a', 'a@example.test', credentialLineage(spent)!, 'org-a', { match: true, source: 'post' });
+      const posted: string[] = [];
+      const result = await refresh(fixture, { postRefresh: postsSpent('refresh-slot', posted), warn: () => undefined }, { creds: spent });
+      assert.deepEqual(posted, []);
+      assert.deepEqual(result, { outcome: 'deferred', deferReason: 'live-unattributed-newer' });
+      assert.equal(await slotItem(fixture), successor);
+      assert.equal(await readLive(fixture), spent);
+      assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+    });
+  }
+
+  for (const forced of [false, true]) {
+    it(`never sends a live login that lineage records as spent by the slot row, while the slot Keychain copy is ahead of that row (${forced ? 'after a usage 401' : 'expired'})`, async () => {
+      const fixture = await refreshFixture();
+      const spent = credential('slot');
+      const issued = credential('issued-1');
+      await fixture.slots.writeSlot('account-a', issued, { cause: 'post', by: 'qlb-gate', evidence: 'post' });
+      const successor = credential('issued-2', NOW + 60 * 60_000);
+      await fixture.slots.beginSpend('account-a', credentialLineage(issued)!, NOW);
+      await crashAfterSlotKeychainWrite(fixture, issued, successor);
+      fixture.deps.verdicts.set('account-a', 'a@example.test', credentialLineage(spent)!, 'org-a', { match: true, source: 'post' });
+      const posted: string[] = [];
+      const result = await refresh(fixture, { postRefresh: postsSpent('refresh-slot', posted) }, { creds: spent, ...(forced ? { forceRecord: { error: 'http-401' } } : {}) });
+      assert.deepEqual(posted, forced ? ['refresh-issued-2'] : []);
+      assert.equal(result.outcome, forced ? 'posted' : 'restored');
+      assert.notEqual(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-slot');
+      assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+    });
+  }
 
   for (const { name, liveExpiresAt, slotKeeps } of [
     { name: 'an earlier expiry', liveExpiresAt: NOW + 30 * 60_000, slotKeeps: true },

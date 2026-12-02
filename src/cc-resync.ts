@@ -615,13 +615,23 @@ export async function refreshActiveLogin(
       let backup: ReadClaudeSlot = locked;
       let slotFp: string | null = locked.fingerprint;
       const liveFp = credentialLineage(live);
-      const liveSuperseded = (): boolean => liveFp !== null && slotFp !== null
-        && isSuccessor(deps.store, 'anthropic', input.accountId, liveFp, slotFp);
+      const descends = (ancestor: string | null, descendant: string | null): boolean => ancestor !== null && descendant !== null
+        && isSuccessor(deps.store, 'anthropic', input.accountId, ancestor, descendant);
+      const liveSuperseded = (): boolean => descends(liveFp, slotFp) || descends(liveFp, row.fingerprint);
       const memo = liveFp ? deps.verdicts.get(input.accountId, input.email, liveFp, input.orgUuid) : undefined;
       const decisionCreds = input.forceRecord !== undefined && live && sameLineageAndAccess(live, input.creds) ? live : input.creds;
       if (input.forceRecord !== undefined && memo?.match === false) {
         return finish({ outcome: 'failed', reason: 'foreign-credential' });
       }
+      const deferred = (reason: Extract<RefreshInputDecision, { kind: 'defer' }>['reason']): RefreshOutcome => {
+        if (reason === 'live-unattributed-newer' && deps.verdicts.warnOnce(input.accountId, input.email, reason)) {
+          warn(deps, `Claude refresh for account ${input.accountId} deferred: nothing QLB has recorded orders the live login after the slot, so QLB sends neither and changes neither. Use Claude Code once so it renews its login, logging in again if it asks; or log in to Claude Code again and run \`qlb claude add --replace ${input.accountId}\``);
+        }
+        return finish({ outcome: 'deferred', deferReason: reason });
+      };
+      const keychainCopyAheadOfUnorderedLive = liveFp !== null && liveFp === row.fingerprint && slotFp !== liveFp
+        && !descends(liveFp, slotFp) && !descends(slotFp, liveFp);
+      if (keychainCopyAheadOfUnorderedLive) return deferred('live-unattributed-newer');
       const adopted = adoptRotatedLive({ creds: decisionCreds, live, backup: backup.credential, slotFp, liveSuperseded: liveSuperseded(), verdict: memo, now: deps.now() });
       if (adopted.kind === 'foreign') return finish({ outcome: 'failed', reason: 'foreign-credential' });
       if (adopted.kind === 'adopt') {
@@ -633,15 +643,9 @@ export async function refreshActiveLogin(
       }
 
       const decide = (): RefreshInputDecision => {
-        const attributed = Boolean(liveFp && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid)
-          || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, liveFp))));
+        const attributed = liveFp !== null
+          && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid) || descends(slotFp, liveFp));
         return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded: liveSuperseded(), forceRefresh: input.forceRecord !== undefined, now: deps.now() });
-      };
-      const deferred = (reason: Extract<RefreshInputDecision, { kind: 'defer' }>['reason']): RefreshOutcome => {
-        if (reason === 'live-unattributed-newer' && deps.verdicts.warnOnce(input.accountId, input.email, reason)) {
-          warn(deps, `Claude refresh for account ${input.accountId} deferred: QLB cannot attribute the live login to it, and no recorded lineage shows it spent, so QLB sends neither it nor the slot. Use Claude Code once so it renews its login, or run \`qlb claude add --replace ${input.accountId}\` while Claude Code holds a working login for it`);
-        }
-        return finish({ outcome: 'deferred', deferReason: reason });
       };
       const liveTarget = (working: string, mergeLive: boolean): string => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;

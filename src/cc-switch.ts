@@ -610,7 +610,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
             const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive);
             if (adoption === 'unordered') {
-              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Run \`qlb claude add --replace ${from}\` while Claude Code holds a working login for it, or switch again after the next refresh records an order`);
+              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Use Claude Code once so it renews its login, logging in again if it asks, then switch again or run \`qlb claude add --replace ${from}\``);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
             }
             if (adoption === 'adopt') {

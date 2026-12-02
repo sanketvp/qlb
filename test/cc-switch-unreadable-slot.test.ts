@@ -59,8 +59,7 @@ async function switchAwayWithOtherSlot(options: { otherSlotUnreadable: boolean }
     store.setActiveLogin('anthropic', OUTGOING, 'fixture', NOW);
     await platformKeychain.set(...liveItem, otherLogin);
 
-    const warnings: string[] = [];
-    const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => 'attempt-1' }, context, store, (message) => warnings.push(message));
+    const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => 'attempt-1' }, context, store, () => {});
     if (options.otherSlotUnreadable) {
       const switchSlots: ClaudeSlots = resources.deps.slots;
       const readSlot = switchSlots.readSlot.bind(switchSlots);
@@ -83,7 +82,6 @@ async function switchAwayWithOtherSlot(options: { otherSlotUnreadable: boolean }
       otherSlot: (await slots.readSlot(OTHER, { fresh: true })).credential,
       stashedFor: stashed.map((entry) => entry.accountId),
       otherLogin,
-      warnings,
     };
   } finally {
     for (const accountId of [OUTGOING, TARGET, OTHER]) await slots.deleteSlot(accountId).catch(() => undefined);

@@ -31,7 +31,7 @@ export function claudeOutgoingLineageCheck(dbPath: string, phase: string): Healt
       if (stuck.length === 0) return { name: NAME, level: 'PASS', message: 'no Claude account is held by a refused switch with unknown lineage' };
       return {
         name: NAME, level: 'WARN',
-        message: `Claude switch away refused, no recorded lineage orders the slot against the live login: ${stuck.join(', ')}; QLB changes neither until one is recorded; for each, while Claude Code holds a working login for it, run ${stuck.map((id) => `qlb claude add --replace ${id}`).join('; ')}`,
+        message: `Claude switch away refused, no recorded lineage orders the slot against the live login: ${stuck.join(', ')}; QLB changes neither until one is recorded; for each, use Claude Code once so it renews its login, logging in again if it asks, then switch again or run ${stuck.map((id) => `qlb claude add --replace ${id}`).join('; ')}`,
       };
     } finally {
       db.close();
