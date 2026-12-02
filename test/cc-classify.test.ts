@@ -73,12 +73,12 @@ describe('Claude outgoing credential classification (K4 / AC5)', () => {
     assert.deepEqual(classify(live, prefetch(live, null), { probeVerdict: false }), { kind: 'known-foreign', foreignSlotId: null });
   });
 
-  it('classifies a token-wiped OAuth wrapper before the fail-open path', () => {
+  it('classifies a token-wiped OAuth wrapper before an unresolved identity', () => {
     const live = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 1_000 } });
     assert.deepEqual(classify(live, prefetch(live, null)), { kind: 'wiped', foreignSlotId: null });
   });
 
-  it('classifies an unresolved mismatch as the fail-open backup path', () => {
+  it('classifies a mismatch with no profile as unresolved', () => {
     const live = credential('unresolved');
     assert.deepEqual(classify(live, prefetch(live, null)), { kind: 'unresolved', foreignSlotId: null });
   });

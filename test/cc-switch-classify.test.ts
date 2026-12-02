@@ -181,7 +181,7 @@ describe('Claude switch classification routing (K9)', () => {
       { kind: 'wiped', live: wiped, resolveProfile: async () => null, action: 'relogin' },
       { kind: 'alien', live: credential('alien'), resolveProfile: async () => ({ uuid: 'unmanaged', email: 'unmanaged@example.test', organizationUuid: 'org-unmanaged' }), action: 'stash' },
       { kind: 'known-foreign', live: credential('known-foreign'), resolveProfile: async () => { throw new Error('fixture profile unavailable'); }, probeVerdict: false, action: 'stash' },
-      { kind: 'unresolved', live: credential('unresolved'), resolveProfile: async () => null, action: 'slot' },
+      { kind: 'unresolved', live: credential('unresolved'), resolveProfile: async () => null, action: 'refuse' },
     ] as const;
 
     for (const scenario of cases) {
@@ -201,8 +201,12 @@ describe('Claude switch classification routing (K9)', () => {
 
       const result = await switchClaude(subject.deps, subject.input);
 
-      assert.equal(result.outcome, 'ok', scenario.kind);
-      assert.equal(result.outgoingKind, scenario.kind, scenario.kind);
+      assert.deepEqual(
+        [result.outcome, result.reason],
+        scenario.action === 'refuse' ? ['refused', 'outgoing-identity-unknown'] : ['ok', undefined],
+        scenario.kind,
+      );
+      if (scenario.action !== 'refuse') assert.equal(result.outgoingKind, scenario.kind, scenario.kind);
       assert.equal(slotWrites.length, scenario.action === 'slot' ? 1 : 0, scenario.kind);
       assert.equal(stashes.length, scenario.action === 'stash' ? 1 : 0, scenario.kind);
       assert.equal(subject.relogins.length, scenario.action === 'relogin' ? 1 : 0, scenario.kind);
@@ -239,12 +243,11 @@ describe('Claude switch classification routing (K9)', () => {
     assert.deepEqual(subject.relogins[0], { ts: NOW, provider: 'anthropic', accountId: 'account-a', kind: 'wiped', detail: null, evidence: 'wiped', userDeniedAt: undefined });
   });
 
-  it('own-rotated adopts with evidence oracle, own-family with evidence lineage, unresolved with null evidence', async () => {
+  it('own-rotated adopts with evidence oracle, own-family with evidence lineage', async () => {
     const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_001 } });
     const cases = [
       { kind: 'own-rotated', live: credential('own-rotated'), resolveProfile: async () => ({ uuid: 'account-a', email: 'a@example.test', organizationUuid: 'org-a' }), evidence: 'oracle' },
       { kind: 'own-family', live: ownFamily, resolveProfile: async () => null, evidence: 'lineage' },
-      { kind: 'unresolved', live: credential('unresolved'), resolveProfile: async () => null, evidence: null },
     ] as const;
 
     for (const scenario of cases) {
@@ -292,7 +295,6 @@ describe('Claude switch classification routing (K9)', () => {
       { kind: 'wiped', live: wiped, resolveProfile: async () => null },
       { kind: 'alien', live: credential('alien'), resolveProfile: async () => ({ uuid: 'unmanaged', email: 'unmanaged@example.test', organizationUuid: 'org-unmanaged' }) },
       { kind: 'known-foreign', live: credential('known-foreign'), resolveProfile: async () => { throw new Error('fixture profile unavailable'); }, probeVerdict: false },
-      { kind: 'unresolved', live: credential('unresolved'), resolveProfile: async () => null },
     ] as const;
 
     for (const scenario of cases) {

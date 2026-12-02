@@ -904,9 +904,9 @@ describe('Claude switch transaction (K5-5)', () => {
     assert.equal(subject.committed, null);
   });
 
-  it('an unparseable live blob reaches step 7 with no shared fields (?? {}) after its fail-open backup', async () => {
+  it('an unparseable live blob reaches step 7 with no shared fields (?? {}) after it is stashed as known-foreign', async () => {
     const subject = await transactionFixture({ live: 'not-json' });
-    const result = await switchClaude(subject.deps, manual);
+    const result = await switchClaude(subject.deps, { ...manual, probeVerdict: false });
     assert.equal(result.outcome, 'ok');
     const written = JSON.parse(await subject.backend.get(subject.paths.keychainService, 'fixture-user')) as Record<string, unknown>;
     assert.equal('mcpOAuth' in written, false);
@@ -1064,13 +1064,17 @@ describe('Claude switch transaction (K5-5)', () => {
     assert.equal((await switchClaude(subject.deps, manual)).outgoingKind, 'own-rotated');
   });
 
-  it('moved bytes with no lineage link back up fail-open as unresolved', async () => {
+  it('moved bytes with no profile and no lineage link are refused with the slot and live login unchanged', async () => {
     const moved = credential('moved'); const subject = await transactionFixture({ live: moved }); subject.deps.resolveProfile = async () => null;
-    assert.equal((await switchClaude(subject.deps, manual)).outgoingKind, 'unresolved');
+    const before = (await subject.slots.readSlot('account-a', { fresh: true })).credential;
+    const result = await switchClaude(subject.deps, manual);
+    assert.deepEqual([result.outcome, result.reason], ['refused', 'outgoing-identity-unknown']);
+    assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, before);
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), moved);
   });
 
   it('a failing step-5 adopt fails outgoing-backup-failed and writes nothing else', async () => {
-    const subject = await transactionFixture({ live: credential('moved') }); subject.deps.resolveProfile = async () => null;
+    const subject = await transactionFixture({ live: credential('moved') }); subject.deps.resolveProfile = async () => ({ uuid: 'account-a', email: 'a@example.test', organizationUuid: 'org-a' });
     subject.slots.writeSlot = async () => { throw new Error('keychain write failed'); };
     const result = await switchClaude(subject.deps, manual);
     assert.deepEqual({ outcome: result.outcome, reason: result.reason }, { outcome: 'failed', reason: 'outgoing-backup-failed' });
@@ -1268,6 +1272,7 @@ describe('Claude switch transaction (K5-5)', () => {
     assert.equal(result.outcome, 'ok'); assert.equal(result.steps?.cleanup.length, 1); assert.equal(existsSync(path), true);
     subject.deps.live.backend = subject.backend;
     subject.deps.store.setActiveLogin('anthropic', 'account-a', 'manual', NOW);
+    await subject.backend.set(subject.paths.keychainService, 'fixture-user', (await subject.slots.readSlot('account-a', { fresh: true })).credential);
     const next = await switchClaude(subject.deps, manual);
     assert.equal(next.outcome, 'ok');
     assert.equal(existsSync(path), false);
