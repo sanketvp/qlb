@@ -11,8 +11,9 @@ import { claudePaths } from '../src/cc-paths';
 import { switchClaude, type SwitchClaudeInput } from '../src/cc-switch';
 import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
+import { doctorQlb } from '../src/diagnostics';
 import { beginCutover } from '../src/lifecycle';
-import { platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from '../src/keychain';
+import { MockKeychain, platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { openStore } from '../src/store';
 import { credential } from '../test-support/claude-fixtures';
@@ -30,6 +31,7 @@ interface Scenario {
   recordedEdges?: [string, string][];
   outgoingReadAtStep5?: { fails: true } | { thenSlotBecomes: string };
   replaceWithLiveAfterFirst?: true;
+  doctor?: true;
   live: string;
   accepted: string[];
   profile: 'own' | 'unavailable';
@@ -71,6 +73,11 @@ async function runSwitches(scenario: Scenario) {
     }
     return reply(500, {});
   };
+
+  const outgoingLineageRow = async () => (await doctorQlb({ ...defaultConfig(home), dbPath }, {
+    command: () => '', hostCommand: () => '', keychain: new MockKeychain(), piProcessList: () => '', cswapAgentStatus: () => 'not-loaded', cswapProcesses: () => [],
+  })).checks.find((row) => row.name === 'claude:outgoing-lineage');
+  let doctorBeforeReplace;
 
   const setup = await makeProductionSwitchDeps({ processLstart: async () => '' }, context, store, () => {});
   const { slots } = setup.deps;
@@ -128,12 +135,14 @@ async function runSwitches(scenario: Scenario) {
         liveAfterFirst = await platformKeychain.get(...liveItem);
         if (scenario.replaceWithLiveAfterFirst) {
           beginCutover(store, NOW);
+          if (scenario.doctor) doctorBeforeReplace = await outgoingLineageRow();
           const oauthAccount = { accountUuid: OUTGOING, emailAddress: identity[OUTGOING].email, organizationUuid: identity[OUTGOING].org };
           await addClaudeLogin({ credential: liveAfterFirst!, config: { oauthAccount }, replace: OUTGOING, slots });
         }
       }
     }
-    return { results, last: results.at(-1)!, slotAfterFirst, liveAfterFirst, activeAfter: store.getActiveLogin('anthropic')?.accountId, posted, warnings, live: (await platformKeychain.get(...liveItem))!, dead: slots.getSlot(OUTGOING)?.dead };
+    const doctorAfter = scenario.doctor ? await outgoingLineageRow() : undefined;
+    return { doctorBeforeReplace, doctorAfter, results, last: results.at(-1)!, slotAfterFirst, liveAfterFirst, activeAfter: store.getActiveLogin('anthropic')?.accountId, posted, warnings, live: (await platformKeychain.get(...liveItem))!, dead: slots.getSlot(OUTGOING)?.dead };
   } finally {
     for (const accountId of [OUTGOING, TARGET]) await slots.deleteSlot(accountId).catch(() => undefined);
     await platformKeychain.delete(...liveItem).catch(() => undefined);
@@ -203,6 +212,17 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     assert.deepEqual(run.results.map((result) => [result.outcome, result.reason]), [['refused', 'outgoing-lineage-unknown'], ['ok', undefined], ['ok', undefined]]);
     assert.deepEqual(run.posted, [refreshTokenOf(good)]);
     assert.equal(run.dead, false);
+  });
+
+  it('qlb doctor names the account a refused switch left unordered, with its remedy, until claude add --replace records it', async () => {
+    const run = await runSwitches({
+      slotHistory: [good], crashedWrite: { keychainSlot: stale }, live: good, accepted: [refreshTokenOf(good)], profile: 'own',
+      replaceWithLiveAfterFirst: true, doctor: true, switches: [{ to: TARGET, trigger: 'manual' }],
+    });
+    assert.equal(run.last.reason, 'outgoing-lineage-unknown');
+    assert.equal(run.doctorBeforeReplace?.level, 'WARN');
+    assert.match(run.doctorBeforeReplace?.message ?? '', new RegExp(`qlb claude add --replace ${OUTGOING}`));
+    assert.equal(run.doctorAfter?.level, 'PASS');
   });
 
   for (const [name, unusable] of [['no tokens', '{"claudeAiOauth":{}}'], ['truncated bytes', predecessor.slice(0, 40)]] as const) {

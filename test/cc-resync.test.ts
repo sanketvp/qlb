@@ -1439,3 +1439,69 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
     assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
   });
 });
+
+describe('Claude active refresh orders the live login and the slot by lineage, never by expiry (SAN-270)', () => {
+  const readLive = (fixture: RefreshFixture) => fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user');
+
+  const claudeCodeRotated = async (slotLifetimeMs: number, liveLifetimeMs: number, options: { lineageRecorded?: boolean } = {}) => {
+    const fixture = await refreshFixture();
+    const spent = credential('slot', NOW + slotLifetimeMs);
+    await fixture.slots.writeSlot('account-a', spent, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    const rotated = credential('rotated', NOW + liveLifetimeMs);
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', rotated);
+    if (options.lineageRecorded) {
+      fixture.store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: 'account-a', fromFp: credentialLineage(spent), toFp: credentialLineage(rotated)!, cause: 'resync', by: 'qlb-cli', evidence: 'oracle' });
+    }
+    const posted: string[] = [];
+    const postRefresh = async (request: { body?: string }) => {
+      const token = JSON.parse(request.body!).refresh_token as string;
+      posted.push(token);
+      if (token === 'refresh-slot') return { status: 400, body: '{"error":"invalid_grant"}' };
+      return { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+    };
+    return { fixture, spent, rotated, posted, postRefresh };
+  };
+
+  for (const { name, slotMs, liveMs, forced } of [
+    { name: '30 s and 10 s left', slotMs: 30_000, liveMs: 10_000, forced: false },
+    { name: '30 min and 10 min left', slotMs: 30 * 60_000, liveMs: 10 * 60_000, forced: false },
+    { name: '30 min and 10 min left, after a usage 401', slotMs: 30 * 60_000, liveMs: 10 * 60_000, forced: true },
+  ]) {
+    it(`neither sends nor restores the slot over an unordered newer Claude Code login that expires sooner (${name})`, async () => {
+      const { fixture, spent, rotated, posted, postRefresh } = await claudeCodeRotated(slotMs, liveMs);
+      const result = await refresh(fixture, { postRefresh }, { creds: rotated, ...(forced ? { forceRecord: { error: 'http-401' } } : {}) });
+      assert.deepEqual(posted, []);
+      assert.equal(result.outcome, 'deferred');
+      assert.equal(await readLive(fixture), rotated);
+      assert.equal((await fixture.slots.readSlot('account-a')).credential, spent);
+      assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+    });
+  }
+
+  it('refreshes the live login that lineage records as the slot\'s successor, however soon it expires', async () => {
+    const { fixture, posted, postRefresh, rotated } = await claudeCodeRotated(30_000, 10_000, { lineageRecorded: true });
+    const result = await refresh(fixture, { postRefresh }, { creds: rotated });
+    assert.deepEqual(posted, ['refresh-rotated']);
+    assert.equal(result.outcome, 'posted');
+    assert.equal(JSON.parse((await fixture.slots.readSlot('account-a')).credential).claudeAiOauth.refreshToken, 'refresh-issued');
+    assert.equal(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued');
+    assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+  });
+
+  for (const { name, liveExpiresAt, slotKeeps } of [
+    { name: 'an earlier expiry', liveExpiresAt: NOW + 30 * 60_000, slotKeeps: true },
+    { name: 'the same expiry', liveExpiresAt: NOW + 60 * 60_000, slotKeeps: true },
+    { name: 'a later expiry', liveExpiresAt: NOW + 2 * 60 * 60_000, slotKeeps: false },
+  ]) {
+    it(`adopts a live copy of the slot's refresh token with ${name} into the slot only when it is newer`, async () => {
+      const fixture = await refreshFixture();
+      const slotCopy = buildCredential('slot-copy', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 });
+      await fixture.slots.writeSlot('account-a', slotCopy, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+      const liveCopy = buildCredential('live-copy', { refreshToken: 'refresh-slot', expiresAt: liveExpiresAt });
+      await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', liveCopy);
+      const result = await refresh(fixture, {}, { creds: slotCopy });
+      assert.deepEqual(result, { outcome: 'adopted', working: liveCopy });
+      assert.equal((await fixture.slots.readSlot('account-a')).credential, slotKeeps ? slotCopy : liveCopy);
+    });
+  }
+});
