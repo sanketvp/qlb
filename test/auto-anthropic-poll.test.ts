@@ -1126,9 +1126,16 @@ describe('auto anthropic poll (G8)', () => {
     assert.deepEqual(f.store.getAllSnapshots('active'), {});
   });
 
-  it('records usage when expired unknown live credentials are restored from the active slot backup', async () => {
+  const recordLiveAsSlotPredecessor = (f: Awaited<ReturnType<typeof fixture>>, live: string) => f.store.recordLineage({
+    ts: NOW * 1000, provider: 'anthropic', accountId: 'active', fromFp: credentialLineage(live), toFp: credentialLineage(credential('active'))!,
+    cause: 'post', by: 'qlb-auto', evidence: 'post',
+  });
+
+  it('records usage when an expired live predecessor of the active slot is restored from the slot backup', async () => {
     const f = await fixture();
-    await f.backend.set(f.paths.keychainService, 'fixture', credential('foreign', (NOW - 1) * 1000));
+    const stranded = credential('stranded', (NOW - 1) * 1000);
+    await f.backend.set(f.paths.keychainService, 'fixture', stranded);
+    recordLiveAsSlotPredecessor(f, stranded);
     f.store.writeUsagePollPlans('anthropic', { inactive: { nextDueAt: NOW + 300, pollIntervalS: 300 } });
     const deps = f.deps();
     const fetchDeps = deps.fetchActiveDeps as typeof deps.fetchActiveDeps & {
@@ -1142,10 +1149,32 @@ describe('auto anthropic poll (G8)', () => {
     assert.equal(f.store.getAllSnapshots('active')['5h']?.usedPct, 20);
   });
 
+  it('leaves an expired unknown live login and the active slot alone when no lineage orders them, and records token-expired', async () => {
+    const f = await fixture();
+    const unknown = credential('unknown', (NOW - 1) * 1000);
+    await f.backend.set(f.paths.keychainService, 'fixture', unknown);
+    f.store.writeUsagePollPlans('anthropic', { inactive: { nextDueAt: NOW + 300, pollIntervalS: 300 } });
+    const deps = f.deps();
+    const fetchDeps = deps.fetchActiveDeps as typeof deps.fetchActiveDeps & {
+      readLiveIdentity?: () => LiveIdentity | null;
+    };
+    fetchDeps.readLiveIdentity = () => ({ accountId: 'active', email: 'active@example.test', orgUuid: 'active-org' });
+
+    await pollAnthropic(deps);
+
+    assert.equal(f.store.listUsagePolls('anthropic').active?.lastStatus, 'token-expired');
+    assert.deepEqual(f.store.getAllSnapshots('active'), {});
+    assert.equal(f.calls().posts, 0);
+    assert.equal(await f.backend.get(f.paths.keychainService, 'fixture'), unknown);
+    assert.equal((await f.slots.readSlot('active')).credential, credential('active'));
+  });
+
   it('records usage when an expired active slot posts a successor from its backup', async () => {
     const f = await fixture();
     await f.slots.writeSlot('active', credential('active', (NOW - 1) * 1000), { cause: 'fixture' });
-    await f.backend.set(f.paths.keychainService, 'fixture', credential('foreign', (NOW - 2) * 1000));
+    const stranded = credential('stranded', (NOW - 2) * 1000);
+    await f.backend.set(f.paths.keychainService, 'fixture', stranded);
+    recordLiveAsSlotPredecessor(f, stranded);
     f.store.writeUsagePollPlans('anthropic', { inactive: { nextDueAt: NOW + 300, pollIntervalS: 300 } });
     const deps = f.deps();
     const fetchDeps = deps.fetchActiveDeps as typeof deps.fetchActiveDeps & {
