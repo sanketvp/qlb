@@ -176,6 +176,8 @@ export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
   clearSpend(accountId: string, fp: string): boolean;
+  /** Inside a slot write: an unreadable record may name any lineage the account has had, so only a new one releases it. */
+  releaseUnreadableSpend(accountId: string, fingerprint: string, storedFingerprint: string | null): void;
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
   strikeDead(accountId: string, strike: ClaudeSlotStrike): 'struck' | 'already-dead' | 'lineage-moved';
   listSlots(): ClaudeSlot[];
@@ -235,6 +237,8 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   clearSpend(accountId: string, fp: string): boolean {
     return this.spends.get(accountId)?.fp === fp && this.spends.delete(accountId);
   }
+
+  releaseUnreadableSpend(): void {}
 
   listSlots(): ClaudeSlot[] {
     return [...this.slots.values()].map(cloneSlot);
@@ -366,7 +370,6 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
 
   applyAddEffects(input: ClaudeAddEffectsInput): ClaudeAddEffectsResult {
     const existing = this.slots.get(input.accountId);
-    if (existing?.fingerprint !== input.fingerprint) this.spends.delete(input.accountId);
     if (input.mode === 'add') {
       if (existing && existing.archivedAt == null) throw new Error('Claude slot already exists');
       const slotNum = existing?.slotNum ?? Math.max(0, ...[...this.slots.values()].map((slot) => slot.slotNum ?? 0)) + 1;
@@ -516,6 +519,14 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       cleared = true;
     });
     return cleared;
+  }
+
+  releaseUnreadableSpend(accountId: string, fingerprint: string, storedFingerprint: string | null): void {
+    if (this.spendState(accountId).kind !== 'unreadable' || fingerprint === storedFingerprint) return;
+    const known = this.db.prepare(`SELECT 1 FROM claude_slots WHERE account_id = ? AND fingerprint = ?
+      UNION ALL SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND ? IN (from_fp, to_fp) LIMIT 1`)
+      .get(accountId, fingerprint, ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+    if (!known) this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
   }
 
   lineageUsed(accountId: string, fingerprint: string): boolean {
@@ -714,7 +725,6 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   applyAddEffects(input: ClaudeAddEffectsInput): ClaudeAddEffectsResult {
     if (!this.writeTransactionActive) throw new Error('Claude add effects require a write transaction');
     const existing = this.getSlot(input.accountId);
-    if (existing?.fingerprint !== input.fingerprint) this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(input.accountId));
     let result: ClaudeAddEffectsResult;
     if (input.mode === 'add') {
       if (existing && existing.archivedAt == null) throw new Error('Claude slot already exists');
@@ -1109,6 +1119,7 @@ export class ClaudeSlots {
     ));
     if (saveExistingAsPrevious) await this.backend.set(this.previousService(accountId), QLB_KEYCHAIN_ACCOUNT, existing);
     await this.backend.set(this.slotService(accountId), QLB_KEYCHAIN_ACCOUNT, credential);
+    this.options.repository.releaseUnreadableSpend(accountId, nextFingerprint, existing == null ? null : credentialFingerprint(existing));
     // Even without a lineage edge, a changed credential blob must invalidate
     // display readers in other processes via slots.generation.
     this.options.repository.updateCredentialWithLineage(accountId, slot.fingerprint, nextFingerprint, prevFingerprint, lineage);
@@ -1154,6 +1165,7 @@ export class ClaudeSlots {
         else if (clearArchivedPrevious) await this.deleteIfPresent(this.previousService(input.accountId));
         await this.backend.set(this.slotService(input.accountId), QLB_KEYCHAIN_ACCOUNT, input.credential);
       }
+      this.options.repository.releaseUnreadableSpend(input.accountId, fingerprint, oldCurrent == null ? null : credentialFingerprint(oldCurrent));
       const result = this.options.repository.applyAddEffects({
         accountId: input.accountId, fingerprint, email: input.email, alias: input.alias, orgUuid: input.orgUuid,
         configJson: input.configJson, now: this.now(), mode: input.replace ? 'replace' : 'add',
