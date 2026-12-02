@@ -1022,7 +1022,7 @@ Harnesses: `pi` (additionally writes a sourceable `scripts/hooks/pi-advisory.sh`
 
 ## `qlb codex gate`
 
-The Codex CLI compatibility gate (G0–G4 from the design spec): verifies that Codex CLI requests actually work through the proxy against the real Codex backend with QLB-supplied credentials, and records a `GO` / `NO-GO` verdict. Makes a handful of real quota-consuming requests (uses `~/.codex/auth.json` read-only) — **never run casually**; automated tests never take this path.
+The Codex CLI compatibility gate (G0–G4 from the design spec): verifies that Codex CLI requests actually work through the proxy against the real Codex backend with QLB-supplied credentials, and records a `GO` / `NO-GO` verdict. Makes a handful of real quota-consuming requests (reads `$CODEX_HOME/auth.json` when `CODEX_HOME` is set, else `~/.codex/auth.json`, read-only) — **never run casually**; automated tests never take this path.
 
 Human output shape:
 

@@ -159,7 +159,7 @@ OpenRouter is a static API key in Keychain service pi-openrouter (read-only;
 QLB never writes that service). Ownership is qlb-owner-openrouter.json +
 journal pi-openrouter; the QLB copy lives at qlb:openrouter:openrouter-default.
 qlb codex gate makes a handful of real Codex backend requests (read-only
-use of ~/.codex/auth.json). Automated tests never take this path.
+use of $CODEX_HOME/auth.json, else ~/.codex/auth.json). Automated tests never take this path.
 qlb retire native status is read-only. qlb retire native execute is refused unless
 --confirm-real-retirement is passed AND eligibility gates pass (QLB_OWNED,
 7-day soak, 20 clean decisions, live ping). Do NOT run retire execute until

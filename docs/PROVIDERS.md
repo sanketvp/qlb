@@ -38,7 +38,7 @@ Anthropic is two stores, and the verified Gates 5, 6, and 7 state keeps them apa
 
 ## OpenAI Codex (`openai-codex`)
 
-- **Credential source:** Codex CLI's own `~/.codex/auth.json` (`tokens.access_token`; account id and label parsed from the `id_token` JWT claims). Configurable via `QLB_CODEX_AUTH_JSON_PATH`.
+- **Credential source:** Codex CLI's own `~/.codex/auth.json` (`tokens.access_token`; account id and label parsed from the `id_token` JWT claims). Configurable via `QLB_CODEX_AUTH_JSON_PATH`. A non-empty `CODEX_HOME` overrides both and selects `$CODEX_HOME/auth.json`, as the Codex CLI does.
 - **Usage signal:** `qlb refresh --provider openai-codex --allow-probe` calls Codex's supported usage endpoint with the locally stored authorization and persists its provider-reported `primary` and `secondary` windows. Its limited redacted diagnostic is documented in the [CLI reference](CLI.md#qlb-codex-usage-diagnostic). Response headers on real requests remain a second source: `x-codex-primary-used-percent` (5-hour), `x-codex-secondary-used-percent` (weekly), and related reset/pool headers populate the same snapshot cache through `qlb proxy`. An unscoped refresh only reports the authenticated account with **no buckets**.
 - **Buckets:** `primary` (5-hour), `secondary` (weekly).
 - **Confidence:** scoped usage probes and proxy header readings are `authoritative` direct provider readings. An account without one is unavailable for routing, rather than a cold-start candidate.
