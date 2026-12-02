@@ -271,7 +271,7 @@ test('a test process stays guarded when the command context lacks the flag', asy
     const command = createCutoverCommand();
 
     assert.equal(await command.execute!(['begin', '--json'], { ...f.context, env }), 3);
-    assert.equal(JSON.parse(f.output[0]!).code, 'cswap-restore-failed');
+    assert.equal(JSON.parse(f.output[0]!).code, 'cswap-agent-not-yet-available');
   } finally {
     if (saved === undefined) delete process.env.QLB_TEST_MODE;
     else process.env.QLB_TEST_MODE = saved;
@@ -287,8 +287,9 @@ test('test mode without an injected agent never reaches launchctl', async () => 
     assert.equal(await command.execute!(['begin', '--json'], f.context), 3);
     assert.deepEqual(JSON.parse(f.output[0]!), {
       ok: false,
-      code: 'cswap-restore-failed',
+      code: 'cswap-agent-not-yet-available',
       state: 'cutting-over',
+      nextStep: 'C-swap may still be stopping. Run: qlb cutover abort',
     });
   } finally {
     f.cleanup();
@@ -352,7 +353,8 @@ test('direct cutover abort observes the cutover-begin in-progress fence', async 
     const command = createCutoverCommand();
 
     assert.equal(await command.execute!(['abort', '--json'], f.context), 3);
-    assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS });
+    assert.equal(JSON.parse(f.output[0]!).ok, false);
+    assert.equal(JSON.parse(f.output[0]!).code, CUTOVER_BEGIN_IN_PROGRESS);
     const current = openStore(f.dbPath);
     try { assert.equal(phase(current).state, 'cutting-over'); } finally { current.close(); }
   } finally { f.cleanup(); }

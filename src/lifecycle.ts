@@ -7,6 +7,7 @@ import { piStaleSessionsCheck } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import type { Store } from './store';
+import type { CodexProcess } from './codex-sessions';
 
 export type LifecycleState = 'pre-cutover' | 'cutting-over' | 'cutover' | 'undoing' | 'rolled-back' | 'retired' | 'aborted';
 export type LifecycleOperation =
@@ -24,6 +25,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const OPEN_STATES = ['cutting-over', 'cutover', 'undoing', 'rolled-back', 'retired', 'aborted'];
 export const PI_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter'] as const;
 export const CUTOVER_BEGIN_IN_PROGRESS = 'cutover-begin-in-progress';
+const CUTOVER_BEGIN_OWNER_KEY = 'cutover.beginOwner';
 /** The terminal hand-back state is durable, but C-swap has not been restored yet. */
 export const CSWAP_RESTORE_PENDING = 'cswap-restore-pending';
 /** Operator guidance when lifecycle close meets the C-swap restore fence. */
@@ -153,7 +155,8 @@ export function isOperational(state: LifecycleState): boolean {
 function assertAdmittedForPhase(current: LifecycleRow, operation: LifecycleOperation): LifecycleResult {
   if (current.state !== 'undoing' && operation.endsWith(':dry-run')) return { ok: true, row: current };
   // cutoverBegin's compensation uses its durable primitives directly. Every
-  // separately admitted mutation must wait until that transaction clears this marker.
+  // separately admitted mutation must wait until the marker is cleared. `qlb cutover
+  // begin` and `abort` clear it for a begin whose process died.
   if (current.note === CUTOVER_BEGIN_IN_PROGRESS && operation !== 'doctor' && operation !== 'status') {
     return { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, row: current };
   }
@@ -224,13 +227,11 @@ export function transition(store: Store, to: LifecycleState, now: number = Date.
   return { ok: true, row: phase(store) };
 }
 
-export function beginCutover(store: Store, now: number = Date.now(), note: string | null = null): LifecycleRow {
+function insertCuttingOver(db: DatabaseSync, now: number, note: string | null): LifecycleRow {
   try {
-    return withDb(store, (db) => {
-      const result = db.prepare('INSERT INTO lifecycle (state, began_at, note) VALUES (?, ?, ?)').run('cutting-over', now, note);
-      const row = db.prepare('SELECT * FROM lifecycle WHERE id = ?').get(Number(result.lastInsertRowid)) as Record<string, unknown>;
-      return rowFromSql(row);
-    });
+    const result = db.prepare('INSERT INTO lifecycle (state, began_at, note) VALUES (?, ?, ?)').run('cutting-over', now, note);
+    const row = db.prepare('SELECT * FROM lifecycle WHERE id = ?').get(Number(result.lastInsertRowid)) as Record<string, unknown>;
+    return rowFromSql(row);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.includes('lifecycle_one_open')) throw err;
@@ -238,6 +239,10 @@ export function beginCutover(store: Store, now: number = Date.now(), note: strin
     (constraint as Error & { code?: string }).code = 'SQLITE_CONSTRAINT';
     throw constraint;
   }
+}
+
+export function beginCutover(store: Store, now: number = Date.now()): LifecycleRow {
+  return withDb(store, (db) => insertCuttingOver(db, now, null));
 }
 
 /** Install the retirement fence only after retire-cswap has durably recorded its journal. */
@@ -424,19 +429,84 @@ export async function withRetirementMutationLock<T>(
   }
 }
 
-export function completeCutoverBegin(store: Store, id: number): LifecycleResult {
-  const changed = withDb(store, (db) => db.prepare(
+interface CutoverBeginSighting { seenInBoot: string }
+export type CutoverBeginOwner = Pick<CodexProcess, 'pid' | 'lstart'> & Partial<CutoverBeginSighting>;
+type CutoverBeginRecord = CutoverBeginOwner | CutoverBeginSighting;
+
+export function isBootSession(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(value);
+}
+
+function recordValue(lifecycleId: number, record: CutoverBeginRecord): string {
+  return JSON.stringify('pid' in record
+    ? { lifecycleId, pid: record.pid, lstart: record.lstart, seenInBoot: record.seenInBoot }
+    : { lifecycleId, seenInBoot: record.seenInBoot });
+}
+
+function writeRecord(db: DatabaseSync, value: string): void {
+  db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(CUTOVER_BEGIN_OWNER_KEY, value);
+}
+
+export function startCutoverBegin(store: Store, owner: CutoverBeginOwner, now: number = Date.now()): LifecycleRow {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const row = insertCuttingOver(db, now, CUTOVER_BEGIN_IN_PROGRESS);
+    writeRecord(db, recordValue(row.id, owner));
+    return row;
+  });
+}
+
+function parseRecord(raw: string | null, id: number): CutoverBeginRecord | null {
+  let value: Partial<CutoverBeginOwner & CutoverBeginSighting & { lifecycleId: number }> | null;
+  try { value = JSON.parse(raw ?? 'null'); } catch { return null; }
+  if (value?.lifecycleId !== id) return null;
+  const seen = isBootSession(value.seenInBoot) ? { seenInBoot: value.seenInBoot } : null;
+  if (Number.isSafeInteger(value.pid) && value.pid! > 0 && typeof value.lstart === 'string') return { pid: value.pid!, lstart: value.lstart, ...seen };
+  return seen;
+}
+
+export function readCutoverBeginRecord(store: Store, id: number): { raw: string | null; record: CutoverBeginRecord | null } {
+  const raw = withDb(store, (db) => configValue(db, CUTOVER_BEGIN_OWNER_KEY));
+  return { raw, record: parseRecord(raw, id) };
+}
+
+export function replaceCutoverBeginRecord(store: Store, id: number, previousRaw: string | null, record: CutoverBeginRecord): boolean {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const current = phaseForConnection(db);
+    if (current.id !== id || current.state !== 'cutting-over' || current.note !== CUTOVER_BEGIN_IN_PROGRESS) return false;
+    if (configValue(db, CUTOVER_BEGIN_OWNER_KEY) !== previousRaw) return false;
+    writeRecord(db, recordValue(id, record));
+    return true;
+  });
+}
+
+function endCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, update: (db: DatabaseSync) => number | bigint): boolean {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const record = parseRecord(configValue(db, CUTOVER_BEGIN_OWNER_KEY), id);
+    // A refused command may have added seenInBoot to the record of this owner.
+    if (record === null || !('pid' in record) || record.pid !== owner.pid || record.lstart !== owner.lstart) return false;
+    if (update(db) !== 1) return false;
+    db.prepare('DELETE FROM config WHERE key = ?').run(CUTOVER_BEGIN_OWNER_KEY);
+    return true;
+  });
+}
+
+export function completeCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner): LifecycleResult {
+  const completed = endCutoverBegin(store, id, owner, (db) => db.prepare(
     "UPDATE lifecycle SET note = NULL WHERE id = ? AND state = 'cutting-over' AND note = ?",
   ).run(id, CUTOVER_BEGIN_IN_PROGRESS).changes);
-  if (changed !== 1) return { ok: false, code: 'cutover-begin-state-lost', row: phase(store) };
+  if (!completed) return { ok: false, code: 'cutover-begin-state-lost', row: phase(store) };
   return { ok: true, row: phase(store) };
 }
 
-export function abortCutoverBegin(store: Store, id: number, failureCode: string, now: number = Date.now()): LifecycleResult {
-  const changed = withDb(store, (db) => db.prepare(
+export function abortCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, failureCode: string, now: number = Date.now()): LifecycleResult {
+  const aborted = endCutoverBegin(store, id, owner, (db) => db.prepare(
     "UPDATE lifecycle SET state = 'aborted', rollback_at = ?, pre_fence_state = 'cutting-over', note = ? WHERE id = ? AND state = 'cutting-over' AND note = ?",
   ).run(now, `cutover begin failed: ${failureCode}`, id, CUTOVER_BEGIN_IN_PROGRESS).changes);
-  if (changed !== 1) return { ok: false, code: 'transition=cutting-over->aborted', row: phase(store) };
+  if (!aborted) return { ok: false, code: 'transition=cutting-over->aborted', row: phase(store) };
   return { ok: true, row: phase(store) };
 }
 

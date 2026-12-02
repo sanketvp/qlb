@@ -24,7 +24,7 @@ import {
   type HelperSigningState,
 } from './diagnostics';
 import { SCHEMA_VERSION } from './schema-version';
-import { backupBeforeMigrate } from './store';
+import { backupBeforeMigrate, openStoreConnection } from './store';
 
 const BUILD_STAMP = '.build-sha';
 const RELEASE_MANIFEST = 'release.json';
@@ -336,8 +336,7 @@ function recordHelperIdentityHash(dbPath: string, identityHash: string): void {
   let db: DatabaseSync | undefined;
   try {
     mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-    db = new DatabaseSync(dbPath);
-    db.exec('PRAGMA busy_timeout = 5000');
+    db = openStoreConnection(dbPath);
     db.exec('BEGIN IMMEDIATE');
     const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | number | undefined;
     const version = typeof versionRow === 'number'

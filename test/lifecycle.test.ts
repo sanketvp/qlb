@@ -253,9 +253,8 @@ describe('lifecycle (AC49)', () => {
     try {
       const failed = await cutoverBegin(failedStore.dbPath);
       assert.equal(failed.ok, false);
-      // The fail-closed stub cannot restore a possibly changed external state.
       assert.equal(failed.state, 'cutting-over');
-      assert.equal(failed.code, 'cswap-restore-failed');
+      assert.equal(failed.code, 'cswap-agent-not-yet-available');
     } finally { failedStore.close(); }
   });
 
@@ -842,13 +841,13 @@ describe('lifecycle (AC49)', () => {
     try {
       let restored = false;
       const result = await cutoverBegin(failedStore.dbPath, {
-        bootout: () => ({ ok: false, code: 'bootout-failed' }),
-        disable: () => ({ ok: true }), movePlist: () => ({ ok: true }),
+        bootout: () => ({ ok: true }),
+        disable: () => ({ ok: false, code: 'disable-failed' }), movePlist: () => ({ ok: true }),
         restorePlist: () => { restored = true; return { ok: true }; },
         drain: () => ({ ok: true }),
       });
       assert.equal(restored, true);
-      assert.deepEqual(result, { ok: false, code: 'bootout-failed', state: 'aborted' });
+      assert.deepEqual(result, { ok: false, code: 'disable-failed', state: 'aborted' });
       assert.equal(phase(failedStore).state, 'aborted');
       assert.notEqual(phase(failedStore).note, CUTOVER_BEGIN_IN_PROGRESS);
     } finally { failedStore.close(); }

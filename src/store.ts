@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { assertStoredReloginFields, isReloginEvidenceClass, reloginDetailFingerprint, reloginDetailValue } from './relogin-fields';
 import { dirname, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite';
 import { inspectAccountSafety, safetyRefusalMessage } from './accounts-prune';
 import { config } from './config';
@@ -423,13 +424,30 @@ export function openDecisionsReader(path: string): DecisionsReader | null {
   }
 }
 
+function switchToWal(db: DatabaseSync): void {
+  const deadline = performance.now() + 5000;
+  for (;;) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      db.exec('PRAGMA busy_timeout = 5000');
+      return;
+    } catch (error) {
+      // SQLite skips the busy handler while another process writes to a rollback-journal database.
+      const remaining = deadline - performance.now();
+      if ((error as { errcode?: number }).errcode !== 5 || remaining <= 0) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(10, remaining));
+      db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(deadline - performance.now()))}`);
+    }
+  }
+}
+
 /** Opens a short-lived store connection with the same lock contract as Store. */
 export function openStoreConnection(dbPath: string, readOnly = false): DatabaseSync {
   const db = new DatabaseSync(dbPath, { readOnly });
   try {
     // Match Store: install the busy handler before a lock-taking WAL request.
     db.exec('PRAGMA busy_timeout = 5000');
-    if (!readOnly && dbPath !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
+    if (!readOnly && dbPath !== ':memory:') switchToWal(db);
     return db;
   } catch (error) {
     try { db.close(); } catch { /* preserve the open error */ }
@@ -608,17 +626,27 @@ export function verifyBackup(source: DatabaseSync, copy: DatabaseSync): boolean 
 
 /**
  * Creates an online SQLite backup before migration and verifies the copy before
- * the caller changes the source. `verify` exists solely to make the abort path
- * testable without corrupting a fixture.
+ * the caller changes the source. Copy and verification share one WAL read
+ * snapshot, so writers neither wait for them nor change what they compare.
+ * An empty database has nothing to back up and returns undefined.
  */
 export async function backupBeforeMigrate(
   dbPath: string,
   backupPath: string = join(dirname(dbPath), 'backups', `db-${Date.now()}.sqlite`),
   verify: BackupVerifier = verifyBackup,
-): Promise<string> {
-  mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
+): Promise<string | undefined> {
   const source = new DatabaseSync(dbPath);
   try {
+    source.exec('PRAGMA busy_timeout = 5000');
+    const { page_count: pageCount } = source.prepare('PRAGMA page_count').get() as { page_count: number };
+    if (pageCount === 0) return undefined;
+    const { journal_mode: journalMode } = source.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+    if (journalMode !== 'wal') {
+      throw new Error(`${dbPath} is not in WAL mode; run \`qlb why\` once to convert it, then retry`);
+    }
+    mkdirSync(dirname(backupPath), { recursive: true, mode: 0o700 });
+    // BEGIN alone takes no snapshot; the first read does.
+    source.exec('BEGIN; SELECT count(*) FROM sqlite_master');
     await backup(source, backupPath);
     const copy = new DatabaseSync(backupPath, { readOnly: true });
     try {

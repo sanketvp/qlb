@@ -28,17 +28,18 @@ import { openStore, openStoreConnection } from '../src/store';
 import { runExecutingCommand } from '../src/app';
 import {
   CSWAP_RESTORE_PENDING,
-  CUTOVER_BEGIN_IN_PROGRESS,
   abortCutoverBegin,
   beginCutover,
   closeLifecycle,
   phase,
   assertAdmitted,
+  startCutoverBegin,
   transition,
 } from '../src/lifecycle';
 import { recordStash } from '../src/unclaimed-index';
 import { FlockHelperExitedError, productionTryAcquireLock } from '../src/cswap-agent';
 
+const OWNER = { pid: 1, lstart: 'Sat Oct 25 12:00:00 2025' };
 const support = join(__dirname, '..', '..', 'test-support');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { buildV4Store } = require(join(support, 'v4-fixture.cjs')) as {
@@ -1287,8 +1288,8 @@ describe('qlb undo cswap hand-back', () => {
       const store = openStore(f.dbPath);
       let lifecycleId = 0;
       try {
-        const begun = beginCutover(store, 1, CUTOVER_BEGIN_IN_PROGRESS);
-        assert.equal(abortCutoverBegin(store, begun.id, 'drain-timeout', 2).ok, true);
+        const begun = startCutoverBegin(store, OWNER, 1);
+        assert.equal(abortCutoverBegin(store, begun.id, OWNER, 'drain-timeout', 2).ok, true);
         lifecycleId = phase(store).id;
       } finally { store.close(); }
 
@@ -1688,8 +1689,8 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
     try {
       const store = openStore(f.dbPath);
       try {
-        const begun = beginCutover(store, 1, CUTOVER_BEGIN_IN_PROGRESS);
-        assert.equal(abortCutoverBegin(store, begun.id, 'fixture', 123).ok, true);
+        const begun = startCutoverBegin(store, OWNER, 1);
+        assert.equal(abortCutoverBegin(store, begun.id, OWNER, 'fixture', 123).ok, true);
       } finally { store.close(); }
       assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'aborted' }, f.keychain, f.backup), {
         name: 'undo:lineage-match', level: 'N/A', message: 'not applicable: lifecycle row was not produced by undo',

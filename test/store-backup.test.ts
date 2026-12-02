@@ -77,11 +77,11 @@ describe('store backup before migration (AC45)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-backup-fail-'));
     const path = join(dir, 'qlb.db');
     const source = new DatabaseSync(path);
-    source.exec('CREATE TABLE rows (id INTEGER); INSERT INTO rows VALUES (1); PRAGMA user_version = 4');
+    source.exec('PRAGMA journal_mode = WAL; CREATE TABLE rows (id INTEGER); INSERT INTO rows VALUES (1); PRAGMA user_version = 4');
     source.close();
     const target = join(dir, 'backup.sqlite');
     await assert.rejects(() => backupBeforeMigrate(path, target, (backupSource, copy) => {
-      backupSource.exec('BEGIN; CREATE INDEX rows_id ON rows(id)');
+      backupSource.exec('CREATE INDEX rows_id ON rows(id)');
       try {
         return verifyBackup(backupSource, copy);
       } finally {

@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 import { listCswapProcessesAsync, listCswapProcessesToSignalAsync } from './cswap-processes';
@@ -79,6 +79,7 @@ const COOPERATIVE_WAIT_MS = 60_000;
 const LOCK_WAIT_MS = 5 * 60_000;
 const TERM_WAIT_MS = 10_000;
 const POLL_MS = 100;
+const BOOTOUT_POLLS = 900;
 
 function survivorCode(processes: CswapProcess[]): string {
   const pids = processes.map(({ pid }) => pid).join(' ');
@@ -371,6 +372,8 @@ export interface LaunchctlCswapAgentDependencies {
 export const CSWAP_AGENT_LABEL = 'com.cswap.auto';
 const CSWAP_PLIST = `${CSWAP_AGENT_LABEL}.plist`;
 
+export const CSWAP_AGENT_ROOT = 'cswap-agent-root';
+
 export type CswapAgentStatus = 'loaded' | 'not-loaded' | 'unknown';
 
 export interface CswapAgentStatusDependencies {
@@ -379,14 +382,8 @@ export interface CswapAgentStatusDependencies {
   uid(): number;
 }
 
-function missingAgent(error: unknown): boolean {
-  const code = errorCode(error);
-  const status = typeof (error as { status?: unknown })?.status === 'number'
-    ? (error as { status: number }).status
-    : undefined;
-  const message = error instanceof Error ? error.message : '';
-  return code === 'ESRCH' || status === 113 || /(?:not found|could not find service|no such process)/i.test(message);
-}
+/** launchctl's exit status for "Could not find service". Its exit status is documented, its text is "NOT API" (man launchctl). */
+const NO_SUCH_SERVICE = 113;
 
 /**
  * Read the C-swap LaunchAgent state without changing it. Unknown command
@@ -396,11 +393,14 @@ function missingAgent(error: unknown): boolean {
 export function inspectCswapAgent(
   deps: CswapAgentStatusDependencies,
 ): CswapAgentStatus {
+  const uid = deps.uid();
+  // sudo keeps HOME, but root's launchd domain is not the one C-swap runs in.
+  if (uid === 0) return 'unknown';
   try {
-    deps.exec('/bin/launchctl', ['print', `gui/${deps.uid()}/${CSWAP_AGENT_LABEL}`]);
+    deps.exec('/bin/launchctl', ['print', `gui/${uid}/${CSWAP_AGENT_LABEL}`]);
     return 'loaded';
   } catch (error) {
-    return missingAgent(error) ? 'not-loaded' : 'unknown';
+    return (error as { status?: unknown } | null)?.status === NO_SUCH_SERVICE ? 'not-loaded' : 'unknown';
   }
 }
 
@@ -451,7 +451,17 @@ export function launchctlCswapAgent(deps: LaunchctlCswapAgentDependencies): Cswa
   const plist = () => join(deps.home(), 'Library', 'LaunchAgents', CSWAP_PLIST);
   const backup = () => join(deps.qlbHome(), '.qlb', 'backups', 'cswap-plist', CSWAP_PLIST);
   return {
-    bootout: () => operation(deps, ['bootout', `${domain()}/${CSWAP_AGENT_LABEL}`], true),
+    // launchctl bootout can return before launchd has finished tearing the job down.
+    bootout: async () => {
+      if (deps.uid() === 0) return { ok: false, code: CSWAP_AGENT_ROOT };
+      const requested = operation(deps, ['bootout', `${domain()}/${CSWAP_AGENT_LABEL}`], true);
+      for (let poll = 0; poll < BOOTOUT_POLLS; poll += 1) {
+        if (inspectCswapAgent(deps) === 'not-loaded') return { ok: true };
+        if (!requested.ok) return requested;
+        await deps.sleep(POLL_MS);
+      }
+      return { ok: false, code: 'cswap-bootout-timeout' };
+    },
     disable: () => operation(deps, ['disable', `${domain()}/${CSWAP_AGENT_LABEL}`], true),
     movePlist: () => {
       const source = plist();
@@ -478,7 +488,7 @@ export function launchctlCswapAgent(deps: LaunchctlCswapAgentDependencies): Cswa
       } catch (error) {
         return { ok: false, code: commandErrorCode(error) };
       }
-      const enable = operation(deps, ['enable', `${domain()}/${CSWAP_AGENT_LABEL}`], true);
+      const enable = operation(deps, ['enable', `${domain()}/${CSWAP_AGENT_LABEL}`]);
       if (!enable.ok) return enable;
       // bootstrap reports an opaque EIO when an already-loaded job is supplied.
       // Ask launchd directly instead of interpreting its error text.
@@ -727,6 +737,16 @@ export function productionTryAcquireLock(path: string, startHelper: FlockHelperS
   });
 }
 
+/** existsSync is also false for a path that cannot be looked up and for a moved relative symlink. */
+function entryExists(path: string): boolean {
+  if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) return true;
+  let directory = dirname(path);
+  while (lstatSync(directory, { throwIfNoEntry: false }) === undefined) directory = dirname(directory);
+  // Throws for a directory link that cannot be followed, because it hides its entries.
+  statSync(directory);
+  return false;
+}
+
 /** The live adapter's platform calls remain behind the factory seams above. */
 export function productionLaunchctlCswapAgent(
   home: string,
@@ -738,7 +758,7 @@ export function productionLaunchctlCswapAgent(
   return makeAgent({
     exec: (file, args) => String(execFileSync(file, [...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })),
     fs: {
-      exists: existsSync,
+      exists: entryExists,
       mkdir: (path) => mkdirSync(path, { recursive: true, mode: 0o700 }),
       readFile: (path) => readFileSync(path, 'utf8'),
       rename: renameSync,

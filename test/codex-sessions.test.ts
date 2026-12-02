@@ -1,5 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,6 +12,7 @@ import {
   holderEras,
   holderSets,
   list,
+  provenLiveness,
   readCodexSwitchHistory,
   renewers,
   stillTheSameProcess,
@@ -542,6 +544,60 @@ describe('Codex session process list and holder eras', () => {
       }),
       /ps unavailable/,
     );
+  });
+
+  describe('provenLiveness', () => {
+    const started = 'Sat Oct 25 11:59:50 2025';
+    const later = 'Sat Oct 25 12:00:30 2025';
+    const prints = (answer: string) => async () => answer;
+    const exits = (code: number | string) => async () => { throw Object.assign(new Error('ps failed'), { code }); };
+    const held = (runPs: () => Promise<string>, lstart = started) => provenLiveness({ pid: process.pid, lstart }, { runPs });
+
+    it('is alive when the pid is held by a process with the same start time', async () => {
+      assert.equal(await held(prints(`${started}    \n`)), 'alive');
+      assert.equal(await held(prints('Sun Nov  2 08:00:00 2025\n'), 'Sun Nov 02 08:00:00 2025'), 'alive');
+      assert.equal(await provenLiveness({ pid: 1, lstart: started }, { runPs: prints(started) }), 'alive');
+    });
+
+    it('is dead when no process holds the pid, or when its holder started later', async () => {
+      const gone = spawnSync(process.execPath, ['--version']);
+      assert.equal(await provenLiveness({ pid: gone.pid, lstart: started }, { runPs: exits(2) }), 'dead');
+      assert.equal(await held(prints(later)), 'dead');
+    });
+
+    for (const [name, answer] of [
+      ['nothing', ''],
+      ['something else', 'unavailable'],
+      ['a date without its year', later.slice(0, -5)],
+      ['two dates', `${later}\n${later}`],
+      ['an impossible day and time', 'Tue Dec 99 99:99:99 2026'],
+      ['a day the month does not have', 'Mon Feb 30 12:00:00 2026'],
+      ['an hour the day does not have', 'Sat Oct 25 24:00:00 2025'],
+      ['a weekday the date does not have', 'Sun Oct 25 12:00:30 2025'],
+      ['a month that does not exist', 'Sat Okt 25 12:00:30 2025'],
+      ['a start before the recorded one', 'Sat Oct 25 11:59:49 2025'],
+      ['a start in the future', 'Fri Jan  1 00:00:00 2100'],
+    ] as const) {
+      it(`is unknown when ps prints ${name}`, async () => {
+        assert.equal(await held(prints(answer)), 'unknown');
+      });
+    }
+
+    for (const code of [1, 2, 'EACCES']) {
+      it(`is unknown when ps fails with ${code}`, async () => {
+        assert.equal(await held(exits(code)), 'unknown');
+      });
+    }
+
+    for (const recorded of ['not a start time', 'Tue Dec 99 99:99:99 2024', 'Sun Oct 25 11:59:50 2025']) {
+      it(`is unknown when the recorded start time is ${recorded}`, async () => {
+        assert.equal(await held(prints(later), recorded), 'unknown');
+      });
+    }
+
+    it('is unknown when the pid cannot be signalled for another reason than its absence', async () => {
+      assert.equal(await provenLiveness({ pid: 2 ** 31, lstart: started }, { runPs: prints(later) }), 'unknown');
+    });
   });
 
   it('retains ordinary ok-era ordering for diagnostics', () => {
