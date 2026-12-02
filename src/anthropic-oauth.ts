@@ -172,11 +172,6 @@ export function isOAuthTokenExpired(expiresAt: unknown, nowMs = Date.now()): boo
   return expiresWithin(expiresAt, OAUTH_EXPIRY_BUFFER_MS, nowMs);
 }
 
-/** Alias which makes the proactive five-minute intent explicit at switch call sites. */
-export function isWithinRefreshWindow(expiresAt: unknown, nowMs = Date.now()): boolean {
-  return isOAuthTokenExpired(expiresAt, nowMs);
-}
-
 /** C-swap autoswitch's ten-minute freshen-before-activation predicate. */
 export function needsFreshenBeforeSwitch(expiresAt: unknown, nowMs = Date.now()): boolean {
   if (!isPythonExpiryNumber(expiresAt)) return false;

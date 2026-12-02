@@ -2,8 +2,6 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { refreshXaiIfDue } from '../src/auto/xai';
-import { refreshKimiCodingIfDue } from '../src/auto/kimi-coding';
 import { GateFailure, runPiGate, type GateCredential } from '../src/pi-gate';
 
 const NOW = 1_730_000_000_000;
@@ -12,27 +10,7 @@ function gateCredential(expiresAt: number): GateCredential {
   return { token: 'fixture-access', accountId: 'default', expiresAt, source: 'keychain' };
 }
 
-describe('single-account automatic bindings', () => {
-  it('does not refresh before the ten-minute auto freshen horizon', async () => {
-    let xaiCalls = 0;
-    const xai = await refreshXaiIfDue({
-      now: () => NOW,
-      read: () => gateCredential(NOW + 600_001),
-      refresh: async () => { xaiCalls += 1; return gateCredential(NOW + 3_600_000); },
-    });
-    assert.equal(xai.refreshed, false);
-    assert.equal(xaiCalls, 0);
-
-    let kimiCalls = 0;
-    const kimi = await refreshKimiCodingIfDue({
-      now: () => NOW,
-      read: () => gateCredential(NOW + 600_000),
-      refresh: async () => { kimiCalls += 1; return gateCredential(NOW + 3_600_000); },
-    });
-    assert.equal(kimi.refreshed, true);
-    assert.equal(kimiCalls, 1);
-  });
-
+describe('single-account gate refresh', () => {
   it('gate refreshes at sixty seconds and delivers the re-read credential', async () => {
     const db = {
       exec: () => undefined,
@@ -77,27 +55,6 @@ describe('single-account automatic bindings', () => {
     });
     assert.equal(status, 1);
   });
-  it('treats an unknown expiry as immediately due in both auto bindings (D-B55)', async () => {
-    const { expiresAt: _omitted, ...unknownExpiry } = gateCredential(0);
-    let xaiCalls = 0;
-    const xai = await refreshXaiIfDue({
-      now: () => NOW,
-      read: () => unknownExpiry,
-      refresh: async () => { xaiCalls += 1; return gateCredential(NOW + 3_600_000); },
-    });
-    assert.equal(xai.refreshed, true);
-    assert.equal(xaiCalls, 1);
-
-    let kimiCalls = 0;
-    const kimi = await refreshKimiCodingIfDue({
-      now: () => NOW,
-      read: () => unknownExpiry,
-      refresh: async () => { kimiCalls += 1; return gateCredential(NOW + 3_600_000); },
-    });
-    assert.equal(kimi.refreshed, true);
-    assert.equal(kimiCalls, 1);
-  });
-
   it('gate refreshes a credential with unknown expiry before delivering it (D-B55)', async () => {
     const { expiresAt: _omitted, ...unknownExpiry } = gateCredential(0);
     const db = {

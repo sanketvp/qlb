@@ -46,7 +46,6 @@ type JsonObject = Record<string, unknown>;
 
 function isPiSingleProvider(value: string): value is PiSingleProvider { return (PI_SINGLE_PROVIDERS as readonly string[]).includes(value); }
 function isProvider(value: string): value is PiMigrateProvider { return (PI_MIGRATE_PROVIDERS as readonly string[]).includes(value); }
-export function assertPiSingleProvider(value: string): asserts value is PiSingleProvider { if (!isPiSingleProvider(value)) throw new Error('provider must be xai, kimi-coding, or openrouter'); }
 export function assertPiMigrateProvider(value: string): asserts value is PiMigrateProvider { if (!isProvider(value)) throw new Error('provider must be xai, kimi-coding, openrouter, openai-codex, or anthropic'); }
 function isNoImportProvider(provider: PiMigrateProvider): provider is 'openai-codex' | 'anthropic' { return provider === 'openai-codex' || provider === 'anthropic'; }
 function refusal(code: string, detail?: string): Error { return Object.assign(new Error(detail ? `${code}: ${detail}` : code), { code, exitCode: 3 }); }

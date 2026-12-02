@@ -98,7 +98,7 @@ describe('latch', () => {
     const stop1 = event('latch-set', T0 + 1);
     const stop2 = event('latch-set', T0 + 2);
     const latched = deriveLatch({ status: 'readable', events: [s, stop1, stop2] });
-    assert.deepEqual(latched, { state: 'latched', newestStopId: stop2.id, stopIds: [stop1.id, stop2.id] });
+    assert.deepEqual(latched, { state: 'latched', newestStopId: stop2.id });
     const partial = event('latch-clear', T0 + 3, { throughId: stop1.id });
     assert.equal(deriveLatch({ status: 'readable', events: [s, stop1, stop2, partial] }).state, 'latched');
     const full = event('latch-clear', T0 + 4, { throughId: stop2.id });
@@ -112,7 +112,7 @@ describe('latch', () => {
     const clear = event('latch-clear', T0 + 3, { throughId: stop1.id });
     const stop2 = event('latch-set', T0 + 4);
     assert.deepEqual(deriveLatch({ status: 'readable', events: [s, stop1, clear, stop2] }),
-      { state: 'latched', newestStopId: stop2.id, stopIds: [stop2.id] });
+      { state: 'latched', newestStopId: stop2.id });
     assert.equal(deriveLatch({ status: 'readable', events: [event('stage-close', T0, { stage: 1, frozenStatus: 'pass' })] }).state, 'armed');
     assert.equal(deriveLatch({ status: 'readable', events: [event('initialize-required', T0), event('initialize', T0 + 1)] }).state, 'unarmed');
   });

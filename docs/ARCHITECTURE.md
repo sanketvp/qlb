@@ -185,7 +185,7 @@ Rollback waits up to 30 s for a live lease to end and then refuses with `refresh
 - After the Keychain write and before the commit, the Keychain generation is ahead of the journal. `genericBaseline` moves the journal forward on the next consume, without a network call.
 - After the provider spent the token and before QLB stored or stashed the successor, the grant is lost. QLB defers `SIGTERM` and `SIGINT` through this window. A hard kill, a power loss, a response that never arrives, or a failure of both the write and the stash still reaches it. The next refresh then gets `invalid_grant`, fails with `refresh-dead`, and records a re-login (`src/relogin.ts`).
 
-For xAI and Kimi Coding, reads take no refresh lock. `qlb gate` refreshes their tokens only when 60 s or less is left, or the expiry is unknown (`src/pi-gate.ts`). The ten-minute refresh in `src/auto/xai.ts` and `src/auto/kimi-coding.ts` is not wired into `qlb auto`: `AUTO_BINDINGS` in `src/auto.ts` lists only `anthropic`. The proxy never refreshes a grant. It reads the stored credential and handles a `401` as described next.
+For xAI and Kimi Coding, reads take no refresh lock. `qlb gate` refreshes their tokens only when 60 s or less is left, or the expiry is unknown (`src/pi-gate.ts`). `qlb auto` does not refresh them: `AUTO_BINDINGS` in `src/auto.ts` lists only `anthropic`. The proxy never refreshes a grant. It reads the stored credential and handles a `401` as described next.
 
 ### Native credential drift and resync
 
