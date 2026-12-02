@@ -13,7 +13,7 @@ import { isCredentialNotFound } from './credential-backends';
 import { isNativeOpenRouterKeyNotFound, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { qlbHomeDir } from './home';
 import { isValidEntry } from './pi-handback-source';
-import { isPiPlaceholder, piPlaceholder, type PiAuthLockPaths } from './pi-placeholder';
+import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
 import { genericHoldsSharedItem, resolveSingleGrantKeychain, sharedSingleGrantCoords, singleJournalAccount } from './single-grant-ownership';
 import type { Store } from './store';
 
@@ -29,6 +29,7 @@ type CrashPoint = 'baseline' | 'credential-saved' | 'placeholder' | 'publishing'
 
 export interface PiMigratePaths { authJsonPath: string; ownerPath: string; journalPath: string; baselineDir: string; poolFilePath: string; poolLockDir: string; extensionsDir: string; disabledExtensionsDir: string; }
 export interface AuthLockTiming { staleMs?: number; retries?: number; retryMs?: number; now?: () => number; }
+type PiAuthLocks = <T>(path: string, fn: (refresh: () => void, target: string) => T) => T;
 export interface PiMigrateDeps {
   keychain: Pick<KeychainBackend, 'getSync' | 'setSync' | 'deleteSync'>;
   store?: Pick<Store, 'getMigration' | 'getConfig' | 'setConfig' | 'recordLineage' | 'upsertAccount' | 'getAccount' | 'setAccountStatus' | 'listAnthropicSlotLineageChains' | 'replacePiExportTargets' | 'listPiExportTargets' | 'getActiveLogin'>;
@@ -199,10 +200,10 @@ function lockLostError(detail = '', cause?: Error): Error { return Object.assign
  * P7a-r-Q2: run fn under the auth lock; a lost lock exits 3 before the run's first write and 1 once a write may have landed.
  * Every write is preceded by a passing refresh(), so "a refresh passed" over-reports writes, never under-reports them.
  */
-export function underAuthLock<T>(lock: NonNullable<PiMigrateDeps['withAuthLock']>, authPath: string, fn: (refresh: () => void) => T): T {
+export function underAuthLock<T>(lock: PiAuthLocks, authPath: string, fn: (refresh: () => void, target: string) => T): T {
   let wrote = false;
   try {
-    return lock(authPath, (refresh) => fn(() => { refresh(); wrote = true; }));
+    return lock(authPath, (refresh, target) => fn(() => { refresh(); wrote = true; }, target));
   } catch (error) {
     if ((error as { code?: unknown }).code === 'pi-auth-lock-lost') Object.assign(error as object, { exitCode: wrote ? 1 : 3 });
     throw error;
@@ -316,16 +317,21 @@ export function withPiAuthLock<T>(authPath: string, fn: (refresh: () => void) =>
 }
 
 /** Pi before 1.5.1 locks the auth.json path and later versions lock its link target, so a symlinked file needs both. */
-export function withPiAuthLocks<T>({ path, target }: PiAuthLockPaths, fn: (refresh: () => void) => T, timing: AuthLockTiming = {}): T {
-  return withPiAuthLock(path, (refreshLink) => target === path
-    ? fn(refreshLink)
-    : withPiAuthLock(target, (refreshTarget) => fn(() => { refreshLink(); refreshTarget(); }), timing), timing);
+export function withPiAuthLocks<T>({ path, target: given }: { path: string; target?: string }, fn: (refresh: () => void, target: string) => T, timing: AuthLockTiming = {}): T {
+  return withPiAuthLock(path, (refreshLink) => {
+    const target = given ?? publishTarget(path);
+    return target === path
+      ? fn(refreshLink, target)
+      : withPiAuthLock(target, (refreshTarget) => fn(() => { refreshLink(); refreshTarget(); }, target), timing);
+  }, timing);
 }
 
 function underPiAuthLocksAtTarget<T>(paths: PiMigratePaths, deps: PiMigrateDeps, fn: (refresh: () => void, paths: PiMigratePaths) => T): T {
-  const target = publishTarget(paths.authJsonPath);
-  const lock = deps.withAuthLock ?? ((path, run) => withPiAuthLocks({ path, target }, run, deps.authLockTiming));
-  return underAuthLock(lock, paths.authJsonPath, (refresh) => fn(refresh, { ...paths, authJsonPath: target }));
+  const seam = deps.withAuthLock;
+  const lock: PiAuthLocks = seam
+    ? (path, run) => seam(path, (refresh) => run(refresh, publishTarget(path)))
+    : (path, run) => withPiAuthLocks({ path }, run, deps.authLockTiming);
+  return underAuthLock(lock, paths.authJsonPath, (refresh, target) => fn(refresh, { ...paths, authJsonPath: target }));
 }
 
 /** Resolve symlinks even for a not-yet-created leaf, then probe its real parent. */
