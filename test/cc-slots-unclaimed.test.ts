@@ -497,12 +497,12 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     await assert.rejects(slots.adoptStashedSuccessor('account-a'), /unclaimed credential unavailable/);
   });
 
-  it('removes a matching stash that is not strictly newer than the installed primary', async () => {
+  it('removes a matching stash that kept the refresh token and is not strictly newer than the installed primary', async () => {
     const warnings: string[] = [];
     const { slots, backend, stashDir } = fixture({ warn: (message) => warnings.push(message) });
     await slots.createSlot({ accountId: 'account-a', credential: credential('one', 2_000), source: 'cswap-import' });
     const current = (await slots.readSlot('account-a')).fingerprint;
-    await slots.stashUnclaimed('obsolete-stash', credential('issued', 2_000), current, 'account-a');
+    await slots.stashUnclaimed('obsolete-stash', credentialWithRefresh('issued', 'refresh-one', 2_000), current, 'account-a');
 
     assert.equal(await slots.adoptStashedSuccessor('account-a'), null);
     await assert.rejects(backend.get('qlb:anthropic:unclaimed:obsolete-stash', 'qlb'));

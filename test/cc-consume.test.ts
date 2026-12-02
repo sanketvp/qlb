@@ -581,3 +581,67 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     assert.notEqual(result.kind, 'refreshed');
   });
 });
+
+describe('Claude stash adoption keeps a successor whose refresh token was rotated, whatever its expiry', () => {
+  /** Each refresh token works once, as Anthropic's token endpoint does. */
+  function rotatingServer(expiresInS: number) {
+    const posted: string[] = [];
+    return {
+      posted,
+      postRefresh: async (request: { body?: string }) => {
+        const token = JSON.parse(request.body!).refresh_token as string;
+        const spent = posted.includes(token);
+        posted.push(token);
+        if (spent) return { status: 400, body: '{"error":"invalid_grant"}' };
+        return { status: 200, body: JSON.stringify({ access_token: `access-issued-${posted.length}`, refresh_token: `refresh-issued-${posted.length}`, expires_in: expiresInS }) };
+      },
+    };
+  }
+
+  for (const { name, leftMs, issuedS } of [
+    { name: '30 s left and a 10 s successor', leftMs: 30_000, issuedS: 10 },
+    { name: '30 min left and a 10 min successor', leftMs: 30 * 60_000, issuedS: 10 * 60 },
+  ]) {
+    it(`adopts the successor a failed slot write stashed (${name}): the spent token is sent once and nothing is struck`, async () => {
+      class FailingSlotBackend implements ClaudeSlotBackend {
+        readonly inner = new MockKeychain();
+        failSlotWrite = false;
+        async get(service: string, account: string): Promise<string> { return this.inner.get(service, account); }
+        async set(service: string, account: string, value: string): Promise<void> {
+          if (this.failSlotWrite && service === 'qlb:anthropic:account-a') throw new Error('fixture persist failure');
+          return this.inner.set(service, account, value);
+        }
+        async delete(service: string, account: string): Promise<void> { return this.inner.delete(service, account); }
+      }
+      const backend = new FailingSlotBackend();
+      const slots = new ClaudeSlots({ backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(mkdtempSync(join(tmpdir(), 'qlb-cc-consume-')), 'unclaimed'), now: () => NOW });
+      const before = credential('before', NOW + leftMs);
+      await slots.createSlot({ accountId: 'account-a', credential: before, source: 'cswap-import' });
+      const server = rotatingServer(issuedS);
+      const deps: ConsumeGateDeps = {
+        slots, now: () => NOW, withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(),
+        postRefresh: server.postRefresh, stashTimestamp: () => 'fixture-stash',
+      };
+      backend.failSlotWrite = true;
+      await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: before });
+      backend.failSlotWrite = false;
+      const second = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: before });
+      assert.deepEqual(server.posted.filter((token) => token === 'refresh-before'), ['refresh-before']);
+      assert.notEqual(second.kind, 'dead');
+      assert.equal(slots.getSlot('account-a')!.dead, false);
+      assert.notEqual(JSON.parse((await slots.readSlot('account-a')).credential).claudeAiOauth.refreshToken, 'refresh-before');
+      if (issuedS * 1000 > 5 * 60_000) assert.deepEqual(server.posted, ['refresh-before']);
+    });
+  }
+
+  it('still drops a stash that kept the refresh token and expires no later than the slot', async () => {
+    const stashDir = join(mkdtempSync(join(tmpdir(), 'qlb-cc-consume-')), 'unclaimed');
+    const slots = new ClaudeSlots({ backend: new MockKeychain(), repository: new InMemoryClaudeSlotRepository(), stashDir, now: () => NOW });
+    const current = credential('before', NOW + 30_000);
+    await slots.createSlot({ accountId: 'account-a', credential: current, source: 'cswap-import' });
+    await slots.stashUnclaimed('fixture-stash', buildCredential('kept', { refreshToken: 'refresh-before', expiresAt: NOW + 10_000 }), slots.getSlot('account-a')!.fingerprint!, 'account-a');
+    assert.equal(await slots.adoptStashedSuccessor('account-a'), null);
+    assert.equal((await slots.readSlot('account-a')).credential, current);
+    assert.deepEqual(await ClaudeSlots.listUnclaimedStashIndex(stashDir), []);
+  });
+});

@@ -1323,8 +1323,10 @@ export class ClaudeSlots {
           // consumedFp is the spent refresh-token lineage. The content hash is
           // strictly the post-POST CAS guard and never an adoption key.
           if (record.consumedFp !== currentFingerprint) continue;
+          // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
+          const rotated = this.fingerprint(record.credential) !== currentFingerprint;
           const successorExpiry = credentialExpiry(record.credential);
-          if (successorExpiry != null && currentExpiry != null && successorExpiry <= currentExpiry) {
+          if (!rotated && successorExpiry != null && currentExpiry != null && successorExpiry <= currentExpiry) {
             await this.deleteUnclaimed(entry.stashId);
             await removeStash(this.indexRoot(), entry, this.indexOptions());
             this.warn(`stash-obsolete ${entry.stashId} not-newer-than-primary`);
