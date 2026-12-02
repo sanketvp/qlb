@@ -13,7 +13,7 @@ node dist/cli.js release install
 qlb pi deploy
 ```
 
-`npm test` rebuilds, compiles `tsconfig.test.json` into `dist-test/`, and runs `node --test dist-test/test/*.test.js` with `QLB_TEST_MODE=1` and a temporary `QLB_HOME`. `npm run typecheck:pi` typechecks this package and then the Pi extension against the Pi you run (`QLB_PI_PACKAGE_ROOT` when `pi` is a wrapper QLB cannot trace).
+`npm test` rebuilds, compiles `tsconfig.test.json` into `dist-test/`, and runs `node --test dist-test/test/*.test.js` with `QLB_TEST_MODE=1`, a temporary `QLB_HOME` and no `CODEX_HOME`, so a Codex login exported in your shell never reaches a test. `npm run typecheck:pi` typechecks this package and then the Pi extension against the Pi you run (`QLB_PI_PACKAGE_ROOT` when `pi` is a wrapper QLB cannot trace).
 
 `node dist/cli.js release install` publishes a clean `HEAD` to `~/.qlb/app/current`. A dirty worktree fails with `qlb release: source tree is dirty` (exit 1). A `--sha` that does not match the compiled build stamp exits 3 (`src/commands/release.ts`). `qlb pi deploy` copies that release's `extensions/qlb-pi` to `~/.pi/agent/extensions/qlb-pi` so `pi:extension` and `pi:extension-drift` can pass. Skip the last two commands when you are not publishing a release tree.
 
