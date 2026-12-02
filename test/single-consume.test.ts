@@ -16,6 +16,7 @@ import {
   SingleConsumeFailure,
   type OAuthCredential,
   type SingleConsumeStore,
+  type SingleRefreshResult,
 } from '../src/single-consume';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { refreshXaiCredential, XAI_CLIENT_ID, XAI_REFRESH_URL } from '../src/oauth/xai-refresh';
@@ -1283,7 +1284,7 @@ describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {
       const writer = new DatabaseSync(dbPath);
       const spent = new Set<string>();
       let posts = 0;
-      const refresh = async (credential: OAuthCredential): Promise<{ kind: 'dead' } | { kind: 'success'; credential: OAuthCredential }> => {
+      const refresh = async (credential: OAuthCredential): Promise<SingleRefreshResult> => {
         posts += 1;
         if (spent.has(credential.refresh)) return { kind: 'dead' };
         spent.add(credential.refresh);
