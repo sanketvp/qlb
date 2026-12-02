@@ -970,6 +970,12 @@ function credentialExpiry(credential: string): number | null {
   return typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? expiresAt : null;
 }
 
+export function sameTokenCopyIsNewer(copy: string, current: string): boolean {
+  const copyExpiry = credentialExpiry(copy);
+  const currentExpiry = credentialExpiry(current);
+  return copyExpiry != null && (currentExpiry == null || copyExpiry > currentExpiry);
+}
+
 function missingFile(error: unknown): boolean {
   return !!error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
@@ -1108,18 +1114,19 @@ export class ClaudeSlots {
     return result;
   }
 
-  async writeSlot(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }): Promise<void> {
+  async writeSlot(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }, cas?: { ifCurrent: string | null }): Promise<void> {
     assertSlotId(accountId);
     return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(
-      (onRollback) => this.writeSlotUnlocked(accountId, credential, transition, onRollback),
+      (onRollback) => this.writeSlotUnlocked(accountId, credential, transition, onRollback, cas),
     ));
   }
 
-  private async writeSlotUnlocked(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }, onRollback: RegisterRollback): Promise<void> {
+  private async writeSlotUnlocked(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }, onRollback: RegisterRollback, cas?: { ifCurrent: string | null }): Promise<void> {
     const slot = this.options.repository.getSlot(accountId);
     if (!slot) throw new Error('Claude slot not found');
     const nextFingerprint = this.fingerprint(credential);
     const existing = await this.readExistingCredential(accountId);
+    if (cas && existing !== cas.ifCurrent) throw new Error('Claude slot Keychain copy changed since it was read');
     // Fingerprints identify credential lineage, but refreshes may retain the
     // refresh token while changing access-token or expiry bytes. Only a full
     // byte-for-byte match is an idempotent write.
@@ -1376,7 +1383,6 @@ export class ClaudeSlots {
         const current = await this.readExistingCredential(accountId);
         if (current == null) return;
         const currentFingerprint = this.fingerprint(current);
-        const currentExpiry = credentialExpiry(current);
         for (const entry of await this.unclaimedEntries()) {
           if (entry.accountId != null && entry.accountId !== accountId) continue;
           let record: UnclaimedRecord;
@@ -1399,8 +1405,7 @@ export class ClaudeSlots {
           if (record.consumedFp !== currentFingerprint) continue;
           // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
           const rotated = this.fingerprint(record.credential) !== currentFingerprint;
-          const successorExpiry = credentialExpiry(record.credential);
-          if (!rotated && (successorExpiry == null || (currentExpiry != null && successorExpiry <= currentExpiry))) {
+          if (!rotated && !sameTokenCopyIsNewer(record.credential, current)) {
             await this.deleteUnclaimed(entry.stashId);
             await removeStash(this.indexRoot(), entry, this.indexOptions());
             this.warn(`stash-obsolete ${entry.stashId} not-newer-than-primary`);

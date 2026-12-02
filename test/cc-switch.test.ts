@@ -381,6 +381,8 @@ async function transactionFixture(options: { live?: string; target?: string; tar
       recordClaudeSwitchRefusal: (row) => { refusals.push(row); rows.push({ ...row, outcome: 'refused' }); return refusals.length; },
       findCommittedSwitchByAttempt: () => null,
       commitClaudeSwitch: (row) => { committed = row; active = row.toAccount; return 42; },
+      listLineageTransitions: () => [],
+      getSlotLineage: () => null,
     },
     slots, live: { backend, paths, account: 'fixture-user' },
     readConfig: (path) => JSON.parse(readFileSync(path, 'utf8')),
@@ -994,7 +996,7 @@ describe('Claude switch transaction (K5-5)', () => {
   it('TestDirectActivationPreservation', async () => {
     const subject = await transactionFixture();
     const original = await subject.slots.readSlot('account-a', { fresh: true });
-    const family = JSON.stringify({ claudeAiOauth: { accessToken: 'outgoing-access-successor', refreshToken: 'outgoing-refresh', expiresAt: NOW + 60 * 60_000 } });
+    const family = JSON.stringify({ claudeAiOauth: { accessToken: 'outgoing-access-successor', refreshToken: 'outgoing-refresh', expiresAt: NOW + 60 * 60_000 + 1 } });
     await subject.backend.set(subject.paths.keychainService, 'fixture-user', family);
     assert.equal((await switchClaude(subject.deps, manual)).outgoingKind, 'own-family');
     assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, family);
@@ -1005,11 +1007,13 @@ describe('Claude switch transaction (K5-5)', () => {
   it('TestSwitchUnreadableBackup', async () => {
     const live = credential('diverged'); const subject = await transactionFixture({ live });
     const original = subject.slots.readSlot.bind(subject.slots);
+    const before = (await original('account-a', { fresh: true })).credential;
     subject.slots.readSlot = async (id, options) => id === 'account-a' ? Promise.reject(new Error('unreadable')) : original(id, options);
     subject.deps.resolveProfile = async () => { throw new Error('profile unavailable'); };
-    assert.equal((await switchClaude(subject.deps, manual)).outgoingKind, 'unresolved');
+    const result = await switchClaude(subject.deps, manual);
+    assert.deepEqual({ outcome: result.outcome, reason: result.reason, outgoingKind: subject.rows.at(-1)?.outgoingKind }, { outcome: 'failed', reason: 'outgoing-backup-failed', outgoingKind: 'unresolved' });
     subject.slots.readSlot = original;
-    assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, live);
+    assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, before);
   });
 
   it('TestSwitchSkipsBrokenSlots', async () => {

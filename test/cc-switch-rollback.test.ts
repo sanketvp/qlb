@@ -191,7 +191,7 @@ describe('Claude switch rollback (K8-2)', () => {
 
   it('rollback never reads the staged item and keeps a step-5 own-family adoption', async () => {
     const subject = await fixture();
-    const family = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_000 }, mcpOAuth: { machine: 'kept' } });
+    const family = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_001 }, mcpOAuth: { machine: 'kept' } });
     await subject.backend.set(subject.paths.keychainService, 'fixture-user', family);
     const stagedReads: string[] = [];
     subject.deps.live.backend = wrappedBackend(subject.backend, { get: async (service: string, account: string) => {
