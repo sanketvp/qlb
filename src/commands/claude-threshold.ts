@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { autoswitchLines, DEFAULT_AUTOSWITCH_SETTINGS, type AutoswitchSettings } from '../autoswitch';
+import { autoswitchLines, type AutoswitchSettings } from '../autoswitch';
 import { assertAdmittedInConnection } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStoreConnection, readAutoswitchSettings, readOnlySchemaRefusal } from '../store';
@@ -72,7 +72,6 @@ function stored(db: DatabaseSync): string[] {
 }
 
 function show(dbPath: string): string[] {
-  if (!existsSync(dbPath)) return render(DEFAULT_AUTOSWITCH_SETTINGS, []);
   const db = openStoreConnection(dbPath, true);
   try {
     return stored(db);
@@ -143,6 +142,10 @@ export async function runClaudeThresholdCommand(args: string[], ctx: CommandCont
     return 2;
   }
   if (request.kind === 'show') {
+    if (!existsSync(ctx.config.dbPath)) {
+      ctx.stderr('qlb claude threshold: refused: no-store');
+      return 3;
+    }
     for (const line of show(ctx.config.dbPath)) ctx.stdout(line);
     return 0;
   }

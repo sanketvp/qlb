@@ -239,7 +239,13 @@ function productionDryBinding(config: QlbConfig, now: () => number): DryBinding 
   const db = openStoreConnection(config.dbPath, true);
   const store = readOnlyStore(db, config.dbPath);
   const slots: Pick<ClaudeSlots, 'listSlots'> = { listSlots: () => readClaudeSlots(db) };
-  const models = anthropicModelScope(store);
+  let models: readonly string[];
+  try {
+    models = anthropicModelScope(store);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   return {
     close: () => db.close(),
     admit: () => assertAdmittedInConnection(db, 'auto:dry-run'),
