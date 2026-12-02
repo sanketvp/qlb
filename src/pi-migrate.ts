@@ -767,7 +767,6 @@ function lstatPresent(path: string): boolean {
   }
 }
 
-/** S49's owner-first Anthropic rollback; P7-8 later adds pool-file rewriting. */
 function rollbackAnthropic(paths: PiMigratePaths, link: string, deps: PiMigrateDeps, refresh: () => void): string[] {
   const store = deps.store!;
   const journal = readJournal(paths, 'anthropic');
