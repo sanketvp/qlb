@@ -1007,11 +1007,13 @@ describe('Claude switch transaction (K5-5)', () => {
   it('TestSwitchUnreadableBackup', async () => {
     const live = credential('diverged'); const subject = await transactionFixture({ live });
     const original = subject.slots.readSlot.bind(subject.slots);
+    const before = (await original('account-a', { fresh: true })).credential;
     subject.slots.readSlot = async (id, options) => id === 'account-a' ? Promise.reject(new Error('unreadable')) : original(id, options);
     subject.deps.resolveProfile = async () => { throw new Error('profile unavailable'); };
-    assert.equal((await switchClaude(subject.deps, manual)).outgoingKind, 'unresolved');
+    const result = await switchClaude(subject.deps, manual);
+    assert.deepEqual({ outcome: result.outcome, reason: result.reason, outgoingKind: subject.rows.at(-1)?.outgoingKind }, { outcome: 'failed', reason: 'outgoing-backup-failed', outgoingKind: 'unresolved' });
     subject.slots.readSlot = original;
-    assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, live);
+    assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, before);
   });
 
   it('TestSwitchSkipsBrokenSlots', async () => {
