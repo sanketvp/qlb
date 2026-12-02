@@ -28,7 +28,6 @@ const WRAPPER = join(ROOT, 'harness', 'claude');
 
 const temps: string[] = [];
 const children: ChildProcess[] = [];
-const ports: number[] = [];
 
 function closePipes(child: ChildProcess): void {
   try { child.stdout?.destroy(); } catch { /* ignore */ }
@@ -38,11 +37,6 @@ function closePipes(child: ChildProcess): void {
 
 function pidsFromOutput(stdout: string): number[] {
   return stdout.split('\n').map((line) => Number(line.trim())).filter((n) => Number.isInteger(n) && n > 1);
-}
-
-function pidsOnPort(port: number): number[] {
-  const r = spawnSync('lsof', ['-ti', `tcp:${port}`], { encoding: 'utf8' });
-  return pidsFromOutput(r.stdout || '');
 }
 
 function pidsReferencing(path: string): number[] {
@@ -73,14 +67,7 @@ function killPid(pid: number): void {
   try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
 }
 
-function reapDir(dir: string, port?: number): void {
-  if (typeof port === 'number') {
-    for (const pid of pidsOnPort(port)) killPid(pid);
-  }
-  const info = join(dir, 'proxy.json');
-  if (existsSync(info)) {
-    for (const pid of pidsReferencing(info)) killPid(pid);
-  }
+function reapDir(dir: string): void {
   for (const proc of fixtureProxyProcs(dir)) killPid(proc.pid);
 }
 
@@ -105,7 +92,7 @@ async function assertCaseQuiet(dir: string, port: number): Promise<void> {
     if (!listening && refs.length === 0 && procs.length === 0) return;
     await delay(50);
   }
-  reapDir(dir, port);
+  reapDir(dir);
   assert.fail(`fixture still live for ${dir} port ${port}`);
 }
 
@@ -118,9 +105,6 @@ after(() => {
   for (const dir of temps) {
     leftover.push(...fixtureProxyProcs(dir).filter((p) => p.cmd.includes('cli.js proxy') || /\sproxy\s+--/.test(p.cmd)));
     reapDir(dir);
-  }
-  for (const port of ports) {
-    for (const pid of pidsOnPort(port)) killPid(pid);
   }
   try {
     assert.equal(
@@ -147,10 +131,7 @@ function freePort(): Promise<number> {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as AddressInfo).port;
-      server.close(() => {
-        ports.push(port);
-        resolve(port);
-      });
+      server.close(() => resolve(port));
     });
   });
 }
@@ -328,7 +309,7 @@ describe('fixture cleanup', () => {
     try {
       const bystanderOut = collect(bystander);
       await waitFor(() => bystanderOut.stdout.includes('READY'), 5_000, 'bystander connect');
-      reapDir(dir, port);
+      reapDir(dir);
       await waitExit(fixture, 5_000);
       await delay(200);
       assert.equal(bystander.signalCode, null);
@@ -691,7 +672,7 @@ print('SECOND_ACQUIRED')
     assert.notEqual(code, 0);
     console.log(o2.stdout.includes('ORPHAN_LISTEN=fail-closed') ? 'ORPHAN_LISTEN=fail-closed' : o2.stdout);
     assert.match(o2.stdout, /ORPHAN_LISTEN=fail-closed/);
-    for (const pid of pidsOnPort(port)) killPid(pid);
+    reapDir(dir);
     try { unlinkSync(marker); } catch { /* ignore */ }
     await waitExit(w1, 5_000).catch(() => undefined);
     await assertCaseQuiet(dir, port);
