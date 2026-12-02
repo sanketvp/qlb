@@ -1479,6 +1479,7 @@ describe('Pi migration S58 credential-first barrier', () => {
       fs.writeFileSync = (...args: any[]) => {
         if (!removedWhileWriting && String(args[0]).startsWith(`${lock}/`)) {
           removedWhileWriting = true;
+          rmSync(lock, { recursive: true });
           throw Object.assign(new Error('EINVAL: invalid argument, open'), { code: 'EINVAL' });
         }
         return realWriteFileSync(...args);
