@@ -2591,7 +2591,11 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
         const lock = `${authPath}.lock`;
         lockMtimes.push(statSync(lock).mtimeMs);
         utimesSync(lock, new Date(0), new Date(0));
-        if (sleeps === 3) writeFileSync(join(lock, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"pi-takeover"}\n');
+        if (sleeps === 3) {
+          rmSync(lock, { recursive: true });
+          mkdirSync(lock);
+          writeFileSync(join(lock, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"pi-takeover"}\n');
+        }
       },
     });
     try {

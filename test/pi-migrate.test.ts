@@ -88,6 +88,13 @@ const STORE_PICK_STUBS = {
 
 function gitInit(dir: string): void { execFileSync('git', ['init', '-q', dir]); }
 
+function replaceLockWithLiveHolder(authPath: string, nonce: string): void {
+  const lock = `${authPath}.lock`;
+  rmSync(lock, { recursive: true, force: true });
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce }));
+}
+
 function snapshotDirectory(path: string): Array<[string, Buffer]> | null {
   return existsSync(path)
     ? readdirSync(path).sort().map((name) => [name, readFileSync(join(path, name))])
@@ -1601,7 +1608,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         setSync(service: string, account: string, value: string) {
           h.keychain.setSync(service, account, value);
           // Barrier: holder B takes the lock over right after A's stash write.
-          if (service === kept.stashService) writeFileSync(lockOwner, JSON.stringify({ pid: process.pid, nonce: 'holder-b' }));
+          if (service === kept.stashService) replaceLockWithLiveHolder(h.paths.authJsonPath, 'holder-b');
         },
         getSync: h.keychain.getSync.bind(h.keychain),
         deleteSync(service: string, account: string) { deletes.push(`${service}/${account}`); h.keychain.deleteSync(service, account); },
@@ -1620,7 +1627,6 @@ describe('Pi migration S58 credential-first barrier', () => {
     const h = setup();
     try {
       const kept = plantKeptGenericCopy(h, 'xai');
-      const lockOwner = join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json');
       const deletes: string[] = [];
       let stashReads = 0;
       const keychain = {
@@ -1630,7 +1636,7 @@ describe('Pi migration S58 credential-first barrier', () => {
           // The presence check throws not-found above, so the first stash value read is the verify read.
           // Barrier: the read-back differs and holder B takes the lock over at the same moment.
           if (service !== kept.stashService || ++stashReads !== 1) return value;
-          writeFileSync(lockOwner, JSON.stringify({ pid: process.pid, nonce: 'holder-b' }));
+          replaceLockWithLiveHolder(h.paths.authJsonPath, 'holder-b');
           return value.slice(0, 10);
         },
         deleteSync(service: string, account: string) { deletes.push(`${service}/${account}`); h.keychain.deleteSync(service, account); },
@@ -1651,8 +1657,8 @@ describe('Pi migration S58 credential-first barrier', () => {
   });
 
   describe('P7a-r-Q2: pi-auth-lock-lost exits 3 before the first write and 1 once a write has landed', () => {
-    // Barrier: holder B takes the lock over by rewriting its owner file.
-    const takeOver = (path: string) => writeFileSync(join(`${path}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'holder-b' }));
+    // Barrier: holder B replaces the lock with its own.
+    const takeOver = (path: string) => replaceLockWithLiveHolder(path, 'holder-b');
     // Lock wrapper that lets B take over after A acquires the lock and before A runs.
     const takenOverOnEntry = <T>(path: string, fn: (refresh: () => void) => T): T => withPiAuthLock(path, (refresh) => { takeOver(path); return fn(refresh); });
     const lockLostWithExit = (exit: number) => (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost' && exitCodeForError(error) === exit;
@@ -1800,7 +1806,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         keychain: h.keychain,
         store: h.store,
         afterWrite: (point) => {
-          if (point === 'owner-entry') writeFileSync(owner, JSON.stringify({ pid: process.pid, nonce: 'foreign' }));
+          if (point === 'owner-entry') replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign');
         },
       }), /lock-lost/);
       assert.equal(existsSync(lock), true, 'a superseded holder must leave the new owner lock intact');
@@ -2142,7 +2148,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         keychain: h.keychain, store: h.store, enabledProviders: ALL,
         withAuthLock: (path, fn) => withPiAuthLock(path, fn),
         afterWrite: (point) => {
-          if (point === 'owner-entry') writeFileSync(join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' }));
+          if (point === 'owner-entry') replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign');
         },
       }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 1);
       assert.equal(placeholderPresent(h.paths, 'openai-codex'), true);
@@ -2388,7 +2394,7 @@ describe('Pi migration S58 credential-first barrier', () => {
       const h = setupAnthropicRollback(); try {
         assert.throws(() => rollbackPiSingleProvider('anthropic', h.paths, {
           keychain: h.keychain, store: h.store, enabledProviders: ALL, withAuthLock: (path, fn) => withPiAuthLock(path, fn),
-          afterWrite: (actual) => { if (actual === point) writeFileSync(join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' })); },
+          afterWrite: (actual) => { if (actual === point) replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign'); },
         }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 1);
         if (point === 'owner-entry') assert.equal(placeholderPresent(h.paths, 'anthropic'), true, point);
         if (point === 'entry-restored') { assert.equal(lstatPresent(h.disabledPool), true, point); assert.equal(lstatPresent(h.livePool), false, point); }
@@ -2691,7 +2697,7 @@ describe('Pi migration S58 credential-first barrier', () => {
     try {
       writeFileSync(h.paths.authJsonPath, JSON.stringify({ 'openai-codex': oauth('native') }), { mode: 0o600 });
       const takenOverOnEntry = <T,>(path: string, fn: (refresh: () => void) => T): T => withPiAuthLock(path, (refresh) => {
-        writeFileSync(join(`${path}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' }));
+        replaceLockWithLiveHolder(path, 'foreign');
         return fn(refresh);
       });
       assert.throws(() => migratePiSingleProvider('openai-codex', h.paths, { keychain: h.keychain, store: h.store, enabledProviders: ALL, withAuthLock: takenOverOnEntry }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 3);
@@ -2706,7 +2712,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         writeFileSync(h.paths.authJsonPath, JSON.stringify({ 'openai-codex': oauth('native') }), { mode: 0o600 });
         assert.throws(() => migratePiSingleProvider('openai-codex', h.paths, {
           keychain: h.keychain, store: h.store, enabledProviders: ALL, withAuthLock: (path, fn) => withPiAuthLock(path, fn),
-          afterWrite: (written) => { if (written === point) writeFileSync(join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' })); },
+          afterWrite: (written) => { if (written === point) replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign'); },
         }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 1);
       } finally { h.cleanup(); }
     });
