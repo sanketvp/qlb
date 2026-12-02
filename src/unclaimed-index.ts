@@ -1,10 +1,9 @@
-// Durable, non-secret discovery index for unclaimed credential stashes.
-// The credential bytes remain in the Keychain or the S36 fallback file.
-
+import { randomBytes } from 'node:crypto';
+import * as fsPromises from 'node:fs/promises';
 import { link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { chmodBestEffort, warnNotDurable } from './fsutil';
+import { chmodBestEffort, errno, warnNotDurable } from './fsutil';
 
 /**
  * Exact name of a Codex lock-loss emergency stash: defaultCodexStashId(now)
@@ -27,6 +26,14 @@ export interface UnclaimedIndexEntry {
   createdAt: number;
   /** Present only while the creating process has not durably stored the body. */
   pending?: number;
+}
+
+/** The row is written and readable, but a crash may still lose it. */
+export class UnsyncedIndexRowError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'unclaimed index row not synced', { cause });
+    this.name = 'UnsyncedIndexRowError';
+  }
 }
 
 export class InvalidUnclaimedIndexComponentError extends Error {
@@ -84,35 +91,49 @@ function parseEntry(text: string): UnclaimedIndexEntry {
   };
 }
 
-export async function privateDirectory(path: string): Promise<void> {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  chmodBestEffort(path, 0o700);
-}
-
 export interface UnclaimedIndexWriteOptions {
   replace?: boolean;
   /** Injectable for Windows behavior tests; defaults to the host platform. */
   platform?: NodeJS.Platform;
   /** Injectable directory sync for tests. */
-  directorySync?: (path: string) => Promise<void>;
+  directorySync?: (path: string) => Promise<void> | void;
 }
 
-export async function fsyncDirectory(path: string, options: UnclaimedIndexWriteOptions = {}): Promise<void> {
+type DirectorySyncOptions = Pick<UnclaimedIndexWriteOptions, 'platform' | 'directorySync'>;
+
+export async function fsyncDirectory(path: string, options: DirectorySyncOptions = {}): Promise<void> {
   // Node cannot fsync a directory handle on Windows. Its durability contract
   // is unavailable there, while other platforms must still surface failures.
   if ((options.platform ?? process.platform) === 'win32') return;
-  if (options.directorySync) return options.directorySync(path);
+  if (options.directorySync) {
+    await options.directorySync(path);
+    return;
+  }
   const handle = await open(path, 'r');
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
+async function syncOrWarn(path: string, options: DirectorySyncOptions): Promise<void> {
+  try {
+    await fsyncDirectory(path, options);
+  } catch (error) {
+    warnNotDurable(path, error);
+  }
+}
+
+export async function durablePrivateDirectory(path: string, options: DirectorySyncOptions = {}): Promise<void> {
+  const created = await mkdir(path, { recursive: true, mode: 0o700 });
+  chmodBestEffort(path, 0o700);
+  if (created === undefined) return;
+  for (let parent = dirname(path); ; parent = dirname(parent)) {
+    await syncOrWarn(parent, options);
+    if (parent === dirname(created) || parent === dirname(parent)) return;
+  }
+}
+
 async function syncRowDirectories(dir: string, options: UnclaimedIndexWriteOptions): Promise<void> {
   await fsyncDirectory(dir, options);
-  try {
-    await fsyncDirectory(dirname(dir), options);
-  } catch (error) {
-    warnNotDurable(dirname(dir), error);
-  }
+  await syncOrWarn(dirname(dir), options);
 }
 
 /**
@@ -122,7 +143,7 @@ async function syncRowDirectories(dir: string, options: UnclaimedIndexWriteOptio
  */
 async function writeEntry(path: string, contents: string, options: UnclaimedIndexWriteOptions): Promise<void> {
   const dir = join(path, '..');
-  await privateDirectory(dir);
+  await durablePrivateDirectory(dir, options);
   const temporary = `${path}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
   const handle = await open(temporary, 'wx', 0o600);
   try {
@@ -134,14 +155,17 @@ async function writeEntry(path: string, contents: string, options: UnclaimedInde
   try {
     if (options.replace) await rename(temporary, path);
     else await link(temporary, path);
-    chmodBestEffort(path, 0o600);
-    await syncRowDirectories(dir, options);
   } catch (error) {
-    const foundExistingRow = (error as NodeJS.ErrnoException).code === 'EEXIST';
-    if (foundExistingRow) await syncRowDirectories(dir, options);
+    if (errno(error) === 'EEXIST') await syncRowDirectories(dir, options);
     throw error;
   } finally {
     await rm(temporary, { force: true });
+  }
+  chmodBestEffort(path, 0o600);
+  try {
+    await syncRowDirectories(dir, options);
+  } catch (error) {
+    throw new UnsyncedIndexRowError(error);
   }
 }
 
@@ -212,4 +236,112 @@ export async function removeStash(
     if (error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw new Error('unable to remove unclaimed index entry');
   }
+}
+
+export interface StashFileOps {
+  open(path: string, flags: string, mode?: number): Promise<{
+    writeFile(data: string, encoding: 'utf8'): Promise<void>;
+    sync(): Promise<void>;
+    close(): Promise<void>;
+  }>;
+  link(existingPath: string, newPath: string): Promise<void>;
+  readFile(path: string, encoding: 'utf8'): Promise<string>;
+  readdir(path: string): Promise<string[]>;
+  rm(path: string, options: { force: boolean }): Promise<void>;
+}
+
+export interface StashFileOptions extends DirectorySyncOptions {
+  files?: StashFileOps;
+}
+
+/** Stash id to the pid of a writer that may still link its temp. */
+export type LiveStashWriters = Map<string, number>;
+
+const STASH_TEMP = /^([^.].*)\.json\.tmp\.([1-9]\d*)\.[0-9a-f]+$/;
+
+function stashBodyPath(dir: string, stashId: string): string {
+  return join(dir, `${stashId}.json`);
+}
+
+export async function writeStashBody(dir: string, stashId: string, text: string, options: StashFileOptions = {}): Promise<void> {
+  const files = options.files ?? fsPromises;
+  await durablePrivateDirectory(dir, options);
+  const path = stashBodyPath(dir, stashId);
+  const temporary = `${path}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`;
+  const dropTemp = () => files.rm(temporary, { force: true }).catch(() => {});
+  const handle = await files.open(temporary, 'wx', 0o600);
+  try {
+    await handle.writeFile(text, 'utf8');
+  } catch (error) {
+    await handle.close().catch(() => {});
+    await dropTemp();
+    throw error;
+  }
+  let unsynced: { error: unknown } | undefined;
+  try { await handle.sync(); } catch (error) { unsynced = { error }; }
+  try { await handle.close(); } catch (error) { unsynced ??= { error }; }
+  try {
+    await files.link(temporary, path);
+  } catch (error) {
+    if (errno(error) === 'EEXIST') await dropTemp();
+    throw error;
+  }
+  await dropTemp();
+  await syncOrWarn(dir, options);
+  await syncOrWarn(dirname(dir), options);
+  if (unsynced) throw unsynced.error;
+}
+
+export interface StashTempRecoveryOptions extends StashFileOptions {
+  ownerFinished(pid: number): boolean;
+  isComplete(text: string): boolean;
+}
+
+export async function recoverStashTemps(dir: string, options: StashTempRecoveryOptions): Promise<LiveStashWriters> {
+  const files = options.files ?? fsPromises;
+  let names: string[];
+  try {
+    names = await files.readdir(dir);
+  } catch (error) {
+    if (errno(error) === 'ENOENT') return new Map();
+    throw error;
+  }
+  const running: LiveStashWriters = new Map();
+  let recovered = false;
+  for (const name of names) {
+    const match = STASH_TEMP.exec(name);
+    if (!match) continue;
+    const stashId = match[1]!;
+    const pid = Number(match[2]);
+    if (!options.ownerFinished(pid)) {
+      running.set(stashId, pid);
+      continue;
+    }
+    const temporary = join(dir, name);
+    let text: string;
+    try {
+      text = await files.readFile(temporary, 'utf8');
+    } catch (error) {
+      if (errno(error) === 'ENOENT') continue;
+      throw error;
+    }
+    if (options.isComplete(text)) await publishRecoveredBody(files, temporary, stashBodyPath(dir, stashId), text);
+    await files.rm(temporary, { force: true }).catch(() => {});
+    recovered = true;
+  }
+  if (recovered) await syncOrWarn(dir, options);
+  return running;
+}
+
+async function publishRecoveredBody(files: StashFileOps, temporary: string, path: string, text: string): Promise<void> {
+  try {
+    await files.link(temporary, path);
+  } catch (error) {
+    if (publishedByAnotherReader(error)) return;
+    if (errno(error) !== 'EEXIST' || await files.readFile(path, 'utf8') !== text) throw error;
+  }
+}
+
+function publishedByAnotherReader(linkError: unknown): boolean {
+  return errno(linkError) === 'ENOENT';
 }

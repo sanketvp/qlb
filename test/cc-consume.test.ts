@@ -668,6 +668,11 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     mkdirSync(f.stashDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(f.stashDir, `${stashId}.json`), typeof body === 'string' ? body : JSON.stringify(body), { mode: 0o600 });
   };
+  const stashTemp = (f: SpendFixture, writerPid: number): void => {
+    mkdirSync(f.stashDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(f.stashDir, `stash-a.json.tmp.${writerPid}.0123456789abcdef`),
+      JSON.stringify({ credential: credential('rt2'), consumedFp: fp('rt1'), accountId: 'account-a' }), { mode: 0o600 });
+  };
   const locations: { where: string; held: boolean; seed: (f: SpendFixture) => Promise<(() => void) | void> }[] = [
     { where: 'the Keychain\'s previous item', held: true, seed: async (f) => { await f.backend.set('qlb:anthropic:account-a:prev', 'qlb', credential('rt2')); } },
     { where: 'the slot row\'s previous lineage', held: true, seed: async (f) => {
@@ -705,6 +710,12 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
       await recordStash(f.stashDir, {
         provider: 'anthropic', accountId: 'account-a', stashId: 'stash-a', consumedFp: fp('rt8'), location: 'keychain', createdAt: NOW, pending: process.pid,
       });
+    } },
+    { where: 'the fallback temp of a writer still running', held: true, seed: async (f) => {
+      stashTemp(f, process.pid);
+    } },
+    { where: 'the fallback temp a killed writer never linked', held: true, seed: async (f) => {
+      stashTemp(f, spawnSync(process.execPath, ['-e', '']).pid);
     } },
     { where: 'a Pi export record', held: true, seed: async (f) => {
       execute(f.dbPath, `INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at)
