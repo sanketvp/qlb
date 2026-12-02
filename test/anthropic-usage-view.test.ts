@@ -91,6 +91,25 @@ describe('QLB-owned Anthropic store projection', () => {
     assert.deepEqual(readAnthropicUsagePollFreshness(dbPath, NOW_S), { hasPolls: true, fresh: false });
   });
 
+  it('gives doctor and status the same answer for a fresh no-limit poll with no other window', () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'qlb-anthropic-freshness-')), 'qlb.db');
+    const store = openStore(dbPath);
+    try {
+      store.recordUsagePollResult('anthropic', 'ultra', { attemptedAt: NOW_S, status: 'ok', readings: {} });
+    } finally {
+      store.close();
+    }
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(`INSERT INTO claude_slots (account_id, slot_num, config_json, fingerprint, added_at)
+        VALUES ('ultra', 1, '{}', 'fp-ultra', 1)`).run();
+    } finally {
+      db.close();
+    }
+    assert.equal(readAnthropicStoreSnapshots(dbPath, NOW_S)?.snapshots[0]?.noFiveHourLimit, true);
+    assert.deepEqual(readAnthropicUsagePollFreshness(dbPath, NOW_S), { hasPolls: true, fresh: true });
+  });
+
   it('retains a backoff-protected poll as stale', () => {
     const store = openStore(':memory:');
     try {

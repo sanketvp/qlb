@@ -81,6 +81,15 @@ describe('provider routing authority', () => {
     }
   });
 
+  it('keeps a Kimi window without a usable limit non-actionable', () => {
+    const snapshot: AccountSnapshot = {
+      accountId: 'kimi', provider: 'kimi-coding', label: 'kimi',
+      buckets: { '5h': direct(10), weekly: { ...direct(), usedPct: null, limit: 0, remaining: 0 } },
+    };
+    assert.equal(resolveFromSnapshots({ model: 'kimi-k3', snapshots: [snapshot] }).ok, false);
+    assert.equal(explainWhy({ model: 'kimi-k3', snapshots: [snapshot] }).losers[0]?.detail, 'non-actionable: non-actionable weekly reading');
+  });
+
   it('routes fresh direct provider readings and reserves EXHAUSTED for direct evidence', () => {
     const available = resolveFromSnapshots({
       model: 'claude-sonnet-5',
