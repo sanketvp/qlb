@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { qlbHomeDir } from './home';
 import { currentReleaseSha, releaseDigest } from './release';
+import { withPiAuthLock } from './pi-migrate';
 import { openStore } from './store';
 
 export interface PiDeployPlan {
@@ -128,6 +129,7 @@ function replaceDeployment(
   ownerDocumentTarget: string,
   rename: typeof renameSync,
   deviceOf: (path: string) => number,
+  beforePublish: () => void,
 ): void {
   const extensionParent = dirname(target);
   const stagingRoot = join(dirname(dirname(target)), '.qlb-pi-staging');
@@ -158,6 +160,7 @@ function replaceDeployment(
     cpSync(source, staging, { recursive: true, dereference: true, errorOnExist: true, force: false });
     cpSync(redactSource, stagedRedact, { dereference: true, errorOnExist: true, force: false });
     cpSync(ownerDocumentSource, stagedOwnerDocument, { dereference: true, errorOnExist: true, force: false });
+    beforePublish();
     if (existsSync(target)) { rename(target, previous); movedPrevious = true; }
     if (existsSync(redactTarget)) { rename(redactTarget, previousRedact); movedPreviousRedact = true; }
     if (existsSync(ownerDocumentTarget)) { rename(ownerDocumentTarget, previousOwnerDocument); movedPreviousOwnerDocument = true; }
@@ -197,29 +200,41 @@ export function deployPiExtension(options: PiDeployOptions): PiDeployResult {
   const plan = piDeployPlan(options);
   if (options.dryRun) return { ...plan, dryRun: true };
 
+  const locks = join(dirname(options.dbPath), 'locks');
+  mkdirSync(locks, { recursive: true, mode: 0o700 });
+  try {
+    return withPiAuthLock(join(locks, 'pi-deploy'), () => publishAndRecord(options, plan));
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 'pi-auth-locked') throw new Error('another qlb pi deploy is running; try again when it finishes');
+    throw error;
+  }
+}
+
+/** Marks the deployment pending before the first installed file moves, and records it once every file is in place. */
+function publishAndRecord(options: PiDeployOptions, plan: PiDeployPlan): PiDeployResult {
   const releaseRoot = dirname(dirname(plan.source));
-  const redactSource = join(releaseRoot, 'src', 'redact.ts');
-  const ownerDocumentSource = join(releaseRoot, 'src', 'pi-owner-document.ts');
   const sharedSrcDir = piSharedSrcDirFor(plan.target);
-  const redactTarget = join(sharedSrcDir, 'redact.ts');
-  const ownerDocumentTarget = join(sharedSrcDir, 'pi-owner-document.ts');
-  replaceDeployment(
-    plan.source,
-    redactSource,
-    ownerDocumentSource,
-    plan.target,
-    redactTarget,
-    ownerDocumentTarget,
-    options.rename ?? renameSync,
-    options.deviceOf ?? ((path) => statSync(path).dev),
-  );
-  const deployedAt = Math.floor((options.now ?? Date.now)() / 1000);
   const store = openStore(options.dbPath);
   try {
-    store.setConfig('pi.deployedAt', String(deployedAt));
-    store.setConfig('pi.extensionHash', plan.hash);
+    replaceDeployment(
+      plan.source,
+      join(releaseRoot, 'src', 'redact.ts'),
+      join(releaseRoot, 'src', 'pi-owner-document.ts'),
+      plan.target,
+      join(sharedSrcDir, 'redact.ts'),
+      join(sharedSrcDir, 'pi-owner-document.ts'),
+      options.rename ?? renameSync,
+      options.deviceOf ?? ((path) => statSync(path).dev),
+      () => store.setConfig('pi.deployPending', plan.hash),
+    );
+    const deployedAt = Math.floor((options.now ?? Date.now)() / 1000);
+    store.runImmediate(() => {
+      store.setConfig('pi.deployedAt', String(deployedAt));
+      store.setConfig('pi.extensionHash', plan.hash);
+      store.setConfig('pi.deployPending', '');
+    });
+    return { ...plan, deployedAt, dryRun: false };
   } finally {
     store.close();
   }
-  return { ...plan, deployedAt, dryRun: false };
 }

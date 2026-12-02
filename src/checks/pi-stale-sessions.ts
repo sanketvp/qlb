@@ -25,14 +25,15 @@ function listProcesses(): string {
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 5_000,
     maxBuffer: 64 * 1024 * 1024,
-    // Some locales print lstart in an order parseProcesses rejects. TZ stays local, as Date.parse reads it.
-    env: { ...process.env, LC_ALL: 'C' },
+    // parseProcesses reads lstart in the C locale's field order, as UTC.
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
   });
 }
 
 function isPiCommand(command: string): boolean {
-  const argv0 = command.trim().split(/\s+/, 1)[0]?.split(/[\\/]/).pop();
-  return argv0 === 'pi' || argv0 === 'pi-rpc'
+  const [argv0, ...args] = command.trim().split(/\s+/).map((arg) => arg.split(/[\\/]/).pop());
+  const isPi = (name: string | undefined) => name === 'pi' || name === 'pi-rpc';
+  return isPi(argv0) || (argv0 === 'node' && args.some(isPi))
     || /(?:^|[\\/])node_modules[\\/]@earendil-works[\\/]pi-coding-agent(?:[\\/]|$)|(?:^|[\\/\s])@earendil-works[\\/]pi-coding-agent(?:[\\/\s]|$)/.test(command);
 }
 
@@ -47,7 +48,7 @@ function parseProcesses(output: string): { processes: PiProcess[]; malformed: bo
       malformed = true;
       continue;
     }
-    const startedAtMs = Date.parse(match[2]);
+    const startedAtMs = Date.parse(`${match[2]} UTC`);
     if (!Number.isFinite(startedAtMs)) {
       malformed = true;
       continue;
@@ -64,8 +65,8 @@ function toEpochMs(value: number): number {
   return value >= 1e11 ? value : value * 1_000;
 }
 
-/** Latest deployment or Anthropic migration time, in epoch milliseconds. */
-function deploymentThreshold(dbPath: string): number | null {
+/** Latest deployment or Anthropic migration time, in epoch milliseconds; `pending` while a deploy has not recorded. */
+function deploymentThreshold(dbPath: string): number | 'pending' | null {
   if (!existsSync(dbPath)) return null;
   try {
     const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -74,6 +75,7 @@ function deploymentThreshold(dbPath: string): number | null {
         const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value?: unknown } | undefined;
         return typeof row?.value === 'string' ? row.value : null;
       };
+      if (read('pi.deployPending')) return 'pending';
       const values = ['pi.deployedAt', 'pi.anthropic.migratedAt']
         .map(read)
         .filter((value): value is string => value != null)
@@ -94,6 +96,9 @@ export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorChe
   const threshold = deploymentThreshold(options.dbPath);
   if (threshold == null) {
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: Pi deployment or Anthropic migration time is absent' };
+  }
+  if (threshold === 'pending') {
+    return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: the last qlb pi deploy did not record; run qlb pi deploy again' };
   }
 
   let parsed: ReturnType<typeof parseProcesses>;
