@@ -9,7 +9,6 @@ import { createHash } from 'node:crypto';
 import { assertStoredReloginFields, isReloginEvidenceClass, reloginDetailFingerprint, reloginDetailValue } from './relogin-fields';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { pathToFileURL } from 'node:url';
 import { backup, DatabaseSync, type StatementSync } from 'node:sqlite';
 import { inspectAccountSafety, safetyRefusalMessage } from './accounts-prune';
 import { config } from './config';
@@ -454,17 +453,6 @@ export function openStoreConnection(dbPath: string, readOnly = false): DatabaseS
     try { db.close(); } catch { /* preserve the open error */ }
     throw error;
   }
-}
-
-/**
- * Opens a read-only connection that leaves no file behind. SQLite creates
- * -wal/-shm sidecars even for a read-only open; a live WAL is readable only
- * with its shared-memory companion, so immutable mode is used unless both
- * exist.
- */
-export function openStoreSnapshot(dbPath: string): DatabaseSync {
-  const liveWal = existsSync(`${dbPath}-wal`) && existsSync(`${dbPath}-shm`);
-  return openStoreConnection(liveWal ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`, true);
 }
 
 function ensurePrivateDir(dir: string): void {
