@@ -825,10 +825,18 @@ function ownerIsAlive(ownedName: string): boolean {
   return match === null || processIsAlive(Number(match[1]));
 }
 
+function ownNamespace(kind: 'pid' | 'time'): string {
+  try {
+    return readlinkSync(`/proc/self/ns/${kind}`);
+  } catch {
+    return '';
+  }
+}
+
 function processIdentity(pid: number): string {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return `${readlinkSync('/proc/self/ns/pid')} ${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`;
+    return `${ownNamespace('pid')} ${ownNamespace('time')} ${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`;
   } catch {
     return '';
   }
@@ -844,9 +852,10 @@ function holderIsLive(holderPath: string): boolean {
     if (errno(err) === 'ENOENT') return false;
     throw err;
   }
-  const [heldNs, heldStart] = started.split(' ');
-  const [currentNs, currentStart] = processIdentity(Number(OWNED_NAME.exec(name)?.[1])).split(' ');
-  return heldStart === undefined || currentStart === undefined || heldNs !== currentNs || heldStart === currentStart;
+  const [heldPidNs, heldTimeNs, heldStart] = started.split(' ');
+  const [pidNs, timeNs, currentStart] = processIdentity(Number(OWNED_NAME.exec(name)?.[1])).split(' ');
+  return heldStart === undefined || currentStart === undefined
+    || heldPidNs !== pidNs || heldTimeNs !== timeNs || heldStart === currentStart;
 }
 
 function removeDeadKeyLeftovers(keyPath: string): void {
