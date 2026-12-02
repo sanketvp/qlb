@@ -1,6 +1,6 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:2039-3513,7857-7946,8098-8180
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -22,7 +22,9 @@ import {
   type RefreshActiveLoginDeps,
   type RefreshOutcome,
 } from '../src/cc-resync';
-import { InMemoryCredentialBackend } from '../src/cc-credentials';
+import { consumeClaudeSlot } from '../src/cc-consume';
+import { InMemoryCredentialBackend, writeLiveClaudeCredentials } from '../src/cc-credentials';
+import { CREDENTIALS_STALENESS_MS, claudeLockPaths, withClaudeCredentialLocks } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { openStore } from '../src/store';
@@ -785,6 +787,97 @@ describe('Claude active refresh locked branch (K6-3)', () => {
     const fixture = await refreshFixture();
     const result = await refresh(fixture, { readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'other-org' }) });
     assert.deepEqual(result, { outcome: 'deferred', deferReason: 'identity-mismatch' });
+  });
+});
+
+describe('Claude active refresh writes only over the credential it spent (SAN-253)', () => {
+  const issued = { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+  const readLive = (fixture: RefreshFixture) => fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user');
+  const stashes = (fixture: RefreshFixture) => ClaudeSlots.listUnclaimedStashIndex(join(fixture.liveOptions.home, 'unclaimed'));
+
+  /** Another holder takes the Claude credential locks over as stale, as after a 60 s+ pause, and writes a login. */
+  const takeOverAndLogIn = async (fixture: RefreshFixture, login: string): Promise<void> => {
+    const { oauthRefreshLockDir, credentialsLockDir } = claudeLockPaths({ configDir: fixture.liveOptions.paths.configHome, env: fixture.liveOptions.env });
+    const longAgo = new Date(Date.now() - 2 * CREDENTIALS_STALENESS_MS);
+    utimesSync(oauthRefreshLockDir, longAgo, longAgo);
+    utimesSync(credentialsLockDir, longAgo, longAgo);
+    await withClaudeCredentialLocks({ configDir: fixture.liveOptions.paths.configHome, env: fixture.liveOptions.env, timeoutMs: 2_000 },
+      (held) => writeLiveClaudeCredentials(login, fixture.liveOptions, held));
+  };
+
+  for (const { name, login } of [
+    { name: 'a newer login', login: credential('newer-login', NOW + 60 * 60_000) },
+    { name: 'a renewed access token on the same refresh token', login: buildCredential('renewed', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 }) },
+  ]) {
+    it(`keeps ${name} written after the Claude locks were taken over during the POST, and stashes the successor`, async () => {
+      const fixture = await refreshFixture();
+      const result = await refresh(fixture, { postRefresh: async () => { await takeOverAndLogIn(fixture, login); return issued; } });
+      assert.equal(result.outcome, 'stashed');
+      assert.equal(await readLive(fixture), login);
+      assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
+      assert.deepEqual((await stashes(fixture)).map((entry) => entry.consumedFp), [credentialLineage(credential('slot'))]);
+    });
+  }
+
+  it('keeps a slot written by another process during the POST, and stashes the successor', async () => {
+    const fixture = await refreshFixture();
+    const relogin = credential('relogin', NOW + 60 * 60_000);
+    const result = await refresh(fixture, {
+      postRefresh: async () => {
+        await fixture.slots.writeSlot('account-a', relogin, { cause: 'add', by: 'qlb-cli', evidence: 'identity' });
+        return issued;
+      },
+    });
+    assert.equal(result.outcome, 'stashed');
+    assert.equal((await fixture.slots.readSlot('account-a')).credential, relogin);
+    assert.equal(await readLive(fixture), credential('slot'));
+    assert.equal((await stashes(fixture)).length, 1);
+  });
+
+  it('writes the successor of an attributed newer live login that it adopted into the slot before the POST', async () => {
+    const fixture = await refreshFixture();
+    const rotated = credential('rotated', NOW + 60_000);
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', rotated);
+    fixture.deps.verdicts.set('account-a', 'a@example.test', credentialLineage(rotated)!, 'org-a', { match: true, source: 'oracle' });
+    const posted: string[] = [];
+    const result = await refresh(fixture, {
+      postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return issued; },
+    }, { creds: rotated });
+    assert.deepEqual(posted, ['refresh-rotated']);
+    assert.equal(result.outcome, 'posted');
+    assert.equal(JSON.parse((await fixture.slots.readSlot('account-a')).credential).claudeAiOauth.refreshToken, 'refresh-issued');
+    assert.equal(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued');
+    assert.deepEqual(await stashes(fixture), []);
+  });
+
+  it('writes nothing when the live login cannot be read after the POST', async () => {
+    const fixture = await refreshFixture();
+    const get = fixture.backend.get.bind(fixture.backend);
+    let posted = false;
+    fixture.backend.get = async (service, account) => {
+      if (posted && service === fixture.liveOptions.paths.keychainService) throw new Error('fixture keychain locked');
+      return get(service, account);
+    };
+    const result = await refresh(fixture, { postRefresh: async () => { posted = true; return issued; } });
+    fixture.backend.get = get;
+    assert.equal(result.outcome, 'stashed');
+    assert.equal(await readLive(fixture), credential('slot'));
+    assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
+  });
+
+  it('the slot later adopts the stashed successor without a second POST', async () => {
+    const fixture = await refreshFixture();
+    const first = await refresh(fixture, { postRefresh: async () => { await takeOverAndLogIn(fixture, credential('newer-login', NOW + 60 * 60_000)); return issued; } });
+    assert.equal(first.outcome, 'stashed');
+    let posts = 0;
+    const consumed = await consumeClaudeSlot({
+      slots: fixture.slots, now: () => NOW,
+      withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(),
+      postRefresh: async () => { posts += 1; return { status: 500, body: '' }; },
+    }, { accountId: 'account-a', snapshot: credential('slot') });
+    assert.equal(consumed.kind, 'current');
+    assert.equal(posts, 0);
+    assert.equal(credentialLineage((await fixture.slots.readSlot('account-a')).credential), credentialLineage(buildCredential('issued', { refreshToken: 'refresh-issued' })));
   });
 });
 
