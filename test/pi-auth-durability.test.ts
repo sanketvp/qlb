@@ -223,7 +223,7 @@ describe('a Pi auth.json reached through more than one link is refused before an
 
   function state(h: Harness, key: string): unknown {
     let managed: string | null = null;
-    try { managed = h.keychain.getSync(qlbKeychainService(key, 'default'), QLB_KEYCHAIN_ACCOUNT); } catch { /* absent */ }
+    try { managed = h.keychain.getSync(qlbKeychainService(key, 'default'), QLB_KEYCHAIN_ACCOUNT); } catch {}
     return {
       target: readFileSync(h.target, 'utf8'),
       owner: existsSync(h.paths.ownerPath) ? readFileSync(h.paths.ownerPath, 'utf8') : null,

@@ -338,14 +338,15 @@ export function withPiAuthLocks<T>({ path, target: given }: { path: string; targ
   }, timing);
 }
 
-/** OpenRouter writes no placeholder, so it locks only the path; every other provider locks what Pi reads. */
+function writesPiAuth(provider: PiMigrateProvider): boolean { return provider !== 'openrouter'; }
+
 function underPiAuthLocks<T>(provider: PiMigrateProvider, paths: PiMigratePaths, deps: PiMigrateDeps, fn: (refresh: () => void, paths: PiMigratePaths) => T): T {
   const seam = deps.withAuthLock;
   const lock: PiAuthLocks = seam
-    ? (path, run) => seam(path, (refresh) => run(refresh, provider === 'openrouter' ? path : singleHopTarget(path)))
-    : provider === 'openrouter'
-      ? (path, run) => withPiAuthLock(path, (refresh) => run(refresh, path), deps.authLockTiming)
-      : (path, run) => withPiAuthLocks({ path }, run, deps.authLockTiming);
+    ? (path, run) => seam(path, (refresh) => run(refresh, writesPiAuth(provider) ? singleHopTarget(path) : path))
+    : writesPiAuth(provider)
+      ? (path, run) => withPiAuthLocks({ path }, run, deps.authLockTiming)
+      : (path, run) => withPiAuthLock(path, (refresh) => run(refresh, path), deps.authLockTiming);
   return underAuthLock(lock, paths.authJsonPath, (refresh, target) => fn(refresh, { ...paths, authJsonPath: target }));
 }
 
@@ -725,7 +726,7 @@ export function migratePiSingleProvider(provider: PiMigrateProvider, paths: PiMi
         refresh(); deps.keychain.setSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT, payload); refresh();
         const verified = deps.keychain.getSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT); if (verified !== payload) throw new Error('managed credential verification failed');
         if (!phaseAtLeast(journal.phase, 'credential-saved')) { updatePhase(paths, provider, 'credential-saved', refresh); journal = { ...journal, phase: 'credential-saved' }; deps.afterWrite?.('credential-saved'); }
-        if (provider !== 'openrouter') { auth[provider] = piPlaceholder(); refresh(); writePiAuth(paths.authJsonPath, auth); refresh(); deps.afterWrite?.('placeholder'); }
+        if (writesPiAuth(provider)) { auth[provider] = piPlaceholder(); refresh(); writePiAuth(paths.authJsonPath, auth); refresh(); deps.afterWrite?.('placeholder'); }
         if (!phaseAtLeast(journal.phase, 'publishing')) { updatePhase(paths, provider, 'publishing', refresh); journal = { ...journal, phase: 'publishing' }; deps.afterWrite?.('publishing'); }
       }
       refresh(); writePiOwnerEntry(paths.ownerPath, provider, true); deps.afterWrite?.('owner-entry'); updatePhase(paths, provider, 'published', refresh); journal = { ...journal, phase: 'published' }; state = 'migrated';
@@ -911,7 +912,7 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
     }
     const baselineFile = baselinePath(paths, provider); const baseline = existsSync(baselineFile) ? JSON.parse(readFileSync(baselineFile, 'utf8')) : undefined;
     const managed = provider === 'openrouter' ? undefined : managedValue(provider, deps);
-    const auth = provider === 'openrouter' ? undefined : readAuth(paths.authJsonPath);
+    const auth = writesPiAuth(provider) ? readAuth(paths.authJsonPath) : undefined;
     const current = auth?.[provider]; const needsRestore = provider !== 'openrouter' && (current === undefined || isPiPlaceholder(current));
     let restore: unknown;
     if (needsRestore) {

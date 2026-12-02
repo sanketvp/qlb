@@ -1190,6 +1190,7 @@ Exit `0` repaired or already present, `2` usage, `3` refused with nothing writte
 | `auth-json-in-backup-dir` | `auth.json` leads to a file in `~/.qlb/backups/pi-replaced/`, or that directory cannot be read to rule it out. A repair could overwrite the copy it makes. Move the file out of that directory, point `auth.json` at it, then run the command again. |
 | `auth-json-number-inexact` | A rewrite would change a number in `auth.json`. Correct that number, then run the command again. |
 | `auth-json-changed` | `auth.json` moved, or a writer that ignores the lock changed it, during the repair. It was not written. Run the command again. |
+| `auth-json-symlink-chain` | `auth.json` is a link to another link. Pi locks only the first link and the final file, so another run could change the link in between. Point `auth.json` directly at the real file, then run the command again. `qlb pi migrate` and `qlb pi rollback` refuse such a chain the same way, also before any write. |
 | `pi-auth-locked` | Pi or another QLB run holds the auth lock. Try again. |
 
 A lifecycle phase that does not admit `qlb gate` does not admit this command. That refusal comes before the command runs, so it is text on stderr even with `--json`.
