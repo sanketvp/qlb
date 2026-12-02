@@ -788,13 +788,6 @@ describe('qlb pi repair', () => {
         repoint('auth.json', 'a.json');
         return () => repoint('auth.json', 'b.json');
       }],
-      ['a link further down the chain is repointed', () => {
-        file('a.json', 'a');
-        heldByPi('b.json');
-        repoint('middle.json', 'a.json');
-        repoint('auth.json', 'middle.json');
-        return () => repoint('middle.json', 'b.json');
-      }],
       ['the directory a link goes through is repointed', () => {
         mkdirSync(inAgent('one'));
         mkdirSync(inAgent('two'));
@@ -849,6 +842,21 @@ describe('qlb pi repair', () => {
         after: () => { assert.ok(after); return after; },
       };
     }
+
+    it('refuses an auth.json that reaches its file through a second link, before it writes', async () => {
+      own('xai', LOGIN);
+      file('a.json', 'a');
+      repoint('middle.json', 'a.json');
+      repoint('auth.json', 'middle.json');
+      const before = authFiles();
+      assert.throws(() => repair(), { code: 'auth-json-symlink-chain', exitCode: 3 });
+      assert.deepEqual(authFiles(), before);
+      assert.deepEqual(keptFiles(), []);
+      assertUnlocked();
+      const refused = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
+      assert.equal(refused.code, 3);
+      assert.match(refused.err, /refused: auth-json-symlink-chain: point Pi's auth\.json directly at the real file/);
+    });
 
     for (const [name, arrange] of moves) {
       it(`while it takes the lock: ${name}`, () => {

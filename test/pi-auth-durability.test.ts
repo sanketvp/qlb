@@ -1,13 +1,13 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 
 import { atomicWriteText } from '../src/fsutil';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider, type PiMigrateDeps, type PiMigratePaths, type PiMigrateProvider } from '../src/pi-migrate';
+import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider, withPiAuthLock, type PiMigrateDeps, type PiMigratePaths, type PiMigrateProvider } from '../src/pi-migrate';
 import { isPiPlaceholder, piPlaceholder } from '../src/pi-placeholder';
 import { openStore, type Store } from '../src/store';
 
@@ -206,6 +206,87 @@ describe('a symlinked Pi auth.json is locked at the link and at its target', () 
       const afterWrite = (point: string) => { if (point === 'credential-saved') rmSync(`${h.target}.lock`, { recursive: true, force: true }); };
       assert.throws(() => run('migrate xai', h, { afterWrite }), (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost');
       assert.equal(readFileSync(h.target, 'utf8'), before);
+    } finally {
+      h.close();
+    }
+  });
+});
+
+describe('a Pi auth.json reached through more than one link is refused before any write', () => {
+  function chain(h: Harness): string {
+    const intermediate = join(mkdtempSync(join(tmpdir(), 'qlb-pi-durable-hop-')), 'intermediate.json');
+    symlinkSync(h.target, intermediate);
+    rmSync(h.link);
+    symlinkSync(intermediate, h.link);
+    return intermediate;
+  }
+
+  function state(h: Harness, key: string): unknown {
+    let managed: string | null = null;
+    try { managed = h.keychain.getSync(qlbKeychainService(key, 'default'), QLB_KEYCHAIN_ACCOUNT); } catch { /* absent */ }
+    return {
+      target: readFileSync(h.target, 'utf8'),
+      owner: existsSync(h.paths.ownerPath) ? readFileSync(h.paths.ownerPath, 'utf8') : null,
+      journals: existsSync(h.paths.journalPath) ? readdirSync(h.paths.journalPath) : [],
+      config: [h.store.getConfig(`pi.${key}.state`), h.store.getConfig(`pi.${key}.migratedAt`)],
+      managed,
+    };
+  }
+
+  const viaSeam = { withAuthLock: <T>(path: string, fn: (refresh: () => void) => T): T => withPiAuthLock(path, fn) };
+  for (const [entry, extra, how] of [...ENTRIES.map((entry) => [entry, {}, ''] as const), ['migrate xai', viaSeam, ' through the lock seam'] as const]) {
+    it(`${entry}${how} refuses, names the remedy and changes nothing`, () => {
+      const h = ready(entry);
+      try {
+        const intermediate = chain(h);
+        const before = state(h, provider(entry));
+        const reached: string[] = [];
+        const afterWrite = (point: string) => {
+          reached.push(point);
+          if (point !== 'owner-entry') return;
+          withPiAuthLock(intermediate, () => {
+            const replacement = `${intermediate}.next`;
+            writeFileSync(replacement, JSON.stringify({ [provider(entry)]: piPlaceholder() }), { mode: 0o600 });
+            renameSync(replacement, intermediate);
+          });
+        };
+        assert.throws(() => run(entry, h, { ...extra, afterWrite }), (error: unknown) => {
+          const { code, exitCode, message } = error as { code?: unknown; exitCode?: unknown; message: string };
+          return code === 'auth-json-symlink-chain' && exitCode === 3 && /point .*auth\.json directly at the real file/.test(message);
+        });
+        assert.deepEqual(reached, []);
+        assert.deepEqual(state(h, provider(entry)), before);
+        assert.equal(readlinkSync(h.link), intermediate);
+        assert.equal(readlinkSync(intermediate), h.target);
+        assert.deepEqual([h.link, intermediate, h.target].filter((path) => existsSync(`${path}.lock`)), []);
+      } finally {
+        h.close();
+      }
+    });
+  }
+});
+
+describe('an OpenRouter migration takes only the lock of the auth.json path', () => {
+  const openrouter: Partial<PiMigrateDeps> = { readNativeOpenRouterKey: () => 'fixture-openrouter-key' };
+
+  it('migrate and rollback run while the link target is locked', () => {
+    const h = harness({});
+    try {
+      holdPiLock(h.target);
+      assert.equal(migratePiSingleProvider('openrouter', h.paths, deps(h, openrouter)).state, 'migrated');
+      assert.equal(h.store.getConfig('pi.openrouter.state'), 'migrated');
+      rollbackPiSingleProvider('openrouter', h.paths, deps(h, openrouter));
+      assert.equal(h.store.getConfig('pi.openrouter.state'), '');
+    } finally {
+      h.close();
+    }
+  });
+
+  it('migrate still waits for the auth.json lock', () => {
+    const h = harness({});
+    try {
+      holdPiLock(h.link);
+      assert.throws(() => migratePiSingleProvider('openrouter', h.paths, deps(h, openrouter)), (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-locked');
     } finally {
       h.close();
     }
