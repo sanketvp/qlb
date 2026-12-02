@@ -530,10 +530,10 @@ describe('Linux credential key creation (SAN-269)', () => {
   });
 
   it('processes started together all end up with one key that decrypts every credential they wrote', async () => {
-    for (let round = 0; round < 3; round += 1) {
+    for (let round = 0; round < 10; round += 1) {
       const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-procs-'));
       const barrier = join(dir, 'go');
-      const children = Array.from({ length: 6 }, (_, index) => {
+      const children = Array.from({ length: 8 }, (_, index) => {
         const filePath = join(dir, `store-${index}.json`);
         const ready = join(dir, `ready-${index}`);
         const child = childProcess.spawn(
@@ -638,6 +638,52 @@ describe('Linux credential key creation (SAN-269)', () => {
     }
     assert.deepEqual(readFileSync(backend.keyPath), key);
     assert.equal(existsSync(backend.filePath), false);
+  });
+
+  it('a key created under a umask that removes owner read is still readable, so its credential decrypts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-umask-'));
+    const previous = process.umask(0o477);
+    try {
+      new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'acct', 'credential');
+    } finally {
+      process.umask(previous);
+    }
+    const reader = new LinuxEncryptedFileBackend({ dir });
+    assert.equal(statSync(reader.keyPath).mode & 0o777, 0o600);
+    assert.equal(reader.getSync(SERVICE, 'acct'), 'credential');
+  });
+
+  for (const code of ['EPERM', 'ENOTSUP']) {
+    it(`a filesystem without hard links (${code}) still creates one key and saves the credential`, (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-nolink-'));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      t.mock.method(fs, 'linkSync', () => { throw Object.assign(new Error(`fixture link ${code}`), { code }); });
+
+      backend.setSync(SERVICE, 'acct', 'credential');
+      const key = readFileSync(backend.keyPath);
+      assert.equal(key.length, 32);
+      backend.setSync(SERVICE, 'second', 'second-credential');
+      assert.deepEqual(readFileSync(backend.keyPath), key);
+      const reader = new LinuxEncryptedFileBackend({ dir });
+      assert.equal(reader.getSync(SERVICE, 'acct'), 'credential');
+      assert.equal(reader.getSync(SERVICE, 'second'), 'second-credential');
+      assert.deepEqual(temps(dir), []);
+    });
+  }
+
+  it('reading a credential does not warn about an unsynced write when the directory cannot be synced', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-read-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'acct', 'credential');
+    const { fsyncSync, fstatSync } = fs;
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (fstatSync(fd).isDirectory()) throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EIO' });
+      return fsyncSync(fd);
+    });
+    const warnings = t.mock.method(console, 'warn', () => {});
+
+    assert.equal(backend.getSync(SERVICE, 'acct'), 'credential');
+    assert.equal(warnings.mock.callCount(), 0);
   });
 
   it('a key whose directory cannot be synced is kept and warns', (t) => {
