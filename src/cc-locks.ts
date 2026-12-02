@@ -344,8 +344,8 @@ async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise
  * Acquire a proper-lockfile-compatible directory lock, execute `fn`, then release it.
  *
  * `mkdir` is the atomic acquisition operation. Existing locks are taken over only when their
- * mtime is older than `stalenessMs`; live holders touch mtime periodically. Do not put network
- * awaits in `fn`: the Claude Code critical sections this mirrors are deliberately short.
+ * mtime is older than `stalenessMs`; live holders touch mtime periodically. A paused holder
+ * stops touching and loses the lock without being told.
  *
  * Known upstream-shared limitations:
  * - Native Claude Code's `proper-lockfile` does not consult the takeover sidecar
@@ -544,7 +544,9 @@ export async function withCodexAuthLock<T>(
 /**
  * Hold Claude Code's refresh locks in its required order: primary OAuth lock, then legacy lock.
  * Each lock receives its own nine-second waiting budget and 60-second stale threshold.
- * Callers must keep this critical section local; do not await network I/O while holding it.
+ * The only network I/O allowed under them is one request bounded by CLAUDE_LOCKED_POST_TIMEOUT_MS.
+ * A holder paused past CREDENTIALS_STALENESS_MS loses them, so a write after that request must
+ * first re-read the credentials it spent.
  */
 export async function withClaudeCredentialLocks<T>(
   options: ClaudeLockOptions = {},

@@ -675,11 +675,13 @@ export async function refreshActiveLogin(
         }
       }
 
+      let slotBeforePost = backup.credential;
       if (!choice.inputLineageIsSlot) {
         const evidence = memo?.source === 'post' ? 'post' : memo ? 'oracle' : 'lineage';
         try { await deps.slots.writeSlot(input.accountId, choice.input, { cause: 'adopt', by: deps.by, evidence }); }
         catch { return finish({ outcome: 'deferred', deferReason: 'slot-write-failed' }); }
         slotFp = credentialLineage(choice.input);
+        slotBeforePost = choice.input;
       }
 
       const request = buildRefreshRequest(choice.input, CLAUDE_LOCKED_POST_TIMEOUT_MS);
@@ -722,6 +724,32 @@ export async function refreshActiveLogin(
         const workingFp = credentialLineage(working);
         if (workingFp) deps.verdicts.set(input.accountId, input.email, workingFp, input.orgUuid, { match: true, source: 'post' });
 
+        const stashSuccessor = async (): Promise<RefreshOutcome> => {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              const stashId = deps.stashTimestamp?.() ?? defaultStashTimestamp(deps.now());
+              await deps.slots.stashUnclaimed(stashId, working, postedFp ?? undefined, input.accountId);
+              return finish({ outcome: 'stashed', working });
+            } catch (error) {
+              if (!deps.stashTimestamp && error instanceof Error && /already exists/.test(error.message) && attempt < 2) continue;
+              break;
+            }
+          }
+          const successorFailure = 'unable to persist refresh successor';
+          try { (deps.autoLog ?? ((line) => defaultAutoLog(deps.store, line)))(`claude:unpersisted-token provider=anthropic account=${input.accountId} at=${deps.now()}`); } catch { /* still return the explicit unsafe outcome */ }
+          return finish({ outcome: 'unpersisted', working, successorFailure });
+        };
+
+        let spentUnchanged = false;
+        try {
+          spentUnchanged = (await deps.slots.readSlot(input.accountId, { fresh: true })).credential === slotBeforePost
+            && await readLiveClaudeCredentials(liveOptions) === live;
+        } catch { /* an unreadable credential cannot prove that nothing newer was written */ }
+        if (!spentUnchanged) {
+          warn(deps, 'Claude refresh successor stashed: the login changed during the refresh');
+          return stashSuccessor();
+        }
+
         let slotWritten = true;
         try { await deps.slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' }); }
         catch {
@@ -739,20 +767,7 @@ export async function refreshActiveLogin(
         if (slotWritten && liveWritten) return finish({ outcome: 'posted', working });
         if (!slotWritten && liveWritten) return finish({ outcome: 'posted-slot-unwritten', working });
         if (slotWritten) return finish({ outcome: 'posted-live-unwritten', working });
-
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            const stashId = deps.stashTimestamp?.() ?? defaultStashTimestamp(deps.now());
-            await deps.slots.stashUnclaimed(stashId, working, postedFp ?? undefined, input.accountId);
-            return finish({ outcome: 'stashed', working });
-          } catch (error) {
-            if (!deps.stashTimestamp && error instanceof Error && /already exists/.test(error.message) && attempt < 2) continue;
-            break;
-          }
-        }
-        const successorFailure = 'unable to persist refresh successor';
-        try { (deps.autoLog ?? ((line) => defaultAutoLog(deps.store, line)))(`claude:unpersisted-token provider=anthropic account=${input.accountId} at=${deps.now()}`); } catch { /* still return the explicit unsafe outcome */ }
-        return finish({ outcome: 'unpersisted', working, successorFailure });
+        return stashSuccessor();
       });
     })), { timeoutMs: undefined });
   } catch (error) {
