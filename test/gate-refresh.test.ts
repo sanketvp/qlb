@@ -191,7 +191,9 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
 
   it('a stranded live store is restored from the slot with 0 POSTs and source restored', async () => {
     const f = await fixture(NOW + 60 * 60_000);
-    await f.backend.set(f.live.paths.keychainService, f.live.account, credential('stranded', { expiresAt: NOW - 1 }));
+    const stranded = credential('stranded', { expiresAt: NOW - 1 });
+    await f.backend.set(f.live.paths.keychainService, f.live.account, stranded);
+    f.store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: 'account-a', fromFp: credentialLineage(stranded), toFp: credentialLineage(credential('slot'))!, cause: 'post', by: 'qlb-cli', evidence: 'post' });
     let posts = 0;
     const result = await run(f, undefined, { postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } });
     assert.equal(posts, 0);

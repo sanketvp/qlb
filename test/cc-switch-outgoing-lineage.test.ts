@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { addClaudeLogin } from '../src/cc-add';
 import { claudePaths } from '../src/cc-paths';
+import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { switchClaude, type SwitchClaudeInput } from '../src/cc-switch';
 import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
@@ -79,8 +80,9 @@ async function runSwitches(scenario: Scenario) {
   })).checks.find((row) => row.name === 'claude:outgoing-lineage');
   let doctorBeforeReplace;
 
-  const setup = await makeProductionSwitchDeps({ processLstart: async () => '' }, context, store, () => {});
-  const { slots } = setup.deps;
+  let setupNow = NOW - 60_000;
+  const setupRepository = SqliteClaudeSlotRepository.open(dbPath);
+  const slots = new ClaudeSlots({ backend: platformKeychain, repository: setupRepository, stashDir: join(home, '.qlb', 'unclaimed'), now: () => setupNow });
   try {
     const [first, ...refreshed] = scenario.slotHistory;
     for (const [accountId, blob] of [[OUTGOING, first], [TARGET, credential('target', { expiresAt: NOW + 2 * 60 * 60_000 })]] as const) {
@@ -136,6 +138,7 @@ async function runSwitches(scenario: Scenario) {
         if (scenario.replaceWithLiveAfterFirst) {
           beginCutover(store, NOW);
           if (scenario.doctor) doctorBeforeReplace = await outgoingLineageRow();
+          setupNow = NOW + 60_000;
           const oauthAccount = { accountUuid: OUTGOING, emailAddress: identity[OUTGOING].email, organizationUuid: identity[OUTGOING].org };
           await addClaudeLogin({ credential: liveAfterFirst!, config: { oauthAccount }, replace: OUTGOING, slots });
         }
@@ -146,7 +149,7 @@ async function runSwitches(scenario: Scenario) {
   } finally {
     for (const accountId of [OUTGOING, TARGET]) await slots.deleteSlot(accountId).catch(() => undefined);
     await platformKeychain.delete(...liveItem).catch(() => undefined);
-    setup.close?.();
+    setupRepository.close();
     store.close();
     rmSync(home, { recursive: true, force: true });
   }

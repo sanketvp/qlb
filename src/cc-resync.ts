@@ -44,7 +44,7 @@ import {
   type HeldClaudeCredentialLocks,
 } from './cc-locks';
 import { defaultStashTimestamp } from './cc-consume';
-import { ClaudeSlots, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
+import { ClaudeSlots, sameTokenCopyIsNewer, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
 import { listCswapProcesses, type CswapProcess } from './cswap-processes';
 import { externalLoginCheck, isSuccessor, recordTransition, type HolderObservation } from './lineage-log';
 import { listReloginEvents, recordRelogin } from './relogin';
@@ -174,11 +174,6 @@ function oauthExpiry(credentials: string | null): unknown {
   return credentials ? parseCredentialBlob(credentials)?.oauth?.expiresAt : undefined;
 }
 
-function expiryValue(credentials: string | null): number {
-  const value = oauthExpiry(credentials);
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-}
-
 function hasUsablePair(credentials: string | null): boolean {
   const oauth = credentials ? parseCredentialBlob(credentials)?.oauth : null;
   return typeof oauth?.accessToken === 'string' && Boolean(oauth.accessToken) &&
@@ -215,6 +210,7 @@ export type AdoptRotatedLiveDecision =
 export interface AdoptRotatedLiveInput {
   creds: string;
   live: string | null;
+  backup: string;
   slotFp: string | null;
   liveSuperseded: boolean;
   verdict?: ProbeVerdict;
@@ -226,7 +222,7 @@ export function adoptRotatedLive(input: AdoptRotatedLiveInput): AdoptRotatedLive
   if (!live || live === input.creds || input.liveSuperseded || !isFreshPair(live, input.now)) return { kind: 'none' };
   if (input.verdict?.match === false) return { kind: 'foreign' };
   const fp = credentialLineage(live);
-  const writeSlot = fp !== null && (fp === input.slotFp || input.verdict?.match === true);
+  const writeSlot = fp !== null && (fp === input.slotFp ? sameTokenCopyIsNewer(live, input.backup) : input.verdict?.match === true);
   return { kind: 'adopt', working: live, writeSlot };
 }
 
@@ -278,13 +274,8 @@ export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecis
 
   const backupFp = credentialLineage(input.backup);
   if (liveFp !== null && liveFp === backupFp) return postDecision(input.live, input.slotFp, 'live');
-
-  if (expiryValue(input.live) > expiryValue(input.backup) && hasUsablePair(input.live)) {
-    return input.attributed
-      ? postDecision(input.live, input.slotFp, 'live')
-      : { kind: 'defer', reason: 'live-unattributed-newer' };
-  }
-  return backupDecision(input, input.attributed);
+  if (!hasUsablePair(input.live)) return backupDecision(input, input.attributed);
+  return input.attributed ? postDecision(input.live, input.slotFp, 'live') : { kind: 'defer', reason: 'live-unattributed-newer' };
 }
 
 export interface RefreshHttpResponse {
@@ -631,7 +622,7 @@ export async function refreshActiveLogin(
       if (input.forceRecord !== undefined && memo?.match === false) {
         return finish({ outcome: 'failed', reason: 'foreign-credential' });
       }
-      const adopted = adoptRotatedLive({ creds: decisionCreds, live, slotFp, liveSuperseded: liveSuperseded(), verdict: memo, now: deps.now() });
+      const adopted = adoptRotatedLive({ creds: decisionCreds, live, backup: backup.credential, slotFp, liveSuperseded: liveSuperseded(), verdict: memo, now: deps.now() });
       if (adopted.kind === 'foreign') return finish({ outcome: 'failed', reason: 'foreign-credential' });
       if (adopted.kind === 'adopt') {
         if (adopted.writeSlot) {
@@ -645,6 +636,12 @@ export async function refreshActiveLogin(
         const attributed = Boolean(liveFp && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid)
           || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, liveFp))));
         return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded: liveSuperseded(), forceRefresh: input.forceRecord !== undefined, now: deps.now() });
+      };
+      const deferred = (reason: Extract<RefreshInputDecision, { kind: 'defer' }>['reason']): RefreshOutcome => {
+        if (reason === 'live-unattributed-newer' && deps.verdicts.warnOnce(input.accountId, input.email, reason)) {
+          warn(deps, `Claude refresh for account ${input.accountId} deferred: QLB cannot attribute the live login to it, and no recorded lineage shows it spent, so QLB sends neither it nor the slot. Use Claude Code once so it renews its login, or run \`qlb claude add --replace ${input.accountId}\` while Claude Code holds a working login for it`);
+        }
+        return finish({ outcome: 'deferred', deferReason: reason });
       };
       const liveTarget = (working: string, mergeLive: boolean): string => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;
@@ -661,7 +658,7 @@ export async function refreshActiveLogin(
       };
 
       let choice = decide();
-      if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
+      if (choice.kind === 'defer') return deferred(choice.reason);
       if (choice.kind === 'restore') return restore();
 
       // S36's key is the currently locked slot lineage. It must be checked
@@ -671,7 +668,7 @@ export async function refreshActiveLogin(
         backup = stashed;
         slotFp = stashed.fingerprint;
         choice = decide();
-        if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
+        if (choice.kind === 'defer') return deferred(choice.reason);
         if (choice.kind === 'restore') return restore();
       }
 

@@ -13,7 +13,7 @@ Claude Code switching and Pi's Anthropic pool are separate owners. After Gates 5
 
 `qlb switch anthropic <account_id> [--trigger manual] [--republish] [--json]` remains the Claude Code switch. It does not write `pi-pool` and it does not require `cswap-anthropic=CONSUMED`.
 
-Before it replaces the live login, the switch decides by recorded lineage whether the outgoing account's slot keeps its Keychain copy or takes the live login. When the slot's Keychain copy differs from its recorded login, the live login is that recorded login, and the lineage log records no order between the two (or both orders), the switch exits `3` with `qlb switch anthropic: refused: outgoing-lineage-unknown`. It changes neither the live login nor the slot, sends no refresh, and warns with the remedy: run `qlb claude add --replace <account_id>` while Claude Code holds a working login for that account, or switch again after the next refresh records an order.
+Before it replaces the live login, the switch decides by recorded lineage whether the outgoing account's slot keeps its Keychain copy or takes the live login. When the slot's Keychain copy differs from its recorded login, the live login is that recorded login, and the lineage log records no order between the two (or both orders), the switch exits `3` with `qlb switch anthropic: refused: outgoing-lineage-unknown`. It changes neither the live login nor the slot, sends no refresh, and warns with the remedy: run `qlb claude add --replace <account_id>` while Claude Code holds a working login for that account, or switch again after the next refresh records an order. Until one of those happens, `qlb doctor` names the account in its `claude:outgoing-lineage` row with the same remedy.
 
 ## Why consume stays off
 

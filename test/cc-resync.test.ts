@@ -106,6 +106,10 @@ async function refreshFixture(options: { claudeConfigDir?: string } = {}): Promi
   return { slots, backend, store, liveOptions, deps, posts: () => postCount };
 }
 
+function recordSuccessor(fixture: RefreshFixture, predecessor: string, successor: string): void {
+  fixture.store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: 'account-a', fromFp: credentialLineage(predecessor), toFp: credentialLineage(successor)!, cause: 'post', by: 'qlb-cli', evidence: 'post' });
+}
+
 async function refresh(fixture: RefreshFixture, overrides: Partial<RefreshActiveLoginDeps> = {}, inputOverrides: Partial<Parameters<typeof refreshActiveLogin>[1]> = {}) {
   let postCount = fixture.posts();
   return refreshActiveLogin({
@@ -135,42 +139,35 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     });
   });
 
-  it('stranded live with a newer backup restores without a POST', () => {
+  it('a stranded live predecessor of a usable backup is restored without a POST', () => {
     const live = credential('old', NOW + 60_000);
     const backup = credential('new', NOW + 60 * 60_000);
-    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup) }), {
+    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), liveSuperseded: true }), {
       kind: 'restore',
     });
   });
 
-  it('live newer and attributed by a durable successor edge is POSTed', () => {
-    const live = credential('live', NOW + 60 * 60_000);
-    const backup = credential('backup', NOW + 60_000);
-    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), attributed: true }), {
-      kind: 'post', input: live, inputLineageIsSlot: false, source: 'live',
+  for (const [order, liveExpiry] of [['later', NOW + 60 * 60_000], ['sooner', NOW + 30_000]] as const) {
+    it(`an attributed live login the slot does not descend from is POSTed, though it expires ${order} than the slot`, () => {
+      const live = credential('live', liveExpiry);
+      const backup = credential('backup', NOW + 60_000);
+      for (const forceRefresh of [false, true]) {
+        assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), attributed: true, forceRefresh }), {
+          kind: 'post', input: live, inputLineageIsSlot: false, source: 'live',
+        });
+      }
     });
-  });
 
-  it('live newer and attributed by the in-process memo is POSTed', () => {
-    const live = credential('live', NOW + 60 * 60_000);
-    const backup = credential('backup', NOW + 60_000);
-    const memo = new ProbeVerdictMemo();
-    memo.set('account-a', 'a@example.test', credentialLineage(live)!, 'org-a', { match: true, source: 'post' });
-    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), attributed: memo.matches('account-a', 'a@example.test', credentialLineage(live)!, 'org-a') }), {
-      kind: 'post', input: live, inputLineageIsSlot: false, source: 'live',
+    it(`an unattributed live login the slot does not descend from is deferred, never traded for the slot, though it expires ${order}`, () => {
+      const live = credential('live', liveExpiry);
+      const backup = credential('backup', NOW + 60_000);
+      for (const forceRefresh of [false, true]) {
+        assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), forceRefresh }), {
+          kind: 'defer', reason: 'live-unattributed-newer',
+        });
+      }
     });
-  });
-
-  it('live newer and unattributed defers with a once-only warning', () => {
-    const live = credential('live', NOW + 60 * 60_000);
-    const backup = credential('backup', NOW + 60_000);
-    const memo = new ProbeVerdictMemo();
-    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup) }), {
-      kind: 'defer', reason: 'live-unattributed-newer',
-    });
-    assert.equal(memo.warnOnce('account-a', 'a@example.test', 'live-unattributed-newer'), true);
-    assert.equal(memo.warnOnce('account-a', 'a@example.test', 'live-unattributed-newer'), false);
-  });
+  }
 
   it('live moved mid-flight defers', () => {
     assert.deepEqual(choice({ live: credential('moved'), creds: credential('observed') }), {
@@ -187,7 +184,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
   it('a wiped live credential is never adopted', () => {
     const wiped = JSON.stringify({ claudeAiOauth: {} });
     assert.deepEqual(adoptRotatedLive({
-      creds: credential('observed'), live: wiped, slotFp: credentialLineage(credential('backup')),
+      creds: credential('observed'), live: wiped, backup: credential('backup'), slotFp: credentialLineage(credential('backup')),
       liveSuperseded: false, verdict: undefined, now: NOW,
     }), { kind: 'none' });
   });
@@ -195,7 +192,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
   it('a known-foreign rotated live credential is foreign, never adopted', () => {
     const live = credential('foreign', NOW + 60 * 60_000);
     assert.deepEqual(adoptRotatedLive({
-      creds: credential('observed'), live, slotFp: credentialLineage(credential('backup')),
+      creds: credential('observed'), live, backup: credential('backup'), slotFp: credentialLineage(credential('backup')),
       liveSuperseded: false, verdict: { match: false, source: 'oracle' }, now: NOW,
     }), { kind: 'foreign' });
   });
@@ -203,7 +200,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
   it('an unverified rotated live credential is adopted for usage without a slot write', () => {
     const live = credential('rotated', NOW + 60 * 60_000);
     assert.deepEqual(adoptRotatedLive({
-      creds: credential('observed'), live, slotFp: credentialLineage(credential('backup')),
+      creds: credential('observed'), live, backup: credential('backup'), slotFp: credentialLineage(credential('backup')),
       liveSuperseded: false, verdict: undefined, now: NOW,
     }), { kind: 'adopt', working: live, writeSlot: false });
   });
@@ -211,7 +208,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
   it('forced recovery never takes the restore branch', () => {
     const live = credential('old', NOW + 60_000);
     const backup = credential('new', NOW + 60 * 60_000);
-    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), forceRefresh: true }), {
+    assert.deepEqual(choice({ live, creds: live, backup, slotFp: credentialLineage(backup), liveSuperseded: true, forceRefresh: true }), {
       kind: 'post', input: backup, inputLineageIsSlot: true, source: 'slot',
     });
   });
@@ -648,6 +645,7 @@ describe('Claude active refresh locked branch (K6-3)', () => {
     await fixture.slots.writeSlot('account-a', fresh, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
     const oldLive = JSON.stringify({ claudeAiOauth: { accessToken: 'old', refreshToken: 'old', expiresAt: NOW - 1 }, mcpOAuth: { machine: true } });
     await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', oldLive);
+    recordSuccessor(fixture, oldLive, fresh);
     let posts = 0;
     const result = await refresh(fixture, { postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } }, { creds: oldLive });
     assert.equal(result.outcome, 'restored');
@@ -745,6 +743,7 @@ describe('Claude active refresh locked branch (K6-3)', () => {
     const fixture = await refreshFixture();
     const observed = credential('observed');
     await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', observed);
+    recordSuccessor(fixture, observed, credential('slot'));
     const result = await refresh(fixture, {
       postRefresh: async () => {
         await fixture.slots.writeSlot('account-a', credential('racer'), { cause: 'post', by: 'qlb-cli', evidence: 'post' });
@@ -844,6 +843,7 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     await fixture.slots.writeSlot('account-a', credential('slot', NOW + 60 * 60_000), { cause: 'post', by: 'qlb-cli', evidence: 'post' });
     const oldLive = credential('old', NOW - 1);
     await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', oldLive);
+    recordSuccessor(fixture, oldLive, credential('slot'));
     const login = credential('newer-login', NOW + 2 * 60 * 60_000);
     let posts = 0;
     const result = await refresh(fixture, {
@@ -1044,6 +1044,7 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
           await fixture.slots.writeSlot('account-a', credential('slot', NOW + 60 * 60_000), { cause: 'post', by: 'qlb-cli', evidence: 'post' });
           creds = credential('old', NOW - 1);
           await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', creds);
+          recordSuccessor(fixture, creds, credential('slot'));
         }
         const switchConfigPath = claudePaths({ home: fixture.liveOptions.home, env: fixture.liveOptions.env }).globalConfigPath;
         const set = fixture.backend.set.bind(fixture.backend);
@@ -1449,9 +1450,7 @@ describe('Claude active refresh orders the live login and the slot by lineage, n
     await fixture.slots.writeSlot('account-a', spent, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
     const rotated = credential('rotated', NOW + liveLifetimeMs);
     await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', rotated);
-    if (options.lineageRecorded) {
-      fixture.store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: 'account-a', fromFp: credentialLineage(spent), toFp: credentialLineage(rotated)!, cause: 'resync', by: 'qlb-cli', evidence: 'oracle' });
-    }
+    if (options.lineageRecorded) recordSuccessor(fixture, spent, rotated);
     const posted: string[] = [];
     const postRefresh = async (request: { body?: string }) => {
       const token = JSON.parse(request.body!).refresh_token as string;
@@ -1469,9 +1468,14 @@ describe('Claude active refresh orders the live login and the slot by lineage, n
   ]) {
     it(`neither sends nor restores the slot over an unordered newer Claude Code login that expires sooner (${name})`, async () => {
       const { fixture, spent, rotated, posted, postRefresh } = await claudeCodeRotated(slotMs, liveMs);
-      const result = await refresh(fixture, { postRefresh }, { creds: rotated, ...(forced ? { forceRecord: { error: 'http-401' } } : {}) });
+      const warnings: string[] = [];
+      const overrides: Partial<RefreshActiveLoginDeps> = { postRefresh, warn: (message) => warnings.push(message) };
+      const input = { creds: rotated, ...(forced ? { forceRecord: { error: 'http-401' } } : {}) };
+      const result = await refresh(fixture, overrides, input);
+      await refresh(fixture, overrides, input);
       assert.deepEqual(posted, []);
       assert.equal(result.outcome, 'deferred');
+      assert.equal(warnings.filter((warning) => warning.includes('qlb claude add --replace account-a')).length, 1);
       assert.equal(await readLive(fixture), rotated);
       assert.equal((await fixture.slots.readSlot('account-a')).credential, spent);
       assert.equal(fixture.slots.getSlot('account-a')!.dead, false);

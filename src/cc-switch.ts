@@ -204,9 +204,9 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   const classifiedSlots: ClassifyClaudeSlot[] = [{ accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: outgoingRead.readable ? outgoingRead.credential : null }];
   for (const slot of deps.slots.listSlots()) {
     if (slot.accountId === active) continue;
-    let credential: string;
+    let credential: string | null;
     if (slot.accountId === input.to) credential = targetCredential;
-    else try { credential = (await deps.slots.readSlot(slot.accountId, { fresh: true })).credential; } catch { warn(deps, `Claude slot ${slot.accountId} could not be read during switch preparation`); continue; }
+    else try { credential = (await deps.slots.readSlot(slot.accountId, { fresh: true })).credential; } catch { warn(deps, `Claude slot ${slot.accountId} could not be read during switch preparation`); credential = null; }
     classifiedSlots.push({ accountId: slot.accountId, email: slot.email ?? null, orgUuid: slot.orgUuid ?? null, credential });
   }
   const prefetch = await prefetchLiveIdentity({ outgoing: classifiedSlots[0], readLive: async () => { try { return await readLiveClaudeCredentials(live); } catch { return null; } }, resolveProfile: deps.resolveProfile });
