@@ -98,6 +98,11 @@ const CASES: ParityCase[] = [
     expected: { kind: 'stay', reason: 'no-comparison', unhealthyTicks: 0 },
   },
   {
+    name: 'does not switch to an account whose spend record is NULL',
+    seed: (_store, dbPath) => { execute(dbPath, "INSERT INTO config (key, value) VALUES ('claude.spend.next', NULL)"); },
+    expected: { kind: 'stay', reason: 'no-comparison', unhealthyTicks: 0 },
+  },
+  {
     name: 'treats an hour-old ok active poll as a measurement gap',
     seed: activePolledOkAnHourAgo,
     expected: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 },
