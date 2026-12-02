@@ -1850,62 +1850,7 @@ export class Store {
     this.db = openStoreConnection(dbPath);
     try {
       this.db.exec('PRAGMA synchronous = NORMAL');
-      // migrateIfNeeded takes the write lock and, when needed, backs up before
-      // any constructor schema DDL is allowed to run.
       this.migrateIfNeeded();
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS accounts (
-        id TEXT PRIMARY KEY,
-        provider TEXT,
-        label TEXT,
-        status TEXT,
-        created_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS snapshots (
-        account_id TEXT,
-        bucket TEXT,
-        used_pct REAL,
-        used REAL,
-        limit_val REAL,
-        remaining REAL,
-        reset_at INTEGER,
-        fetched_at INTEGER,
-        source TEXT,
-        confidence TEXT,
-        PRIMARY KEY (account_id, bucket)
-      );
-      CREATE TABLE IF NOT EXISTS decisions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER,
-        session TEXT,
-        harness TEXT,
-        requested_model TEXT,
-        effort TEXT,
-        served_model TEXT,
-        account_id TEXT,
-        mode TEXT,
-        reason TEXT,
-        snapshot_json TEXT,
-        strategy TEXT,
-        provider TEXT
-      );
-      CREATE TABLE IF NOT EXISTS overrides (
-        kind TEXT,
-        account_id TEXT,
-        session TEXT,
-        until INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS poll_claims (
-        account_id TEXT PRIMARY KEY,
-        holder_id TEXT,
-        claimed_at INTEGER,
-        until INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS config (
-        key TEXT PRIMARY KEY,
-        value TEXT
-      );
-    `);
 
     if (dbPath !== ':memory:') {
       try {
