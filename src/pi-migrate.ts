@@ -2,7 +2,7 @@
 // Credential bytes live only in the Keychain and the 0600 baseline file.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -231,40 +231,63 @@ function ownsSoleRecord(lock: string, owner: AuthLockOwner): boolean {
 function ownerIsDead(owner: AuthLockOwner): boolean {
   try { process.kill(owner.pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
-function claimableRecords(lock: string, staleMs: number, now: () => number): string[] | undefined {
+type LockDirectory = Pick<Stats, 'dev' | 'ino' | 'birthtimeMs'>;
+function lockDirectory(lock: string): Stats | null {
+  try { return statSync(lock); } catch { return null; }
+}
+function sameLockDirectory(left: LockDirectory, right: LockDirectory | null): boolean {
+  return right !== null && left.dev === right.dev && left.ino === right.ino && left.birthtimeMs === right.birthtimeMs;
+}
+function claimableLock(lock: string, staleMs: number, now: () => number): { records: string[]; directory: LockDirectory } | undefined {
   const records = lockRecords(lock);
   if (records === null) return undefined;
-  try { if (now() - statSync(lock).mtimeMs <= staleMs) return undefined; } catch { return undefined; }
+  const directory = lockDirectory(lock);
+  if (directory === null || now() - directory.mtimeMs <= staleMs) return undefined;
   const liveOwner = records.some((name) => {
     const owner = recordOwner(lock, name);
     return owner !== null && !ownerIsDead(owner);
   });
-  return liveOwner ? undefined : records;
+  return liveOwner ? undefined : { records, directory };
 }
-function releaseLock(lock: string, owner: AuthLockOwner): void {
-  try { unlinkSync(join(lock, ownerRecordName(owner))); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+function dropRecord(lock: string, owner: AuthLockOwner): boolean {
+  try { unlinkSync(join(lock, ownerRecordName(owner))); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
+}
+function releaseLock(lock: string, owner: AuthLockOwner): void {
+  if (!dropRecord(lock, owner)) return;
   try { rmdirSync(lock); } catch (error) {
     if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   }
 }
-function tryAcquireLock(lock: string, owner: AuthLockOwner, staleMs: number, now: () => number): boolean {
-  try { mkdirSync(lock, { recursive: false, mode: 0o700 }); } catch (error) {
+function claimLockDirectory(lock: string, staleMs: number, now: () => number): LockDirectory | null {
+  try {
+    mkdirSync(lock, { recursive: false, mode: 0o700 });
+    return lockDirectory(lock);
+  } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const claimable = claimableRecords(lock, staleMs, now);
-    if (claimable === undefined) return false;
-    for (const name of claimable) {
-      try { unlinkSync(join(lock, name)); } catch (unlinkError) {
-        if ((unlinkError as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw unlinkError;
-      }
+  }
+  const claimable = claimableLock(lock, staleMs, now);
+  if (claimable === undefined) return null;
+  for (const name of claimable.records) {
+    try { unlinkSync(join(lock, name)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
     }
   }
+  return claimable.directory;
+}
+function tryAcquireLock(lock: string, owner: AuthLockOwner, staleMs: number, now: () => number): boolean {
+  const claimed = claimLockDirectory(lock, staleMs, now);
+  if (claimed === null) return false;
   try { writeFileSync(join(lock, ownerRecordName(owner)), '', { flag: 'wx', mode: 0o600 }); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
+  }
+  if (!sameLockDirectory(claimed, lockDirectory(lock))) {
+    dropRecord(lock, owner);
+    return false;
   }
   if (ownsSoleRecord(lock, owner)) return true;
   releaseLock(lock, owner);
