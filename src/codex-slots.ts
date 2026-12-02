@@ -586,9 +586,6 @@ function parseUnclaimed(text: string): UnclaimedRecord {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('unclaimed stash is malformed'); }
   const record = object(value);
-  // Pre-S36 stashes were the document itself. They remain readable only so
-  // they are rejected for their absent lineage rather than mistaken for
-  // Keychain corruption.
   const credential = record?.credential ?? value;
   if (!credential || typeof credential !== 'object' || Array.isArray(credential)) {
     throw new Error('unclaimed stash is malformed');

@@ -529,7 +529,6 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           let republishSlotHead = false;
           let verifiedPredecessor: string | null = null;
           if (!input.republish && from === input.to) {
-            // An empty or unreadable live store (or slot) keeps the self-target noop.
             let liveHead: string | null = null;
             let slotHead: string | null = null;
             try {

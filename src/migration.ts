@@ -2267,10 +2267,6 @@ export class Migration {
     return this.status();
   }
 
-  /**
-   * C + H1 + H2. Writing the v2 owner entry is the commit; native
-   * hygiene follows.
-   */
   commit(): MigrationStatus {
     if (this.kind === 'single-grant') {
       return withPiAuthLock(resolve(this.poolFilePath), () => this.commitUnlocked());
@@ -2320,8 +2316,6 @@ export class Migration {
       return this.finishHygiene();
     }
 
-    // Never fold a legacy v1 Anthropic document into the shared v2 map.
-    // This check precedes every publication write, including the backup.
     readPiOwnerProviders(this.ownerMapPath);
     const account = Array.isArray(current.detail.accounts) ? current.detail.accounts[0] : null;
     if (this.provider === 'xai' || this.provider === 'kimi-coding') {
@@ -2347,8 +2341,6 @@ export class Migration {
       || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
       throw this.nativeEntryChangedSinceStage();
     }
-    // `commitGeneration` remains the C5 crash classifier. The ordered
-    // publication below is backup → v2 owner entry → Pi placeholder.
     this.journal(current.state, { commitGeneration: generation });
     const cycle = this.ensureAuthBackupCycle();
     writePiAuthBackup(this.poolFilePath, authKey, cycle);

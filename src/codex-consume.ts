@@ -543,9 +543,7 @@ async function adoptSuccessor(options: CodexConsumeOptions, current: CurrentSlot
   if (!stashed) return null;
   const persisted = await persistTransition(options, current, stashed.document, now, 'stash-adopt', false, true);
   if (persisted !== 'committed') return { status: 'stashed', document: stashed.document, stashId: stashed.stashId };
-  // The recovery body remains until the metadata transaction commits. Cleanup
-  // failure retains a harmless safety copy whose consumed fingerprint is old.
-  try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch { /* later sweep */ }
+  try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch {}
   return { status: 'fresh', document: stashed.document };
 }
 
