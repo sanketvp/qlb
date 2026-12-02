@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -123,13 +123,28 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
     const backend = new LinuxEncryptedFileBackend({ dir });
     backend.setSync(SERVICE, 'saved', 'saved-credential');
     mkdirSync(join(dir, '.credkey.lock'));
-    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), '1');
+    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), `${readlinkSync('/proc/self/ns/pid')} 1`);
 
     const begun = performance.now();
     backend.setSync(SERVICE, 'acct', 'credential');
     assert.ok(performance.now() - begun < 2_000, 'the save waited on a holder whose pid was reused');
     assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
     assert.deepEqual(lockLeftovers(dir), []);
+  });
+
+  it('a live-pid holder recorded from another pid namespace is waited for, and the timeout names the remedy', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-other-ns-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
+    const store = readFileSync(backend.filePath);
+    mkdirSync(join(dir, '.credkey.lock'));
+    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), 'pid:[1] 1');
+
+    assert.throws(
+      () => backend.setSync(SERVICE, 'acct', 'credential'),
+      /credential key lock .*\.credkey\.lock is still held by .*; if no QLB process is using .*, remove .*\.credkey\.lock/,
+    );
+    assert.deepEqual(readFileSync(backend.filePath), store);
   });
 
   it('a kill at any step of a save leaves the old store or the new one, and the next save goes ahead with nothing left behind', () => {
