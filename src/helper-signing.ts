@@ -25,19 +25,14 @@ export type CodesignSpawn = (
   stderr?: string | Buffer;
 };
 
-/** codesign did not finish, so the helper's trust is unknown rather than refused. */
 export class CodesignIncompleteError extends Error {
-  readonly code = 'CODESIGN_INCOMPLETE';
-  readonly exitCode = 3;
-
   constructor(detail: string) {
     super(`helper check incomplete: codesign ${detail}; retry`);
     this.name = 'CodesignIncompleteError';
   }
 }
 
-/** Returns only a run that exited on its own; every other run throws CodesignIncompleteError. */
-function runCodesign(spawn: CodesignSpawn, args: string[]): ReturnType<CodesignSpawn> {
+function completedCodesign(spawn: CodesignSpawn, args: string[]): ReturnType<CodesignSpawn> {
   let result: ReturnType<CodesignSpawn>;
   try {
     // SIGKILL: spawnSync waits for the child to exit, so a child that ignores SIGTERM would outlive the bound.
@@ -52,18 +47,15 @@ function runCodesign(spawn: CodesignSpawn, args: string[]): ReturnType<CodesignS
   return result;
 }
 
-/**
- * Validates the code signature and reads its metadata; no Keychain values are read.
- * Returns null for a helper codesign refuses; throws CodesignIncompleteError when codesign does not finish.
- */
+/** Validates the code signature and reads its metadata; no Keychain values are read. */
 export function inspectHelperSigning(
   path: string,
   spawn: CodesignSpawn = spawnSync,
 ): HelperSigningState | null {
   if (!existsSync(path)) return null;
-  if (runCodesign(spawn, ['--verify', '--strict', path]).status !== 0) return null;
+  if (completedCodesign(spawn, ['--verify', '--strict', path]).status !== 0) return null;
   // Authority needs -vv and CDHash needs -vvv on current macOS codesign output.
-  const result = runCodesign(spawn, ['-d', '-vvv', '-r-', path]);
+  const result = completedCodesign(spawn, ['-d', '-vvv', '-r-', path]);
   if (result.status !== 0) return null;
   const details = `${result.stdout?.toString() ?? ''}\n${result.stderr?.toString() ?? ''}`;
   const authority = /^Authority=(.+)$/m.exec(details)?.[1]?.trim();
@@ -76,10 +68,7 @@ export type HelperIdentityVerification =
   | { trusted: true }
   | { trusted: false; reason: string };
 
-/**
- * Verifies the helper's exact pinned leaf identity using codesign's requirement evaluator.
- * Throws CodesignIncompleteError when codesign does not finish.
- */
+/** Verifies the helper's exact pinned leaf identity using codesign's requirement evaluator. */
 export function verifyHelperIdentity(
   path: string,
   pin: string,
@@ -89,7 +78,7 @@ export function verifyHelperIdentity(
     return { trusted: false, reason: 'pinned helper identity is invalid' };
   }
   if (!existsSync(path)) return { trusted: false, reason: 'helper is missing' };
-  return runCodesign(spawn, ['--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, path]).status === 0
+  return completedCodesign(spawn, ['--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, path]).status === 0
     ? { trusted: true }
     : { trusted: false, reason: 'pinned leaf certificate did not verify' };
 }

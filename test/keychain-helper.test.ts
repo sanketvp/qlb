@@ -698,8 +698,7 @@ describe('Swift Keychain helper trust path', () => {
           helperSigningInspector: (path) => inspectHelperSigning(path, timedOut),
         });
         assert.throws(() => backend.assertHelperUsable(), (error: Error) =>
-          /codesign timed out after 5 s; retry/.test(error.message) && !/build:helper/.test(error.message)
-          && exitCodeForError(error) === 3);
+          /codesign timed out after 5 s; retry/.test(error.message) && !/build:helper/.test(error.message));
         assert.throws(() => backend.setSync('qlb-test-helper', 'qlb', 'credential'), /codesign timed out after 5 s; retry/);
       }
       assert.equal(helperCalls, 0);

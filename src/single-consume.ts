@@ -81,7 +81,6 @@ export interface SingleConsumeDeps {
   /**
    * Executes the provider POST; never supplied by production tests without a fake.
    * The signal aborts when a generic-held POST loses its refresh lease.
-   * A provider that retries the POST calls `beforeRetry` before each retry.
    */
   refresh: (credential: OAuthCredential, opts?: { signal?: AbortSignal; beforeRetry?: () => void }) => Promise<SingleRefreshResult>;
   /** Best-effort audit edge, called only after the replacement is durable. */

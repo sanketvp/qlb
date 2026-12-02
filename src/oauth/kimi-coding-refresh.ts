@@ -32,7 +32,6 @@ export async function refreshKimiCodingCredential(
     oauthHost?: string;
     /** An aborted signal stops the retry chain; the in-flight request gets it too. */
     signal?: AbortSignal;
-    /** Runs immediately before each retried POST; a throw stops the chain unsent. */
     beforeRetry?: () => void;
   },
 ): Promise<OAuthRefreshResult> {
