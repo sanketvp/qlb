@@ -288,7 +288,7 @@ describe('Anthropic OAuth pure port', () => {
   it('classifies only a 400, 401, or 403 JSON invalid_grant response as dead', () => {
     const success = classifyRefreshResponse(200, JSON.stringify({
       access_token: 'fake-new-access', expires_in: 3600, refresh_token: 'fake-new-refresh', scope: 'a  b\tc ',
-    }));
+    }), 'fake-sent');
     assert.deepEqual(success, {
       kind: 'success',
       accessToken: 'fake-new-access',
@@ -296,18 +296,6 @@ describe('Anthropic OAuth pure port', () => {
       expiresInMs: 3_600_000,
       scopes: ['a', 'b', 'c'],
     });
-    // oauth.py accepts an empty token and non-positive durations; an expiry
-    // that cannot remain finite in JavaScript is a malformed response here.
-    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"","expires_in":0}'), {
-      kind: 'success', accessToken: '', expiresInMs: 0,
-    });
-    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","expires_in":-1}'), {
-      kind: 'success', accessToken: 'fake', expiresInMs: -1_000,
-    });
-    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","expires_in":1e308}'), {
-      kind: 'transient',
-    });
-    assert.equal(classifyRefreshResponse(200, '{"access_token":"fake"}').kind, 'transient');
     for (const row of [
       { status: 400, body: '{"error":"invalid_grant"}', expected: 'dead' },
       { status: 401, body: '{"error":"invalid_grant"}', expected: 'dead' },
@@ -324,8 +312,29 @@ describe('Anthropic OAuth pure port', () => {
       { status: 500, body: '{"error":"invalid_grant"}', expected: 'transient' },
       { status: 200, body: 'not-json', expected: 'transient' },
     ]) {
-      assert.equal(classifyRefreshResponse(row.status, row.body).kind, row.expected, `${row.status}: ${row.body}`);
+      assert.equal(classifyRefreshResponse(row.status, row.body, 'fake-sent').kind, row.expected, `${row.status}: ${row.body}`);
     }
+  });
+
+  it('counts a 200 as success only when it rotates the refresh token or keeps it with a usable access token', () => {
+    for (const body of [
+      '{"access_token":"","expires_in":3600}',
+      '{"access_token":"  ","expires_in":3600}',
+      '{"access_token":"fake","expires_in":0}',
+      '{"access_token":"fake","expires_in":-1}',
+      '{"access_token":"fake","expires_in":1e308}',
+      '{"access_token":"fake"}',
+      '{"access_token":"fake","refresh_token":"","expires_in":3600}',
+      '{"access_token":"fake","refresh_token":"  ","expires_in":3600}',
+      '{"access_token":"","refresh_token":"fake-sent","expires_in":3600}',
+      '{"access_token":"fake","refresh_token":"fake-sent","expires_in":0}',
+    ]) assert.deepEqual(classifyRefreshResponse(200, body, 'fake-sent'), { kind: 'transient' }, body);
+    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","refresh_token":null,"expires_in":1}', 'fake-sent'), {
+      kind: 'success', accessToken: 'fake', expiresInMs: 1_000,
+    });
+    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","refresh_token":"fake-next","expires_in":-1}', 'fake-sent'), {
+      kind: 'success', accessToken: 'fake', refreshToken: 'fake-next', expiresInMs: -1_000,
+    });
   });
 
   // S18 disambiguates the upstream preflight at oauth.py:154–167: only a

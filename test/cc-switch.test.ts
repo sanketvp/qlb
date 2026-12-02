@@ -133,6 +133,16 @@ describe('Claude switch Phase A (K5-4)', () => {
     assert.equal(unreadable.backend.listServices().length, 4);
   });
 
+  it('refuses a freshen whose token an earlier freshen sent with no known answer, without a POST (SAN-255)', async () => {
+    const held = await fixture();
+    let posts = 0;
+    held.deps.consume.postRefresh = async () => { posts += 1; return { status: 503, body: '' }; };
+    await held.slots.writeSlot('account-b', credential('b', NOW + 10 * 60_000), { cause: 'post' });
+    assert.equal(reason(await prepareClaudeSwitch(held.deps, manual)), 'freshen-transient');
+    assert.equal(reason(await prepareClaudeSwitch(held.deps, manual)), 'freshen-held');
+    assert.equal(posts, 1);
+  });
+
   it('X2 refuses a busy freshen and a dead target without a POST', async () => {
     const busy = await fixture();
     busy.deps.consume.postRefresh = async () => { throw new Error('must not post'); };
