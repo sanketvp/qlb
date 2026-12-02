@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -20,6 +20,7 @@ import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
 
 const NOW = 1_700_000_000;
+const SUITE_QLB_HOME = qlbHomeDir();
 const credential = (tag: string, expiresAt = (NOW + 3600) * 1000) => claudeCredential(tag, { expiresAt });
 
 async function fixture(activeThreshold?: number) {
@@ -613,6 +614,19 @@ describe('auto anthropic poll (G8)', () => {
       await f.poll((token) => { held[token] = locks(); return undefined; });
       assert.deepEqual(held, { 'refresh-rt1': [true, false, false, false], 'refresh-rt2': [true, true, true, true] });
       assert.deepEqual(locks(), [false, false, false, false]);
+    });
+
+    it('spends a stash while another test file holds the same locks under the suite home', async () => {
+      const held = ['consume-anthropic-inactive.lock', 'switch-anthropic.lock'].map((name) => join(SUITE_QLB_HOME, '.qlb', 'locks', name));
+      for (const path of held) mkdirSync(path, { recursive: true });
+      try {
+        const f = await rejectedSlot(['refresh-rt2']);
+        await f.stash('foreign-stash', 'rt2', 'inactive');
+        await f.poll();
+        assert.equal(await f.slotToken(), 'next-refresh-rt2');
+      } finally {
+        for (const path of held) rmSync(path, { recursive: true, force: true });
+      }
     });
 
     type RejectedSlot = Awaited<ReturnType<typeof rejectedSlot>>;
