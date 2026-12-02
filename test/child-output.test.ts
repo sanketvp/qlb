@@ -34,15 +34,25 @@ process.exit(3);`);
     assert.equal(child.signalCode, 'SIGKILL');
   });
 
-  it('settles when attached after the child already closed', { timeout: 4_000 }, async () => {
-    const child = node('process.exitCode = 2;');
-    child.stdout?.resume();
-    child.stderr?.resume();
+  it('keeps output written before the caller first waits on it', { timeout: 4_000 }, async () => {
+    const child = node('process.stderr.write("early"); process.exitCode = 2;');
+    const pending = collectChild(child);
+    await once(child, 'exit');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(await pending, { code: 2, signal: null, stdout: '', stderr: 'early' });
+  });
+
+  it('refuses a child that already exited, whose unread output is gone', { timeout: 4_000 }, async () => {
+    const child = node('process.stderr.write("lost"); process.exitCode = 2;');
+    await once(child, 'exit');
+    assert.throws(() => collectChild(child), /already exited/);
+  });
+
+  it('refuses a child whose output another reader already took', { timeout: 4_000 }, async () => {
+    const child = node('process.stdout.write("taken");');
+    child.stdout?.on('data', () => {});
+    assert.throws(() => collectChild(child), /already read/);
     await once(child, 'close');
-    const started = performance.now();
-    const outcome = await collectChild(child, { graceMs: 3_000, deadlineMs: 3_000 });
-    assert.equal(outcome.code, 2);
-    assert.ok(performance.now() - started < 1_000, 'settled at once, not after the grace');
   });
 
   it('returns the same outcome to a second caller', { timeout: 4_000 }, async () => {
