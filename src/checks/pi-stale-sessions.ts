@@ -13,9 +13,39 @@ export interface PiProcess {
   startedAtMs: number;
 }
 
-export interface PiStaleSessionsOptions {
-  dbPath: string;
-  list?: () => string;
+const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.extensionHash', 'pi.anthropic.migratedAt'] as const;
+
+/** The config values the stale-session verdict depends on. */
+export type PiDeployRecord = Readonly<Record<(typeof PI_DEPLOY_RECORD_KEYS)[number], string | null>>;
+
+export type PiStaleSessionsOptions = ({ dbPath: string } | { record: PiDeployRecord }) & { list?: () => string };
+
+export function readPiDeployRecord(db: DatabaseSync): PiDeployRecord {
+  const select = db.prepare('SELECT value FROM config WHERE key = ?');
+  return Object.fromEntries(PI_DEPLOY_RECORD_KEYS.map((key) => {
+    const row = select.get(key) as { value?: unknown } | undefined;
+    return [key, typeof row?.value === 'string' ? row.value : null];
+  })) as PiDeployRecord;
+}
+
+export function samePiDeployRecord(left: PiDeployRecord, right: PiDeployRecord): boolean {
+  return PI_DEPLOY_RECORD_KEYS.every((key) => left[key] === right[key]);
+}
+
+const NO_DEPLOY_RECORD = Object.fromEntries(PI_DEPLOY_RECORD_KEYS.map((key) => [key, null])) as PiDeployRecord;
+
+function readPiDeployRecordAt(dbPath: string): PiDeployRecord {
+  if (!existsSync(dbPath)) return NO_DEPLOY_RECORD;
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      return readPiDeployRecord(db);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return NO_DEPLOY_RECORD;
+  }
 }
 
 const PS_TIME_ZONE = 'UTC';
@@ -69,34 +99,19 @@ function toEpochMs(value: number): number {
 
 type DeploymentThreshold = { state: 'absent' } | { state: 'pending' } | { state: 'recorded'; atMs: number };
 
-function deploymentThreshold(dbPath: string): DeploymentThreshold {
-  if (!existsSync(dbPath)) return { state: 'absent' };
-  try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try {
-      const read = (key: string): string | null => {
-        const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value?: unknown } | undefined;
-        return typeof row?.value === 'string' ? row.value : null;
-      };
-      if (read('pi.deployPending')) return { state: 'pending' };
-      const values = ['pi.deployedAt', 'pi.anthropic.migratedAt']
-        .map(read)
-        .filter((value): value is string => value != null)
-        .map(Number)
-        .filter((value) => Number.isFinite(value) && value > 0)
-        .map(toEpochMs);
-      return values.length > 0 ? { state: 'recorded', atMs: Math.max(...values) } : { state: 'absent' };
-    } finally {
-      db.close();
-    }
-  } catch {
-    return { state: 'absent' };
-  }
+function deploymentThreshold(record: PiDeployRecord): DeploymentThreshold {
+  if (record['pi.deployPending']) return { state: 'pending' };
+  const values = [record['pi.deployedAt'], record['pi.anthropic.migratedAt']]
+    .filter((value): value is string => value != null)
+    .map(Number)
+    .filter((value) => Number.isFinite(value) && value > 0)
+    .map(toEpochMs);
+  return values.length > 0 ? { state: 'recorded', atMs: Math.max(...values) } : { state: 'absent' };
 }
 
 /** Finds Pi processes whose loaded extension predates deployment or Anthropic migration. */
 export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorCheck {
-  const threshold = deploymentThreshold(options.dbPath);
+  const threshold = deploymentThreshold('record' in options ? options.record : readPiDeployRecordAt(options.dbPath));
   if (threshold.state === 'absent') {
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: Pi deployment or Anthropic migration time is absent' };
   }
