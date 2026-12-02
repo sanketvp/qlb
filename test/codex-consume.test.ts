@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
@@ -10,6 +12,7 @@ import {
   CODEX_SWITCH_LOCK_STALE_MS,
   codexLockPaths,
   consumeCodexSlot,
+  sendCodexRefresh,
   withCodexConsumeThenSwitchLocks,
   withCodexSwitchLock,
 } from '../src/codex-consume';
@@ -1039,6 +1042,87 @@ describe('Codex consume gate — AC34', () => {
       });
       assert.equal(code, 3);
       assert.equal(posts, 0);
+    }
+  });
+});
+
+describe('helper preflight before a Codex refresh POST (SAN-252)', () => {
+  it('does not POST while the Keychain helper cannot store the successor', async () => {
+    const h = managedFixture();
+    Object.assign(h.keychain, { assertHelperUsable: () => { throw new Error('keychain helper signature mismatch'); } });
+    const events: Array<{ kind: string; reason?: string }> = [];
+    try {
+      const result = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => 2,
+        record: (event) => events.push({ kind: event.kind, reason: event.reason }),
+        transport: async () => assert.fail('no POST while the helper is unusable'),
+      });
+      assert.equal(result.status, 'transient');
+      assert.deepEqual(events, [{ kind: 'transient', reason: 'helper-unusable' }]);
+      assert.equal(codexFingerprint(h.slots.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(h.initial));
+      assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
+  it('probes the helper before the POST and refreshes when it is usable', async () => {
+    const h = managedFixture();
+    const calls: string[] = [];
+    Object.assign(h.keychain, { assertHelperUsable: () => { calls.push('helper'); } });
+    try {
+      const result = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => 2,
+        transport: async () => {
+          calls.push('post');
+          return { status: 200, body: JSON.stringify({ refresh_token: 'refresh-b', access_token: 'access-b' }) };
+        },
+      });
+      assert.equal(result.status, 'refreshed');
+      assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
+  it('does not follow a redirect on a Codex refresh POST', async () => {
+    const h = managedFixture();
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`);
+      if (request.url === '/oauth/token') {
+        response.writeHead(307, { Location: '/elsewhere/token' }).end();
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ refresh_token: 'refresh-b', access_token: 'access-b' }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const tokenUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`;
+    let checks = 0;
+    Object.assign(h.keychain, { assertHelperUsable: () => { checks += 1; } });
+    const events: string[] = [];
+    try {
+      const result = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => 2,
+        record: (event) => events.push(event.kind),
+        transport: (request) => sendCodexRefresh({ ...request, url: tokenUrl }),
+      });
+      assert.equal(result.status, 'transient');
+      assert.deepEqual(requests, ['POST /oauth/token']);
+      assert.equal(checks, 1);
+      assert.deepEqual(events, ['transient']);
+      assert.equal(codexFingerprint(h.slots.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(h.initial));
+      assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
     }
   });
 });
