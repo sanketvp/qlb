@@ -102,7 +102,7 @@ export async function withCodexSlotLocks<T>(
 
 type SqlStore = Pick<Store, 'dbPath'>;
 type StashedSuccessor = { stashId: string; document: CodexAuthDocument; consumedFp: string };
-type SlotStore = Pick<CodexSlots, 'readSlot' | 'writeSlot' | 'stashUnclaimed'> & {
+type SlotStore = Pick<CodexSlots, 'readSlot' | 'writeSlot' | 'stashUnclaimed'> & Partial<Pick<CodexSlots, 'assertHelperUsable'>> & {
   readPrevious?: (accountId: string, options?: { fresh?: boolean }) => { fingerprint: string };
   stashUnclaimedDurably?: (stashId: string, document: CodexAuthDocument, consumedFp: string, accountId: string) => Promise<{ stashId: string }>;
   /** C6-3's append-only, body-first lock-loss preservation path. */
@@ -632,6 +632,10 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   // KTD7: the one check every refresh request passes; adoption above never sends one.
   const latchCheck = latchRefusal(options);
   if (latchCheck) return { status: 'stop-latched', latchCheck };
+  try { options.slots.assertHelperUsable?.(); } catch {
+    emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: 'helper-unusable' }, now);
+    return { status: 'transient' };
+  }
 
   let response: CodexRefreshResponse;
   assertHeld(options);

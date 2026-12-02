@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { CREDENTIALS_STALENESS_MS, withProperLockfile } from './cc-locks';
-import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from './keychain';
+import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { ADAPTER_ACCOUNT_IDS } from './migration';
 import {
   DEFAULT_HEARTBEAT_MS,
@@ -41,7 +41,7 @@ export type SingleRefreshResult = OAuthRefreshResult;
 export type CredentialSnapshot = Pick<OAuthCredential, 'access' | 'expires'>;
 
 export class SingleConsumeFailure extends Error {
-  constructor(readonly code: 'credential-unavailable' | 'refresh-dead' | 'refresh-failed' | 'persist-failed' | 'cas-conflict' | 'stash-unreadable' | 'successor-unpersisted' | 'generic-ownership-unreadable' | 'generic-ownership-marker' | 'dual-ownership') {
+  constructor(readonly code: 'credential-unavailable' | 'refresh-dead' | 'refresh-failed' | 'persist-failed' | 'cas-conflict' | 'stash-unreadable' | 'successor-unpersisted' | 'generic-ownership-unreadable' | 'generic-ownership-marker' | 'dual-ownership' | 'helper-unusable') {
     super(code);
     this.name = 'SingleConsumeFailure';
   }
@@ -64,8 +64,10 @@ type RefreshLeaseStore = Required<Pick<SingleConsumeStore,
   | 'releaseRefreshLease' | 'deleteLeaseIfHolder'
 >>;
 
+type SingleConsumeKeychain = SingleStashKeychain & Pick<KeychainBackend, 'assertHelperUsable'>;
+
 export interface SingleConsumeDeps {
-  keychain?: SingleStashKeychain;
+  keychain?: SingleConsumeKeychain;
   /** The ownership authority for the shared item. */
   store: SingleConsumeStore;
   /** P7a's journal directory; its presence is an ownership fact. */
@@ -357,6 +359,7 @@ export async function consumeSingleCredential(
     if (winnerFor(snapshot, current.credential, now()) || current.credential.expires - now() > dueWithinMs) {
       return { credential: current.credential, outcome: 'winner' };
     }
+    try { keychain.assertHelperUsable?.(); } catch { throw new SingleConsumeFailure('helper-unusable'); }
 
     const consumedFp = credentialLineage(current.credential);
     const consumedContentFingerprint = contentFingerprint(current.bytes);
