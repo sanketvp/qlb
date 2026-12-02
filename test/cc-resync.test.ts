@@ -29,7 +29,9 @@ import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { openStore } from '../src/store';
 import { listReloginEvents } from '../src/relogin';
+import { sendRefresh } from '../src/gate/anthropic';
 import { credential as buildCredential } from './support/claude-fixtures';
+import { redirectingTokenServer } from './support/redirecting-token-server';
 
 const NOW = 1_700_000_000_000;
 
@@ -982,6 +984,24 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
       assert.equal(next.outcome, then);
       assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
       assert.notEqual(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued-1');
+    });
+  }
+
+  for (const status of [307, 308] as const) {
+    it(`sends a refresh answered with ${status} once and changes nothing`, async () => {
+      const fixture = await refreshFixture();
+      const server = await redirectingTokenServer(status);
+      try {
+        const result = await refresh(fixture, { postRefresh: (request) => sendRefresh({ ...request, url: server.url }) });
+        assert.deepEqual(server.requests, ['POST /v1/oauth/token']);
+        assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-failed' });
+        assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+        assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
+        assert.equal(await readLive(fixture), credential('slot'));
+        assert.deepEqual(await stashes(fixture), []);
+      } finally {
+        await server.close();
+      }
     });
   }
 });

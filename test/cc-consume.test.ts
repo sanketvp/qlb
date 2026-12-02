@@ -6,10 +6,12 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
-import { consumeClaudeSlot, defaultStashTimestamp, type ConsumeGateDeps } from '../src/cc-consume';
+import { productionRequest } from '../src/auto';
+import { consumeClaudeSlot, consumeClaudeSlotOrStash, defaultStashTimestamp, type ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
 import { MockKeychain } from '../src/keychain';
 import { credential as buildCredential } from './support/claude-fixtures';
+import { redirectingTokenServer } from './support/redirecting-token-server';
 
 const NOW = 1_000_000;
 
@@ -507,4 +509,28 @@ describe('Claude stash adoption keeps a successor whose refresh token was rotate
     assert.equal((await slots.readSlot('account-a')).credential, current);
     assert.deepEqual(await ClaudeSlots.listUnclaimedStashIndex(stashDir), []);
   });
+});
+
+describe('Claude stash rescue with a redirected refresh (SAN-253)', () => {
+  for (const status of [307, 308] as const) {
+    it(`sends a refresh answered with ${status} once and keeps the slot`, async () => {
+      const { slots, deps } = fixture();
+      await slots.createSlot({ accountId: 'account-a', credential: credential('slot'), source: 'cswap-import' });
+      const server = await redirectingTokenServer(status);
+      try {
+        const result = await consumeClaudeSlotOrStash({
+          ...deps,
+          postRefresh: (request) => productionRequest({ ...request, url: server.url }),
+          stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
+          withCredentialLocks: (fn) => fn(),
+        }, { accountId: 'account-a', snapshot: credential('slot') });
+        assert.deepEqual(server.requests, ['POST /v1/oauth/token']);
+        assert.equal(result.kind, 'transient');
+        assert.equal(slots.getSlot('account-a')!.dead, false);
+        assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('slot'));
+      } finally {
+        await server.close();
+      }
+    });
+  }
 });
