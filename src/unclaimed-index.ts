@@ -84,7 +84,7 @@ function parseEntry(text: string): UnclaimedIndexEntry {
   };
 }
 
-async function privateDirectory(path: string): Promise<void> {
+export async function privateDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   chmodBestEffort(path, 0o700);
 }

@@ -44,7 +44,6 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
-  /** `best-effort` publishes at the temp's private creation mode when the filesystem refuses chmod. */
   chmod?: 'required' | 'best-effort';
   beforeRename?: () => void;
 } & (
@@ -235,23 +234,17 @@ export function fsyncDirSync(dir: string, platform: NodeJS.Platform = process.pl
   syncDir(dir, () => false);
 }
 
-export type ParentSync = 'every-call' | 'on-create';
+export type ParentSync = 'created-levels' | 'created-levels-and-parent';
 
-/**
- * Create `dir` and sync the parent of every level this call creates. With
- * `every-call`, the parent of `dir` is synced even when it already exists, so a
- * retry finishes that sync if an earlier attempt failed; the parents of higher
- * levels are synced only by the call that creates them.
- */
 export function mkdirDurable(
   dir: string,
   mode: number,
   syncDirectory: (dir: string) => void = fsyncDirSync,
-  parentSync: ParentSync = 'every-call',
+  parentSync: ParentSync = 'created-levels-and-parent',
 ): void {
   const target = resolve(dir);
   const firstCreated = mkdirSync(target, { recursive: true, mode });
-  if (firstCreated === undefined && parentSync === 'on-create') return;
+  if (firstCreated === undefined && parentSync === 'created-levels') return;
   const outermost = dirname(firstCreated ?? target);
   for (let parent = dirname(target); ; parent = dirname(parent)) {
     syncDirectory(parent);
@@ -268,7 +261,6 @@ export function fsyncFileSync(path: string): void {
   }
 }
 
-/** For a mode-tightening step on an entry QLB created private; some filesystems refuse chmod. */
 export function chmodBestEffort(path: string, mode: number): void {
   try {
     chmodSync(path, mode);

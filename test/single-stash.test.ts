@@ -55,7 +55,6 @@ class StashFailingKeychain extends MockKeychain {
   }
 }
 
-/** A filesystem that refuses every chmod, as some network and FUSE mounts do. */
 function refuseChmod(t: TestContext): void {
   const refuse = () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); };
   const fs = require('node:fs') as typeof import('node:fs');

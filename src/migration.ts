@@ -3069,12 +3069,11 @@ export class Migration {
       mkdirSync(dirname(paths.dst), { recursive: true, mode: 0o700 });
       renameSync(paths.src, paths.dst);
     }
-    this.syncAnthropicPoolExtensionMove(paths);
+    this.syncAnthropicPoolExtensionDirectories(paths);
     return 'disabled';
   }
 
-  /** Every attempt re-syncs, so a retry finishes a move whose sync an earlier attempt failed. */
-  private syncAnthropicPoolExtensionMove(paths: { src: string; dst: string }): void {
+  private syncAnthropicPoolExtensionDirectories(paths: { src: string; dst: string }): void {
     for (const dir of [dirname(this.poolFilePath), dirname(paths.src), dirname(paths.dst)]) {
       if (this.pathPresent(dir)) this.fsyncDirectory(dir);
     }
@@ -3112,7 +3111,7 @@ export class Migration {
       mkdirSync(dirname(paths.src), { recursive: true, mode: 0o700 });
       renameSync(paths.dst, paths.src);
     }
-    this.syncAnthropicPoolExtensionMove(paths);
+    this.syncAnthropicPoolExtensionDirectories(paths);
     this.recordAnthropicPoolExtension('restored');
   }
 

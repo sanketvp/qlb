@@ -1,11 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { link, mkdir, open, readFile, readdir, rm } from 'node:fs/promises';
+import { link, open, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { codexFingerprint, codexIdentity, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
 import { isCredentialNotFound } from './credential-backends';
-import { chmodBestEffort } from './fsutil';
 import {
   KeychainReadBackoff,
   QLB_KEYCHAIN_ACCOUNT,
@@ -17,7 +16,7 @@ import { qlbHomeDir } from './home';
 import { CodexAdmissionRefused, codexAdmission, ensureCodexSlotAccount, rekeyCodexAccounts, type RekeySummary } from './codex-rekey';
 import { defaultCodexStashId } from './codex-consume';
 import { recordRestoreBaseline } from './codex-restore-baseline';
-import { fsyncDirectory, listStashes, recordStash, removeStash, type UnclaimedIndexEntry } from './unclaimed-index';
+import { fsyncDirectory, listStashes, privateDirectory, recordStash, removeStash, type UnclaimedIndexEntry } from './unclaimed-index';
 
 const PROVIDER = 'openai-codex';
 const BASELINE_CONSUMED_BY_KEY = 'pi.openai-codex.baselineConsumedBy';
@@ -448,8 +447,7 @@ export class CodexSlots {
 
   private async writeBodyDurably(stashId: string, contents: string): Promise<void> {
     const root = this.stashRoot();
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    chmodBestEffort(root, 0o700);
+    await privateDirectory(root);
     const path = this.unclaimedFile(stashId);
     // Keep temps outside the final *.json orphan-discovery pattern.
     const temporary = join(root, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);

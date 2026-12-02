@@ -184,8 +184,7 @@ function writeJournal(dir: string, journal: RetireJournal, fsyncJournalDir: (dir
   atomicWriteText(journalPath(dir), `${JSON.stringify(journal)}\n`, { mode: 0o600, reportEveryFailure: true, syncDirectory: fsyncJournalDir });
 }
 
-/** An earlier run may have published this checkpoint and crashed before syncing it. */
-function syncJournal(dir: string, fsyncJournalDir: (dir: string) => void): void {
+function resyncJournalBeforeResume(dir: string, fsyncJournalDir: (dir: string) => void): void {
   fsyncFileSync(journalPath(dir));
   fsyncJournalDir(dir);
   fsyncJournalDir(dirname(dir));
@@ -355,7 +354,7 @@ export async function retireCswap(store: Store, dependencies: CswapRetireDepende
       } catch {
         return retireRefusal('retirement-journal-malformed');
       }
-      if (journal) syncJournal(dependencies.journalDir, fsyncJournalDir);
+      if (journal) resyncJournalBeforeResume(dependencies.journalDir, fsyncJournalDir);
 
       const admission = assertAdmitted(store, journal ? 'retire-cswap:resume' : 'retire-cswap');
       if (!admission.ok) return retireRefusal(admission.code ?? 'not-admitted');

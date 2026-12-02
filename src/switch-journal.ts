@@ -68,8 +68,7 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     return journalDir;
   };
 
-  /** For a journal write: a retry re-syncs the parent an earlier attempt failed to sync. */
-  const ensureDir = (options: SwitchJournalOptions): string => createDir(options, 'every-call');
+  const ensureDir = (options: SwitchJournalOptions): string => createDir(options, 'created-levels-and-parent');
 
   const fsync = (options: SwitchJournalOptions, sync: (path: string) => void = fsyncDirSync): void =>
     (options.fsyncDirectory ?? sync)(dir(options));
@@ -97,7 +96,7 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
   };
 
   const withOwner = async <T>(options: SwitchJournalOptions, fn: (held: HeldSwitchJournalOwner<P>) => Promise<T> | T): Promise<T> => {
-    const journalDir = createDir(options, 'on-create');
+    const journalDir = createDir(options, 'created-levels');
     return withProperLockfile(ownerLockPath({ ...options, journalDir }), {
       timeoutMs: options.ownerLockTimeoutMs ?? spec.ownerLock.timeoutMs,
       stalenessMs: options.ownerLockStalenessMs ?? spec.ownerLock.stalenessMs,

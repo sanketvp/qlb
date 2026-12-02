@@ -468,7 +468,6 @@ describe('Codex switch latch check (U7)', () => {
   });
 });
 
-/** Fail the content fsync of every atomic-write temp created in `dir`, as a filesystem without fsync support would. */
 function failTempFsyncIn(t: TestContext, dir: string): void {
   const fs = require('node:fs') as typeof import('node:fs');
   const { openSync, fsyncSync } = fs;

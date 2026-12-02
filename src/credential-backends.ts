@@ -208,7 +208,7 @@ function chmodPrivate(path: string, mode: number): void {
 }
 
 export function ensurePrivateDir(dir: string): void {
-  mkdirDurable(dir, 0o700, fsyncDirSync, 'on-create');
+  mkdirDurable(dir, 0o700, fsyncDirSync, 'created-levels');
   chmodPrivate(dir, 0o700);
 }
 

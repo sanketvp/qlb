@@ -858,7 +858,6 @@ describe('qlb retire cswap (AC22 retire)', () => {
   describe('a resume trusts a checkpoint only after re-syncing it', () => {
     const journalFile = (f: Fixture) => join(f.deps.journalDir, 'retire-cswap.json');
 
-    /** The first run publishes the started checkpoint, then its directory sync fails. */
     async function leaveUnsyncedStarted(f: Fixture): Promise<void> {
       f.deps.fsyncJournalDir = () => {
         if (existsSync(journalFile(f))) throw new Error('fixture journal directory sync failure');
