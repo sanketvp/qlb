@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import {
   adoptStashedSuccessor,
@@ -53,6 +53,15 @@ class StashFailingKeychain extends MockKeychain {
     this.deletes.push(service);
     super.deleteSync(service, account);
   }
+}
+
+/** A filesystem that refuses every chmod, as some network and FUSE mounts do. */
+function refuseChmod(t: TestContext): void {
+  const refuse = () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); };
+  const fs = require('node:fs') as typeof import('node:fs');
+  t.mock.method(fs, 'chmodSync', refuse);
+  t.mock.method(fs, 'fchmodSync', refuse);
+  t.mock.method(fs.promises, 'chmod', async () => refuse());
 }
 
 describe('single-grant stash store', () => {
@@ -132,6 +141,24 @@ describe('single-grant stash store', () => {
       );
       const [entry] = await listStashes(root(home), 'xai', 'default');
       assert.equal(existsSync(join(root(home), 'xai', `${entry?.stashId}.json`)), true, 'the published body stays for adoption');
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a successor reaches the file fallback on a filesystem that refuses chmod, and warns', async (t) => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+    const keychain = new StashFailingKeychain();
+    keychain.failStashWrites = true;
+    refuseChmod(t);
+    const warnings = t.mock.method(console, 'warn', () => {});
+    try {
+      await persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, { home, now: () => NOW });
+      const [entry] = await listStashes(root(home), 'xai', 'default');
+      assert.equal(entry?.location, 'file');
+      const body = JSON.parse(readFileSync(join(root(home), 'xai', `${entry?.stashId}.json`), 'utf8')) as { credential: OAuthCredential };
+      assert.equal(body.credential.refresh, 'next');
+      assert.ok(warnings.mock.callCount() >= 1);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

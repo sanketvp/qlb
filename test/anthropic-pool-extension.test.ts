@@ -2,7 +2,7 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { MockKeychain } from '../src/keychain';
@@ -203,6 +203,38 @@ describe('H4 anthropic-pool extension', () => {
     }
   });
 
+  it('F7 a resume after a rename whose directory sync failed re-syncs both directories before journaling disabled', async () => {
+    let failSync = true;
+    const synced: string[] = [];
+    const fsyncDirectory = (path: string): void => {
+      synced.push(path);
+      if (failSync && existsSync(live.dst) && path === dirname(live.dst)) throw new Error('fixture extension directory sync failure');
+    };
+    const live = openLive({ fsyncDirectory });
+    plant(live.src);
+    const resumed = () => new Migration(live.store, new MockKeychain(), live.poolPath, live.ownerPath, undefined, {
+      authJsonPath: join(live.dir, 'auth.json'),
+      now: () => NOW,
+      fsyncDirectory,
+    });
+    try {
+      await rehearse(live);
+      assert.throws(() => live.mig.commit(), /fixture extension directory sync failure/);
+      assert.equal(existsSync(live.dst), true);
+      assert.throws(() => resumed().resume(), /fixture extension directory sync failure/);
+      assert.notEqual(extensionField(live), 'disabled');
+      failSync = false;
+      synced.length = 0;
+      assert.equal(resumed().resume().state, 'QLB_OWNED');
+      assert.equal(extensionField(live), 'disabled');
+      for (const dir of [live.dir, dirname(live.src), dirname(live.dst)]) {
+        assert.ok(synced.includes(dir), `${dir} is synced (synced: ${synced.join(', ')})`);
+      }
+    } finally {
+      live.close();
+    }
+  });
+
   it('F3 at resume leaves the owner and reports the refusal', async () => {
     const live = openLive({
       afterWrite: (point) => {
@@ -256,6 +288,36 @@ describe('H4 anthropic-pool extension', () => {
       assert.equal(existsSync(join(live.src, 'index.js')), true);
       assert.equal(existsSync(live.ownerPath), false);
       assert.equal(extensionField(live), 'restored');
+    } finally {
+      live.close();
+    }
+  });
+
+  it('B8 a rollback retry after a restore whose directory sync failed re-syncs both directories before journaling restored', async () => {
+    let failSync = false;
+    const synced: string[] = [];
+    const live = openLive({
+      fsyncDirectory: (path) => {
+        synced.push(path);
+        if (failSync && existsSync(live.src) && path === dirname(live.src)) throw new Error('fixture extension directory sync failure');
+      },
+    });
+    plant(live.src);
+    try {
+      await rehearse(live);
+      live.mig.commit();
+      failSync = true;
+      assert.throws(() => live.mig.rollback(), /fixture extension directory sync failure/);
+      assert.equal(existsSync(live.src), true);
+      assert.throws(() => live.mig.rollback(), /fixture extension directory sync failure/);
+      assert.notEqual(extensionField(live), 'restored');
+      failSync = false;
+      synced.length = 0;
+      assert.equal(live.mig.rollback().state, 'VALIDATED');
+      assert.equal(extensionField(live), 'restored');
+      for (const dir of [live.dir, dirname(live.src), dirname(live.dst)]) {
+        assert.ok(synced.includes(dir), `${dir} is synced (synced: ${synced.join(', ')})`);
+      }
     } finally {
       live.close();
     }

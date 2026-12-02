@@ -384,6 +384,19 @@ describe('Linux encrypted-file backend', () => {
     });
   }
 
+  it('a filesystem that refuses chmod keeps the credential and warns, as main did', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    const fs = require('node:fs') as typeof import('node:fs');
+    const refuse = () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); };
+    t.mock.method(fs, 'fchmodSync', refuse);
+    t.mock.method(fs, 'chmodSync', refuse);
+    const warnings = t.mock.method(console, 'warn', () => {});
+    backend.setSync('qlb-test-chmod', 'acct', 'refreshed-successor');
+    assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'refreshed-successor');
+    assert.ok(warnings.mock.callCount() >= 1);
+  });
+
   it('fails closed on a wrong key and on a tampered ciphertext', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-tamper-'));
     const backend = new LinuxEncryptedFileBackend({ dir });

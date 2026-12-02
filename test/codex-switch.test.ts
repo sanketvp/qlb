@@ -2,7 +2,7 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, fsyncSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
@@ -1806,6 +1806,35 @@ describe('Codex switch journal v2', () => {
       assert.equal(readCodexSwitchJournal(h.options).state, 'absent');
       assert.throws(() => writeCodexSwitchJournal(journalFixture(h.root, { attemptId: 'attempt-2' }), h.options), { code: 'EINVAL' });
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a journal write fails when its content cannot be synced', (t) => {
+    const h = journalHarness();
+    try {
+      failFsync(t, 'file', 'EINVAL');
+      assert.throws(() => writeCodexSwitchJournal(journalFixture(h.root), h.options), { code: 'EINVAL' });
+    } finally { rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('the first journal write syncs the directory that holds the new journal directory, retries included', () => {
+    const h = journalHarness();
+    try {
+      const synced: string[] = [];
+      let failParent = true;
+      const options = {
+        ...h.options,
+        fsyncDirectory: (dir: string) => {
+          synced.push(dir);
+          if (failParent && dir === dirname(h.journalDir)) throw new Error('fixture parent directory sync failure');
+        },
+      };
+      assert.throws(() => writeCodexSwitchJournal(journalFixture(h.root), options), /fixture parent directory sync failure/);
+      failParent = false;
+      synced.length = 0;
+      writeCodexSwitchJournal(journalFixture(h.root), options);
+      assert.ok(synced.includes(dirname(h.journalDir)), `the retry syncs the journal directory's parent (synced: ${synced.join(', ')})`);
+      assert.ok(synced.includes(h.journalDir), `the retry syncs the journal directory (synced: ${synced.join(', ')})`);
+    } finally { rmSync(h.root, { recursive: true, force: true }); }
   });
 
   it('a conditional delete or mark with another attempt id leaves the file', async () => {
