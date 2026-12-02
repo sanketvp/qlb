@@ -1099,4 +1099,83 @@ describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {
       } finally { await cleanup(); }
     }
   });
+
+  it('P13 refuses and stashes when the item leaves generic ownership during its POST', async () => {
+    for (const provider of PROVIDERS) {
+      const races = {
+        'owner only': () => undefined,
+        'owner and G': (store: Store, accountId: string) => assert.equal(store.bumpGrantGeneration(accountId, 0), 1),
+        'owner and lease': (store: Store, accountId: string) => store.stealLease(refreshLeaseName(accountId), 'other-holder'),
+      };
+      for (const [name, race] of Object.entries(races)) {
+        const { home, keychain, store, accountId, service, before, cleanup } = await genericHeld(provider);
+        const generationAfterRace = name === 'owner and G' ? 1 : 0;
+        try {
+          await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+            keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+            refresh: async () => {
+              store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+              race(store, accountId);
+              return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+            },
+          }), /cas-conflict/, name);
+          assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before, name);
+          assert.equal(store.getGrantGeneration(accountId), generationAfterRace, name);
+          assert.equal((await listStashes(root(home), provider, 'default')).length, 1, name);
+        } finally { await cleanup(); }
+      }
+    }
+  });
+
+  it('P13 refuses and stashes when a P7a-held item becomes generic-held during its POST', async () => {
+    for (const provider of PROVIDERS) {
+      const { home, keychain, store, accountId, service, cleanup } = await genericHeld(provider);
+      const detail = store.getMigration(`pi-${provider}`)!.detail_json;
+      store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+      const before = JSON.stringify(oauthCredential('before', 'refresh-before'));
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', detail);
+            return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+          },
+        }), /cas-conflict/);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1);
+      } finally { await cleanup(); }
+    }
+  });
+
+  it('P13 does not adopt a stashed successor into an item that left generic ownership during adoption', async () => {
+    for (const provider of PROVIDERS) {
+      const { home, keychain, store, accountId, service, before, cleanup } = await genericHeld(provider);
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            store.stealLease(refreshLeaseName(accountId), 'other-holder');
+            return { kind: 'success', credential: oauthCredential('stashed', 'refresh-stashed', NOW + 3_600_000) };
+          },
+        }), /cas-conflict/);
+        store.releaseRefreshLease(accountId, 'other-holder');
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1);
+
+        const getSync = keychain.getSync.bind(keychain);
+        keychain.getSync = (readService, account) => {
+          if (readService !== service) store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+          return getSync(readService, account);
+        };
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail('adoption precedes any POST'),
+        }), /cas-conflict/);
+        assert.equal(getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1);
+      } finally { await cleanup(); }
+    }
+  });
 });
