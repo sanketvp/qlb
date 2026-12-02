@@ -795,7 +795,6 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
   const readLive = (fixture: RefreshFixture) => fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user');
   const stashes = (fixture: RefreshFixture) => ClaudeSlots.listUnclaimedStashIndex(join(fixture.liveOptions.home, 'unclaimed'));
 
-  /** Another holder takes the Claude credential locks over as stale, as after a 60 s+ pause, and writes a login. */
   const takeOverAndLogIn = async (fixture: RefreshFixture, login: string): Promise<void> => {
     const { oauthRefreshLockDir, credentialsLockDir } = claudeLockPaths({ configDir: fixture.liveOptions.paths.configHome, env: fixture.liveOptions.env });
     const longAgo = new Date(Date.now() - 2 * CREDENTIALS_STALENESS_MS);
@@ -819,30 +818,48 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     });
   }
 
-  it('keeps a newer login written while it waited for Claude Code\'s config lock', async () => {
-    const fixture = await refreshFixture();
-    const login = credential('newer-login', NOW + 60 * 60_000);
-    const result = await refresh(fixture, {
-      postRefresh: async () => issued,
-      withConfigLock: async (fn) => { await takeOverAndLogIn(fixture, login); return fn(); },
+  for (const { name, login } of [
+    { name: 'a newer login', login: credential('newer-login', NOW + 60 * 60_000) },
+    { name: 'a renewed access token on the same refresh token', login: buildCredential('renewed', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 }) },
+  ]) {
+    it(`keeps ${name} written while it waited for Claude Code's config lock`, async () => {
+      const fixture = await refreshFixture();
+      const result = await refresh(fixture, {
+        postRefresh: async () => issued,
+        withConfigLock: async (fn) => { await takeOverAndLogIn(fixture, login); return fn(); },
+      });
+      assert.equal(result.outcome, 'posted-live-unwritten');
+      assert.equal(await readLive(fixture), login);
     });
-    assert.equal(result.outcome, 'posted-live-unwritten');
-    assert.equal(await readLive(fixture), login);
-  });
+  }
 
-  it('keeps a slot written by another process during the POST, and stashes the successor', async () => {
-    const fixture = await refreshFixture();
-    const relogin = credential('relogin', NOW + 60 * 60_000);
-    const result = await refresh(fixture, {
-      postRefresh: async () => {
-        await fixture.slots.writeSlot('account-a', relogin, { cause: 'add', by: 'qlb-cli', evidence: 'identity' });
-        return issued;
-      },
+  for (const { name, relogin } of [
+    { name: 'a new login', relogin: credential('relogin', NOW + 60 * 60_000) },
+    { name: 'a renewed access token on the same refresh token', relogin: buildCredential('renewed', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 }) },
+  ]) {
+    it(`keeps ${name} written to the slot by another process during the POST, and stashes the successor`, async () => {
+      const fixture = await refreshFixture();
+      const result = await refresh(fixture, {
+        postRefresh: async () => {
+          await fixture.slots.writeSlot('account-a', relogin, { cause: 'add', by: 'qlb-cli', evidence: 'identity' });
+          return issued;
+        },
+      });
+      assert.equal(result.outcome, 'stashed');
+      assert.equal((await fixture.slots.readSlot('account-a')).credential, relogin);
+      assert.equal(await readLive(fixture), credential('slot'));
+      assert.equal((await stashes(fixture)).length, 1);
     });
-    assert.equal(result.outcome, 'stashed');
-    assert.equal((await fixture.slots.readSlot('account-a')).credential, relogin);
-    assert.equal(await readLive(fixture), credential('slot'));
-    assert.equal((await stashes(fixture)).length, 1);
+  }
+
+  it('writes the successor of a stashed successor that it adopted into the slot before the POST', async () => {
+    const fixture = await refreshFixture();
+    await fixture.slots.stashUnclaimed('fixture-stash', buildCredential('stashed', { expiresAt: NOW + 1_000 }), credentialLineage(credential('slot'))!, 'account-a');
+    const posted: string[] = [];
+    const result = await refresh(fixture, { postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return issued; } });
+    assert.deepEqual(posted, ['refresh-stashed']);
+    assert.equal(result.outcome, 'posted');
+    assert.equal(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued');
   });
 
   it('writes the successor of an attributed newer live login that it adopted into the slot before the POST', async () => {
