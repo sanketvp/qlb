@@ -4,12 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, before, describe, it, mock } from 'node:test';
+import { after, before, beforeEach, describe, it, mock } from 'node:test';
 import type { AccountSnapshot, BucketReading, Confidence } from '../src/types';
 import { openStore } from '../src/store';
 import { snapshotsFromStore, resolveFromSnapshots } from '../src/resolve';
 
-const FETCHED_AT = Date.now();
+let fetchedAt = Date.now();
+beforeEach(() => { fetchedAt = Date.now(); });
 
 function reading(
   usedPct: number,
@@ -20,7 +21,7 @@ function reading(
     usedPct,
     source: 'provider-poll',
     confidence,
-    fetchedAt: FETCHED_AT,
+    fetchedAt,
   };
   if (resetAt != null) r.resetAt = resetAt;
   return r;
@@ -43,7 +44,7 @@ function codex(accountId: string): AccountSnapshot {
     usedPct: 10,
     source: 'provider-poll',
     confidence: 'authoritative',
-    fetchedAt: FETCHED_AT,
+    fetchedAt,
   };
   return {
     accountId,
@@ -551,7 +552,8 @@ describe('qlb resolve — Codex bare-id aliases', () => {
 });
 
 describe('qlb resolve — Codex account ownership', () => {
-  const codexSnapshot: AccountSnapshot = codex('fixture-user:fixture-account');
+  let codexSnapshot: AccountSnapshot;
+  beforeEach(() => { codexSnapshot = codex('fixture-user:fixture-account'); });
 
   it('resolve skips a Codex slot-id snapshot that has no accounts row', () => {
     const store = openStore(':memory:');
