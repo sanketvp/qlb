@@ -295,18 +295,21 @@ describe('Anthropic OAuth pure port', () => {
       expiresInMs: 3_600_000,
       scopes: ['a', 'b', 'c'],
     });
-    // oauth.py accepts an empty token and non-positive durations; an expiry
-    // that cannot remain finite in JavaScript is a malformed response here.
-    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"","expires_in":0}'), {
-      kind: 'success', accessToken: '', expiresInMs: 0,
+    // oauth.py accepts an empty token and non-positive durations. QLB cannot
+    // use either, so it cannot tell whether the server rotated (SAN-255).
+    for (const body of [
+      '{"access_token":"","expires_in":3600}',
+      '{"access_token":"  ","expires_in":3600}',
+      '{"access_token":"fake","expires_in":0}',
+      '{"access_token":"fake","expires_in":-1}',
+      '{"access_token":"fake","expires_in":1e308}',
+      '{"access_token":"fake"}',
+      '{"access_token":"fake","refresh_token":"","expires_in":3600}',
+      '{"access_token":"fake","refresh_token":"  ","expires_in":3600}',
+    ]) assert.deepEqual(classifyRefreshResponse(200, body), { kind: 'transient' }, body);
+    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","refresh_token":null,"expires_in":1}'), {
+      kind: 'success', accessToken: 'fake', expiresInMs: 1_000,
     });
-    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","expires_in":-1}'), {
-      kind: 'success', accessToken: 'fake', expiresInMs: -1_000,
-    });
-    assert.deepEqual(classifyRefreshResponse(200, '{"access_token":"fake","expires_in":1e308}'), {
-      kind: 'transient',
-    });
-    assert.equal(classifyRefreshResponse(200, '{"access_token":"fake"}').kind, 'transient');
     for (const row of [
       { status: 400, body: '{"error":"invalid_grant"}', expected: 'dead' },
       { status: 401, body: '{"error":"invalid_grant"}', expected: 'dead' },

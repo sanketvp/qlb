@@ -23,7 +23,7 @@ import {
   type RefreshOutcome,
 } from '../src/cc-resync';
 import { consumeClaudeSlot } from '../src/cc-consume';
-import { InMemoryCredentialBackend, writeLiveClaudeCredentials } from '../src/cc-credentials';
+import { InMemoryCredentialBackend, readLiveClaudeCredentials, writeLiveClaudeCredentials } from '../src/cc-credentials';
 import { CREDENTIALS_STALENESS_MS, claudeLockPaths, withClaudeCredentialLocks } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
@@ -991,6 +991,11 @@ describe('Claude active refresh never sends a refresh token twice after an unkno
     { name: 'a network error', answer: async () => { throw new Error('fixture network down'); }, first: 'refresh-failed' },
     { name: 'a 503', answer: async () => ({ status: 503, body: '' }), first: 'refresh-failed' },
     { name: 'an unusable 200', answer: async () => ({ status: 200, body: '{}' }), first: 'refresh-failed' },
+    { name: 'a 200 with an empty access token', answer: async () => ({ status: 200, body: '{"access_token":"","expires_in":3600}' }), first: 'refresh-failed' },
+    { name: 'a 200 with a blank access token', answer: async () => ({ status: 200, body: '{"access_token":"  ","expires_in":3600}' }), first: 'refresh-failed' },
+    { name: 'a 200 whose access token expires at once', answer: async () => ({ status: 200, body: '{"access_token":"access-next","expires_in":0}' }), first: 'refresh-failed' },
+    { name: 'a 200 with an empty refresh token', answer: async () => ({ status: 200, body: '{"access_token":"access-next","refresh_token":"","expires_in":3600}' }), first: 'refresh-failed' },
+    { name: 'a 200 with a blank refresh token', answer: async () => ({ status: 200, body: '{"access_token":"access-next","refresh_token":"  ","expires_in":3600}' }), first: 'refresh-failed' },
     { name: 'a 401 without an OAuth error', answer: async () => ({ status: 401, body: '{}' }), first: 'refresh-failed' },
     { name: 'invalid_client', answer: async () => ({ status: 401, body: '{"error":"invalid_client"}' }), first: 'invalid_client' },
   ]) {
@@ -999,6 +1004,8 @@ describe('Claude active refresh never sends a refresh token twice after an unkno
       const posted: string[] = [];
       const postRefresh = async (request: { body?: string }) => { posted.push(JSON.parse(request.body!).refresh_token); return answer(); };
       assert.deepEqual(await refresh(fixture, { postRefresh }), { outcome: 'failed', reason: first });
+      assert.equal((await fixture.slots.readSlot('account-a', { fresh: true })).credential, credential('slot'));
+      assert.equal(await readLiveClaudeCredentials(fixture.liveOptions), credential('slot'));
       const again = await refresh(fixture, { postRefresh, slots: new ClaudeSlots({
         backend: fixture.backend, repository: SqliteClaudeSlotRepository.open(fixture.store.dbPath),
         stashDir: join(fixture.liveOptions.home, 'unclaimed'), now: () => NOW,
@@ -1015,13 +1022,22 @@ describe('Claude active refresh never sends a refresh token twice after an unkno
     let issued = 0;
     const postRefresh = async (request: { body?: string }) => {
       posted.push(JSON.parse(request.body!).refresh_token);
-      return { status: 200, body: JSON.stringify({ access_token: `access-kept-${++issued}`, expires_in: 0 }) };
+      return { status: 200, body: JSON.stringify({ access_token: `access-kept-${++issued}`, expires_in: 3600 }) };
     };
     const first = await refresh(fixture, { postRefresh });
     assert.equal(first.outcome, 'posted');
     const again = await refresh(fixture, { postRefresh }, { creds: 'working' in first ? first.working : '' });
     assert.equal(again.outcome, 'posted');
     assert.deepEqual(posted, ['refresh-slot', 'refresh-slot']);
+  });
+
+  it('sends nothing while the account\'s spend record is unreadable', async () => {
+    const fixture = await refreshFixture();
+    fixture.store.setConfig('claude.spend.account-a', '{');
+    let posts = 0;
+    assert.deepEqual(await refresh(fixture, { postRefresh: async () => { posts += 1; return { status: 503, body: '' }; } }), { outcome: 'refused', reason: 'refresh-held' });
+    assert.equal(posts, 0);
+    assert.equal(fixture.store.getConfig('claude.spend.account-a'), '{');
   });
 
   it('writes the hold to auto.log when the caller passes no warning sink, as the Pi gate does', async () => {
