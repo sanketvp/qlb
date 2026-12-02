@@ -1287,6 +1287,24 @@ describe('auto anthropic poll (G8)', () => {
     assert.equal(await target('consume-held'), undefined);
   });
 
+  it('does not switch to an account a switch freshen left held while its readings are still fresh (SAN-255)', async () => {
+    const target = async (held: boolean) => {
+      const f = await fixture();
+      f.store.upsertSnapshot('active', '5h', {
+        usedPct: 99, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      f.store.upsertSnapshot('inactive', '5h', {
+        usedPct: 10, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      f.store.recordUsagePollResult('anthropic', 'inactive', { attemptedAt: NOW, status: 'ok' });
+      if (held) await f.slots.beginSpend('inactive', f.slots.getSlot('inactive')!.fingerprint!, NOW * 1000);
+      const { decision } = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+      return decision.kind === 'switch' ? decision.targetId : undefined;
+    };
+    assert.equal(await target(false), 'inactive');
+    assert.equal(await target(true), undefined);
+  });
+
   it('keeps polling and repairs a same-account Claude Code rotation across many ticks', async () => {
     const f = await fixture();
     const rotated = credential('active-rotated', (NOW + 7_200) * 1000);
