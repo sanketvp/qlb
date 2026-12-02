@@ -24,9 +24,18 @@ type FetchLike = (input: string, init: {
   method: string;
   headers: Record<string, string>;
   body?: string;
-  redirect: 'manual' | 'follow';
+  redirect: 'manual';
   signal: AbortSignal;
-}) => Promise<{ status: number; text(): Promise<string> }>;
+}) => Promise<ClaudeResponse>;
+
+interface ClaudeResponse {
+  status: number;
+  headers: { get(name: string): string | null };
+  text(): Promise<string>;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECT_HOPS = 20;
 
 export interface SwitchAnthropicCommandDeps {
   openStore?: typeof openStore;
@@ -104,14 +113,29 @@ function exitCode(result: ClaudeSwitchResult): 0 | 1 | 3 {
   }
 }
 
+export async function sendClaudeRequest(fetchFn: FetchLike, description: HttpRequestDescription): Promise<ClaudeResponse> {
+  const signal = AbortSignal.timeout(description.timeoutMs);
+  const origin = new URL(description.url).origin;
+  let url = description.url;
+  for (let hops = 0; ; hops += 1) {
+    const response = await fetchFn(url, {
+      method: description.method,
+      headers: description.headers,
+      ...(description.body === undefined ? {} : { body: description.body }),
+      redirect: 'manual',
+      signal,
+    });
+    const location = response.headers.get('Location');
+    if (description.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
+    const next = URL.canParse(location, url) ? new URL(location, url) : null;
+    if (next?.origin !== origin) return response;
+    await response.text();
+    url = next.href;
+  }
+}
+
 async function request(fetchFn: FetchLike, description: HttpRequestDescription): Promise<RefreshHttpResponse> {
-  const response = await fetchFn(description.url, {
-    method: description.method,
-    headers: description.headers,
-    ...(description.body === undefined ? {} : { body: description.body }),
-    redirect: description.method === 'POST' ? 'manual' : 'follow',
-    signal: AbortSignal.timeout(description.timeoutMs),
-  });
+  const response = await sendClaudeRequest(fetchFn, description);
   return { status: response.status, body: await response.text() };
 }
 

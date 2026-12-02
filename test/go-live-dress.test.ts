@@ -124,7 +124,7 @@ describe('Stage 1 sandbox dress rehearsal (G19)', () => {
     const fetchFn = async (_input: string, init: { headers: Record<string, string> }) => {
       const authorization = init.headers.Authorization ?? '';
       const usedPct = authorization.includes('fixture-access-account-a') ? 95 : 10;
-      return { status: 200, text: async () => response(usedPct).body };
+      return { status: 200, headers: new Headers(), text: async () => response(usedPct).body };
     };
     const switchDeps = {
       claudePaths: fixturePaths,

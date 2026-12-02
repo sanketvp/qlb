@@ -123,11 +123,11 @@ describe('Claude usage and profile GETs follow a redirect (SAN-268)', () => {
       const asked: string[] = [];
       const { deps, close } = await switchDeps((input, init) => {
         asked.push(input);
-        return fetch(`${server.origin}${path}`, init);
+        return fetch(`${server.origin}${input === ANTHROPIC_OAUTH_PROFILE_URL ? path : new URL(input).pathname}`, init);
       });
       try {
         const account = await deps.resolveProfile('access-token');
-        assert.deepEqual(asked, [ANTHROPIC_OAUTH_PROFILE_URL]);
+        assert.equal(asked[0], ANTHROPIC_OAUTH_PROFILE_URL);
         assert.deepEqual(server.requests, requests);
         assert.deepEqual(account, parseProfileResponse(PROFILE));
       } finally {
