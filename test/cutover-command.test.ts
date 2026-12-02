@@ -212,6 +212,37 @@ for (const route of [['--pi-deferred'], []]) {
     }
   });
 
+  test(`${label} refuses when a Pi deploy changes the record while the sessions are checked`, async () => {
+    const cases: Array<{ name: string; deploy: Record<string, string> }> = [
+      { name: 'deploy marked pending', deploy: { 'pi.deployPending': 'fixture-next' } },
+      { name: 'deploy recorded', deploy: { 'pi.deployedAt': String(Date.parse('Sat Oct 25 12:00:05 2025 UTC') / 1_000), 'pi.extensionHash': 'fixture-next' } },
+      { name: 'redeploy in the same second', deploy: { 'pi.extensionHash': 'fixture-next' } },
+    ];
+    for (const item of cases) {
+      const f = fixture();
+      try {
+        preparePiCommit(f.dbPath, { ...DEPLOYED, 'pi.extensionHash': 'fixture-current' });
+        let deployWrote = false;
+        const command = createCutoverCommand({
+          piProcessList: () => {
+            const db = new DatabaseSync(f.dbPath);
+            try {
+              db.exec('PRAGMA busy_timeout = 0');
+              const write = db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+              for (const [key, value] of Object.entries(item.deploy)) write.run(key, value);
+              deployWrote = true;
+            } finally { db.close(); }
+            return PI_STARTED_AFTER_DEPLOY;
+          },
+        });
+
+        assert.equal(await command.execute!(['commit', ...route, '--json'], f.context), 3, item.name);
+        assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: 'pi-stale-sessions-unknown', state: 'cutting-over' }, item.name);
+        assert.equal(deployWrote, true, `${item.name}: the session check does not hold the database write lock`);
+      } finally { f.cleanup(); }
+    }
+  });
+
   test(`${label} without a shared Anthropic target does not depend on Pi sessions`, async () => {
     const f = fixture();
     try {
