@@ -402,6 +402,20 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(await f.stashes(), []);
     });
 
+    it('probes the Keychain helper again before the rescue sends its second token, and sends it once the helper is usable (SAN-252)', async () => {
+      const f = await rejectedSlot(['refresh-rt2']);
+      await f.stash('foreign-stash', 'rt2', 'inactive');
+      let probes = 0;
+      Object.assign(f.backend, { assertHelperUsable: () => { probes += 1; if (probes === 2) throw new Error('keychain helper signature mismatch'); } });
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.status(), 'consume-transient');
+      f.backoffOver();
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
+      assert.equal(await f.slotToken(), 'next-refresh-rt2');
+    });
+
     it('strikes a slot that holds no refresh token with that reason', async () => {
       const f = await rejectedSlot();
       await f.slots.writeSlot('inactive', JSON.stringify({ claudeAiOauth: { accessToken: 'access-only', expiresAt: EXPIRED } }), { cause: 'fixture' });

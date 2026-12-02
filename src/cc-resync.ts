@@ -37,7 +37,7 @@ import { claudePaths } from './cc-paths';
 import {
   CLAUDE_LOCKED_POST_TIMEOUT_MS,
   ClaudeCodeLockTimeout,
-  withClaudeConfigLock,
+  withClaudeConfigPathLock,
   withClaudeConsumeLock,
   withClaudeCredentialLocks,
   withClaudeSwitchLock,
@@ -189,6 +189,11 @@ function isFreshPair(credentials: string | null, now: number): boolean {
   return hasUsablePair(credentials) && !isOAuthTokenExpired(oauthExpiry(credentials), now);
 }
 
+function sameLineageAndAccess(live: string, creds: string): boolean {
+  return hasUsablePair(live) && credentialLineage(live) === credentialLineage(creds)
+    && accessTokenFingerprint(live) === accessTokenFingerprint(creds);
+}
+
 export interface PreLockAttributionInput {
   creds: string;
   slotFp: string | null;
@@ -211,22 +216,17 @@ export interface AdoptRotatedLiveInput {
   creds: string;
   live: string | null;
   slotFp: string | null;
-  slotPrevFp: string | null;
+  liveSuperseded: boolean;
   verdict?: ProbeVerdict;
   now: number;
 }
 
-/**
- * Decide whether a fresh live rotation may be served and whether it has enough
- * provenance to repair the slot. Unknown fresh lineages are served but never
- * written; a known foreign lineage is neither served nor written.
- */
 export function adoptRotatedLive(input: AdoptRotatedLiveInput): AdoptRotatedLiveDecision {
   const { live } = input;
-  if (!live || live === input.creds || !isFreshPair(live, input.now)) return { kind: 'none' };
+  if (!live || live === input.creds || input.liveSuperseded || !isFreshPair(live, input.now)) return { kind: 'none' };
   if (input.verdict?.match === false) return { kind: 'foreign' };
   const fp = credentialLineage(live);
-  const writeSlot = fp !== null && (fp === input.slotFp || fp === input.slotPrevFp || input.verdict?.match === true);
+  const writeSlot = fp !== null && (fp === input.slotFp || input.verdict?.match === true);
   return { kind: 'adopt', working: live, writeSlot };
 }
 
@@ -246,6 +246,7 @@ export interface ChooseRefreshInput {
   slotFp: string | null;
   /** A same-pass memo verdict or durable successor proof. */
   attributed: boolean;
+  liveSuperseded: boolean;
   forceRefresh: boolean;
   now: number;
 }
@@ -254,9 +255,9 @@ function postDecision(input: string, slotFp: string | null, source: 'live' | 'sl
   return { kind: 'post', input, inputLineageIsSlot: credentialLineage(input) === slotFp, source };
 }
 
-function backupDecision(input: ChooseRefreshInput): RefreshInputDecision {
+function backupDecision(input: ChooseRefreshInput, mayPostLive: boolean): RefreshInputDecision {
   if (!input.backup || !input.backupUsable) {
-    return input.attributed ? postDecision(input.creds, input.slotFp, 'live') : { kind: 'defer', reason: 'unattributable' };
+    return mayPostLive ? postDecision(input.creds, input.slotFp, 'live') : { kind: 'defer', reason: 'unattributable' };
   }
   if (!input.forceRefresh && !isOAuthTokenExpired(oauthExpiry(input.backup), input.now)) return { kind: 'restore' };
   return postDecision(input.backup, input.slotFp, 'slot');
@@ -268,10 +269,11 @@ function backupDecision(input: ChooseRefreshInput): RefreshInputDecision {
  * spending another grant unless recovery was explicitly forced.
  */
 export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecision {
-  if (!input.live) return backupDecision(input);
+  if (!input.live) return backupDecision(input, input.attributed);
 
   const liveFp = credentialLineage(input.live);
   if (liveFp !== null && liveFp === input.slotFp) return postDecision(input.live, input.slotFp, 'live');
+  if (input.liveSuperseded) return backupDecision(input, false);
   if (input.live !== input.creds) return { kind: 'defer', reason: 'live-moved' };
 
   const backupFp = credentialLineage(input.backup);
@@ -282,7 +284,7 @@ export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecis
       ? postDecision(input.live, input.slotFp, 'live')
       : { kind: 'defer', reason: 'live-unattributed-newer' };
   }
-  return backupDecision(input);
+  return backupDecision(input, input.attributed);
 }
 
 export interface RefreshHttpResponse {
@@ -596,8 +598,8 @@ export async function refreshActiveLogin(
   const credentialLocks: CredentialLock = deps.withCredentialLocks ?? ((fn, options) => withClaudeCredentialLocks({
     configDir: paths.configHome, env: lockEnv, timeoutMs: options?.timeoutMs,
   }, fn));
-  const configLock: ConfigLock = deps.withConfigLock ?? ((fn, options) => withClaudeConfigLock({
-    configDir: paths.configHome, env: lockEnv, timeoutMs: options?.timeoutMs,
+  const configLock: ConfigLock = deps.withConfigLock ?? ((fn, options) => withClaudeConfigPathLock(paths.globalConfigPath, {
+    env: lockEnv, timeoutMs: options?.timeoutMs,
   }, () => fn()));
 
   try {
@@ -617,21 +619,15 @@ export async function refreshActiveLogin(
 
       let backup: ReadClaudeSlot = locked;
       let slotFp: string | null = locked.fingerprint;
-      let slotPrevFp = row?.prevFingerprint ?? null;
       const liveFp = credentialLineage(live);
+      const liveSuperseded = (): boolean => liveFp !== null && slotFp !== null
+        && isSuccessor(deps.store, 'anthropic', input.accountId, liveFp, slotFp);
       const memo = liveFp ? deps.verdicts.get(input.accountId, input.email, liveFp, input.orgUuid) : undefined;
-      // A forced 401 binds to live only when both its lineage and the rejected
-      // access generation are unchanged. A differing, partial or newly issued
-      // live blob takes the ordinary locked adopt, defer, or foreign-refusal path.
-      const decisionCreds = input.forceRecord !== undefined && live
-        && hasUsablePair(live)
-        && credentialLineage(live) === credentialLineage(input.creds)
-        && accessTokenFingerprint(live) === accessTokenFingerprint(input.creds)
-        ? live : input.creds;
+      const decisionCreds = input.forceRecord !== undefined && live && sameLineageAndAccess(live, input.creds) ? live : input.creds;
       if (input.forceRecord !== undefined && memo?.match === false) {
         return finish({ outcome: 'failed', reason: 'foreign-credential' });
       }
-      const adopted = adoptRotatedLive({ creds: decisionCreds, live, slotFp, slotPrevFp, verdict: memo, now: deps.now() });
+      const adopted = adoptRotatedLive({ creds: decisionCreds, live, slotFp, liveSuperseded: liveSuperseded(), verdict: memo, now: deps.now() });
       if (adopted.kind === 'foreign') return finish({ outcome: 'failed', reason: 'foreign-credential' });
       if (adopted.kind === 'adopt') {
         if (adopted.writeSlot) {
@@ -642,23 +638,27 @@ export async function refreshActiveLogin(
       }
 
       const decide = (): RefreshInputDecision => {
-        const fp = credentialLineage(live);
-        const attributed = Boolean(fp && (deps.verdicts.matches(input.accountId, input.email, fp, input.orgUuid)
-          || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, fp))));
-        return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, forceRefresh: input.forceRecord !== undefined, now: deps.now() });
+        const attributed = Boolean(liveFp && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid)
+          || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, liveFp))));
+        return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded: liveSuperseded(), forceRefresh: input.forceRecord !== undefined, now: deps.now() });
       };
-      const publish = async (working: string, mergeLive: boolean): Promise<void> => {
+      const liveTarget = (working: string, mergeLive: boolean): string => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;
-        const target = shared ? mergeSharedCredentialFields(working, shared) : working;
-        await configLock(() => writeLiveClaudeCredentials(target, liveOptions, heldLocks));
+        return shared ? mergeSharedCredentialFields(working, shared) : working;
+      };
+      const restore = async (): Promise<RefreshOutcome> => {
+        try {
+          await configLock(async () => {
+            if (await readLiveClaudeCredentials(liveOptions) !== live) throw new Error('Claude login changed before it was restored');
+            await writeLiveClaudeCredentials(liveTarget(backup.credential, true), liveOptions, heldLocks);
+          });
+          return finish({ outcome: 'restored', working: backup.credential });
+        } catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
       };
 
       let choice = decide();
       if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
-      if (choice.kind === 'restore') {
-        try { await publish(backup.credential, true); return finish({ outcome: 'restored', working: backup.credential }); }
-        catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
-      }
+      if (choice.kind === 'restore') return restore();
 
       // S36's key is the currently locked slot lineage. It must be checked
       // immediately before spending a grant, not before waiting for locks.
@@ -666,20 +666,18 @@ export async function refreshActiveLogin(
       if (stashed) {
         backup = stashed;
         slotFp = stashed.fingerprint;
-        slotPrevFp = deps.slots.getSlot(input.accountId)?.prevFingerprint ?? slotPrevFp;
         choice = decide();
         if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
-        if (choice.kind === 'restore') {
-          try { await publish(backup.credential, true); return finish({ outcome: 'restored', working: backup.credential }); }
-          catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
-        }
+        if (choice.kind === 'restore') return restore();
       }
 
+      let slotBeforePost = backup.credential;
       if (!choice.inputLineageIsSlot) {
         const evidence = memo?.source === 'post' ? 'post' : memo ? 'oracle' : 'lineage';
         try { await deps.slots.writeSlot(input.accountId, choice.input, { cause: 'adopt', by: deps.by, evidence }); }
         catch { return finish({ outcome: 'deferred', deferReason: 'slot-write-failed' }); }
         slotFp = credentialLineage(choice.input);
+        slotBeforePost = choice.input;
       }
 
       const request = buildRefreshRequest(choice.input, CLAUDE_LOCKED_POST_TIMEOUT_MS);
@@ -692,6 +690,10 @@ export async function refreshActiveLogin(
         } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
       }
       if (request.kind !== 'request') return finish({ outcome: 'failed', reason: 'refresh-failed' });
+      try { deps.slots.assertHelperUsable(); } catch {
+        warn(deps, `Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
+        return finish({ outcome: 'failed', reason: 'refresh-failed' });
+      }
 
       return (deps.deferSignals ?? defaultDeferSignals)(async () => {
         let response: RefreshHttpResponse;
@@ -722,37 +724,54 @@ export async function refreshActiveLogin(
         const workingFp = credentialLineage(working);
         if (workingFp) deps.verdicts.set(input.accountId, input.email, workingFp, input.orgUuid, { match: true, source: 'post' });
 
-        let slotWritten = true;
-        try { await deps.slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' }); }
-        catch {
-          slotWritten = false;
-          warn(deps, 'Claude refresh successor slot write failed');
-          if (postedFp && workingFp) {
-            try { recordTransition(deps.store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
-            catch { warn(deps, 'Claude refresh successor lineage write failed'); }
+        const stashSuccessor = async (): Promise<RefreshOutcome> => {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+              const stashId = deps.stashTimestamp?.() ?? defaultStashTimestamp(deps.now());
+              await deps.slots.stashUnclaimed(stashId, working, postedFp ?? undefined, input.accountId);
+              return finish({ outcome: 'stashed', working });
+            } catch (error) {
+              if (!deps.stashTimestamp && error instanceof Error && /already exists/.test(error.message) && attempt < 2) continue;
+              break;
+            }
           }
-        }
+          const successorFailure = 'unable to persist refresh successor';
+          try { (deps.autoLog ?? ((line) => defaultAutoLog(deps.store, line)))(`claude:unpersisted-token provider=anthropic account=${input.accountId} at=${deps.now()}`); } catch { /* still return the explicit unsafe outcome */ }
+          return finish({ outcome: 'unpersisted', working, successorFailure });
+        };
 
-        let liveWritten = true;
-        try { await publish(working, choice.input !== live); }
-        catch { liveWritten = false; warn(deps, 'Claude refresh successor live write failed'); }
+        let spentUnchanged = false;
+        let slotWritten = false;
+        let liveWritten = false;
+        try {
+          await configLock(async () => {
+            spentUnchanged = (await deps.slots.readSlot(input.accountId, { fresh: true })).credential === slotBeforePost
+              && await readLiveClaudeCredentials(liveOptions) === live;
+            if (!spentUnchanged) return;
+            try {
+              await deps.slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' });
+              slotWritten = true;
+            } catch {
+              warn(deps, 'Claude refresh successor slot write failed');
+              if (postedFp && workingFp) {
+                try { recordTransition(deps.store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
+                catch { warn(deps, 'Claude refresh successor lineage write failed'); }
+              }
+            }
+            try {
+              await writeLiveClaudeCredentials(liveTarget(working, choice.input !== live), liveOptions, heldLocks);
+              liveWritten = true;
+            } catch { warn(deps, 'Claude refresh successor live write failed'); }
+          });
+        } catch {}
+        if (!spentUnchanged) {
+          warn(deps, 'Claude refresh successor stashed: the login changed, or could not be checked, after the refresh');
+          return stashSuccessor();
+        }
         if (slotWritten && liveWritten) return finish({ outcome: 'posted', working });
         if (!slotWritten && liveWritten) return finish({ outcome: 'posted-slot-unwritten', working });
         if (slotWritten) return finish({ outcome: 'posted-live-unwritten', working });
-
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            const stashId = deps.stashTimestamp?.() ?? defaultStashTimestamp(deps.now());
-            await deps.slots.stashUnclaimed(stashId, working, postedFp ?? undefined, input.accountId);
-            return finish({ outcome: 'stashed', working });
-          } catch (error) {
-            if (!deps.stashTimestamp && error instanceof Error && /already exists/.test(error.message) && attempt < 2) continue;
-            break;
-          }
-        }
-        const successorFailure = 'unable to persist refresh successor';
-        try { (deps.autoLog ?? ((line) => defaultAutoLog(deps.store, line)))(`claude:unpersisted-token provider=anthropic account=${input.accountId} at=${deps.now()}`); } catch { /* still return the explicit unsafe outcome */ }
-        return finish({ outcome: 'unpersisted', working, successorFailure });
+        return stashSuccessor();
       });
     })), { timeoutMs: undefined });
   } catch (error) {
