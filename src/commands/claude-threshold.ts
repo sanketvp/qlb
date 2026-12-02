@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { autoswitchLines, DEFAULT_AUTOSWITCH_SETTINGS, type AutoswitchSettings } from '../autoswitch';
 import { assertAdmittedInConnection } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
-import { openStore, openStoreConnection, readAutoswitchSettings } from '../store';
+import { openStoreConnection, openStoreSnapshot, readAutoswitchSettings, readOnlySchemaRefusal } from '../store';
 
 const USAGE = 'usage: qlb claude threshold [--default|--weekly|<account-id|slot> <pct|--clear>]';
 const PCT = /^\d+(\.\d+)?$/;
@@ -15,6 +15,7 @@ type Request =
   | { kind: 'show' }
   | { kind: 'set'; target: Target; value: number | null }
   | { kind: 'error'; message: string };
+type Admission = { refused: string } | { accountId: string } | { configKey: string };
 
 interface SlotLine {
   accountId: string;
@@ -72,7 +73,7 @@ function stored(db: DatabaseSync): string[] {
 
 function show(dbPath: string): string[] {
   if (!existsSync(dbPath)) return render(DEFAULT_AUTOSWITCH_SETTINGS, []);
-  const db = openStoreConnection(dbPath, true);
+  const db = openStoreSnapshot(dbPath);
   try {
     return stored(db);
   } finally {
@@ -80,20 +81,59 @@ function show(dbPath: string): string[] {
   }
 }
 
-function write(db: DatabaseSync, target: Target, value: number | null): string | null {
+function admit(db: DatabaseSync, target: Target): Admission {
   const admission = assertAdmittedInConnection(db, 'claude-threshold');
-  if (!admission.ok) return `refused: ${admission.code}`;
+  if (!admission.ok) return { refused: String(admission.code) };
   if (target.kind === 'account') {
     const slot = resolveAccount(liveSlots(db), target.selector);
-    if (!slot) return `refused: unknown Claude account ${target.selector}`;
-    db.prepare('UPDATE claude_slots SET threshold = ? WHERE account_id = ?').run(value, slot.accountId);
+    return slot ? { accountId: slot.accountId } : { refused: `unknown Claude account ${target.selector}` };
+  }
+  return { configKey: CONFIG_KEY[target.kind] };
+}
+
+function refusalOnSnapshot(dbPath: string, target: Target): string | null {
+  if (!existsSync(dbPath)) return 'no-store';
+  const db = openStoreSnapshot(dbPath);
+  try {
+    const schema = readOnlySchemaRefusal(db);
+    if (schema !== null) return schema;
+    const admission = admit(db, target);
+    return 'refused' in admission ? admission.refused : null;
+  } finally {
+    db.close();
+  }
+}
+
+function write(db: DatabaseSync, target: Target, value: number | null): string | null {
+  const admission = admit(db, target);
+  if ('refused' in admission) return admission.refused;
+  if ('accountId' in admission) {
+    db.prepare('UPDATE claude_slots SET threshold = ? WHERE account_id = ?').run(value, admission.accountId);
   } else if (value === null) {
-    db.prepare('DELETE FROM config WHERE key = ?').run(CONFIG_KEY[target.kind]);
+    db.prepare('DELETE FROM config WHERE key = ?').run(admission.configKey);
   } else {
     db.prepare(`INSERT INTO config (key, value) VALUES (?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(CONFIG_KEY[target.kind], String(value));
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(admission.configKey, String(value));
   }
   return null;
+}
+
+function readmitAndWrite(dbPath: string, target: Target, value: number | null): { refused: string } | { lines: string[] } {
+  const db = openStoreConnection(dbPath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    let refused: string | null;
+    try {
+      refused = write(db, target, value);
+      db.exec(refused === null ? 'COMMIT' : 'ROLLBACK');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    return refused === null ? { lines: stored(db) } : { refused };
+  } finally {
+    db.close();
+  }
 }
 
 export async function runClaudeThresholdCommand(args: string[], ctx: CommandContext): Promise<number> {
@@ -106,32 +146,14 @@ export async function runClaudeThresholdCommand(args: string[], ctx: CommandCont
     for (const line of show(ctx.config.dbPath)) ctx.stdout(line);
     return 0;
   }
-
-  if (!existsSync(ctx.config.dbPath)) {
-    ctx.stderr('qlb claude threshold: refused: no-store');
+  const refused = refusalOnSnapshot(ctx.config.dbPath, request.target);
+  const result = refused === null ? readmitAndWrite(ctx.config.dbPath, request.target, request.value) : { refused };
+  if ('refused' in result) {
+    ctx.stderr(`qlb claude threshold: refused: ${result.refused}`);
     return 3;
   }
-  openStore(ctx.config.dbPath).close();
-  const db = openStoreConnection(ctx.config.dbPath);
-  try {
-    db.exec('BEGIN IMMEDIATE');
-    let refusal: string | null;
-    try {
-      refusal = write(db, request.target, request.value);
-      db.exec(refusal === null ? 'COMMIT' : 'ROLLBACK');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
-    if (refusal !== null) {
-      ctx.stderr(`qlb claude threshold: ${refusal}`);
-      return 3;
-    }
-    for (const line of stored(db)) ctx.stdout(line);
-    return 0;
-  } finally {
-    db.close();
-  }
+  for (const line of result.lines) ctx.stdout(line);
+  return 0;
 }
 
 const command: CommandDefinition = { name: 'claude threshold', execute: runClaudeThresholdCommand };
