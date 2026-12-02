@@ -121,6 +121,11 @@ async function syncOrWarn(path: string, options: DirectorySyncOptions): Promise<
   }
 }
 
+async function syncDirectoryAndParentOrWarn(dir: string, options: DirectorySyncOptions): Promise<void> {
+  await syncOrWarn(dir, options);
+  await syncOrWarn(dirname(dir), options);
+}
+
 export async function durablePrivateDirectory(path: string, options: DirectorySyncOptions = {}): Promise<void> {
   const created = await mkdir(path, { recursive: true, mode: 0o700 });
   chmodBestEffort(path, 0o700);
@@ -156,10 +161,10 @@ async function writeEntry(path: string, contents: string, options: UnclaimedInde
     if (options.replace) await rename(temporary, path);
     else await link(temporary, path);
   } catch (error) {
-    if (errno(error) === 'EEXIST') await syncRowDirectories(dir, options);
+    if (errno(error) === 'EEXIST') await syncDirectoryAndParentOrWarn(dir, options);
     throw error;
   } finally {
-    await rm(temporary, { force: true });
+    await rm(temporary, { force: true }).catch(() => {});
   }
   chmodBestEffort(path, 0o600);
   try {
@@ -254,47 +259,80 @@ export interface StashFileOptions extends DirectorySyncOptions {
   files?: StashFileOps;
 }
 
+export type StashTempShape = 'visible' | 'hidden';
+
 /** Stash id to the pid of a writer that may still link its temp. */
 export type LiveStashWriters = Map<string, number>;
 
-const STASH_TEMP = /^([^.].*)\.json\.tmp\.([1-9]\d*)\.[0-9a-f]+$/;
+const STASH_TEMP: Record<StashTempShape, RegExp> = {
+  visible: /^([^.].*)\.json\.tmp\.([1-9]\d*)\.[0-9a-f]+$/,
+  hidden: /^\.(.+)\.tmp\.([1-9]\d*)\.[0-9a-f]+$/,
+};
+
+const tempsBeingWritten = new Set<string>();
+
+export async function withStashTemp<T>(shape: StashTempShape, stashId: string, write: (name: string) => Promise<T>): Promise<T> {
+  const suffix = `tmp.${process.pid}.${randomBytes(8).toString('hex')}`;
+  const name = shape === 'hidden' ? `.${stashId}.${suffix}` : `${stashId}.json.${suffix}`;
+  tempsBeingWritten.add(name);
+  try {
+    return await write(name);
+  } finally {
+    tempsBeingWritten.delete(name);
+  }
+}
 
 function stashBodyPath(dir: string, stashId: string): string {
   return join(dir, `${stashId}.json`);
+}
+
+/** Only ESRCH proves a writer is gone; every other answer keeps its temp. */
+export function stashWriterFinished(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return errno(error) === 'ESRCH';
+  }
 }
 
 export async function writeStashBody(dir: string, stashId: string, text: string, options: StashFileOptions = {}): Promise<void> {
   const files = options.files ?? fsPromises;
   await durablePrivateDirectory(dir, options);
   const path = stashBodyPath(dir, stashId);
-  const temporary = `${path}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`;
-  const dropTemp = () => files.rm(temporary, { force: true }).catch(() => {});
-  const handle = await files.open(temporary, 'wx', 0o600);
-  try {
-    await handle.writeFile(text, 'utf8');
-  } catch (error) {
-    await handle.close().catch(() => {});
+  const unsynced = await withStashTemp('visible', stashId, async (name) => {
+    const temporary = join(dir, name);
+    const dropTemp = () => files.rm(temporary, { force: true }).catch(() => {});
+    const handle = await files.open(temporary, 'wx', 0o600);
+    try {
+      await handle.writeFile(text, 'utf8');
+    } catch (error) {
+      await handle.close().catch(() => {});
+      await dropTemp();
+      throw error;
+    }
+    let failure: { error: unknown } | undefined;
+    try { await handle.sync(); } catch (error) { failure = { error }; }
+    try { await handle.close(); } catch (error) { failure ??= { error }; }
+    try {
+      await files.link(temporary, path);
+    } catch (error) {
+      if (errno(error) === 'EEXIST') await dropTemp();
+      throw error;
+    }
     await dropTemp();
-    throw error;
-  }
-  let unsynced: { error: unknown } | undefined;
-  try { await handle.sync(); } catch (error) { unsynced = { error }; }
-  try { await handle.close(); } catch (error) { unsynced ??= { error }; }
-  try {
-    await files.link(temporary, path);
-  } catch (error) {
-    if (errno(error) === 'EEXIST') await dropTemp();
-    throw error;
-  }
-  await dropTemp();
-  await syncOrWarn(dir, options);
-  await syncOrWarn(dirname(dir), options);
+    return failure;
+  });
+  await syncDirectoryAndParentOrWarn(dir, options);
   if (unsynced) throw unsynced.error;
 }
 
 export interface StashTempRecoveryOptions extends StashFileOptions {
+  tempShape?: StashTempShape;
   ownerFinished(pid: number): boolean;
   isComplete(text: string): boolean;
+  mayPublish?(stashId: string): boolean;
 }
 
 export async function recoverStashTemps(dir: string, options: StashTempRecoveryOptions): Promise<LiveStashWriters> {
@@ -308,15 +346,18 @@ export async function recoverStashTemps(dir: string, options: StashTempRecoveryO
   }
   const running: LiveStashWriters = new Map();
   let recovered = false;
+  const pattern = STASH_TEMP[options.tempShape ?? 'visible'];
   for (const name of names) {
-    const match = STASH_TEMP.exec(name);
+    const match = pattern.exec(name);
     if (!match) continue;
     const stashId = match[1]!;
     const pid = Number(match[2]);
-    if (!options.ownerFinished(pid)) {
+    const finished = pid === process.pid ? !tempsBeingWritten.has(name) : options.ownerFinished(pid);
+    if (!finished) {
       running.set(stashId, pid);
       continue;
     }
+    if (options.mayPublish && !options.mayPublish(stashId)) continue;
     const temporary = join(dir, name);
     let text: string;
     try {
