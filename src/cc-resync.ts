@@ -246,6 +246,8 @@ export interface ChooseRefreshInput {
   slotFp: string | null;
   /** A same-pass memo verdict or durable successor proof. */
   attributed: boolean;
+  /** The slot's lineage descends from live's, so live's refresh token was spent or replaced. */
+  liveSuperseded: boolean;
   forceRefresh: boolean;
   now: number;
 }
@@ -276,6 +278,7 @@ export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecis
 
   const backupFp = credentialLineage(input.backup);
   if (liveFp !== null && liveFp === backupFp) return postDecision(input.live, input.slotFp, 'live');
+  if (input.liveSuperseded) return backupDecision({ ...input, attributed: false });
 
   if (expiryValue(input.live) > expiryValue(input.backup) && hasUsablePair(input.live)) {
     return input.attributed
@@ -645,7 +648,8 @@ export async function refreshActiveLogin(
         const fp = credentialLineage(live);
         const attributed = Boolean(fp && (deps.verdicts.matches(input.accountId, input.email, fp, input.orgUuid)
           || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, fp))));
-        return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, forceRefresh: input.forceRecord !== undefined, now: deps.now() });
+        const liveSuperseded = Boolean(fp && slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, fp, slotFp));
+        return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded, forceRefresh: input.forceRecord !== undefined, now: deps.now() });
       };
       const liveTarget = (working: string, mergeLive: boolean): string => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;

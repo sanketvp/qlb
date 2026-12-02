@@ -64,6 +64,7 @@ function choice(input: Partial<Parameters<typeof chooseRefreshInput>[0]> = {}) {
     backupUsable: true,
     slotFp: credentialLineage(backup),
     attributed: false,
+    liveSuperseded: false,
     forceRefresh: false,
     now: NOW,
     ...input,
@@ -171,6 +172,12 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     assert.deepEqual(choice({ live: credential('moved'), creds: credential('observed') }), {
       kind: 'defer', reason: 'live-moved',
     });
+  });
+
+  it('never picks a live login the slot descends from, however late it expires', () => {
+    const live = credential('live', NOW + 2 * 60 * 60_000);
+    assert.deepEqual(choice({ live, creds: live, attributed: true, liveSuperseded: true }), { kind: 'restore' });
+    assert.deepEqual(choice({ live, creds: live, attributed: true, liveSuperseded: true, backupUsable: false }), { kind: 'defer', reason: 'unattributable' });
   });
 
   it('a wiped live credential is never adopted', () => {
