@@ -1,13 +1,11 @@
 import { readFile } from 'node:fs/promises';
-import { config } from '../config';
+import { config, resolveCodexAuthPath } from '../config';
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import type { Store } from '../store';
 import type { CodexUsageProbeDeps, CodexUsageProbeResult } from '../usage/openai-codex';
 import type { Adapter, BucketReading } from '../types';
 
 const PROVIDER = 'openai-codex';
-const AUTH_PATH = config.codexAuthJsonPath;
-const INVALID_CREDENTIALS_ERROR = `no valid Codex credentials found in ${AUTH_PATH}`;
 const STORE_ERROR = 'Codex usage store unavailable';
 
 type JsonObject = Record<string, unknown>;
@@ -68,7 +66,8 @@ function readingsFrom(result: CodexUsageProbeResult, fetchedAt: number): Record<
 }
 
 export function createCodexAdapter(deps: CodexAdapterDeps = {}): Adapter {
-  const authPath = deps.authPath ?? AUTH_PATH;
+  const authPath = deps.authPath ?? resolveCodexAuthPath(process.env, config);
+  const invalidCredentials = `no valid Codex credentials found in ${authPath}`;
   const readAuth = deps.readAuth ?? ((path: string) => readFile(path, 'utf8'));
   const now = deps.now ?? (() => Date.now());
 
@@ -85,7 +84,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): Adapter {
             provider: 'openai-codex',
             label: 'codex-default',
             buckets: {},
-            error: INVALID_CREDENTIALS_ERROR,
+            error: invalidCredentials,
           }];
         }
 
@@ -96,7 +95,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): Adapter {
             provider: 'openai-codex',
             label: 'codex-default',
             buckets: {},
-            error: INVALID_CREDENTIALS_ERROR,
+            error: invalidCredentials,
           }];
         }
 
@@ -174,7 +173,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): Adapter {
           provider: 'openai-codex',
           label: 'codex-default',
           buckets: {},
-          error: INVALID_CREDENTIALS_ERROR,
+          error: invalidCredentials,
         }];
       }
     },
