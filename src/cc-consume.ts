@@ -104,6 +104,9 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
 
   let issuedSuccessor: string | undefined;
   let issuedConsumedFp: string | undefined;
+  const warn = (message: string): void => {
+    try { deps.warn?.(message); } catch { /* A diagnostic sink cannot lose a successor. */ }
+  };
   try {
     return await consumeLock(async () => {
       let reread: ReadClaudeSlot;
@@ -146,6 +149,10 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       if (request.kind !== 'request') return { kind: 'transient', consumedFp };
       const instead = await input.beforePost?.(reread.credential, consumedFp);
       if (instead) return instead;
+      try { deps.slots.assertHelperUsable(); } catch {
+        warn(`Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
+        return { kind: 'transient', consumedFp };
+      }
 
       let response: RefreshHttpResponse;
       // Keep a pre-POST clock fallback so a faulty injected clock cannot
@@ -165,9 +172,6 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       issuedSuccessor = issued;
       issuedConsumedFp = consumedFp;
 
-      const warn = (message: string): void => {
-        try { deps.warn?.(message); } catch { /* A diagnostic sink cannot lose a successor. */ }
-      };
       const stash = async (reason: string, successor = issued): Promise<ConsumeGateResult> => {
         for (let attempt = 0; attempt < 3; attempt += 1) {
           let stashId: string;

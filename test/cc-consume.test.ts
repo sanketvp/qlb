@@ -7,10 +7,12 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
-import { consumeClaudeSlot, defaultStashTimestamp, type ConsumeGateDeps } from '../src/cc-consume';
+import { productionRequest } from '../src/auto';
+import { consumeClaudeSlot, consumeClaudeSlotOrStash, defaultStashTimestamp, type ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
 import { MockKeychain } from '../src/keychain';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
+import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
 const NOW = 1_000_000;
 
@@ -403,4 +405,133 @@ describe('Claude consume gate (K3 / AC6)', () => {
     const ids = [...child(), ...child(), defaultStashTimestamp(NOW), defaultStashTimestamp(NOW)];
     assert.equal(new Set(ids).size, ids.length);
   });
+});
+
+describe('Keychain helper probe before a Claude refresh POST (SAN-252)', () => {
+  const refusals: Record<string, () => never> = {
+    'the helper refuses': () => { throw new Error('keychain helper signature mismatch'); },
+    'the probe throws a non-Error': () => { throw 'timeout'; },
+  };
+
+  for (const [name, refuse] of Object.entries(refusals)) {
+    it(`does not POST or change the slot while the Keychain helper is unusable: ${name}`, async () => {
+      const { slots, backend, deps, posts } = fixture();
+      await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+      Object.assign(backend, { assertHelperUsable: refuse });
+      const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
+      assert.equal(result.kind, 'transient');
+      assert.equal(posts(), 0);
+      assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('before'));
+    });
+  }
+
+  it('serves a changed, fresh slot without probing the helper', async () => {
+    const { slots, backend, deps, posts } = fixture();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+    await slots.writeSlot('account-a', credential('racer', NOW + 600_000), { cause: 'post' });
+    Object.assign(backend, { assertHelperUsable: refusals['the helper refuses'] });
+    const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
+    assert.equal(result.kind, 'current');
+    assert.equal(posts(), 0);
+  });
+
+  it('probes the helper before the POST and refreshes when it is usable', async () => {
+    const { slots, backend, deps } = fixture();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+    const calls: string[] = [];
+    Object.assign(backend, { assertHelperUsable: () => { calls.push('helper'); } });
+    const post = deps.postRefresh;
+    deps.postRefresh = async (request) => { calls.push('post'); return post(request); };
+    const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
+    assert.equal(result.kind, 'refreshed');
+    assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
+  });
+});
+
+describe('Claude stash adoption keeps a successor whose refresh token was rotated, whatever its expiry', () => {
+  /** Each refresh token works once, as Anthropic's token endpoint does. */
+  function rotatingServer(expiresInS: number) {
+    const posted: string[] = [];
+    return {
+      posted,
+      postRefresh: async (request: { body?: string }) => {
+        const token = JSON.parse(request.body!).refresh_token as string;
+        const spent = posted.includes(token);
+        posted.push(token);
+        if (spent) return { status: 400, body: '{"error":"invalid_grant"}' };
+        return { status: 200, body: JSON.stringify({ access_token: `access-issued-${posted.length}`, refresh_token: `refresh-issued-${posted.length}`, expires_in: expiresInS }) };
+      },
+    };
+  }
+
+  for (const { name, leftMs, issuedS } of [
+    { name: '30 s left and a 10 s successor', leftMs: 30_000, issuedS: 10 },
+    { name: '30 min left and a 10 min successor', leftMs: 30 * 60_000, issuedS: 10 * 60 },
+  ]) {
+    it(`adopts the successor a failed slot write stashed (${name}): the spent token is sent once and nothing is struck`, async () => {
+      class FailingSlotBackend implements ClaudeSlotBackend {
+        readonly inner = new MockKeychain();
+        failSlotWrite = false;
+        async get(service: string, account: string): Promise<string> { return this.inner.get(service, account); }
+        async set(service: string, account: string, value: string): Promise<void> {
+          if (this.failSlotWrite && service === 'qlb:anthropic:account-a') throw new Error('fixture persist failure');
+          return this.inner.set(service, account, value);
+        }
+        async delete(service: string, account: string): Promise<void> { return this.inner.delete(service, account); }
+      }
+      const backend = new FailingSlotBackend();
+      const slots = new ClaudeSlots({ backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(mkdtempSync(join(tmpdir(), 'qlb-cc-consume-')), 'unclaimed'), now: () => NOW });
+      const before = credential('before', NOW + leftMs);
+      await slots.createSlot({ accountId: 'account-a', credential: before, source: 'cswap-import' });
+      const server = rotatingServer(issuedS);
+      const deps: ConsumeGateDeps = {
+        slots, now: () => NOW, withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(),
+        postRefresh: server.postRefresh, stashTimestamp: () => 'fixture-stash',
+      };
+      backend.failSlotWrite = true;
+      await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: before });
+      backend.failSlotWrite = false;
+      const second = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: before });
+      assert.deepEqual(server.posted.filter((token) => token === 'refresh-before'), ['refresh-before']);
+      assert.notEqual(second.kind, 'dead');
+      assert.equal(slots.getSlot('account-a')!.dead, false);
+      assert.notEqual(JSON.parse((await slots.readSlot('account-a')).credential).claudeAiOauth.refreshToken, 'refresh-before');
+      if (issuedS * 1000 > 5 * 60_000) assert.deepEqual(server.posted, ['refresh-before']);
+    });
+  }
+
+  it('still drops a stash that kept the refresh token and expires no later than the slot', async () => {
+    const stashDir = join(mkdtempSync(join(tmpdir(), 'qlb-cc-consume-')), 'unclaimed');
+    const slots = new ClaudeSlots({ backend: new MockKeychain(), repository: new InMemoryClaudeSlotRepository(), stashDir, now: () => NOW });
+    const current = credential('before', NOW + 30_000);
+    await slots.createSlot({ accountId: 'account-a', credential: current, source: 'cswap-import' });
+    await slots.stashUnclaimed('fixture-stash', buildCredential('kept', { refreshToken: 'refresh-before', expiresAt: NOW + 10_000 }), slots.getSlot('account-a')!.fingerprint!, 'account-a');
+    assert.equal(await slots.adoptStashedSuccessor('account-a'), null);
+    assert.equal((await slots.readSlot('account-a')).credential, current);
+    assert.deepEqual(await ClaudeSlots.listUnclaimedStashIndex(stashDir), []);
+  });
+});
+
+describe('Claude stash rescue with a redirected refresh (SAN-253)', () => {
+  for (const status of [307, 308] as const) {
+    it(`sends a refresh answered with ${status} once and keeps the slot`, async () => {
+      const { slots, deps } = fixture();
+      await slots.createSlot({ accountId: 'account-a', credential: credential('slot'), source: 'cswap-import' });
+      const server = await redirectingTokenServer(status);
+      try {
+        const result = await consumeClaudeSlotOrStash({
+          ...deps,
+          postRefresh: (request) => productionRequest({ ...request, url: server.url }),
+          stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
+          withCredentialLocks: (fn) => fn(),
+        }, { accountId: 'account-a', snapshot: credential('slot') });
+        assert.deepEqual(server.requests, ['POST /v1/oauth/token']);
+        assert.equal(result.kind, 'transient');
+        assert.equal(slots.getSlot('account-a')!.dead, false);
+        assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('slot'));
+      } finally {
+        await server.close();
+      }
+    });
+  }
 });

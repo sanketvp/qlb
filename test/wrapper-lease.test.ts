@@ -17,7 +17,7 @@ import {
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import type { AddressInfo } from 'node:net';
@@ -29,7 +29,6 @@ const WRAPPER = join(ROOT, 'harness', 'claude');
 
 const temps: string[] = [];
 const children: ChildProcess[] = [];
-const ports: number[] = [];
 
 function closePipes(child: ChildProcess): void {
   try { child.stdout?.destroy(); } catch { /* ignore */ }
@@ -39,11 +38,6 @@ function closePipes(child: ChildProcess): void {
 
 function pidsFromOutput(stdout: string): number[] {
   return stdout.split('\n').map((line) => Number(line.trim())).filter((n) => Number.isInteger(n) && n > 1);
-}
-
-function pidsOnPort(port: number): number[] {
-  const r = spawnSync('lsof', ['-ti', `tcp:${port}`], { encoding: 'utf8' });
-  return pidsFromOutput(r.stdout || '');
 }
 
 function pidsReferencing(path: string): number[] {
@@ -62,7 +56,7 @@ function fixtureProxyProcs(dir: string): Array<{ pid: number; cmd: string }> {
     const pid = Number(trimmed.slice(0, sp));
     const cmd = trimmed.slice(sp + 1);
     if (!Number.isInteger(pid) || pid <= 1) continue;
-    if (!cmd.includes(dir)) continue;
+    if (!cmd.includes(dir + sep)) continue;
     if (cmd.includes('proxy --') || cmd.includes('cli.js proxy') || cmd.includes('fake-claude')) {
       out.push({ pid, cmd });
     }
@@ -74,14 +68,7 @@ function killPid(pid: number): void {
   try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
 }
 
-function reapDir(dir: string, port?: number): void {
-  if (typeof port === 'number') {
-    for (const pid of pidsOnPort(port)) killPid(pid);
-  }
-  const info = join(dir, 'proxy.json');
-  if (existsSync(info)) {
-    for (const pid of pidsReferencing(info)) killPid(pid);
-  }
+function reapDir(dir: string): void {
   for (const proc of fixtureProxyProcs(dir)) killPid(proc.pid);
 }
 
@@ -106,22 +93,29 @@ async function assertCaseQuiet(dir: string, port: number): Promise<void> {
     if (!listening && refs.length === 0 && procs.length === 0) return;
     await delay(50);
   }
-  reapDir(dir, port);
+  reapDir(dir);
   assert.fail(`fixture still live for ${dir} port ${port}`);
 }
 
+function descendants(pid: number): number[] {
+  const kids = pidsFromOutput(spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout || '');
+  return kids.flatMap((kid) => [kid, ...descendants(kid)]);
+}
+
+function reapChild(child: ChildProcess): void {
+  const pid = child.exitCode === null && child.signalCode === null ? child.pid : undefined;
+  const tree = pid === undefined ? [] : descendants(pid);
+  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  for (const pid of tree) killPid(pid);
+  closePipes(child);
+}
+
 after(() => {
-  for (const child of children) {
-    try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    closePipes(child);
-  }
+  for (const child of children) reapChild(child);
   const leftover: Array<{ pid: number; cmd: string }> = [];
   for (const dir of temps) {
     leftover.push(...fixtureProxyProcs(dir).filter((p) => p.cmd.includes('cli.js proxy') || /\sproxy\s+--/.test(p.cmd)));
     reapDir(dir);
-  }
-  for (const port of ports) {
-    for (const pid of pidsOnPort(port)) killPid(pid);
   }
   try {
     assert.equal(
@@ -148,10 +142,7 @@ function freePort(): Promise<number> {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as AddressInfo).port;
-      server.close(() => {
-        ports.push(port);
-        resolve(port);
-      });
+      server.close(() => resolve(port));
     });
   });
 }
@@ -315,6 +306,74 @@ function health(port: number, token: string): Promise<number> {
     req.end();
   });
 }
+
+describe('fixture cleanup', () => {
+  it('kills the fixture proxy and spares another suite\'s proxy connected to its port', async () => {
+    const dir = tmp();
+    const port = await freePort();
+    const listen = `require('node:net').createServer(() => {}).listen(${port}, '127.0.0.1', () => console.log('READY'))`;
+    const fixture = spawnTracked(process.execPath, ['-e', listen, 'proxy', '--info-path', join(dir, 'proxy.json')], {});
+    const fixtureOut = collect(fixture);
+    await waitFor(() => fixtureOut.stdout.includes('READY'), 5_000, 'fixture listen');
+    const connect = `const s = require('node:net').connect(${port}, '127.0.0.1', () => console.log('READY')); s.on('error', () => {}); setInterval(() => {}, 1000)`;
+    const bystander = spawn(process.execPath, ['-e', connect, 'proxy', '--info-path', join(tmp(), 'proxy.json')], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const bystanderOut = collect(bystander);
+      await waitFor(() => bystanderOut.stdout.includes('READY'), 5_000, 'bystander connect');
+      reapDir(dir);
+      await waitExit(fixture, 5_000);
+      await delay(200);
+      assert.equal(bystander.signalCode, null);
+      assert.equal(bystander.exitCode, null);
+    } finally {
+      bystander.kill('SIGKILL');
+      closePipes(bystander);
+    }
+  });
+
+  it('spares a proxy whose directory only starts with the case directory', async () => {
+    const dir = tmp();
+    const fixture = spawnTracked(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'proxy', '--info-path', join(dir, 'proxy.json')], {});
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'proxy', '--info-path', join(`${dir}9`, 'proxy.json')], { stdio: 'ignore' });
+    try {
+      await waitFor(() => fixtureProxyProcs(dir).some((p) => p.pid === fixture.pid), 5_000, 'fixture listed');
+      reapDir(dir);
+      await waitExit(fixture, 5_000);
+      await delay(200);
+      assert.equal(bystander.signalCode, null);
+      assert.equal(bystander.exitCode, null);
+    } finally {
+      bystander.kill('SIGKILL');
+    }
+  });
+
+  it('kills a wrapper\'s waiting setup helper so it cannot launch a proxy after teardown', async () => {
+    const dir = tmp();
+    const port = await freePort();
+    const lock = join(dir, 'proxy.lock');
+    const fifo = join(dir, 'hold.fifo');
+    spawnSync('mkfifo', [fifo]);
+    const holder = spawnTracked('/usr/bin/python3', [MUTEX, lock, '--', '/bin/sh', '-c', 'echo HELD; exec cat "$1"', 'sh', fifo], {
+      env: process.env,
+    });
+    const holdOut = collect(holder);
+    await waitFor(() => holdOut.stdout.includes('HELD'), 5_000, 'mutex held');
+    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit', '0'], { env: envFor(dir, port, writeFakeClaude(dir)) });
+    let helper = 0;
+    await waitFor(() => {
+      helper = pidsReferencing(lock).find((pid) => pid !== holder.pid) ?? 0;
+      return helper > 0;
+    }, 10_000, 'setup helper waiting on the mutex');
+    reapChild(w);
+    writeFileSync(fifo, 'x');
+    await waitExit(holder, 5_000);
+    await delay(1_000);
+    let alive = true;
+    try { process.kill(helper, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'setup helper must not outlive teardown');
+    await assertCaseQuiet(dir, port);
+  });
+});
 
 describe('wrapper / mutex / proxy lifecycle', () => {
   it('does not pass the wrapper QLB_HOME to its qlb proxy child', () => {
@@ -667,7 +726,7 @@ print('SECOND_ACQUIRED')
     assert.notEqual(code, 0);
     console.log(o2.stdout.includes('ORPHAN_LISTEN=fail-closed') ? 'ORPHAN_LISTEN=fail-closed' : o2.stdout);
     assert.match(o2.stdout, /ORPHAN_LISTEN=fail-closed/);
-    for (const pid of pidsOnPort(port)) killPid(pid);
+    reapDir(dir);
     try { unlinkSync(marker); } catch { /* ignore */ }
     await waitExit(w1, 5_000).catch(() => undefined);
     await assertCaseQuiet(dir, port);

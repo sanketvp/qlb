@@ -29,6 +29,7 @@ export interface ClaudeSlotBackend {
   get(service: string, account: string): Promise<string>;
   set(service: string, account: string, value: string): Promise<void>;
   delete(service: string, account: string): Promise<void>;
+  assertHelperUsable?(): void;
 }
 
 export interface ClaudeSlot {
@@ -889,6 +890,10 @@ export class ClaudeSlots {
     return this.options.repository.listSlots();
   }
 
+  assertHelperUsable(): void {
+    this.backend.assertHelperUsable?.();
+  }
+
   getSlot(accountId: string): ClaudeSlot | null {
     assertSlotId(accountId);
     return this.options.repository.getSlot(accountId);
@@ -1233,8 +1238,10 @@ export class ClaudeSlots {
           // consumedFp is the spent refresh-token lineage. The content hash is
           // strictly the post-POST CAS guard and never an adoption key.
           if (record.consumedFp !== currentFingerprint) continue;
+          // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
+          const rotated = this.fingerprint(record.credential) !== currentFingerprint;
           const successorExpiry = credentialExpiry(record.credential);
-          if (successorExpiry != null && currentExpiry != null && successorExpiry <= currentExpiry) {
+          if (!rotated && (successorExpiry == null || (currentExpiry != null && successorExpiry <= currentExpiry))) {
             await this.deleteUnclaimed(entry.stashId);
             await removeStash(this.indexRoot(), entry, this.indexOptions());
             this.warn(`stash-obsolete ${entry.stashId} not-newer-than-primary`);

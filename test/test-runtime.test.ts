@@ -125,6 +125,16 @@ describe('test runtime guard', () => {
     assert.match(relative(realpathSync(home), pinned), /^[^.]/);
   });
 
+  it('gives each test file its own QLB home, so parallel files never share a lock directory', () => {
+    const report = join(dir, 'homes');
+    const body = guarded(`require('node:test')('reports its home', () => require('node:fs').appendFileSync(${JSON.stringify(report)}, require(${JSON.stringify(HOME_MODULE)}).qlbHomeDir() + '\\n'));`);
+    const run = launch(['--test', fixture(body, 'a.test.js'), fixture(body, 'b.test.js')], { QLB_TEST_MODE: '1', QLB_HOME: isolatedHome() });
+    assert.equal(run.status, 0, run.output);
+    const homes = readFileSync(report, 'utf8').trim().split('\n');
+    assert.equal(homes.length, 2);
+    assert.notEqual(homes[0], homes[1]);
+  });
+
   it('cannot be redirected by symlinks planted below QLB_HOME', () => {
     const home = isolatedHome();
     const names = ['os-home', '.qlb', '.pi', '.claude', '.codex'];
