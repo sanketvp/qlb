@@ -256,23 +256,27 @@ function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: 
 }
 
 /**
- * W1: inside one BEGIN IMMEDIATE, the journal still
- * holds the item, and G and the item are still the baseline read before the
- * POST (equal bytes imply the stamp equals G); then CAS G -> G+1 and stamp.
+ * W1: inside one BEGIN IMMEDIATE, the owner is still the one read before the
+ * POST (a baseline exists only for a generic-held item). A generic-held write
+ * also needs G and the item to still be the baseline (equal bytes imply the
+ * stamp equals G); then CAS G -> G+1 and stamp.
  */
-function genericWrite(
+function writePrimary(
   provider: SingleConsumeProvider,
   credential: OAuthCredential,
   baseline: GenericBaseline | null,
   keychain: SingleStashKeychain,
   deps: Pick<SingleConsumeDeps, 'store' | 'home' | 'p7aJournalPath'>,
   refreshLeaseHolder?: string,
-): GenericBaseline & StoredCredential {
+): StoredCredential & { baseline: GenericBaseline | null } {
   const { store } = deps;
   return store.runImmediate(() => {
-    if (sharedItemOwner(provider, deps) !== 'generic') throw new SingleConsumeFailure('generic-ownership-unreadable');
-    // No baseline: the journal took the item after it was read.
-    if (!baseline) throw new SingleConsumeFailure('cas-conflict');
+    if (sharedItemOwner(provider, deps) !== (baseline ? 'generic' : 'p7a')) throw new SingleConsumeFailure('cas-conflict');
+    if (!baseline) {
+      const bytes = JSON.stringify(credential);
+      keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, bytes);
+      return { credential, bytes, baseline: null };
+    }
     const accountId = ADAPTER_ACCOUNT_IDS[provider];
     if (store.getGrantGeneration(accountId) !== baseline.generation) throw new SingleConsumeFailure('cas-conflict');
     // A POST made under the refresh lease writes only while this holder still holds it.
@@ -291,7 +295,7 @@ function genericWrite(
     keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, written);
     if (store.bumpGrantGeneration(accountId, baseline.generation) !== 1) throw new SingleConsumeFailure('cas-conflict');
     if (refreshLeaseHolder) (store as RefreshLeaseStore).deleteLeaseIfHolder(refreshLeaseName(accountId), refreshLeaseHolder);
-    return { generation, bytes: written, credential: stamped };
+    return { credential: stamped, bytes: written, baseline: { generation, bytes: written } };
   });
 }
 
@@ -325,13 +329,9 @@ export async function consumeSingleCredential(
         warn: deps.warn,
         installPrimary: (credential) => {
           try {
-            if (sharedItemOwner(provider, deps) !== 'generic') {
-              keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(credential));
-              return credential;
-            }
             // Hand back the stamped bytes actually written, and refresh from them.
-            const written = genericWrite(provider, credential as OAuthCredential, baseline, keychain, deps);
-            baseline = written;
+            const written = writePrimary(provider, credential as OAuthCredential, baseline, keychain, deps);
+            baseline = written.baseline;
             return written.credential as StashCredential;
           } catch (error) {
             if (error instanceof SingleConsumeFailure) throw error;
@@ -433,13 +433,8 @@ export async function consumeSingleCredential(
 
       let persisted: OAuthCredential;
       try {
-        persisted = sharedItemOwner(provider, deps) === 'generic'
-          ? genericWrite(provider, refreshed.credential, baseline, keychain, deps, refreshLeaseHolder).credential
-          : (() => {
-            keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(refreshed.credential));
-            return refreshed.credential;
-          })();
-        // genericWrite deleted the lease inside its committed transaction.
+        persisted = writePrimary(provider, refreshed.credential, baseline, keychain, deps, refreshLeaseHolder).credential;
+        // writePrimary deleted the lease inside its committed transaction.
         leaseReleased = true;
       } catch (error) {
         await persistStash(provider, refreshed.credential as StashCredential, consumedFp, keychain, { home, now: deps.now });

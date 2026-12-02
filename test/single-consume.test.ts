@@ -386,7 +386,7 @@ describe('single-account consume gate', () => {
         deleteSync() {},
       };
       consumeSingleCredential('xai', { access: 'before', expires: 1730000000030 }, {
-        keychain, store: { getMigration: () => null }, home: process.env.QLB_HOME, lock: createInMemorySingleConsumeLock(), now: () => 1730000000000,
+        keychain, store: { getMigration: () => null, runImmediate: (work) => work() }, home: process.env.QLB_HOME, lock: createInMemorySingleConsumeLock(), now: () => 1730000000000,
         refresh: async () => { posted = true; const delivered = new Promise((resolve) => { process.once('SIGTERM', resolve); setTimeout(resolve, 50); }); process.kill(process.pid, 'SIGTERM'); await delivered; return { kind: 'success', credential: { type: 'oauth', access: 'after', refresh: 'after-refresh', expires: 1730003600000 } }; },
       }).catch(() => process.exit(1));
     `;
