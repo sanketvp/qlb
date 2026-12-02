@@ -2,7 +2,7 @@
 // Credential bytes live only in the Keychain and the 0600 baseline file.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -316,21 +316,36 @@ export function withPiAuthLock<T>(authPath: string, fn: (refresh: () => void) =>
   try { refresh(); return fn(refresh); } finally { releaseLock(lock, owner); }
 }
 
+export const PI_AUTH_SYMLINK_CHAIN = 'auth-json-symlink-chain';
+
+/** Pi locks only the link and its final target, so a link in between could change under both locks. */
+function singleHopTarget(path: string): string {
+  const target = publishTarget(path);
+  if (target !== path && lstatSync(resolve(dirname(path), readlinkSync(path)), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw refusal(PI_AUTH_SYMLINK_CHAIN, `${path} leads to its file through more than one link; point Pi's auth.json directly at the real file`);
+  }
+  return target;
+}
+
 /** Pi before 1.5.1 locks the auth.json path and later versions lock its link target, so a symlinked file needs both. */
 export function withPiAuthLocks<T>({ path, target: given }: { path: string; target?: string }, fn: (refresh: () => void, target: string) => T, timing: AuthLockTiming = {}): T {
   return withPiAuthLock(path, (refreshLink) => {
-    const target = given ?? publishTarget(path);
+    const resolved = singleHopTarget(path);
+    const target = given ?? resolved;
     return target === path
       ? fn(refreshLink, target)
       : withPiAuthLock(target, (refreshTarget) => fn(() => { refreshLink(); refreshTarget(); }, target), timing);
   }, timing);
 }
 
-function underPiAuthLocksAtTarget<T>(paths: PiMigratePaths, deps: PiMigrateDeps, fn: (refresh: () => void, paths: PiMigratePaths) => T): T {
+/** OpenRouter writes no placeholder, so it locks only the path; every other provider locks what Pi reads. */
+function underPiAuthLocks<T>(provider: PiMigrateProvider, paths: PiMigratePaths, deps: PiMigrateDeps, fn: (refresh: () => void, paths: PiMigratePaths) => T): T {
   const seam = deps.withAuthLock;
   const lock: PiAuthLocks = seam
-    ? (path, run) => seam(path, (refresh) => run(refresh, publishTarget(path)))
-    : (path, run) => withPiAuthLocks({ path }, run, deps.authLockTiming);
+    ? (path, run) => seam(path, (refresh) => run(refresh, provider === 'openrouter' ? path : singleHopTarget(path)))
+    : provider === 'openrouter'
+      ? (path, run) => withPiAuthLock(path, (refresh) => run(refresh, path), deps.authLockTiming)
+      : (path, run) => withPiAuthLocks({ path }, run, deps.authLockTiming);
   return underAuthLock(lock, paths.authJsonPath, (refresh, target) => fn(refresh, { ...paths, authJsonPath: target }));
 }
 
@@ -589,7 +604,7 @@ function migrateOpenAiCodex(paths: PiMigratePaths, deps: PiMigrateDeps, options:
   let resumed = false;
   let state: PiMigrateResult['state'] = 'migrated';
   let reason: PiMigrateResult['reason'];
-  underPiAuthLocksAtTarget(paths, deps, (refresh, paths) => {
+  underPiAuthLocks('openai-codex', paths, deps, (refresh, paths) => {
     const preflight = preflightCodexMigration(paths, deps);
     resumed = preflight.journal !== null;
     if (preflight.alreadyMigrated) return;
@@ -668,7 +683,7 @@ export function migratePiSingleProvider(provider: PiMigrateProvider, paths: PiMi
   let journal: Journal;
   let resumed = false;
   let state: PiMigrateResult['state'] = 'not-applicable';
-  underPiAuthLocksAtTarget(paths, deps, (refresh, paths) => {
+  underPiAuthLocks(provider, paths, deps, (refresh, paths) => {
     const inLockJournal = readJournal(paths, provider);
     journal = inLockJournal ?? { provider, phase: 'started', ownerPid: process.pid, updatedAt: Date.now() };
     resumed = inLockJournal !== null;
@@ -834,7 +849,7 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
   assertRollbackProviderImplemented(provider);
   checkPaths(paths, deps, provider);
   let warnings: string[] | undefined;
-  underPiAuthLocksAtTarget(paths, deps, (refresh, paths) => {
+  underPiAuthLocks(provider, paths, deps, (refresh, paths) => {
     if (provider === 'anthropic') {
       warnings = rollbackAnthropic(paths, deps, refresh);
       return;

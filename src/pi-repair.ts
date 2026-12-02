@@ -7,13 +7,13 @@ import { atomicWriteText, fsyncDirSync, isAbsent } from './fsutil';
 import { qlbHomeDir } from './home';
 import { keepReplacedPiAuth, replacedPiAuthDir } from './pi-auth-backup';
 import { readPiPlaceholder } from './pi-gate';
-import { PI_AUTH_LOCK_STALE_MS, underAuthLock, withPiAuthLocks, type AuthLockTiming } from './pi-migrate';
+import { PI_AUTH_LOCK_STALE_MS, PI_AUTH_SYMLINK_CHAIN, underAuthLock, withPiAuthLocks, type AuthLockTiming } from './pi-migrate';
 import { mayLieInside, piPlaceholder, resolvePiAuthLockPaths, type PiPlaceholderRefusal, type PiPlaceholderVerdict, type RepairablePiFault } from './pi-placeholder';
 
 export const PI_REPAIR_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
 export type PiRepairProvider = (typeof PI_REPAIR_PROVIDERS)[number];
 
-export type PiRepairRefusal = PiPlaceholderRefusal | 'auth-json-changed';
+export type PiRepairRefusal = PiPlaceholderRefusal | 'auth-json-changed' | typeof PI_AUTH_SYMLINK_CHAIN;
 
 export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider): string {
   switch (code) {
@@ -28,6 +28,7 @@ export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider
     case 'auth-json-number-inexact':
       return `a rewrite would change a number in Pi's auth.json; correct that number, then run qlb pi repair ${provider}`;
     case 'auth-json-changed': return `Pi's auth.json moved or changed during the repair and was not written; run qlb pi repair ${provider} again`;
+    case PI_AUTH_SYMLINK_CHAIN: return `point Pi's auth.json directly at the real file, then run qlb pi repair ${provider}`;
   }
 }
 
