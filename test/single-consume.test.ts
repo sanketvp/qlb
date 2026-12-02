@@ -10,6 +10,7 @@ import { describe, it } from 'node:test';
 import { DEFAULT_HEARTBEAT_MS } from '../src/refresh-lease';
 
 import {
+  consumeKimiCodingCredential,
   consumeSingleCredential,
   createInMemorySingleConsumeLock,
   SingleConsumeFailure,
@@ -1006,6 +1007,54 @@ describe('helper preflight before a refresh POST (SAN-252)', () => {
       } finally { await rm(home, { recursive: true, force: true }); }
     });
   }
+
+  it('does not retry a Kimi POST after the helper becomes unusable during the backoff', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+    let helperUsable = true;
+    const keychain = Object.assign(new MockKeychain(), {
+      assertHelperUsable: () => { if (!helperUsable) throw new Error('keychain helper signature mismatch'); },
+    });
+    const service = qlbKeychainService('kimi-coding', 'default');
+    const before = JSON.stringify(oauthCredential('before', 'refresh-before'));
+    keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+    let posts = 0;
+    try {
+      await assert.rejects(consumeKimiCodingCredential(oauthCredential('before', 'refresh-before'), {
+        keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+        sleep: async () => { helperUsable = false; },
+        transport: { request: async () => {
+          posts += 1;
+          return posts === 1
+            ? { status: 429, body: {} }
+            : { status: 200, body: { access_token: 'after', refresh_token: 'refresh-after', expires_in: 3600 } };
+        } },
+      }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'helper-unusable');
+      assert.equal(posts, 1);
+      assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+      assert.equal(existsSync(root(home)), false);
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
+  it('probes the helper again before each retried Kimi POST', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+    const calls: string[] = [];
+    const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: () => { calls.push('helper'); } });
+    keychain.setSync(qlbKeychainService('kimi-coding', 'default'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('before', 'refresh-before')));
+    try {
+      const result = await consumeKimiCodingCredential(oauthCredential('before', 'refresh-before'), {
+        keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+        sleep: async () => { calls.push('sleep'); },
+        transport: { request: async () => {
+          calls.push('post');
+          return calls.filter((call) => call === 'post').length < 3
+            ? { status: 503, body: {} }
+            : { status: 200, body: { access_token: 'after', refresh_token: 'refresh-after', expires_in: 3600 } };
+        } },
+      });
+      assert.equal(result.access, 'after');
+      assert.deepEqual(calls, ['helper', 'post', 'sleep', 'helper', 'post', 'sleep', 'helper', 'post']);
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
 });
 
 describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {

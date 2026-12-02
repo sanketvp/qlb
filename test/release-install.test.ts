@@ -30,6 +30,7 @@ import {
   ReleaseIntegrityError,
 } from '../src/release';
 import { runReleaseCommand } from '../src/commands/release';
+import { inspectHelperSigning, verifyHelperIdentity } from '../src/helper-signing';
 import { releaseCurrentCheck } from '../src/checks/release-current';
 import type { CommandContext } from '../src/registry';
 import { backupBeforeMigrate, openStore, verifyBackup } from '../src/store';
@@ -512,6 +513,40 @@ describe('release install (AC45)', () => {
       /helper not signed; run npm run build:helper/,
     );
     assert.equal(existsSync(join(appDir, 'unsigned-helper-sha')), false);
+  });
+
+  it('asks for a retry, not a rebuild, when codesign does not finish during a release install', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-helper-timeout-'));
+    const sourceDir = sourceBuild(root, 'timeout-helper-sha');
+    const helper = join(sourceDir, 'native', 'keychain-helper', 'build', 'qlb-keychain-helper');
+    mkdirSync(dirname(helper), { recursive: true });
+    writeFileSync(helper, 'fake helper bytes\n');
+    const appDir = join(root, 'app');
+    const timedOut = () => ({ status: 0, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) });
+
+    for (const checks of [
+      { verifyHelperSigning: (path: string) => inspectHelperSigning(path, timedOut) },
+      {
+        ...validHelperVerifier,
+        helperConfigReader: () => QLB_HELPER_SIGNING.identityHash,
+        verifyHelperIdentity: (path: string, pin: string) => verifyHelperIdentity(path, pin, timedOut),
+      },
+    ]) {
+      const errors: string[] = [];
+      const ctx: CommandContext = {
+        stdout: () => {}, stderr: (line) => errors.push(line), env: { QLB_TEST_MODE: '1', QLB_HOME: root },
+        config: { dbPath: join(root, 'db') } as CommandContext['config'], loadConfig: () => { throw new Error('not used'); }, home: root,
+        registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+      };
+      const code = await runReleaseCommand(['install', '--sha', 'timeout-helper-sha'], ctx, {
+        sourceDir,
+        install: (options) => installRelease({ ...options, appDir, ...checks }),
+        shaForSource: () => 'timeout-helper-sha',
+      });
+      assert.equal(code, 3);
+      assert.deepEqual(errors, ['qlb release: helper check incomplete: codesign timed out after 5 s; retry']);
+    }
+    assert.equal(existsSync(join(appDir, 'timeout-helper-sha')), false);
   });
 
   it('refuses a present helper signed by another authority before publishing a release', async () => {
