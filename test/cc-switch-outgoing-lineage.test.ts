@@ -23,7 +23,9 @@ const AWAY_AND_BACK: SwitchClaudeInput[] = [{ to: TARGET, trigger: 'manual' }, {
 
 interface Scenario {
   slotHistory: string[];
-  crashedRefresh?: { successor: string; spendRecorded: boolean };
+  crashedWrite?: { keychainSlot: string; spendRecorded?: boolean };
+  recordedSuccessor?: string;
+  outgoingReadAtStep5?: { fails: true } | { thenSlotBecomes: string };
   live: string;
   accepted: string[];
   profile: 'own' | 'unavailable';
@@ -47,6 +49,7 @@ async function runSwitches(scenario: Scenario) {
   const context = { env, home, config: { ...defaultConfig(home), dbPath } } as never;
   const store = openStore(dbPath);
   const posted: string[] = [];
+  const warnings: string[] = [];
   let issued = 0;
   let attempt = 0;
   const reply = (status: number, body: unknown) => ({ status, headers: new Headers(), text: async () => JSON.stringify(body) });
@@ -78,11 +81,14 @@ async function runSwitches(scenario: Scenario) {
       }
     }
     for (const blob of refreshed) await slots.writeSlot(OUTGOING, blob, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
-    if (scenario.crashedRefresh) {
-      const spent = scenario.slotHistory.at(-1)!;
-      if (scenario.crashedRefresh.spendRecorded) await slots.beginSpend(OUTGOING, credentialFingerprint(spent)!, NOW);
-      await platformKeychain.set(qlbKeychainService('anthropic', `${OUTGOING}:prev`), QLB_KEYCHAIN_ACCOUNT, spent);
-      await platformKeychain.set(qlbKeychainService('anthropic', OUTGOING), QLB_KEYCHAIN_ACCOUNT, scenario.crashedRefresh.successor);
+    if (scenario.crashedWrite) {
+      const recorded = scenario.slotHistory.at(-1)!;
+      if (scenario.crashedWrite.spendRecorded) await slots.beginSpend(OUTGOING, credentialFingerprint(recorded)!, NOW);
+      await platformKeychain.set(qlbKeychainService('anthropic', `${OUTGOING}:prev`), QLB_KEYCHAIN_ACCOUNT, recorded);
+      await platformKeychain.set(qlbKeychainService('anthropic', OUTGOING), QLB_KEYCHAIN_ACCOUNT, scenario.crashedWrite.keychainSlot);
+    }
+    if (scenario.recordedSuccessor) {
+      store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: OUTGOING, fromFp: credentialFingerprint(scenario.slotHistory.at(-1)!), toFp: credentialFingerprint(scenario.recordedSuccessor)!, cause: 'post', by: 'qlb-cli', evidence: 'post' });
     }
     store.setActiveLogin('anthropic', OUTGOING, 'fixture', NOW);
     await platformKeychain.set(...liveItem, scenario.live);
@@ -90,15 +96,29 @@ async function runSwitches(scenario: Scenario) {
     const results = [];
     let slotAfterFirst: string | null = null;
     for (const input of scenario.switches ?? AWAY_AND_BACK) {
-      const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, () => {});
+      const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, (message) => warnings.push(message));
+      const step5Read = results.length === 0 ? scenario.outgoingReadAtStep5 : undefined;
+      let armed = false;
+      if (step5Read) {
+        const switchSlots = resources.deps.slots;
+        const readSlot = switchSlots.readSlot.bind(switchSlots);
+        switchSlots.readSlot = async (accountId, options) => {
+          if (!armed || accountId !== OUTGOING) return readSlot(accountId, options);
+          armed = false;
+          if ('fails' in step5Read) throw new Error('keychain get failed: transient');
+          const read = await readSlot(accountId, options);
+          await slots.writeSlot(OUTGOING, step5Read.thenSlotBecomes, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+          return read;
+        };
+      }
       try {
-        results.push(await switchClaude({ ...resources.deps, afterSwitch: undefined }, input));
+        results.push(await switchClaude({ ...resources.deps, afterSwitch: undefined, hooks: { afterStep4: () => { armed = true; } } }, input));
       } finally {
         resources.close?.();
       }
       slotAfterFirst ??= (await slots.readSlot(OUTGOING, { fresh: true })).credential;
     }
-    return { results, last: results.at(-1)!, slotAfterFirst, posted, live: (await platformKeychain.get(...liveItem))!, dead: slots.getSlot(OUTGOING)?.dead };
+    return { results, last: results.at(-1)!, slotAfterFirst, posted, warnings, live: (await platformKeychain.get(...liveItem))!, dead: slots.getSlot(OUTGOING)?.dead };
   } finally {
     for (const accountId of [OUTGOING, TARGET]) await slots.deleteSlot(accountId).catch(() => undefined);
     await platformKeychain.delete(...liveItem).catch(() => undefined);
@@ -131,13 +151,53 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
   });
 
   for (const spendRecorded of [true, false]) {
-    it(`keeps a successor a crashed refresh left only in the Keychain slot (spend ${spendRecorded ? 'recorded' : 'not recorded'})`, async () => {
-      const run = await runSwitches({ slotHistory: [predecessor], crashedRefresh: { successor, spendRecorded }, live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' });
+    it(`keeps a successor a crashed refresh left only in the Keychain slot, and reports it (spend ${spendRecorded ? 'recorded' : 'not recorded'})`, async () => {
+      const run = await runSwitches({ slotHistory: [predecessor], crashedWrite: { keychainSlot: successor, spendRecorded }, live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' });
       assert.deepEqual(run.posted, [refreshTokenOf(successor)]);
       assert.deepEqual([run.last.outcome, run.last.reason, run.dead], ['ok', undefined, false]);
       assert.equal(run.slotAfterFirst, successor);
+      assert.equal(run.warnings.filter((warning) => warning.includes(OUTGOING) && warning.includes('lineage')).length, 1);
     });
   }
+
+  it('keeps a Keychain copy that the lineage log records as the live login\'s successor', async () => {
+    const run = await runSwitches({ slotHistory: [predecessor], crashedWrite: { keychainSlot: successor }, recordedSuccessor: successor, live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' });
+    assert.deepEqual(run.posted, [refreshTokenOf(successor)]);
+    assert.deepEqual([run.last.outcome, run.last.reason, run.dead], ['ok', undefined, false]);
+    assert.equal(run.slotAfterFirst, successor);
+    assert.deepEqual(run.warnings, []);
+  });
+
+  for (const profile of ['own', 'unavailable'] as const) {
+    it(`adopts the live successor over a spent predecessor a crashed claude add --replace left in the Keychain slot (profile ${profile})`, async () => {
+      const run = await runSwitches({ slotHistory: [predecessor, successor], crashedWrite: { keychainSlot: predecessor }, live: successor, accepted: [refreshTokenOf(successor)], profile });
+      assert.equal(run.slotAfterFirst, successor);
+      assert.deepEqual(run.posted, [refreshTokenOf(successor)]);
+      assert.deepEqual([run.last.outcome, run.last.reason, run.dead], ['ok', undefined, false]);
+    });
+  }
+
+  it('fails the switch and keeps both logins when the outgoing slot cannot be read at step 5', async () => {
+    const run = await runSwitches({
+      slotHistory: [predecessor], crashedWrite: { keychainSlot: successor }, outgoingReadAtStep5: { fails: true },
+      live: predecessor, accepted: [], profile: 'own', switches: [{ to: TARGET, trigger: 'manual' }],
+    });
+    assert.deepEqual([run.last.outcome, run.last.reason], ['failed', 'outgoing-backup-failed']);
+    assert.equal(run.slotAfterFirst, successor);
+    assert.equal(run.live, predecessor);
+  });
+
+  it('fails the switch when the outgoing slot changes between the step-5 read and the adoption write', async () => {
+    const older = credential('same', { accessToken: 'access-older', expiresAt: NOW + 30 * 60_000 });
+    const newer = credential('same', { accessToken: 'access-newer', expiresAt: NOW + 60 * 60_000 });
+    const run = await runSwitches({
+      slotHistory: [older], outgoingReadAtStep5: { thenSlotBecomes: successor },
+      live: newer, accepted: [], profile: 'own', switches: [{ to: TARGET, trigger: 'manual' }],
+    });
+    assert.deepEqual([run.last.outcome, run.last.reason], ['failed', 'outgoing-backup-failed']);
+    assert.equal(run.slotAfterFirst, successor);
+    assert.equal(run.live, newer);
+  });
 
   it('republishes the slot\'s successor, not the spent live predecessor', async () => {
     const run = await runSwitches({
