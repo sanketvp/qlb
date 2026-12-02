@@ -719,7 +719,7 @@ export async function refreshActiveLogin(
         }
         let response: RefreshHttpResponse;
         try { response = await deps.postRefresh(request.request); } catch { return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
-        const classified = classifyRefreshResponse(response.status, response.body);
+        const classified = classifyRefreshResponse(response.status, response.body, request.refreshToken);
         if (classified.kind === 'dead') {
           // Re-read the source of the POSTed credential before a permanent
           // strike. Live and slot blobs can differ while sharing a lineage.

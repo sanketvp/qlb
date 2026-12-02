@@ -173,7 +173,7 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
         try { await deps.slots.clearSpend(input.accountId, consumedFp); }
         catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after a definite answer`); }
       };
-      const classified = classifyRefreshResponse(response.status, response.body);
+      const classified = classifyRefreshResponse(response.status, response.body, request.refreshToken);
       if (classified.kind === 'dead') {
         await settle();
         return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
