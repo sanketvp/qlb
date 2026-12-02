@@ -315,6 +315,31 @@ function health(port: number, token: string): Promise<number> {
   });
 }
 
+describe('fixture cleanup', () => {
+  it('kills the fixture proxy and spares a process connected to its port', async () => {
+    const dir = tmp();
+    const port = await freePort();
+    const listen = `require('node:net').createServer(() => {}).listen(${port}, '127.0.0.1', () => console.log('READY'))`;
+    const fixture = spawnTracked(process.execPath, ['-e', listen, 'proxy', '--info-path', join(dir, 'proxy.json')], {});
+    const fixtureOut = collect(fixture);
+    await waitFor(() => fixtureOut.stdout.includes('READY'), 5_000, 'fixture listen');
+    const connect = `const s = require('node:net').connect(${port}, '127.0.0.1', () => console.log('READY')); s.on('error', () => {}); setInterval(() => {}, 1000)`;
+    const bystander = spawn(process.execPath, ['-e', connect], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const bystanderOut = collect(bystander);
+      await waitFor(() => bystanderOut.stdout.includes('READY'), 5_000, 'bystander connect');
+      reapDir(dir, port);
+      await waitExit(fixture, 5_000);
+      await delay(200);
+      assert.equal(bystander.signalCode, null);
+      assert.equal(bystander.exitCode, null);
+    } finally {
+      bystander.kill('SIGKILL');
+      closePipes(bystander);
+    }
+  });
+});
+
 describe('wrapper / mutex / proxy lifecycle', () => {
   it('does not pass the wrapper QLB_HOME to its qlb proxy child', () => {
     const dir = tmp();
