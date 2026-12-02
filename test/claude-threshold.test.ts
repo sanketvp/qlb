@@ -174,10 +174,11 @@ describe('qlb claude threshold: the switch line the auto tick uses', () => {
     assert.match(shown.out, /slot 2\s+next\s+5h 75\.5\s+weekly 75\.5\s+override/);
   });
 
-  it('shows the defaults without creating a missing database', async () => {
+  it('refuses no-store without creating a missing database', async () => {
     const shown = await qlb();
-    assert.equal(shown.code, 0, shown.err);
-    assert.match(shown.out, /default\s+90\b/);
+    assert.equal(shown.code, 3);
+    assert.equal(shown.out, '');
+    assert.match(shown.err, /refused: no-store/);
     assert.equal(existsSync(dbPath), false);
   });
 });

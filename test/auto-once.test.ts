@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, fstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -1042,6 +1042,28 @@ describe('qlb auto --dry-run with no store (TC-4, H2)', () => {
       assert.deepEqual(listTree(home), before);
     } finally {
       close(home);
+    }
+  });
+
+  it('a dry run closes its read-only connection when its first config read throws', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-auto-no-config-'));
+    try {
+      const dbPath = join(home, 'qlb.db');
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE unrelated (id INTEGER)');
+      db.close();
+      const { dev, ino } = statSync(dbPath);
+      await assert.rejects(runAuto({ once: true, dryRun: true }, { config: { ...defaultConfig(home), dbPath }, log: () => {} }), /no such table: config/);
+      const open: number[] = [];
+      for (let fd = 0; fd < 1024; fd += 1) {
+        try {
+          const st = fstatSync(fd);
+          if (st.dev === dev && st.ino === ino) open.push(fd);
+        } catch { /* not an open descriptor */ }
+      }
+      assert.deepEqual(open, []);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 
