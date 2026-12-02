@@ -1417,6 +1417,45 @@ describe('Pi migration S58 credential-first barrier', () => {
     }
   });
 
+  it('neither enters nor removes the lock Pi makes when Pi takes over the same stale lock mid-takeover', () => {
+    const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
+    const mutators = ['rmdirSync', 'unlinkSync', 'writeFileSync', 'utimesSync', 'renameSync', 'rmSync'];
+    for (const fixture of lockWithoutLiveOwner) {
+      const h = setup();
+      const real = Object.fromEntries(mutators.map((name) => [name, fs[name]]));
+      try {
+        const lock = `${h.paths.authJsonPath}.lock`;
+        mkdirSync(lock); fixture.plant(lock);
+        const old = new Date(Date.now() - 2_000);
+        utimesSync(lock, old, old);
+        let piLock: number | undefined;
+        const piTakesOverOnceEmpty = () => {
+          if (piLock !== undefined) return;
+          try { real.rmdirSync(lock); } catch { return; }
+          mkdirSync(lock);
+          piLock = statSync(lock).ino;
+        };
+        for (const name of mutators) {
+          fs[name] = (...args: any[]) => {
+            if (String(args[0]).startsWith(lock)) piTakesOverOnceEmpty();
+            return real[name](...args);
+          };
+        }
+        let outcome = 'entered';
+        let enteredWhilePiHeld = false;
+        try {
+          withPiAuthLock(h.paths.authJsonPath, () => { enteredWhilePiHeld = piLock !== undefined; }, { staleMs: 1_000, retries: 0, retryMs: 1 });
+        } catch (error) { outcome = String((error as { code?: unknown }).code); }
+        Object.assign(fs, real);
+        assert.deepEqual(
+          { outcome, enteredWhilePiHeld, piTookOver: piLock !== undefined, piLockKept: existsSync(lock) && statSync(lock).ino === piLock },
+          { outcome: 'pi-auth-locked', enteredWhilePiHeld: false, piTookOver: true, piLockKept: true },
+          fixture.name,
+        );
+      } finally { Object.assign(fs, real); h.cleanup(); }
+    }
+  });
+
   it('admits no caller while the taker of a stale lock holds it, however a slower taker interleaves', async () => {
     const fixtures = lockWithoutLiveOwner;
     const prelude = `
