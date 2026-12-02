@@ -893,17 +893,20 @@ slot 2  <account-id>  5h 75  weekly 75  override
 
 `qlb import cswap` copies claude-swap's `weeklyThreshold` into `--weekly`. When it is set, `--default` and a per-account line move only the 5h line. The `weekly` row of the output shows this. The `--default` and `--weekly` values are shared with the Codex auto tick, which `qlb auto` does not run yet.
 
-Reaching the line does not by itself switch. `qlb auto` also needs another account with enough headroom: by default its headroom under its own line must exceed the active account's by at least 10 points (`autoswitch.hysteresisPct`). With a line of 80 and the active account at 81%, a peer at 75% does not qualify yet. Leave room for that margin when you choose the line.
+Reaching the line does not by itself switch. `qlb auto` also needs another account that qualifies. With the default `best` strategy, the rule depends on whether any other account is still under its own line:
+
+- Some account is under its line. A peer qualifies only when its headroom under its own line exceeds the active account's by at least 10 points (`autoswitch.hysteresisPct`). Peers over their line are skipped. With a line of 80 and the active account at 81%, a peer at 75% does not qualify yet; a peer at 69% does. Leave room for that margin when you choose the line.
+- Every measured account is over its line. The 10-point margin does not apply. A peer whose limiting window resets more than 5 minutes before the active account's qualifies when either reset is within 4 hours, or when both accounts have 3 points of headroom or less. Otherwise a peer qualifies when its headroom under 100% is at least twice the active account's. With a line of 80, the active account at 90% resetting in 60 minutes and a peer at 85% resetting in 10 minutes, `qlb auto` switches to the peer.
 
 `<pct>` is a plain decimal from 50 to 99.9, for example `80` or `82.5`. The account lines print as `override` when the account has its own value and `default` otherwise.
 
-The bare form opens the database read-only, is admitted in every phase, and prints the defaults when no database exists. A write uses the admission operation `claude-threshold`, admitted in the `cutting-over`, `cutover` and `retired` phases, and is checked in the same transaction as the write. A successful write prints the new lines.
+The bare form opens the database read-only, is admitted in every phase, and prints the defaults when no database exists. A write uses the admission operation `claude-threshold`, admitted in the `cutting-over`, `cutover` and `retired` phases. A write checks every refusal on a read-only connection before it opens the database for writing, and checks admission again in the transaction that writes. It never migrates the database or changes its file mode. A successful write prints the new lines.
 
 Exit codes:
 
 - `0`: shown, or written.
 - `2`: bad usage, or a `<pct>` that is not a number from 50 to 99.9. Nothing is written.
-- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is `no-store` when the database does not exist, a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`), or `unknown Claude account <id>` for an account that is missing or archived. Nothing is written.
+- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is `no-store` when the database does not exist, `schema-migration-required` when the database is not at the current schema (a `qlb` command that opens the store for writing, such as `qlb auto`, migrates it), a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`), or `unknown Claude account <id>` for an account that is missing or archived. The database file, its mode and its folder are left unchanged.
 
 ## `qlb claude journal resolve`
 
