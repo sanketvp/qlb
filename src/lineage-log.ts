@@ -127,6 +127,20 @@ export function isSuccessor(
   return false;
 }
 
+export function lineageOrder(
+  store: Pick<Store, 'listLineageTransitions' | 'getSlotLineage'>,
+  provider: string,
+  accountId: string,
+  from: string | null,
+  to: string | null,
+): 'forward' | 'reverse' | 'unordered' {
+  if (from === null || to === null) return 'unordered';
+  const forward = isSuccessor(store, provider, accountId, from, to);
+  const reverse = isSuccessor(store, provider, accountId, to, from);
+  if (forward === reverse) return 'unordered';
+  return forward ? 'forward' : 'reverse';
+}
+
 /** Store-bound lineage service used by future slot, resync, and import slices. */
 export class LineageLog {
   constructor(private readonly store: Store) {}

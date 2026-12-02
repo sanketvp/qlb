@@ -186,7 +186,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     const wiped = JSON.stringify({ claudeAiOauth: {} });
     assert.deepEqual(adoptRotatedLive({
       creds: credential('observed'), live: wiped, backup: credential('backup'), slotFp: credentialLineage(credential('backup')),
-      liveSuperseded: false, verdict: undefined, now: NOW,
+      liveSuperseded: false, liveFollowsSlot: false, verdict: undefined, now: NOW,
     }), { kind: 'none' });
   });
 
@@ -194,16 +194,18 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     const live = credential('foreign', NOW + 60 * 60_000);
     assert.deepEqual(adoptRotatedLive({
       creds: credential('observed'), live, backup: credential('backup'), slotFp: credentialLineage(credential('backup')),
-      liveSuperseded: false, verdict: { match: false, source: 'oracle' }, now: NOW,
+      liveSuperseded: false, liveFollowsSlot: false, verdict: { match: false, source: 'oracle' }, now: NOW,
     }), { kind: 'foreign' });
   });
 
-  it('an unverified rotated live credential is adopted for usage without a slot write', () => {
+  it('an unverified rotated live credential is adopted for usage without a slot write only when lineage records it after the slot', () => {
     const live = credential('rotated', NOW + 60 * 60_000);
-    assert.deepEqual(adoptRotatedLive({
+    const adopt = (liveFollowsSlot: boolean) => adoptRotatedLive({
       creds: credential('observed'), live, backup: credential('backup'), slotFp: credentialLineage(credential('backup')),
-      liveSuperseded: false, verdict: undefined, now: NOW,
-    }), { kind: 'adopt', working: live, writeSlot: false });
+      liveSuperseded: false, liveFollowsSlot, verdict: undefined, now: NOW,
+    });
+    assert.deepEqual(adopt(true), { kind: 'adopt', working: live, writeSlot: false });
+    assert.deepEqual(adopt(false), { kind: 'unattributed' });
   });
 
   it('forced recovery never takes the restore branch', () => {

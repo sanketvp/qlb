@@ -46,7 +46,7 @@ import {
 import { defaultStashTimestamp } from './cc-consume';
 import { ClaudeSlots, sameTokenCopyIsNewer, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
 import { listCswapProcesses, type CswapProcess } from './cswap-processes';
-import { externalLoginCheck, isSuccessor, recordTransition, type HolderObservation } from './lineage-log';
+import { externalLoginCheck, isSuccessor, lineageOrder, recordTransition, type HolderObservation } from './lineage-log';
 import { listReloginEvents, recordRelogin } from './relogin';
 import { reloginDetailValue } from './relogin-fields';
 import type { Store } from './store';
@@ -205,6 +205,7 @@ export function preLockAttribution(input: PreLockAttributionInput): boolean {
 export type AdoptRotatedLiveDecision =
   | { kind: 'none' }
   | { kind: 'foreign' }
+  | { kind: 'unattributed' }
   | { kind: 'adopt'; working: string; writeSlot: boolean };
 
 export interface AdoptRotatedLiveInput {
@@ -213,6 +214,7 @@ export interface AdoptRotatedLiveInput {
   backup: string;
   slotFp: string | null;
   liveSuperseded: boolean;
+  liveFollowsSlot: boolean;
   verdict?: ProbeVerdict;
   now: number;
 }
@@ -221,9 +223,9 @@ export function adoptRotatedLive(input: AdoptRotatedLiveInput): AdoptRotatedLive
   const { live } = input;
   if (!live || live === input.creds || input.liveSuperseded || !isFreshPair(live, input.now)) return { kind: 'none' };
   if (input.verdict?.match === false) return { kind: 'foreign' };
-  const fp = credentialLineage(live);
-  const writeSlot = fp !== null && (fp === input.slotFp ? sameTokenCopyIsNewer(live, input.backup) : input.verdict?.match === true);
-  return { kind: 'adopt', working: live, writeSlot };
+  if (credentialLineage(live) === input.slotFp) return { kind: 'adopt', working: live, writeSlot: sameTokenCopyIsNewer(live, input.backup) };
+  if (input.verdict?.match === true) return { kind: 'adopt', working: live, writeSlot: true };
+  return input.liveFollowsSlot ? { kind: 'adopt', working: live, writeSlot: false } : { kind: 'unattributed' };
 }
 
 export type RefreshInputDecision =
@@ -615,9 +617,9 @@ export async function refreshActiveLogin(
       let backup: ReadClaudeSlot = locked;
       let slotFp: string | null = locked.fingerprint;
       const liveFp = credentialLineage(live);
-      const descends = (ancestor: string | null, descendant: string | null): boolean => ancestor !== null && descendant !== null
-        && isSuccessor(deps.store, 'anthropic', input.accountId, ancestor, descendant);
-      const liveSuperseded = (): boolean => descends(liveFp, slotFp) || descends(liveFp, row.fingerprint);
+      const ordered = (from: string | null, to: string | null) => lineageOrder(deps.store, 'anthropic', input.accountId, from, to);
+      const liveSuperseded = (): boolean => ordered(liveFp, slotFp) === 'forward' || ordered(liveFp, row.fingerprint) === 'forward';
+      const liveFollowsSlot = (): boolean => ordered(slotFp, liveFp) === 'forward';
       const memo = liveFp ? deps.verdicts.get(input.accountId, input.email, liveFp, input.orgUuid) : undefined;
       const decisionCreds = input.forceRecord !== undefined && live && sameLineageAndAccess(live, input.creds) ? live : input.creds;
       if (input.forceRecord !== undefined && memo?.match === false) {
@@ -630,10 +632,11 @@ export async function refreshActiveLogin(
         return finish({ outcome: 'deferred', deferReason: reason });
       };
       const keychainCopyAheadOfUnorderedLive = liveFp !== null && liveFp === row.fingerprint && slotFp !== liveFp
-        && !descends(liveFp, slotFp) && !descends(slotFp, liveFp);
+        && ordered(liveFp, slotFp) === 'unordered';
       if (keychainCopyAheadOfUnorderedLive) return deferred('live-unattributed-newer');
-      const adopted = adoptRotatedLive({ creds: decisionCreds, live, backup: backup.credential, slotFp, liveSuperseded: liveSuperseded(), verdict: memo, now: deps.now() });
+      const adopted = adoptRotatedLive({ creds: decisionCreds, live, backup: backup.credential, slotFp, liveSuperseded: liveSuperseded(), liveFollowsSlot: liveFollowsSlot(), verdict: memo, now: deps.now() });
       if (adopted.kind === 'foreign') return finish({ outcome: 'failed', reason: 'foreign-credential' });
+      if (adopted.kind === 'unattributed') return deferred('live-unattributed-newer');
       if (adopted.kind === 'adopt') {
         if (adopted.writeSlot) {
           try { await deps.slots.writeSlot(input.accountId, adopted.working, { cause: 'adopt', by: deps.by, evidence: memo?.source === 'post' ? 'post' : memo ? 'oracle' : 'lineage' }); }
@@ -644,7 +647,7 @@ export async function refreshActiveLogin(
 
       const decide = (): RefreshInputDecision => {
         const attributed = liveFp !== null
-          && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid) || descends(slotFp, liveFp));
+          && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid) || liveFollowsSlot());
         return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded: liveSuperseded(), forceRefresh: input.forceRecord !== undefined, now: deps.now() });
       };
       const liveTarget = (working: string, mergeLive: boolean): string => {

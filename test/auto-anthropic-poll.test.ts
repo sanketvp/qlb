@@ -1100,7 +1100,7 @@ describe('auto anthropic poll (G8)', () => {
     assert.equal(servedLive, true);
   });
 
-  it('an unknown credential adopted during expired-live recovery with an inconclusive probe records live-unattributed', async () => {
+  it('an unknown credential that replaces the expired live login during recovery is never used for usage', async () => {
     const f = await fixture();
     const expired = credential('active', (NOW - 1) * 1000);
     const foreign = credential('foreign');
@@ -1119,10 +1119,14 @@ describe('auto anthropic poll (G8)', () => {
     };
     deps.resyncDeps.readLiveIdentity = () => ({ accountId: 'active', email: 'active@example.test', orgUuid: 'active-org' });
     deps.resyncDeps.getProfile = async () => ({ status: 500, body: '' });
+    const usageTokens: string[] = [];
+    const getUsage = deps.getUsage;
+    deps.getUsage = async (accessToken) => { usageTokens.push(accessToken); return getUsage(accessToken); };
 
     await pollAnthropic(deps);
 
-    assert.equal(f.store.listUsagePolls('anthropic').active?.lastStatus, 'live-unattributed');
+    assert.deepEqual(usageTokens, []);
+    assert.equal(f.store.listUsagePolls('anthropic').active?.lastStatus, 'token-expired');
     assert.deepEqual(f.store.getAllSnapshots('active'), {});
   });
 

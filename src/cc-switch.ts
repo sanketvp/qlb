@@ -53,7 +53,7 @@ import { isCredentialNotFound, isSecurityTimeout } from './credential-backends';
 import type { CswapProcess } from './cswap-processes';
 import { atomicWriteText } from './fsutil';
 import { injectionDetail } from './fault-injection';
-import { isSuccessor } from './lineage-log';
+import { isSuccessor, lineageOrder } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
 import type { Store } from './store';
@@ -264,9 +264,9 @@ function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCo
   const keychainRefreshToken = keychainCopy === null ? undefined : parseCredentialBlob(keychainCopy)?.oauth?.refreshToken;
   const keychainAheadOfRecord = typeof keychainRefreshToken === 'string' && keychainRefreshToken !== '' && liveFp === recordedFp;
   if (keychainAheadOfRecord) {
-    const keychainNewer = isAncestor(liveFp, keychainFp);
-    if (keychainNewer === isAncestor(keychainFp, liveFp)) return 'unordered';
-    return keychainNewer ? 'keep' : 'adopt';
+    const order = lineageOrder(store, 'anthropic', slot.accountId, liveFp, keychainFp);
+    if (order === 'unordered') return 'unordered';
+    return order === 'forward' ? 'keep' : 'adopt';
   }
   return isAncestor(liveFp, recordedFp) ? 'keep' : 'adopt';
 }
