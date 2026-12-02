@@ -645,7 +645,7 @@ describe('Claude active refresh locked branch (K6-3)', () => {
     assert.deepEqual(written.mcpOAuth, { machine: true });
   });
 
-  it('holds consume, switch and both credential locks across the POST and config lock only around the live write', async () => {
+  it('holds consume, switch and both credential locks across the POST, and Claude Code\'s config lock only around the writes after it', async () => {
     const fixture = await refreshFixture();
     const events: string[] = [];
     const result = await refresh(fixture, {
@@ -744,11 +744,16 @@ describe('Claude active refresh locked branch (K6-3)', () => {
     assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
   });
 
-  it('a consumed generation survives a live write failure', async () => {
+  it('a consumed generation survives when Claude Code\'s config lock cannot be taken: the next refresh restores it with 0 POSTs', async () => {
     const fixture = await refreshFixture();
-    const result = await refresh(fixture, { withConfigLock: async () => { throw new Error('fixture live failure'); } });
-    assert.equal(result.outcome, 'posted-live-unwritten');
-    assert.equal(credentialLineage((await fixture.slots.readSlot('account-a')).credential), credentialLineage((result as Extract<RefreshOutcome, { outcome: 'posted-live-unwritten' }>).working));
+    const first = await refresh(fixture, { withConfigLock: async () => { throw new Error('fixture config lock timeout'); } });
+    assert.equal(first.outcome, 'stashed');
+    assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
+    let posts = 0;
+    const next = await refresh(fixture, { postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } });
+    assert.equal(posts, 0);
+    assert.equal(next.outcome, 'restored');
+    assert.equal(credentialLineage(await fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user')), credentialLineage((first as Extract<RefreshOutcome, { outcome: 'stashed' }>).working));
   });
 
   it('the default process check is skipped when only process.env carries QLB_TEST_MODE', () => {
@@ -808,29 +813,19 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     { name: 'a newer login', login: credential('newer-login', NOW + 60 * 60_000) },
     { name: 'a renewed access token on the same refresh token', login: buildCredential('renewed', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 }) },
   ]) {
-    it(`keeps ${name} written after the Claude locks were taken over during the POST, and stashes the successor`, async () => {
-      const fixture = await refreshFixture();
-      const result = await refresh(fixture, { postRefresh: async () => { await takeOverAndLogIn(fixture, login); return issued; } });
-      assert.equal(result.outcome, 'stashed');
-      assert.equal(await readLive(fixture), login);
-      assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
-      assert.deepEqual((await stashes(fixture)).map((entry) => entry.consumedFp), [credentialLineage(credential('slot'))]);
-    });
-  }
-
-  for (const { name, login } of [
-    { name: 'a newer login', login: credential('newer-login', NOW + 60 * 60_000) },
-    { name: 'a renewed access token on the same refresh token', login: buildCredential('renewed', { refreshToken: 'refresh-slot', expiresAt: NOW + 60 * 60_000 }) },
-  ]) {
-    it(`keeps ${name} written while it waited for Claude Code's config lock`, async () => {
-      const fixture = await refreshFixture();
-      const result = await refresh(fixture, {
-        postRefresh: async () => issued,
-        withConfigLock: async (fn) => { await takeOverAndLogIn(fixture, login); return fn(); },
+    for (const during of ['the POST', "the wait for Claude Code's config lock"] as const) {
+      it(`keeps ${name} written after the Claude locks were taken over during ${during}, and stashes the successor`, async () => {
+        const fixture = await refreshFixture();
+        const logIn = () => takeOverAndLogIn(fixture, login);
+        const result = await refresh(fixture, during === 'the POST'
+          ? { postRefresh: async () => { await logIn(); return issued; } }
+          : { postRefresh: async () => issued, withConfigLock: async (fn) => { await logIn(); return fn(); } });
+        assert.equal(result.outcome, 'stashed');
+        assert.equal(await readLive(fixture), login);
+        assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
+        assert.deepEqual((await stashes(fixture)).map((entry) => entry.consumedFp), [credentialLineage(credential('slot'))]);
       });
-      assert.equal(result.outcome, 'posted-live-unwritten');
-      assert.equal(await readLive(fixture), login);
-    });
+    }
   }
 
   for (const { name, relogin } of [
