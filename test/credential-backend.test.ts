@@ -540,6 +540,7 @@ describe('Linux credential key creation (SAN-269)', () => {
       }
     }) as typeof fs.readFileSync);
 
+    assert.throws(() => first.getSync(SERVICE, 'first'), /item not found/);
     first.setSync(SERVICE, 'first', 'first-credential');
 
     assert.equal(interleaved, true);

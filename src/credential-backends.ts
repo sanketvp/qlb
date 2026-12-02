@@ -686,11 +686,13 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   setSync(service: string, account: string, jsonValue: string): void {
     try {
-      const key = this.loadOrCreateKey();
-      syncKeyDirectory(this.keyPath);
-      const store = this.readStore();
-      store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
-      this.writeStore(store);
+      this.locked(() => {
+        const key = loadKeyUnderLock(this.keyPath, this.filePath);
+        syncKeyDirectory(this.keyPath);
+        const store = readLinuxStore(this.filePath);
+        store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
+        this.writeStore(store);
+      });
     } catch (err) {
       throw wrapCredentialError('set', service, account, err);
     }
@@ -699,7 +701,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   getSync(service: string, account: string): string {
     try {
       const key = this.loadOrCreateKey();
-      const store = this.readStore();
+      const store = readLinuxStore(this.filePath);
       const item = store.items[credentialItemKey(service, account)];
       if (!item) {
         throw new Error(
@@ -714,40 +716,31 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   deleteSync(service: string, account: string): void {
     try {
-      const store = this.readStore();
-      const k = credentialItemKey(service, account);
-      if (!Object.prototype.hasOwnProperty.call(store.items, k)) {
-        throw new Error(
-          `keychain delete failed for service=${service} account=${account}: item not found`,
-        );
-      }
-      delete store.items[k];
-      this.writeStore(store);
+      this.locked(() => {
+        const store = readLinuxStore(this.filePath);
+        const k = credentialItemKey(service, account);
+        if (!Object.prototype.hasOwnProperty.call(store.items, k)) {
+          throw new Error(
+            `keychain delete failed for service=${service} account=${account}: item not found`,
+          );
+        }
+        delete store.items[k];
+        this.writeStore(store);
+      });
     } catch (err) {
       throw wrapCredentialError('delete', service, account, err);
     }
   }
 
   private loadOrCreateKey(): Buffer {
-    ensurePrivateDir(this.dir);
     const key = readKeyFile(this.keyPath);
     if (key?.length === KEY_BYTES) return key;
-    return withKeyLock(this.keyPath, () => createKeyUnderLock(this.keyPath, this.filePath));
+    return this.locked(() => loadKeyUnderLock(this.keyPath, this.filePath));
   }
 
-  private readStore(): LinuxFileStore {
-    if (!existsSync(this.filePath)) {
-      return { version: 1, algo: 'aes-256-gcm', items: {} };
-    }
-    const parsed: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`credential file ${this.filePath} is not a JSON object`);
-    }
-    const obj = parsed as Partial<LinuxFileStore>;
-    if (obj.version !== 1 || obj.algo !== 'aes-256-gcm' || !obj.items || typeof obj.items !== 'object') {
-      throw new Error(`credential file ${this.filePath} has an unsupported format`);
-    }
-    return { version: 1, algo: 'aes-256-gcm', items: obj.items };
+  private locked<T>(fn: () => T): T {
+    ensurePrivateDir(this.dir);
+    return withCredentialLock(this.keyPath, fn);
   }
 
   private writeStore(store: LinuxFileStore): void {
@@ -786,12 +779,39 @@ function syncKeyDirectory(keyPath: string): void {
   );
 }
 
-function createKeyUnderLock(keyPath: string, storePath: string): Buffer {
+function readLinuxStore(path: string): LinuxFileStore {
+  if (!existsSync(path)) {
+    return { version: 1, algo: 'aes-256-gcm', items: {} };
+  }
+  const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`credential file ${path} is not a JSON object`);
+  }
+  const obj = parsed as Partial<LinuxFileStore>;
+  if (obj.version !== 1 || obj.algo !== 'aes-256-gcm' || !obj.items || typeof obj.items !== 'object') {
+    throw new Error(`credential file ${path} has an unsupported format`);
+  }
+  return { version: 1, algo: 'aes-256-gcm', items: obj.items };
+}
+
+function storeIsProvenEmpty(storePath: string): boolean {
+  try {
+    return Object.keys(readLinuxStore(storePath).items).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function loadKeyUnderLock(keyPath: string, storePath: string): Buffer {
   removeDeadKeyLeftovers(keyPath);
   const existing = readKeyFile(keyPath);
   if (existing?.length === KEY_BYTES) return existing;
-  if (existing && existsSync(storePath)) {
-    throw new Error(`credential key file ${keyPath} is not ${KEY_BYTES} bytes`);
+  if (!storeIsProvenEmpty(storePath)) {
+    if (existing) throw new Error(`credential key file ${keyPath} is not ${KEY_BYTES} bytes`);
+    throw new Error(
+      `credential key file ${keyPath} is missing but ${storePath} holds saved credentials or cannot be read; `
+      + `restore ${keyPath} from a backup, or move ${storePath} aside to start over without those credentials`,
+    );
   }
   const key = randomBytes(KEY_BYTES);
   atomicWriteBytes(keyPath, key, {
@@ -818,7 +838,7 @@ function removeDeadKeyLeftovers(keyPath: string): void {
   }
 }
 
-function withKeyLock<T>(keyPath: string, fn: () => T): T {
+function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   const lock = `${keyPath}.lock`;
   const owner = `${process.pid}.${randomBytes(8).toString('hex')}`;
   const staged = `${lock}.${owner}`;
