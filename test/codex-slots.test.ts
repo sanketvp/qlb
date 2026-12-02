@@ -28,7 +28,8 @@ import {
 } from '../src/codex-slots';
 import { snapshotsFromStore } from '../src/resolve';
 import { openStore } from '../src/store';
-import { recordStash } from '../src/unclaimed-index';
+import { listStashes, recordStash } from '../src/unclaimed-index';
+import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
 
 function jwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
@@ -1063,8 +1064,8 @@ describe('Codex stash file fallback durability', () => {
 
         const published = await assertOnlyReadableBody(root, slots);
         assert.deepEqual(bodySyncs, [{ contents: body, published: false }]);
-        assert.deepEqual(namesAtRootSync, [[basename(published)]]);
-        assert.deepEqual(namesAtHomeSync, [['unclaimed']]);
+        assert.deepEqual(namesAtRootSync.at(-1), [basename(published)]);
+        assert.deepEqual(namesAtHomeSync.at(-1), ['unclaimed']);
         assert.equal(statSync(published).mode & 0o777, 0o600);
       });
     });
@@ -1266,6 +1267,139 @@ describe('Codex stash file fallback durability', () => {
 
       assert.equal(found?.stashId, 'killed-lost-deadbeef');
       assert.deepEqual([...synced].sort(), syncTargets.map((target) => target.name).sort());
+    });
+  });
+});
+
+describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => {
+  const accountId = planImportActiveCodex(parsedDocument('successor')).slotId;
+  const successor = parsedDocument('successor');
+  const successorFp = codexFingerprint(successor);
+  const consumedFp = codexFingerprint(parsedDocument('predecessor'));
+
+  async function withStashRoot(run: (h: { root: string; keychain: MockKeychain; slots: CodexSlots }) => Promise<void>): Promise<void> {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-codex-index-fails-'));
+    const root = join(home, 'unclaimed');
+    const keychain = new MockKeychain();
+    try {
+      await run({ root, keychain, slots: new CodexSlots({ keychain, stashDir: root }) });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  function inKeychain(keychain: MockKeychain, stashId: string): boolean {
+    try {
+      keychain.getSync(qlbKeychainService('openai-codex', `unclaimed:${stashId}`), QLB_KEYCHAIN_ACCOUNT);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function failIndexDirectorySyncs(t: TestContext, root: string): Promise<void> {
+    const handle = await open(tmpdir(), 'r');
+    const prototype = Object.getPrototypeOf(handle) as FileHandle;
+    await handle.close();
+    const sync = prototype.sync;
+    t.mock.method(prototype, 'sync', async function (this: FileHandle) {
+      const inode = fstatSync(this.fd).ino;
+      for (const dir of [join(root, 'index'), join(root, 'index', 'openai-codex')]) {
+        if (existsSync(dir) && statSync(dir).ino === inode) throw Object.assign(new Error('fixture EIO'), { code: 'EIO' });
+      }
+      await sync.call(this);
+    });
+  }
+
+  function failIndexWrites(t: TestContext, root: string): void {
+    const fsPromises = require('node:fs/promises') as Record<'link' | 'rename', (from: string, to: string) => Promise<void>>;
+    const index = join(root, 'index', 'openai-codex');
+    for (const name of ['link', 'rename'] as const) {
+      const original = fsPromises[name];
+      t.mock.method(fsPromises, name, async (from: string, to: string) => {
+        if (dirname(String(to)) === index) throw Object.assign(new Error('fixture EIO'), { code: 'EIO' });
+        await original(from, to);
+      });
+    }
+  }
+
+  function anthropicReader(root: string): ClaudeSlots {
+    const keychain = new MockKeychain();
+    return new ClaudeSlots({
+      backend: {
+        get: async (service, account) => keychain.getSync(service, account),
+        set: async (service, account, value) => keychain.setSync(service, account, value),
+        delete: async (service, account) => keychain.deleteSync(service, account),
+      },
+      repository: new InMemoryClaudeSlotRepository(),
+      stashDir: root,
+      warn: () => {},
+    });
+  }
+
+  it('a successor whose index row cannot be synced is stored in a file its row names, never in the Keychain behind that row', async (t) => {
+    await withStashRoot(async ({ root, keychain, slots }) => {
+      await failIndexDirectorySyncs(t, root);
+      t.mock.method(console, 'warn', () => {});
+
+      assert.deepEqual(await slots.stashUnclaimedDurably('index-eio', successor, consumedFp, accountId), { stashId: 'index-eio', location: 'file' });
+      assert.equal(inKeychain(keychain, 'index-eio'), false);
+      assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.location), ['file']);
+      const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);
+      assert.equal(found?.document.tokens.refresh_token, 'successor');
+    });
+  });
+
+  it('a successor whose index cannot be written at all is never left as a row-less body that Anthropic discovery would read', async (t) => {
+    await withStashRoot(async ({ root, slots }) => {
+      failIndexWrites(t, root);
+
+      await assert.rejects(slots.stashUnclaimedDurably('index-unwritable', successor, consumedFp, accountId), /unable to persist unclaimed credential/);
+      assert.equal(existsSync(join(root, 'index-unwritable.json')), false);
+      assert.equal(await anthropicReader(root).newestUnusedIdentityStash('account-a'), null);
+    });
+  });
+
+  it('a reserved stash whose Keychain write fails names the file it falls back to', async () => {
+    await withStashRoot(async ({ root, keychain, slots }) => {
+      const stashId = `2026-12-02T00-00-00.000Z-1-${'0'.repeat(24)}-unknown`;
+      await recordStash(root, {
+        provider: 'openai-codex', accountId, stashId, consumedFp: successorFp, location: 'keychain', createdAt: 1,
+      });
+      const write = keychain.setSync.bind(keychain);
+      keychain.setSync = (service, account, value) => {
+        if (service.includes(':unclaimed:')) throw new Error('fixture Keychain write refused');
+        write(service, account, value);
+      };
+
+      assert.deepEqual(await slots.ensureUnclaimedStash(successor, 2), { stashId, created: true });
+      assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.location), ['file']);
+      assert.equal(await anthropicReader(root).newestUnusedIdentityStash('account-a'), null);
+    });
+  });
+
+  it('a -lost- body whose re-indexed row cannot be synced is still found', async (t) => {
+    await withStashRoot(async ({ root, slots }) => {
+      failIndexWrites(t, root);
+      t.mock.method(console, 'warn', () => {});
+      const { stashId } = await slots.stashSuccessorEmergency(accountId, successor, consumedFp, 1);
+      t.mock.restoreAll();
+      await failIndexDirectorySyncs(t, root);
+      t.mock.method(console, 'warn', () => {});
+
+      assert.equal((await slots.findStashedSuccessor(accountId, consumedFp))?.stashId, stashId);
+    });
+  });
+
+  it('an emergency stash whose index cannot be written still reports its stored body, which recovery adopts', async (t) => {
+    await withStashRoot(async ({ root, keychain, slots }) => {
+      failIndexWrites(t, root);
+      t.mock.method(console, 'warn', () => {});
+
+      const { stashId } = await slots.stashSuccessorEmergency(accountId, successor, consumedFp, 1);
+      t.mock.restoreAll();
+      const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);
+      assert.equal(found?.stashId, stashId);
     });
   });
 });

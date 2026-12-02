@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -28,6 +28,15 @@ function deadPid(): number {
   const child = spawnSync(process.execPath, ['-e', '']);
   assert.ok(child.pid);
   return child.pid;
+}
+
+const ANTHROPIC_BODY = JSON.stringify({ credential: ANTHROPIC_SUCCESSOR, consumedFp: ANTHROPIC_CONSUMED, accountId: 'account-a' });
+
+function deadWriterTemp(stashDir: string, text: string): string {
+  mkdirSync(stashDir, { recursive: true, mode: 0o700 });
+  const temporary = join(stashDir, `${STASH_ID}.json.tmp.${deadPid()}.0123456789abcdef`);
+  writeFileSync(temporary, text, { mode: 0o600 });
+  return temporary;
 }
 
 interface AnthropicHarness {
@@ -63,7 +72,7 @@ async function anthropic(options: (stashDir: string) => {
 
 function fileOps(overrides: Partial<ClaudeSlotFileOps>): ClaudeSlotFileOps {
   return {
-    mkdir: fs.mkdir, chmod: fs.chmod, open: fs.open, link: fs.link, lstat: fs.lstat, readFile: fs.readFile, readdir: fs.readdir, rm: fs.rm,
+    open: fs.open, link: fs.link, lstat: fs.lstat, readFile: fs.readFile, readdir: fs.readdir, rm: fs.rm,
     ...overrides,
   };
 }
@@ -181,15 +190,46 @@ describe('Anthropic stash writer (SAN-258)', () => {
 
   it('a temp left by a dead writer that cannot be read fails discovery closed', async () => {
     const h = await anthropic();
-    mkdirSync(h.stashDir, { recursive: true, mode: 0o700 });
-    const temporary = join(h.stashDir, `${STASH_ID}.json.tmp.${deadPid()}.0123456789abcdef`);
-    writeFileSync(temporary, JSON.stringify({ credential: ANTHROPIC_SUCCESSOR, consumedFp: ANTHROPIC_CONSUMED }), { mode: 0o600 });
+    const temporary = deadWriterTemp(h.stashDir, ANTHROPIC_BODY);
     chmodSync(temporary, 0o000);
     try {
       await assert.rejects(h.later().adoptStashedSuccessor('account-a'), /unclaimed credential unavailable/);
     } finally {
       chmodSync(temporary, 0o600);
     }
+  });
+
+  it('a partial temp left by a dead writer is removed and never published', async () => {
+    const h = await anthropic();
+    deadWriterTemp(h.stashDir, ANTHROPIC_BODY.slice(0, -5));
+
+    assert.equal(await h.later().adoptStashedSuccessor('account-a'), null);
+    assert.deepEqual(tempNames(h.stashDir), []);
+    assert.deepEqual(readdirSync(h.stashDir).filter((name) => name !== 'index'), []);
+  });
+
+  it('a reader whose dead-writer temp another reader finished first still adopts the published body', async () => {
+    const h = await anthropic();
+    const temporary = deadWriterTemp(h.stashDir, ANTHROPIC_BODY);
+    const racing = fileOps({
+      link: async (existing, target) => {
+        if (existing === temporary) {
+          await fs.link(existing, target);
+          await fs.rm(existing);
+        }
+        await fs.link(existing, target);
+      },
+    });
+
+    assert.equal((await h.later(racing).adoptStashedSuccessor('account-a'))?.credential, ANTHROPIC_SUCCESSOR);
+  });
+
+  it('restore finishes a temp a killed writer left before it reads the stash', async () => {
+    const h = await anthropic();
+    deadWriterTemp(h.stashDir, ANTHROPIC_BODY);
+
+    await h.later().restoreUnclaimed(STASH_ID, 'account-a');
+    assert.equal((await h.slots.readSlot('account-a', { fresh: true })).credential, ANTHROPIC_SUCCESSOR);
   });
 });
 
@@ -224,6 +264,18 @@ function onBodyOpen(t: TestContext, dir: string, change: (handle: FileHandle) =>
     const handle = await original(...args);
     if (dirname(String(args[0])) === dir && args[1] === 'wx') change(handle);
     return handle;
+  });
+}
+
+async function failDirectorySyncs(t: TestContext, dirs: readonly string[]): Promise<void> {
+  const handle = await fsPromises.open(tmpdir(), 'r');
+  const prototype = Object.getPrototypeOf(handle) as FileHandle;
+  await handle.close();
+  const sync = prototype.sync;
+  t.mock.method(prototype, 'sync', async function (this: FileHandle) {
+    const inode = fstatSync(this.fd).ino;
+    if (dirs.some((dir) => existsSync(dir) && statSync(dir).ino === inode)) fail('EIO');
+    await sync.call(this);
   });
 }
 
@@ -265,6 +317,26 @@ describe('xAI/Kimi stash writer (SAN-258)', () => {
     t.mock.restoreAll();
     assert.equal(await adoptSingle(h), 'refresh-issued');
     assert.deepEqual(await listStashes(h.root, 'xai'), []);
+  });
+
+  it('a row-less body whose new row cannot be synced is still adopted', async (t) => {
+    const h = single();
+    const index = join(h.root, 'index', 'xai');
+    const { link, rename } = fsPromises;
+    t.mock.method(fsPromises, 'link', async (existing: string, target: string) => {
+      if (dirname(target) === index) fail('EACCES');
+      await link(existing, target);
+    });
+    t.mock.method(fsPromises, 'rename', async (existing: string, target: string) => {
+      if (dirname(target) === index) fail('EACCES');
+      await rename(existing, target);
+    });
+    await persist(h);
+    t.mock.restoreAll();
+    await failDirectorySyncs(t, [index]);
+    t.mock.method(console, 'warn', () => {});
+
+    assert.equal(await adoptSingle(h), 'refresh-issued');
   });
 
   it('a fallback body whose link fails is kept, and the next adoption publishes and adopts it', async (t) => {

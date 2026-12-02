@@ -2,19 +2,22 @@
 // Credential bytes are stored only in the injected Keychain or a private file.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { link, open, readFile, rm } from 'node:fs/promises';
+import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isCredentialNotFound } from './credential-backends';
-import { fsyncDirSync, warnNotDurable } from './fsutil';
+import { errno } from './fsutil';
 import { qlbHomeDir } from './home';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import {
+  InvalidUnclaimedIndexComponentError,
   listStashes,
-  privateDirectory,
   recordStash,
+  recoverStashTemps,
   removeStash,
   updateStash,
+  UnsyncedIndexRowError,
+  writeStashBody,
   type UnclaimedIndexEntry,
 } from './unclaimed-index';
 
@@ -104,50 +107,7 @@ function warn(deps: Pick<SingleStashDeps, 'warn'>, message: string): void {
   try { deps.warn?.(message); } catch { /* Diagnostics cannot affect credential safety. */ }
 }
 
-async function syncDirectoryOrWarn(
-  path: string,
-  directorySync?: (path: string) => Promise<void> | void,
-): Promise<void> {
-  try {
-    if (directorySync) await directorySync(path);
-    else fsyncDirSync(path);
-  } catch (error) {
-    warnNotDurable(path, error);
-  }
-}
-
-async function writeStashFile(
-  root: string,
-  provider: SingleStashProvider,
-  stashId: string,
-  record: string,
-  directorySync?: (path: string) => Promise<void> | void,
-): Promise<void> {
-  const directory = stashFileDirectory(root, provider);
-  await privateDirectory(directory);
-  const path = stashFilePath(root, provider, stashId);
-  const temporary = join(directory, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
-  const handle = await open(temporary, 'wx', 0o600);
-  try {
-    await handle.writeFile(record, 'utf8');
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await link(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-  await syncDirectoryOrWarn(directory, directorySync);
-  await syncDirectoryOrWarn(root, directorySync);
-}
-
 /**
- * Reserve a discoverable non-secret row before persisting a successor. A failed
- * Keychain write falls back to a create-only private file. If neither body can
- * be written, the reservation remains so a later pass can prove it absent.
- *
  * The caller must hold this provider's consume lock. P13-2 owns that lock, so
  * adoption cannot remove this reservation while its body is being written.
  */
@@ -166,29 +126,28 @@ export async function persistStash(
     const entry: UnclaimedIndexEntry = {
       provider, accountId: 'default', stashId, consumedFp, location: 'keychain', createdAt: now(),
     };
+    let reserved = false;
     try {
       await recordStash(root, entry);
+      reserved = true;
     } catch (error: unknown) {
-      if (error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'EEXIST') continue;
-      break;
+      if (errno(error) === 'EEXIST') continue;
     }
 
-    try {
-      keychain.setSync(stashService(provider, stashId), QLB_KEYCHAIN_ACCOUNT, record);
-      return;
-    } catch {
-      // The Keychain may be locked or unavailable; its error is deliberately not exposed.
+    if (reserved) {
+      try {
+        keychain.setSync(stashService(provider, stashId), QLB_KEYCHAIN_ACCOUNT, record);
+        return;
+      } catch {}
     }
 
+    try { await updateStash(root, { ...entry, location: 'file' }); } catch {}
     try {
-      await writeStashFile(root, provider, stashId, record, deps.directorySync);
+      await writeStashBody(stashFileDirectory(root, provider), stashId, record, { directorySync: deps.directorySync });
     } catch {
       // Keep this non-secret reservation for the both-absent recovery rule.
       break;
     }
-    // The body is already published. A stale keychain location still discovers
-    // the file because adoption always probes Keychain then fallback.
-    try { await updateStash(root, { ...entry, location: 'file' }); } catch { /* self-heals */ }
     return;
   }
   throw new SingleStashFailure('successor-unpersisted');
@@ -257,6 +216,34 @@ async function cleanupReadBody(
   await removeStash(root, entry);
 }
 
+async function recoverStashFiles(root: string, provider: SingleStashProvider): Promise<void> {
+  const directory = stashFileDirectory(root, provider);
+  await recoverStashTemps(directory, { ownerFinished: () => true, isComplete: (text) => parseStash(text) !== null });
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (errno(error) === 'ENOENT') return;
+    throw error;
+  }
+  const indexed = new Set((await listStashes(root, provider)).map((entry) => entry.stashId));
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const stashId = name.slice(0, -'.json'.length);
+    if (indexed.has(stashId)) continue;
+    const record = parseStash(await readFile(join(directory, name), 'utf8'));
+    if (!record) continue;
+    try {
+      await recordStash(root, {
+        provider, accountId: 'default', stashId, consumedFp: record.consumedFp, location: 'file', createdAt: Date.now(),
+      });
+    } catch (error) {
+      const harmless = error instanceof InvalidUnclaimedIndexComponentError || error instanceof UnsyncedIndexRowError || errno(error) === 'EEXIST';
+      if (!harmless) throw error;
+    }
+  }
+}
+
 function notNewer(successor: OAuthCredential, current: OAuthCredential): boolean {
   return successor.expires != null && current.expires != null && successor.expires <= current.expires;
 }
@@ -276,6 +263,7 @@ export async function adoptStashedSuccessor(
   const root = stashRoot(deps);
   let entries: UnclaimedIndexEntry[];
   try {
+    await recoverStashFiles(root, provider);
     entries = await listStashes(root, provider, 'default');
   } catch {
     throw new SingleStashFailure('stash-unreadable');

@@ -16,7 +16,9 @@ import { qlbHomeDir } from './home';
 import { CodexAdmissionRefused, codexAdmission, ensureCodexSlotAccount, rekeyCodexAccounts, type RekeySummary } from './codex-rekey';
 import { defaultCodexStashId } from './codex-consume';
 import { recordRestoreBaseline } from './codex-restore-baseline';
-import { fsyncDirectory, listStashes, privateDirectory, recordStash, removeStash, type UnclaimedIndexEntry } from './unclaimed-index';
+import {
+  durablePrivateDirectory, fsyncDirectory, listStashes, recordStash, removeStash, UnsyncedIndexRowError, type UnclaimedIndexEntry,
+} from './unclaimed-index';
 
 const PROVIDER = 'openai-codex';
 const BASELINE_CONSUMED_BY_KEY = 'pi.openai-codex.baselineConsumedBy';
@@ -179,10 +181,6 @@ export class CodexSlots {
     return unclaimed;
   }
 
-  /**
-   * S36: index first, then Keychain, then a private file fallback.  The index
-   * contains only discovery metadata, never the credential bytes.
-   */
   async stashUnclaimedDurably(
     stashId: string,
     document: CodexAuthDocument,
@@ -193,37 +191,30 @@ export class CodexSlots {
     const entry: UnclaimedIndexEntry = {
       provider: PROVIDER, accountId, stashId, consumedFp, location: 'keychain', createdAt: this.now(),
     };
+    let reserved = false;
     try {
       await recordStash(this.stashRoot(), entry);
+      reserved = true;
     } catch (error: unknown) {
-      if (error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new Error('unclaimed credential already exists');
-      }
-      throw new Error('unable to record unclaimed credential');
+      if (isAlreadyExists(error)) throw new Error('unclaimed credential already exists');
     }
 
     const text = JSON.stringify({ credential: document, consumedFp });
-    try {
+    if (reserved) {
       try {
-        this.options.keychain.getSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT);
-        throw new Error('unclaimed credential already exists');
-      } catch (error) {
-        if (error instanceof Error && error.message === 'unclaimed credential already exists') throw error;
-        if (!isCredentialNotFound(error)) throw error;
-      }
-      this.options.keychain.setSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT, text);
-      return { stashId, location: 'keychain' };
-    } catch {
-      try {
-        await recordStash(this.stashRoot(), { ...entry, location: 'file' }, { replace: true });
-        await this.writeBodyDurably(stashId, text);
-        return { stashId, location: 'file' };
-      } catch {
-        // Retain the non-secret reservation so a doctor/repair path can see
-        // that an issued successor was not safely persisted.
-        throw new Error('unable to persist unclaimed credential');
-      }
+        try {
+          this.options.keychain.getSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT);
+          throw new Error('unclaimed credential already exists');
+        } catch (error) {
+          if (error instanceof Error && error.message === 'unclaimed credential already exists') throw error;
+          if (!isCredentialNotFound(error)) throw error;
+        }
+        this.options.keychain.setSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT, text);
+        return { stashId, location: 'keychain' };
+      } catch {}
     }
+    await this.writeFileBody(entry, text);
+    return { stashId, location: 'file' };
   }
 
   async findUnclaimedByFingerprint(fingerprint: string): Promise<UnclaimedIndexEntry | null> {
@@ -258,7 +249,7 @@ export class CodexSlots {
           if (!identity || entry.accountId !== identity || !isUnknownLoginStashId(entry.stashId)) {
             throw new CodexStashUnverifiable();
           }
-          await this.writeUnclaimedBody(entry.stashId, document, fingerprint);
+          await this.writeUnclaimedBody(entry, document, fingerprint);
           return { stashId: entry.stashId, created: true };
         }
         throw new CodexStashUnverifiable();
@@ -301,7 +292,7 @@ export class CodexSlots {
     try {
       await recordStash(this.stashRoot(), entry);
     } catch (error: unknown) {
-      if (!isAlreadyExists(error)) throw new Error('unable to record unclaimed credential');
+      if (!isAlreadyExists(error)) console.warn(`qlb: emergency stash ${stashId} is stored, but its index row could not be written`);
     }
     return { stashId };
   }
@@ -439,7 +430,7 @@ export class CodexSlots {
       try {
         await recordStash(this.stashRoot(), entry);
       } catch (error: unknown) {
-        if (!isAlreadyExists(error)) throw new Error('unclaimed credential unavailable');
+        if (!isAlreadyExists(error) && !(error instanceof UnsyncedIndexRowError)) throw new Error('unclaimed credential unavailable');
       }
       indexedIds.add(stashId);
     }
@@ -447,7 +438,7 @@ export class CodexSlots {
 
   private async writeBodyDurably(stashId: string, contents: string): Promise<void> {
     const root = this.stashRoot();
-    await privateDirectory(root);
+    await durablePrivateDirectory(root);
     const path = this.unclaimedFile(stashId);
     // Keep temps outside the final *.json orphan-discovery pattern.
     const temporary = join(root, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
@@ -531,20 +522,28 @@ export class CodexSlots {
 
   /** Writes only the secret body for an existing index reservation. */
   private async writeUnclaimedBody(
-    stashId: string,
+    entry: UnclaimedIndexEntry,
     document: CodexAuthDocument,
     consumedFp: string,
   ): Promise<void> {
     const text = JSON.stringify({ credential: document, consumedFp });
     try {
-      this.options.keychain.setSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT, text);
-      return;
+      this.options.keychain.setSync(this.unclaimedService(entry.stashId), QLB_KEYCHAIN_ACCOUNT, text);
     } catch {
-      try {
-        await this.writeBodyDurably(stashId, text);
-      } catch {
-        throw new Error('unable to persist unclaimed credential');
-      }
+      await this.writeFileBody(entry, text);
+    }
+  }
+
+  private async writeFileBody(entry: UnclaimedIndexEntry, text: string): Promise<void> {
+    try {
+      await recordStash(this.stashRoot(), { ...entry, location: 'file' }, { replace: true });
+    } catch (error) {
+      if (!(error instanceof UnsyncedIndexRowError)) throw new Error('unable to persist unclaimed credential');
+    }
+    try {
+      await this.writeBodyDurably(entry.stashId, text);
+    } catch {
+      throw new Error('unable to persist unclaimed credential');
     }
   }
 }
