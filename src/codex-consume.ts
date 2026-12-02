@@ -142,6 +142,12 @@ export interface CodexRefreshResponse {
   body: string;
 }
 
+/** The one network transport for Codex refresh POSTs. */
+export async function sendCodexRefresh(request: RequestDescription): Promise<CodexRefreshResponse> {
+  const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body });
+  return { status: response.status, body: await response.text() };
+}
+
 export interface CodexConsumeEvent {
   kind: 'post' | 'dead' | 'codex-won-inactive' | 'transient' | 'stash';
   accountId: string;
