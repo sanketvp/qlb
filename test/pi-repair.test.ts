@@ -21,7 +21,7 @@ import { Migration, PI_POOL_STORE, preQlbPath, sidecarPath, stagingOwnerPath } f
 import { piAuthBackupPath } from '../src/pi-auth-backup';
 import { runPiGate, type PiGateDeps } from '../src/pi-gate';
 import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider } from '../src/pi-migrate';
-import { classifyPiPlaceholder } from '../src/pi-placeholder';
+import { classifyPiPlaceholder, isPiPlaceholder } from '../src/pi-placeholder';
 import { piRepairPaths, repairPiPlaceholder } from '../src/pi-repair';
 import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStoreConnection } from '../src/store';
@@ -348,6 +348,26 @@ describe('qlb pi repair', () => {
         });
       }
     }
+  });
+
+  it('a directory sync error after auth.json is replaced fails the repair and keeps the placeholder', async (t) => {
+    own('xai', LOGIN);
+    writeAuthEntry(fx, 'xai', undefined);
+    const agentDir = realpathSync.native(fx.agentDir);
+    const opened = new Map<number, string>();
+    const { openSync, fsyncSync } = fs;
+    t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+      const fd = openSync(...args);
+      opened.set(fd, String(args[0]));
+      return fd;
+    }) as typeof openSync);
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (opened.get(fd) === agentDir) throw Object.assign(new Error('sync failed'), { code: 'EIO' });
+      fsyncSync(fd);
+    });
+    const result = await qlb('pi', 'repair', 'xai');
+    assert.equal(result.code, 1, result.out);
+    assert.equal(isPiPlaceholder(readJson<Record<string, unknown>>(fx.authJsonPath).xai), true);
   });
 
   it('a link already at the kept path is replaced, not written through', async () => {
