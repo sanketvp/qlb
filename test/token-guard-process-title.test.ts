@@ -9,6 +9,7 @@
  * `AI_AGENT=pi`, `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js`, `ucomm` of
  * node/nodejs, and a real `textExecutable`. `ucomm: "pi-rpc"` is refused.
  */
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
@@ -95,7 +96,7 @@ function nodeBacked(title: 'pi' | 'pi-rpc', root: string, identity: { ucomm: str
 }
 
 function fixturePath(name: string): string {
-  const path = join(__dirname, '..', '..', 'test', 'fixtures', 'process-title', name);
+  const path = join(__dirname, '..', '..', 'test-support', 'fixtures', 'process-title', name);
   assert.equal(existsSync(path), true, path);
   return path;
 }

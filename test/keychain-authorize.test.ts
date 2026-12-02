@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,7 +12,7 @@ import { resolve } from 'node:path';
 import { mock } from 'node:test';
 import { defaultHelperRunner } from '../src/commands/keychain';
 import { keychainRequestFromArgv, runKeychainClientSync } from '../src/keychain-client';
-import { portableLockf } from './support/portable-lockf';
+import { portableLockf } from '../test-support/portable-lockf';
 
 import { defaultConfig } from '../src/config';
 import { beginCutover } from '../src/lifecycle';

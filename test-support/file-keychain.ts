@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-import type { CredentialBackend } from '../../src/credential-backends';
+import type { CredentialBackend } from '../src/credential-backends';
 
 /** Test-only, atomic file-backed Keychain shape for cross-process fixtures. */
 export class FileKeychain implements CredentialBackend {

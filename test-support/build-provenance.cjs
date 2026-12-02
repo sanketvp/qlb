@@ -118,10 +118,10 @@ function verifyManifest(buildRoot, manifest, expectHead, sourceOraclePath) {
     throw new Error('provenance tree digest mismatch');
   }
   for (const [label, rel, expected] of [
-    ['guard', 'test/support/guard.cjs', manifest.guardSha256],
-    ['scenario-driver', 'test/support/prune-scenarios.cjs', manifest.scenarioDriverSha256],
-    ['provenance-builder', 'test/support/build-provenance.cjs', manifest.provenanceBuilderSha256],
-    ['source-oracle-builder', 'test/support/source-oracle.cjs', manifest.sourceOracleBuilderSha256],
+    ['guard', 'test-support/guard.cjs', manifest.guardSha256],
+    ['scenario-driver', 'test-support/prune-scenarios.cjs', manifest.scenarioDriverSha256],
+    ['provenance-builder', 'test-support/build-provenance.cjs', manifest.provenanceBuilderSha256],
+    ['source-oracle-builder', 'test-support/source-oracle.cjs', manifest.sourceOracleBuilderSha256],
   ]) {
     const actual = sha256File(path.join(buildRoot, rel));
     if (actual !== expected) throw new Error(`${label} provenance mismatch`);
@@ -205,10 +205,10 @@ function main() {
       },
       source: { treeSha256: treeSha256(source), files: source },
       build: { treeSha256: treeSha256(built), files: built },
-      guardSha256: sha256File(path.join(buildRoot, 'test/support/guard.cjs')),
-      scenarioDriverSha256: sha256File(path.join(buildRoot, 'test/support/prune-scenarios.cjs')),
+      guardSha256: sha256File(path.join(buildRoot, 'test-support/guard.cjs')),
+      scenarioDriverSha256: sha256File(path.join(buildRoot, 'test-support/prune-scenarios.cjs')),
       provenanceBuilderSha256: sha256File(__filename),
-      sourceOracleBuilderSha256: sha256File(path.join(buildRoot, 'test/support/source-oracle.cjs')),
+      sourceOracleBuilderSha256: sha256File(path.join(buildRoot, 'test-support/source-oracle.cjs')),
       compiler: {
         executable: process.execPath,
         typescriptVersion: require(path.join(buildRoot, 'node_modules/typescript/package.json')).version,

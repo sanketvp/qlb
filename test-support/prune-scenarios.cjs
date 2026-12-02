@@ -55,7 +55,7 @@ try {
   die(`provenance rejected: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-const guardPath = path.join(buildRoot, 'test/support/guard.cjs');
+const guardPath = path.join(buildRoot, 'test-support/guard.cjs');
 const loadedGuard = globalThis.__qlbIsolationGuard;
 const expectedGuardRealpath = fs.realpathSync(guardPath);
 const loadedGuardRealpath = loadedGuard?.path && fs.existsSync(loadedGuard.path)
