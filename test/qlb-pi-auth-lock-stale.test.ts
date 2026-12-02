@@ -18,8 +18,7 @@ function bundleSource(): string {
     .join('\n');
 }
 
-it('judges an unrecorded auth.json lock stale no sooner than the pi binary judges its own', () => {
-  const source = bundleSource();
+function assertPiLockPins(source: string): void {
   const asyncLocks = [...source.matchAll(/\.lock\(this\.authPath,\{([^}]*)\}/g)].map((match) => match[1]);
   const syncLocks = [...source.matchAll(/lockSync\(path(?:,\{([^}]*)\})?\)/g)].map((match) => match[1] ?? '');
   const defaultStale = [...source.matchAll(/\{stale:([\de]+),update:null,/g)].map((match) => Number(match[1]));
@@ -30,4 +29,15 @@ it('judges an unrecorded auth.json lock stale no sooner than the pi binary judge
   }
   for (const options of syncLocks) assert.doesNotMatch(options, /stale:/);
   for (const stale of defaultStale) assert.ok(stale > 0 && stale <= PI_AUTH_LOCK_STALE_MS, String(stale));
+}
+
+it('judges an unrecorded auth.json lock stale no sooner than the pi binary judges its own', () => {
+  assertPiLockPins(bundleSource());
+});
+
+it('refuses a pinned stale time that only starts with the expected number', () => {
+  const bundle = (stale: string) => `x.lock(this.authPath,{stale:${stale},retries:5});lockSync(path);o={stale:1e4,update:null,};`;
+  assert.doesNotThrow(() => assertPiLockPins(bundle(String(PI_AUTH_LOCK_STALE_MS))));
+  assert.throws(() => assertPiLockPins(bundle(`${PI_AUTH_LOCK_STALE_MS}+1`)));
+  assert.throws(() => assertPiLockPins(bundle('3e4+1')));
 });
