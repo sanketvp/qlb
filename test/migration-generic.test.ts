@@ -6218,6 +6218,23 @@ describe('Pi auth.json and staging writes are atomic and durable (SAN-238, SAN-2
     }
   });
 
+  it('stage completes on a filesystem that refuses chmod, and warns', (t) => {
+    const h = setup('xai');
+    try {
+      const refuse = () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); };
+      const fs = require('node:fs') as typeof import('node:fs');
+      t.mock.method(fs, 'fchmodSync', refuse);
+      t.mock.method(fs, 'chmodSync', refuse);
+      const warnings = t.mock.method(console, 'warn', () => {});
+      h.mig.stage();
+      assert.equal(h.store.getMigration('pi-xai')?.state, 'MIRRORED');
+      assert.equal(existsSync(stagingOwnerPath(h.ownerPath, 'xai')), true);
+      assert.ok(warnings.mock.callCount() >= 1);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('a failed placeholder write leaves no temporary copy of the Pi tokens', async (t) => {
     const h = setup('xai');
     try {

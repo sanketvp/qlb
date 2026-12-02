@@ -5,7 +5,7 @@ import childProcess = require('node:child_process');
 import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, mock } from 'node:test';
+import { describe, it, mock, type TestContext } from 'node:test';
 
 import {
   isCredentialNotFound,
@@ -369,20 +369,43 @@ describe('Linux encrypted-file backend', () => {
     assert.throws(() => backend.getSync(service, account), /item not found/);
   });
 
-  for (const kind of ['file', 'directory'] as const) {
-    it(`a credential write fails when its ${kind} cannot be synced (SAN-238)`, (t) => {
-      const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-durable-'));
-      const backend = new LinuxEncryptedFileBackend({ dir });
-      backend.setSync('qlb-test-durable', 'acct', 'first');
-      const fs = require('node:fs') as typeof import('node:fs');
-      const { fsyncSync, fstatSync } = fs;
-      t.mock.method(fs, 'fsyncSync', (fd: number) => {
-        if (fstatSync(fd).isDirectory() === (kind === 'directory')) throw Object.assign(new Error(`fixture ${kind} fsync failure`), { code: 'EINVAL' });
-        return fsyncSync(fd);
-      });
-      assert.throws(() => backend.setSync('qlb-test-durable', 'acct', 'second'));
+  const failDirectoryFsync = (t: TestContext, kind: 'file' | 'directory') => {
+    const fs = require('node:fs') as typeof import('node:fs');
+    const { fsyncSync, fstatSync } = fs;
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (fstatSync(fd).isDirectory() === (kind === 'directory')) throw Object.assign(new Error(`fixture ${kind} fsync failure`), { code: 'EINVAL' });
+      return fsyncSync(fd);
     });
-  }
+  };
+
+  it('a credential write fails when its file cannot be synced (SAN-238)', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-durable-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync('qlb-test-durable', 'acct', 'first');
+    failDirectoryFsync(t, 'file');
+    assert.throws(() => backend.setSync('qlb-test-durable', 'acct', 'second'));
+  });
+
+  it('a credential written where its directory cannot be synced is kept and warns', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-durable-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync('qlb-test-durable', 'acct', 'first');
+    failDirectoryFsync(t, 'directory');
+    const warnings = t.mock.method(console, 'warn', () => {});
+    backend.setSync('qlb-test-durable', 'acct', 'rotated-successor');
+    assert.equal(backend.getSync('qlb-test-durable', 'acct'), 'rotated-successor');
+    assert.ok(warnings.mock.callCount() >= 1);
+  });
+
+  it('the first credential written into a new store is kept when no directory can be synced, and warns', (t) => {
+    const parent = mkdtempSync(join(tmpdir(), 'qlb-linux-parent-'));
+    const backend = new LinuxEncryptedFileBackend({ dir: join(parent, 'credentials') });
+    failDirectoryFsync(t, 'directory');
+    const warnings = t.mock.method(console, 'warn', () => {});
+    backend.setSync('qlb-test-first', 'acct', 'first-credential');
+    assert.equal(backend.getSync('qlb-test-first', 'acct'), 'first-credential');
+    assert.ok(warnings.mock.callCount() >= 1);
+  });
 
   it('creating the store directory syncs the directory that holds it', (t) => {
     const parent = mkdtempSync(join(tmpdir(), 'qlb-linux-parent-'));

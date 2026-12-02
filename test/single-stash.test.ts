@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -119,52 +119,81 @@ describe('single-grant stash store', () => {
     }
   });
 
-  it('a directory fsync error on the file fallback fails the stash and keeps the body for adoption (SAN-260)', async () => {
+  it('a file-fallback successor is kept and adoptable when no directory can be synced, and warns', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
     const keychain = new StashFailingKeychain();
     keychain.failStashWrites = true;
+    const warnings = t.mock.method(console, 'warn', () => {});
     const deps = {
       home,
       now: () => NOW,
-      directorySync: async (path: string) => {
-        if (path !== join(root(home), 'xai')) return;
-        const error = new Error('unsupported directory fsync') as NodeJS.ErrnoException;
-        error.code = 'EINVAL';
-        throw error;
-      },
+      directorySync: async () => { throw Object.assign(new Error('unsupported directory fsync'), { code: 'EINVAL' }); },
     };
     try {
-      await assert.rejects(
-        persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps),
-        /successor-unpersisted/,
-      );
+      await persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps);
       const [entry] = await listStashes(root(home), 'xai', 'default');
-      assert.equal(existsSync(join(root(home), 'xai', `${entry?.stashId}.json`)), true, 'the published body stays for adoption');
+      const body = JSON.parse(readFileSync(join(root(home), 'xai', `${entry?.stashId}.json`), 'utf8')) as { credential: OAuthCredential };
+      assert.equal(body.credential.refresh, 'next');
+      assert.ok(warnings.mock.callCount() >= 1);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
   });
 
-  it('every file-fallback stash syncs the stash root, so a retry finishes an earlier failed sync', async () => {
+  it('a stash root that cannot be opened for sync still takes a file-fallback successor (unclaimed/ at 0311)', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
     const keychain = new StashFailingKeychain();
     keychain.failStashWrites = true;
-    let failRoot = true;
-    const synced: string[] = [];
+    t.mock.method(console, 'warn', () => {});
+    try {
+      await persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, { home, now: () => NOW });
+      chmodSync(root(home), 0o311);
+      await persistStash('xai', oauthCredential('issued-again', 'next-again'), lineage('next'), keychain, { home, now: () => NOW + 1 });
+      const entries = await listStashes(root(home), 'xai', 'default');
+      const bodies = entries.map((entry) => (JSON.parse(readFileSync(join(root(home), 'xai', `${entry.stashId}.json`), 'utf8')) as { credential: OAuthCredential }).credential.refresh);
+      assert.deepEqual(bodies.sort(), ['next', 'next-again']);
+    } finally {
+      chmodSync(root(home), 0o700);
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('an index directory that cannot be opened for sync still lets a successor reach the Keychain (index/ at 0311)', async (t) => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+    const keychain = new StashFailingKeychain();
+    t.mock.method(console, 'warn', () => {});
+    const indexDir = join(root(home), 'index');
+    try {
+      await persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, { home, now: () => NOW });
+      chmodSync(indexDir, 0o311);
+      await persistStash('xai', oauthCredential('issued-again', 'next-again'), lineage('next'), keychain, { home, now: () => NOW + 1 });
+      const entries = await listStashes(root(home), 'xai', 'default');
+      const bodies = entries.map((entry) => (JSON.parse(keychain.getSync(qlbKeychainService('xai', `unclaimed:${entry.stashId}`), QLB_KEYCHAIN_ACCOUNT)) as { credential: OAuthCredential }).credential.refresh);
+      assert.deepEqual(bodies.sort(), ['next', 'next-again']);
+    } finally {
+      chmodSync(indexDir, 0o700);
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('every file-fallback stash syncs its directory and the stash root after the body is published', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+    const keychain = new StashFailingKeychain();
+    keychain.failStashWrites = true;
+    const synced: { path: string; bodies: number }[] = [];
+    const bodyCount = () => existsSync(join(root(home), 'xai'))
+      ? readdirSync(join(root(home), 'xai')).filter((name) => name.endsWith('.json')).length
+      : 0;
     const deps = {
       home,
       now: () => NOW,
-      directorySync: async (path: string) => {
-        synced.push(path);
-        if (failRoot && path === root(home)) throw new Error('fixture stash root sync failure');
-      },
+      directorySync: async (path: string) => { synced.push({ path, bodies: bodyCount() }); },
     };
     try {
-      await assert.rejects(persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps), /successor-unpersisted/);
-      failRoot = false;
+      await persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps);
       synced.length = 0;
-      await persistStash('xai', oauthCredential('issued-again', 'next-again'), lineage('before-again'), keychain, deps);
-      assert.ok(synced.includes(root(home)), `the stash root is synced (synced: ${synced.join(', ')})`);
+      await persistStash('xai', oauthCredential('issued-again', 'next-again'), lineage('next'), keychain, deps);
+      assert.deepEqual(synced, [{ path: join(root(home), 'xai'), bodies: 2 }, { path: root(home), bodies: 2 }]);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
