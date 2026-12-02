@@ -211,7 +211,7 @@ export interface AdoptRotatedLiveInput {
   creds: string;
   live: string | null;
   slotFp: string | null;
-  slotPrevFp: string | null;
+  liveSuperseded: boolean;
   verdict?: ProbeVerdict;
   now: number;
 }
@@ -223,10 +223,10 @@ export interface AdoptRotatedLiveInput {
  */
 export function adoptRotatedLive(input: AdoptRotatedLiveInput): AdoptRotatedLiveDecision {
   const { live } = input;
-  if (!live || live === input.creds || !isFreshPair(live, input.now)) return { kind: 'none' };
+  if (!live || live === input.creds || input.liveSuperseded || !isFreshPair(live, input.now)) return { kind: 'none' };
   if (input.verdict?.match === false) return { kind: 'foreign' };
   const fp = credentialLineage(live);
-  const writeSlot = fp !== null && (fp === input.slotFp || fp === input.slotPrevFp || input.verdict?.match === true);
+  const writeSlot = fp !== null && (fp === input.slotFp || input.verdict?.match === true);
   return { kind: 'adopt', working: live, writeSlot };
 }
 
@@ -273,11 +273,11 @@ export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecis
 
   const liveFp = credentialLineage(input.live);
   if (liveFp !== null && liveFp === input.slotFp) return postDecision(input.live, input.slotFp, 'live');
+  if (input.liveSuperseded) return backupDecision(input, false);
   if (input.live !== input.creds) return { kind: 'defer', reason: 'live-moved' };
 
   const backupFp = credentialLineage(input.backup);
   if (liveFp !== null && liveFp === backupFp) return postDecision(input.live, input.slotFp, 'live');
-  if (input.liveSuperseded) return backupDecision(input, false);
 
   if (expiryValue(input.live) > expiryValue(input.backup) && hasUsablePair(input.live)) {
     return input.attributed
@@ -619,8 +619,9 @@ export async function refreshActiveLogin(
 
       let backup: ReadClaudeSlot = locked;
       let slotFp: string | null = locked.fingerprint;
-      let slotPrevFp = row?.prevFingerprint ?? null;
       const liveFp = credentialLineage(live);
+      const liveSuperseded = (): boolean => liveFp !== null && slotFp !== null
+        && isSuccessor(deps.store, 'anthropic', input.accountId, liveFp, slotFp);
       const memo = liveFp ? deps.verdicts.get(input.accountId, input.email, liveFp, input.orgUuid) : undefined;
       // A forced 401 binds to live only when both its lineage and the rejected
       // access generation are unchanged. A differing, partial or newly issued
@@ -633,7 +634,7 @@ export async function refreshActiveLogin(
       if (input.forceRecord !== undefined && memo?.match === false) {
         return finish({ outcome: 'failed', reason: 'foreign-credential' });
       }
-      const adopted = adoptRotatedLive({ creds: decisionCreds, live, slotFp, slotPrevFp, verdict: memo, now: deps.now() });
+      const adopted = adoptRotatedLive({ creds: decisionCreds, live, slotFp, liveSuperseded: liveSuperseded(), verdict: memo, now: deps.now() });
       if (adopted.kind === 'foreign') return finish({ outcome: 'failed', reason: 'foreign-credential' });
       if (adopted.kind === 'adopt') {
         if (adopted.writeSlot) {
@@ -644,11 +645,9 @@ export async function refreshActiveLogin(
       }
 
       const decide = (): RefreshInputDecision => {
-        const fp = credentialLineage(live);
-        const attributed = Boolean(fp && (deps.verdicts.matches(input.accountId, input.email, fp, input.orgUuid)
-          || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, fp))));
-        const liveSuperseded = Boolean(fp && slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, fp, slotFp));
-        return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded, forceRefresh: input.forceRecord !== undefined, now: deps.now() });
+        const attributed = Boolean(liveFp && (deps.verdicts.matches(input.accountId, input.email, liveFp, input.orgUuid)
+          || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, liveFp))));
+        return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, liveSuperseded: liveSuperseded(), forceRefresh: input.forceRecord !== undefined, now: deps.now() });
       };
       const liveTarget = (working: string, mergeLive: boolean): string => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;
@@ -674,7 +673,6 @@ export async function refreshActiveLogin(
       if (stashed) {
         backup = stashed;
         slotFp = stashed.fingerprint;
-        slotPrevFp = deps.slots.getSlot(input.accountId)?.prevFingerprint ?? slotPrevFp;
         choice = decide();
         if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
         if (choice.kind === 'restore') return restore();

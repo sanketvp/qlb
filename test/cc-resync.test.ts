@@ -187,7 +187,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     const wiped = JSON.stringify({ claudeAiOauth: {} });
     assert.deepEqual(adoptRotatedLive({
       creds: credential('observed'), live: wiped, slotFp: credentialLineage(credential('backup')),
-      slotPrevFp: null, verdict: undefined, now: NOW,
+      liveSuperseded: false, verdict: undefined, now: NOW,
     }), { kind: 'none' });
   });
 
@@ -195,7 +195,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     const live = credential('foreign', NOW + 60 * 60_000);
     assert.deepEqual(adoptRotatedLive({
       creds: credential('observed'), live, slotFp: credentialLineage(credential('backup')),
-      slotPrevFp: null, verdict: { match: false, source: 'oracle' }, now: NOW,
+      liveSuperseded: false, verdict: { match: false, source: 'oracle' }, now: NOW,
     }), { kind: 'foreign' });
   });
 
@@ -203,7 +203,7 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     const live = credential('rotated', NOW + 60 * 60_000);
     assert.deepEqual(adoptRotatedLive({
       creds: credential('observed'), live, slotFp: credentialLineage(credential('backup')),
-      slotPrevFp: null, verdict: undefined, now: NOW,
+      liveSuperseded: false, verdict: undefined, now: NOW,
     }), { kind: 'adopt', working: live, writeSlot: false });
   });
 
