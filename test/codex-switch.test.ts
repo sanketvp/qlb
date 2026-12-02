@@ -6,42 +6,8 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import {
-  attributeForPhase,
-  checkCodexSwitchPreconditions,
-  codexOldAccountLine,
-  listCodexOldAccountSessions,
-  classifyPostPublish,
-  codexWatchTick,
-  runDueCodexWatches,
-  type CodexWatch,
-  resolveRecoveryVerdict,
-  reconcileCodexRecovery,
-  reconcileCodexRecoveryLocked,
-  switchCodex,
-  codexRecoveryFenceState,
-  freshenCodexTarget,
-  preflightCodexLive,
-  publishCodexAuth,
-  type CodexSwitchDeps,
-  type CodexSwitchJournal,
-  type SwitchCodexInput,
-  codexSwitchJournalOwnerLockPath,
-  codexSwitchJournalPath,
-  deleteCodexSwitchJournalIf,
-  executingCodexAttempts,
-  finishCodexSwitchAttempt,
-  markCodexSwitchJournalUnresolved,
-  observeLiveCodex,
-  withCodexSwitchLocks,
-  CodexLiveChanged,
-  probeCodexSwitchJournal,
-  readCodexSwitchJournal,
-  releaseCodexSwitchJournal,
-  releaseCodexSwitchJournalHeld,
-  withCodexSwitchJournalOwner,
-  writeCodexSwitchJournal,
-} from '../src/codex-switch';
+import { attributeForPhase, checkCodexSwitchPreconditions, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
+import { type CodexSwitchJournal, codexSwitchJournalOwnerLockPath, codexSwitchJournalPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/codex-consume';
 import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, readCodexAuthStableWithStat, writeCodexAuthAtomic, type CodexAuthDocument } from '../src/codex-auth';
