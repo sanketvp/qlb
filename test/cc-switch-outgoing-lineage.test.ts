@@ -158,10 +158,12 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     });
   }
 
-  it('adopts a live copy of the same refresh token that expires later', async () => {
-    const live = credential('same', { accessToken: 'access-live', expiresAt: NOW + 3 * 60 * 60_000 });
-    const run = await runSwitches({ slotHistory: [slotCopy], live, accepted: [], profile: 'own' });
-    assert.equal(run.slotAfterFirst, live);
-    assert.deepEqual(oauthOf(run.live), oauthOf(live));
-  });
+  for (const [name, slotHistory] of [['expires later', [slotCopy]], ['has the only expiry', [credential('same', { accessToken: 'access-slot' })]]] as const) {
+    it(`adopts a live copy of the same refresh token that ${name}`, async () => {
+      const live = credential('same', { accessToken: 'access-live', expiresAt: NOW + 3 * 60 * 60_000 });
+      const run = await runSwitches({ slotHistory: [...slotHistory], live, accepted: [], profile: 'own' });
+      assert.equal(run.slotAfterFirst, live);
+      assert.deepEqual(oauthOf(run.live), oauthOf(live));
+    });
+  }
 });

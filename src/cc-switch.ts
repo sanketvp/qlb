@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  credentialFingerprint,
   needsFreshenBeforeSwitch,
   parseCredentialBlob,
   type JsonObject,
@@ -47,11 +48,12 @@ import {
   type ClaudeSwitchJournalOptions,
 } from './cc-switch-journal';
 import { resolveCswapCheck } from './cc-resync';
-import { ClaudeSlots, type ClaudeSlot } from './cc-slots';
+import { ClaudeSlots, sameTokenCopyIsNewer, type ClaudeSlot } from './cc-slots';
 import { isCredentialNotFound, isSecurityTimeout } from './credential-backends';
 import type { CswapProcess } from './cswap-processes';
 import { atomicWriteText } from './fsutil';
 import { injectionDetail } from './fault-injection';
+import { isSuccessor } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
 import type { Store } from './store';
@@ -65,7 +67,8 @@ export type ClaudeSwitchPhaseAReason = ClaudeSwitchPreconditionReason | 'claude:
   | 'live-credential-empty' | 'live-credential-unreadable' | 'target-unreadable' | `freshen-${string}`;
 
 type ClaudeSwitchStore = Pick<Store, 'getActiveLogin' | 'getConfig' | 'setActiveLogin' | 'recordSwitch'
-  | 'recordRelogin' | 'commitClaudeSwitch' | 'recordClaudeSwitchRefusal' | 'findCommittedSwitchByAttempt'>;
+  | 'recordRelogin' | 'commitClaudeSwitch' | 'recordClaudeSwitchRefusal' | 'findCommittedSwitchByAttempt'
+  | 'listLineageTransitions' | 'getSlotLineage'>;
 
 export interface ClaudeSwitchDeps {
   store: ClaudeSwitchStore;
@@ -246,6 +249,13 @@ export function sameAccountCredential(left: string | null, right: string | null)
   const rightCredential = right === null ? null : parseCredentialBlob(right)?.data ?? null;
   return leftCredential !== null && rightCredential !== null
     && JSON.stringify(canonicalAccountCredential(leftCredential, true)) === JSON.stringify(canonicalAccountCredential(rightCredential, true));
+}
+
+/** Lineage, not expiry, decides succession; expiry ranks only two copies of one refresh token. */
+function outgoingLiveSucceedsSlot(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): boolean {
+  const liveFp = credentialFingerprint(live);
+  if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return sameTokenCopyIsNewer(live, slotCredential);
+  return liveFp === null || slot.fingerprint === null || !isSuccessor(store, 'anthropic', slot.accountId, liveFp, slot.fingerprint);
 }
 
 export function targetOauthAccount(configJson: string | null | undefined, accountId: string): JsonObject | null {
@@ -583,7 +593,9 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             }
           };
           if (classified.kind === 'own-family' || classified.kind === 'own-rotated' || classified.kind === 'unresolved') {
-            try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
+            if (outgoingLiveSucceedsSlot(deps.store, outgoingSlot, outgoing.credential, outgoingLive)) {
+              try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
+            }
           } else if (classified.kind === 'foreign' || classified.kind === 'alien' || classified.kind === 'known-foreign') {
             const stashFailure = await stashOutgoing();
             if (stashFailure) return stashFailure;

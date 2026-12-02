@@ -381,6 +381,8 @@ async function transactionFixture(options: { live?: string; target?: string; tar
       recordClaudeSwitchRefusal: (row) => { refusals.push(row); rows.push({ ...row, outcome: 'refused' }); return refusals.length; },
       findCommittedSwitchByAttempt: () => null,
       commitClaudeSwitch: (row) => { committed = row; active = row.toAccount; return 42; },
+      listLineageTransitions: () => [],
+      getSlotLineage: () => null,
     },
     slots, live: { backend, paths, account: 'fixture-user' },
     readConfig: (path) => JSON.parse(readFileSync(path, 'utf8')),
@@ -994,7 +996,7 @@ describe('Claude switch transaction (K5-5)', () => {
   it('TestDirectActivationPreservation', async () => {
     const subject = await transactionFixture();
     const original = await subject.slots.readSlot('account-a', { fresh: true });
-    const family = JSON.stringify({ claudeAiOauth: { accessToken: 'outgoing-access-successor', refreshToken: 'outgoing-refresh', expiresAt: NOW + 60 * 60_000 } });
+    const family = JSON.stringify({ claudeAiOauth: { accessToken: 'outgoing-access-successor', refreshToken: 'outgoing-refresh', expiresAt: NOW + 60 * 60_000 + 1 } });
     await subject.backend.set(subject.paths.keychainService, 'fixture-user', family);
     assert.equal((await switchClaude(subject.deps, manual)).outgoingKind, 'own-family');
     assert.equal((await subject.slots.readSlot('account-a', { fresh: true })).credential, family);
