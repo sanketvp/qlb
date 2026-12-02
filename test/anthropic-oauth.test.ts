@@ -479,13 +479,34 @@ describe('Anthropic OAuth pure port', () => {
   });
 
   it('keeps valid usage windows when another oracle window has non-numeric utilization', { skip: ORACLE_SKIP }, () => {
-    for (const utilization of [null, '12']) {
+    for (const [utilization, expected] of [
+      [null, { '5h': { usedPct: null }, '7d': { usedPct: 34 } }],
+      ['12', { '7d': { usedPct: 34 } }],
+    ] as const) {
       const input = { five_hour: { utilization }, seven_day: { utilization: 34 } };
       const oracle = runUsageOracle(input);
       assert.equal((oracle.result?.five_hour as Record<string, unknown>).pct, utilization);
       assert.equal((oracle.result?.seven_day as Record<string, unknown>).pct, 34);
-      assert.deepEqual(parseUsageResponse(input), { buckets: { '7d': { usedPct: 34 } } });
+      assert.deepEqual(parseUsageResponse(input), { buckets: expected });
     }
+  });
+
+  it('tells a window with unknown utilization apart from a window the account does not have', () => {
+    const resetsAt = '2099-01-01T00:00:00+00:00';
+    const seven = { utilization: 40, resets_at: resetsAt };
+    assert.deepEqual(parseUsageResponse({ five_hour: { utilization: null, resets_at: resetsAt }, seven_day: seven }).buckets, {
+      '5h': { usedPct: null, resetsAt },
+      '7d': { usedPct: 40, resetsAt },
+    });
+    for (const fiveHour of [null, undefined, {}]) {
+      assert.deepEqual(parseUsageResponse({ five_hour: fiveHour, seven_day: seven }).buckets, {
+        '7d': { usedPct: 40, resetsAt },
+      });
+    }
+    assert.deepEqual(parseUsageResponse({ five_hour: { utilization: 12, resets_at: resetsAt }, seven_day: seven }).buckets, {
+      '5h': { usedPct: 12, resetsAt },
+      '7d': { usedPct: 40, resetsAt },
+    });
   });
 
   it('rejects reset timestamps whenever the oracle format_reset rejects the response', { skip: ORACLE_SKIP }, () => {

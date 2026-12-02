@@ -15,6 +15,7 @@ import { credentialLineage, ProbeVerdictMemo, type FetchActiveUsageDeps, type Li
 import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
 import { qlbHomeDir } from '../src/home';
 import { MockKeychain } from '../src/keychain';
+import { statusRowsForAccount } from '../src/dashboard';
 import { CANDIDATE_DEFAULT_INTERVAL_S, JITTER_FRAC, MIN_INTERVAL_S } from '../src/poll-policy';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
@@ -1402,5 +1403,44 @@ describe('auto anthropic poll (G8)', () => {
     f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: NOW + 3299, pollIntervalS: 300 } });
     await pollAnthropic(f.deps());
     assert.equal(f.calls().gets, 1);
+  });
+});
+
+describe('the five_hour window of a Claude usage response', () => {
+  const resetsAt = new Date((NOW + 3600) * 1000).toISOString();
+
+  async function afterPoll(body: unknown) {
+    const f = await fixture();
+    f.response({ status: 200, body: JSON.stringify(body) });
+    await pollAnthropic(f.deps());
+    const status = anthropicStoreSnapshots(f.slots.listSlots(), f.store, NOW).snapshots.find((snapshot) => snapshot.accountId === 'active');
+    assert.ok(status);
+    const { decision } = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+    return { status, fiveHour: statusRowsForAccount(status, NOW * 1000)[0], decision };
+  }
+
+  it('reads five_hour: null as an account with no 5-hour limit', async () => {
+    const { status, fiveHour, decision } = await afterPoll({ five_hour: null, seven_day: { utilization: 40, resets_at: resetsAt } });
+    assert.equal(status.noFiveHourLimit, true);
+    assert.equal(fiveHour?.window, '5h');
+    assert.equal(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+    assert.equal(decision.kind, 'stay');
+    if (decision.kind === 'stay') assert.equal(decision.reason, 'below-threshold');
+  });
+
+  it('reads utilization: null as unknown usage, never as 0%', async () => {
+    const { status, fiveHour, decision } = await afterPoll({ five_hour: { utilization: null, resets_at: resetsAt } });
+    assert.equal(status.noFiveHourLimit, undefined);
+    assert.equal(status.buckets['5h']?.usedPct, null);
+    assert.equal(fiveHour?.used, 'unknown');
+    assert.match(fiveHour?.detail ?? '', /^unknown used {2}unknown left/);
+    assert.equal(decision.kind, 'stay');
+    if (decision.kind === 'stay') assert.equal(decision.reason, 'unknown');
+  });
+
+  it('shows a measured 5-hour window as its percentage', async () => {
+    const { status, fiveHour } = await afterPoll({ five_hour: { utilization: 12, resets_at: resetsAt }, seven_day: { utilization: 40, resets_at: resetsAt } });
+    assert.equal(status.noFiveHourLimit, undefined);
+    assert.equal(fiveHour?.used, '12%');
   });
 });

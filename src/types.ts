@@ -27,6 +27,7 @@ export interface AccountSnapshot {
   loginExpiresAt?: string | null;
   usageError?: string;
   usageRetryAt?: string;
+  noFiveHourLimit?: true;
 }
 
 export interface Adapter {

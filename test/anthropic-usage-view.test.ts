@@ -215,6 +215,33 @@ describe('QLB-owned Anthropic store projection', () => {
     assert.equal(buckets['7d:Sonnet']?.usedPct, 50);
   });
 
+  it('marks no 5-hour limit only when the newest served poll has no 5h window', () => {
+    const store = openStore(':memory:');
+    try {
+      const poll = (accountId: string, atS: number, buckets: Record<string, number | null>) => store.recordUsagePollResult('anthropic', accountId, {
+        attemptedAt: atS,
+        status: 'ok',
+        readings: Object.fromEntries(Object.entries(buckets).map(([bucket, usedPct]) => [bucket, {
+          usedPct, fetchedAt: atS * 1000, source: 'provider-poll' as const, confidence: 'authoritative' as const,
+        }])),
+      });
+      poll('ultra', NOW_S, { '7d': 40 });
+      poll('changed', NOW_S - 60, { '5h': 30, '7d': 35 });
+      poll('changed', NOW_S, { '7d': 40 });
+      poll('unknown', NOW_S, { '5h': null, '7d': 40 });
+      poll('measured', NOW_S, { '5h': 12, '7d': 40 });
+      poll('expired', NOW_S - 7200, { '7d': 40 });
+      const ids = ['ultra', 'changed', 'unknown', 'measured', 'expired', 'never'];
+      const flags = Object.fromEntries(anthropicStoreSnapshots(ids.map((id) => slot(id)), store, NOW_S).snapshots
+        .map((snapshot) => [snapshot.accountId, snapshot.noFiveHourLimit]));
+      assert.deepEqual(flags, {
+        ultra: true, changed: true, unknown: undefined, measured: undefined, expired: undefined, never: undefined,
+      });
+    } finally {
+      store.close();
+    }
+  });
+
   it('excludes archived polls and C-swap import snapshots from persisted projections', () => {
     const dbPath = join(mkdtempSync(join(tmpdir(), 'qlb-anthropic-view-')), 'qlb.db');
     const store = openStore(dbPath);
