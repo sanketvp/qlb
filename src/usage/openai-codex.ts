@@ -3,7 +3,7 @@
 import { createReadStream } from 'node:fs';
 import { lstat, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { config } from '../config';
+import { config, resolveCodexAuthPath } from '../config';
 import { readCodexAuthStable, type CodexAuthDocument } from '../codex-auth';
 import { buildUsageRequest, parseUsage, type UsageParseResult, type UsageWindow } from '../codex-oauth';
 import type { CodexUsageDiagnosticAttempt } from '../codex-usage-diagnostic-shared';
@@ -48,10 +48,6 @@ interface Attempt {
   status: number | null;
   keys: string[];
   parsed: UsageParseResult | undefined;
-}
-
-function codexAuthPath(): string {
-  return process.env.CODEX_HOME ? join(process.env.CODEX_HOME, 'auth.json') : config.codexAuthJsonPath;
 }
 
 function objectKeys(bodyText: string): string[] {
@@ -273,7 +269,7 @@ function rolloutWindows(snapshot: RolloutSnapshot): UsageWindow[] | undefined {
  */
 export async function probeCodexUsage(deps: CodexUsageProbeDeps = {}): Promise<CodexUsageProbeResult> {
   let auth = deps.auth;
-  const authPath = deps.authPath ?? codexAuthPath();
+  const authPath = deps.authPath ?? resolveCodexAuthPath(process.env, config);
   if (!auth) {
     const stable = await readCodexAuthStable(authPath);
     if (stable.status !== 'ok') return { status: null, source: 'unknown', keys: [] };

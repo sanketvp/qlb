@@ -19,7 +19,7 @@ import { promisify } from 'node:util';
 
 import { withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } from './cc-locks';
 import { CODEX_GATE_CONFIG_KEY } from './codex-gate';
-import { config } from './config';
+import { config, resolveCodexAuthPath } from './config';
 import { atomicWriteFile, preQlbPath, sidecarPath } from './migration';
 import { qlbHomeDir } from './home';
 import type { DecisionRow, MigrationRow, Store } from './store';
@@ -53,7 +53,7 @@ export function isRetireHarness(value: string | undefined): value is RetireHarne
 
 export function defaultNativePathForHarness(harness: RetireHarness): string {
   if (harness === 'codex-cli') {
-    return config.codexAuthJsonPath;
+    return resolveCodexAuthPath(process.env, config);
   }
   // The library API is file-path based so tests can point at a fixture; the
   // configurable CLI default is the conventional Claude Code export path.
