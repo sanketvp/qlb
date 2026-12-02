@@ -52,6 +52,8 @@ async function fixture(options: {
       recordClaudeSwitchRefusal: (row: Record<string, unknown>) => { rows.push(row); return rows.length; },
       findCommittedSwitchByAttempt: () => null,
       commitClaudeSwitch: (row: { toAccount: string; beforeCommit?: () => void }) => { row.beforeCommit?.(); commits.push(row); active = row.toAccount; return commits.length; },
+      listLineageTransitions: () => [],
+      getSlotLineage: () => null,
     } as unknown as ClaudeSwitchDeps['store'],
     slots,
     live: { backend, paths, account: 'fixture-user' },
@@ -169,7 +171,7 @@ describe('Claude switch classification routing (K9)', () => {
 
   it('the nine kinds route exactly as §4.1 step 5 (table-driven: expected slot write / stash / relogin / nothing per kind)', async () => {
     const wiped = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: NOW + 3_600_000 } });
-    const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_000 } });
+    const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_001 } });
     const cases = [
       { kind: 'own-bytes', live: credential('a'), resolveProfile: async () => null, action: 'nothing' },
       { kind: 'own-family', live: ownFamily, resolveProfile: async () => null, action: 'slot' },
@@ -238,7 +240,7 @@ describe('Claude switch classification routing (K9)', () => {
   });
 
   it('own-rotated adopts with evidence oracle, own-family with evidence lineage, unresolved with null evidence', async () => {
-    const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_000 } });
+    const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_001 } });
     const cases = [
       { kind: 'own-rotated', live: credential('own-rotated'), resolveProfile: async () => ({ uuid: 'account-a', email: 'a@example.test', organizationUuid: 'org-a' }), evidence: 'oracle' },
       { kind: 'own-family', live: ownFamily, resolveProfile: async () => null, evidence: 'lineage' },
@@ -280,7 +282,7 @@ describe('Claude switch classification routing (K9)', () => {
 
   it('switch_log.outgoing_kind records the kind for every outcome that reaches step 5', async () => {
     const wiped = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: NOW + 3_600_000 } });
-    const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_000 } });
+    const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_001 } });
     const cases = [
       { kind: 'own-bytes', live: credential('a'), resolveProfile: async () => null },
       { kind: 'own-family', live: ownFamily, resolveProfile: async () => null },

@@ -269,8 +269,9 @@ describe('Claude self-republish (K5b-1)', () => {
   it('republish succeeds for own-family', async () => {
     const subject = await fixture();
     try {
-      const own = JSON.parse((await subject.slots.readSlot('a', { fresh: true })).credential) as { claudeAiOauth: { accessToken: string } };
+      const own = JSON.parse((await subject.slots.readSlot('a', { fresh: true })).credential) as { claudeAiOauth: { accessToken: string; expiresAt: number } };
       own.claudeAiOauth.accessToken = 'fixture-access-a-family';
+      own.claudeAiOauth.expiresAt += 1;
       const family = JSON.stringify(own);
       await subject.backend.set(subject.paths.keychainService, 'fixture-user', family);
       const result = await switchClaude(subject.deps, republish);
