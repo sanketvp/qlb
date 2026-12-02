@@ -1,4 +1,5 @@
 import { qlbHomeDir } from '../home';
+import { PI_AUTH_SYMLINK_CHAIN } from '../pi-migrate';
 import { PI_REPAIR_PROVIDERS, piRepairAdvice, piRepairPaths, repairPiPlaceholder, type PiRepairResult } from '../pi-repair';
 import { openStoreConnection } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
@@ -29,6 +30,7 @@ export function executePiRepair(args: string[], ctx: CommandContext): number {
   } catch (error) {
     const { code, keptAt } = error as { code?: unknown; keptAt?: string };
     if (code === 'pi-auth-locked') return refuse('pi-auth-locked', 'Pi or another QLB run holds the auth lock; try again');
+    if (code === PI_AUTH_SYMLINK_CHAIN) return refuse(code, piRepairAdvice(code, provider));
     if (keptAt !== undefined) nameKept(keptAt);
     throw error;
   } finally {
