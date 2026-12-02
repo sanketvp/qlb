@@ -279,6 +279,43 @@ describe('QLB-owned Anthropic store projection', () => {
     }
   });
 
+  it('reads polls and snapshots from one committed state while a poll commits mid-read', () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'qlb-anthropic-skew-')), 'qlb.db');
+    const store = openStore(dbPath);
+    const reading = (usedPct: number, atS: number) => ({ usedPct, fetchedAt: atS * 1000, source: 'provider-poll' as const, confidence: 'authoritative' as const });
+    try {
+      store.recordUsagePollResult('anthropic', 'claude', { attemptedAt: NOW_S - 60, status: 'ok', readings: { '5h': reading(80, NOW_S - 60), '7d': reading(40, NOW_S - 60) } });
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.prepare(`INSERT INTO claude_slots (account_id, slot_num, config_json, fingerprint, added_at)
+          VALUES ('claude', 1, '{}', 'fp-claude', 1)`).run();
+      } finally {
+        db.close();
+      }
+      const before = readAnthropicStoreSnapshots(dbPath, NOW_S);
+      const prepare = DatabaseSync.prototype.prepare;
+      let committed = false;
+      DatabaseSync.prototype.prepare = function (this: DatabaseSync, sql: string) {
+        if (!committed && sql.includes('FROM snapshots')) {
+          committed = true;
+          store.recordUsagePollResult('anthropic', 'claude', { attemptedAt: NOW_S, status: 'ok', readings: { '7d': reading(30, NOW_S) } });
+        }
+        return prepare.call(this, sql);
+      } as typeof prepare;
+      let during;
+      try {
+        during = readAnthropicStoreSnapshots(dbPath, NOW_S);
+      } finally {
+        DatabaseSync.prototype.prepare = prepare;
+      }
+      assert.equal(committed, true);
+      assert.notDeepEqual(readAnthropicStoreSnapshots(dbPath, NOW_S), before);
+      assert.deepEqual(during, before);
+    } finally {
+      store.close();
+    }
+  });
+
   it('excludes archived polls and C-swap import snapshots from persisted projections', () => {
     const dbPath = join(mkdtempSync(join(tmpdir(), 'qlb-anthropic-view-')), 'qlb.db');
     const store = openStore(dbPath);

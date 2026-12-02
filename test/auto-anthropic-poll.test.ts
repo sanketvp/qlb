@@ -1502,4 +1502,40 @@ describe('the five_hour window of a Claude usage response', () => {
     assert.equal(status.noFiveHourLimit, undefined);
     assert.notEqual(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
   });
+
+  async function racePolls(firstStartS: number, secondStartS: number) {
+    const f = await fixture();
+    f.store.writeUsagePollPlans('anthropic', {
+      active: { nextDueAt: firstStartS, pollIntervalS: 300 },
+      inactive: { nextDueAt: NOW + 3600, pollIntervalS: 300 },
+    });
+    let releaseFirst!: (value: { status: number; body: string }) => void;
+    let firstAwaitsUsage!: () => void;
+    const awaitingUsage = new Promise<void>((resolve) => { firstAwaitsUsage = resolve; });
+    f.now(firstStartS);
+    const firstDeps = f.deps();
+    firstDeps.getUsage = async () => {
+      firstAwaitsUsage();
+      return new Promise((resolve) => { releaseFirst = resolve; });
+    };
+    const first = pollAnthropic(firstDeps);
+    await awaitingUsage;
+    f.now(secondStartS);
+    f.response({ status: 200, body: JSON.stringify({ five_hour: null, seven_day: { utilization: 30 } }) });
+    await pollAnthropic(f.deps());
+    const committed = f.store.listUsagePolls('anthropic').active;
+    releaseFirst({ status: 200, body: JSON.stringify({ five_hour: { utilization: 80 }, seven_day: { utilization: 10 } }) });
+    await first;
+    return { f, committed };
+  }
+
+  for (const [name, firstStartS] of [['an earlier second', NOW - 1], ['the same second', NOW]] as const) {
+    it(`keeps a newer poll when one started in ${name} completes late`, async () => {
+      const { f, committed } = await racePolls(firstStartS, NOW);
+      assert.deepEqual(f.store.listUsagePolls('anthropic').active, committed);
+      assert.deepEqual(Object.keys(f.store.getAllSnapshots('active')), ['7d']);
+      assert.equal(f.store.getAllSnapshots('active')['7d']?.usedPct, 30);
+      assert.equal(current(f).fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+    });
+  }
 });
