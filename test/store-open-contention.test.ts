@@ -82,8 +82,7 @@ async function abortAndDrain(dir: string, children: ChildProcess[]): Promise<voi
   } catch {
     // Directory may already have been removed after every child exited.
   }
-  await Promise.all(children.map((child) => collectChild(child, { deadlineMs: 3000 })
-    .catch(() => collectChild(child, { deadlineMs: 3000 }))));
+  await Promise.allSettled(children.map((child) => collectChild(child, { deadlineMs: 3000 })));
 }
 
 function holderOptions(dir: string, dbPath: string, mode: 'finite' | 'hold-until-outcome') {

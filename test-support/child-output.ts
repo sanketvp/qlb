@@ -67,6 +67,7 @@ export function collectChild(
   });
   return new Promise((resolve, reject) => {
     let grace: NodeJS.Timeout | undefined;
+    let overdue = false;
     const finish = (settle: () => void) => {
       clearTimeout(deadline);
       clearTimeout(grace);
@@ -74,13 +75,16 @@ export function collectChild(
       for (const pipe of pipes(child)) pipe.destroy();
       settle();
     };
+    const fail = () => finish(() => reject(new Error(`child pid ${child.pid} did not exit within ${deadlineMs} ms`)));
     const deadline = setTimeout(() => {
       if (state.exited) return finish(() => resolve(outcome()));
+      overdue = true;
       kill(child);
-      finish(() => reject(new Error(`child pid ${child.pid} did not exit within ${deadlineMs} ms`)));
+      grace = setTimeout(fail, graceMs);
     }, deadlineMs);
     const check = () => {
       if (state.error) finish(() => reject(state.error));
+      else if (overdue) { if (state.exited) fail(); }
       else if (state.closed) finish(() => resolve(outcome()));
       else if (state.exited && !grace) grace = setTimeout(() => finish(() => resolve(outcome())), graceMs);
     };

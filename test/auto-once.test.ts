@@ -27,7 +27,6 @@ import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeCon
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 
-
 function testEnv(home: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return { ...process.env, ...extra, QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
 }

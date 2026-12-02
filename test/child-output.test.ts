@@ -31,7 +31,6 @@ process.exit(3);`);
   it('fails with the pid and deadline when the child never exits, and kills it', { timeout: 4_000 }, async () => {
     const child = node('setTimeout(() => {}, 5000)');
     await assert.rejects(collectChild(child, { deadlineMs: 300 }), new RegExp(`pid ${child.pid} did not exit within 300 ms`));
-    if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
     assert.equal(child.signalCode, 'SIGKILL');
   });
 
