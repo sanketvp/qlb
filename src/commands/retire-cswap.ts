@@ -136,6 +136,7 @@ export function productionDependencies(
     fsyncArchive: (path) => {
       fsyncFileSync(path);
       fsyncDirSync(dirname(path));
+      fsyncDirSync(dirname(dirname(path)));
     },
     effects: {
       drainCswap: () => runRetirementDrain(agent),

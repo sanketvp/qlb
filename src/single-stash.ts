@@ -118,10 +118,9 @@ async function ensureStashFileDirectory(
   directorySync?: (path: string) => Promise<void> | void,
 ): Promise<string> {
   const directory = stashFileDirectory(root, provider);
-  const created = await mkdir(directory, { recursive: true, mode: 0o700 });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
   chmodBestEffort(directory, 0o700);
-  // recordStash creates root before this point. Persist its new child entry too.
-  if (created !== undefined) await fsyncDirectory(root, directorySync);
+  await fsyncDirectory(root, directorySync);
   return directory;
 }
 

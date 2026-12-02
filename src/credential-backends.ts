@@ -217,6 +217,7 @@ export function ensurePrivateDir(dir: string): void {
 
 function atomicWritePrivate(path: string, contents: string): void {
   ensurePrivateDir(dirname(path));
+  fsyncDirSync(dirname(dirname(path)));
   atomicWriteText(path, contents, {
     mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: fsyncDirSync,
   });
