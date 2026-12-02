@@ -31,7 +31,7 @@ import { sharedSingleGrantCoords, type RollbackDecision } from '../src/single-gr
 import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, writePiAuthBackup } from '../src/pi-auth-backup';
 import { canonicalDigest, keychainDigest, restoreRecordFor } from '../src/pi-handback-source';
 import { bindDetectAndResync } from '../src/native-resync';
-import { hasLegacyPiOwnerEntry } from '../src/pi-migrate';
+import { hasLegacyPiOwnerEntry, withPiAuthLock } from '../src/pi-migrate';
 import { isPiPlaceholder } from '../src/pi-placeholder';
 import { openStore } from '../src/store';
 import { seedActiveSlots } from '../test-support/adoption-slots';
@@ -6155,8 +6155,9 @@ describe('Pi auth.json and staging writes are atomic and durable (SAN-238, SAN-2
   const placeholderWritten = (h: Harness) =>
     isPiPlaceholder((JSON.parse(readFileSync(h.authPath, 'utf8')) as Record<string, unknown>).xai);
 
-  it('commit writes the placeholder through a symlinked auth.json', async () => {
-    const h = setup('xai');
+  it('a later commit on a once-symlinked auth.json waits for the lock Pi takes on its target', async () => {
+    const authLockTiming = { retries: 0 };
+    const h = setup('xai', new MockKeychain(), { authLockTiming });
     try {
       const target = join(h.dir, 'pi-real', 'auth.json');
       mkdirSync(dirname(target), { mode: 0o700 });
@@ -6165,8 +6166,13 @@ describe('Pi auth.json and staging writes are atomic and durable (SAN-238, SAN-2
       h.mig.stage();
       await h.mig.rehearse(mockRehearse([]));
       h.mig.commit();
-      assert.equal(lstatSync(h.authPath).isSymbolicLink(), true, 'the symlink is kept');
-      assert.equal(isPiPlaceholder((JSON.parse(readFileSync(target, 'utf8')) as Record<string, unknown>).xai), true);
+      const kimi = createSingleGrantMigration(h.store, h.kc, 'kimi-coding', h.authPath, h.ownerPath, 'kimi-coding', { authLockTiming });
+      kimi.stage();
+      await kimi.rehearse(mockRehearse([]));
+      withPiAuthLock(realpathSync(h.authPath), () => {
+        assert.throws(() => kimi.commit(), /pi-auth-locked/);
+      });
+      assert.notEqual(h.store.getMigration('pi-kimi-coding')?.state, 'QLB_OWNED');
     } finally {
       h.cleanup();
     }

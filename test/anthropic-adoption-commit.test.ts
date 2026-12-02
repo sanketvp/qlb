@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -12,6 +12,7 @@ import { doctorQlb } from '../src/diagnostics';
 import { PROOF_FRESH_MS, assessAnthropicForwardAdmission } from '../src/anthropic-forward-admission';
 import { MockKeychain } from '../src/keychain';
 import { Migration, PI_POOL_STORE, projectMigrationStatusDetail, type MigrationConfig } from '../src/migration';
+import { isPiPlaceholder } from '../src/pi-placeholder';
 import { openStore, type Store } from '../src/store';
 import { seedActiveSlots } from '../test-support/adoption-slots';
 
@@ -87,6 +88,37 @@ function refuseCommit(live: Live): Error & { exitCode?: number } {
 }
 
 describe('anthropic commit adoption', () => {
+  it('commit does not reach QLB_OWNED until the Pi placeholder\'s directory entry is synced, retries included (SAN-260)', async () => {
+    let failSync = true;
+    const placeholderWritten = (dir: string) => {
+      try {
+        return isPiPlaceholder((JSON.parse(readFileSync(join(dir, 'auth.json'), 'utf8')) as Record<string, unknown>).anthropic);
+      } catch {
+        return false;
+      }
+    };
+    let authDir: string | undefined;
+    const live = openReady({
+      fsyncDirectory: (path) => {
+        if (failSync && authDir !== undefined && realpathSync(path) === realpathSync(authDir) && placeholderWritten(authDir)) {
+          throw new Error('fixture placeholder directory sync failure');
+        }
+      },
+    });
+    authDir = live.dir;
+    try {
+      await rehearse(live);
+      assert.throws(() => live.mig.commit(), /fixture placeholder directory sync failure/);
+      assert.throws(() => live.mig.resume(), /fixture placeholder directory sync failure/);
+      assert.notEqual(live.mig.status().state, 'QLB_OWNED');
+      failSync = false;
+      live.mig.resume();
+      assert.equal(live.mig.status().state, 'QLB_OWNED');
+    } finally {
+      live.close();
+    }
+  });
+
   it('commit refuses adoption-mismatch when active login changes between rehearse and commit', async () => {
     const live = openReady({
       beforeFinalPublicationAdmission: () => {
