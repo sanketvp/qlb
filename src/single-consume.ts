@@ -81,8 +81,9 @@ export interface SingleConsumeDeps {
   /**
    * Executes the provider POST; never supplied by production tests without a fake.
    * The signal aborts when a generic-held POST loses its refresh lease.
+   * A provider that retries the POST calls `beforeRetry` before each retry.
    */
-  refresh: (credential: OAuthCredential, opts?: { signal?: AbortSignal }) => Promise<SingleRefreshResult>;
+  refresh: (credential: OAuthCredential, opts?: { signal?: AbortSignal; beforeRetry?: () => void }) => Promise<SingleRefreshResult>;
   /** Best-effort audit edge, called only after the replacement is durable. */
   onLineage?: (row: { provider: SingleConsumeProvider; fromFp: string; toFp: string }) => void;
   onDead?: (provider: SingleConsumeProvider) => void;
@@ -313,6 +314,9 @@ export async function consumeSingleCredential(
   const now = deps.now ?? Date.now;
   const lock = deps.lock ?? defaultSingleConsumeLock(home);
   const dueWithinMs = deps.dueWithinMs ?? GATE_FRESHEN_MS;
+  const assertHelperUsable = (): void => {
+    try { keychain.assertHelperUsable?.(); } catch { throw new SingleConsumeFailure('helper-unusable'); }
+  };
   return lock.withLock(provider, async () => {
     for (;;) {
     // A generic-held item may not spend a refresh token unless W2 admits it.
@@ -359,7 +363,7 @@ export async function consumeSingleCredential(
     if (winnerFor(snapshot, current.credential, now()) || current.credential.expires - now() > dueWithinMs) {
       return { credential: current.credential, outcome: 'winner' };
     }
-    try { keychain.assertHelperUsable?.(); } catch { throw new SingleConsumeFailure('helper-unusable'); }
+    assertHelperUsable();
 
     const consumedFp = credentialLineage(current.credential);
     const consumedContentFingerprint = contentFingerprint(current.bytes);
@@ -408,7 +412,7 @@ export async function consumeSingleCredential(
     let result: SingleConsumeResult | typeof RELOOP;
     try {
     result = await deferTermination(async (): Promise<SingleConsumeResult | typeof RELOOP> => {
-      const refreshed = await deps.refresh(current.credential, { signal: leaseAbort.signal });
+      const refreshed = await deps.refresh(current.credential, { signal: leaseAbort.signal, beforeRetry: assertHelperUsable });
       if (refreshed.kind === 'dead') {
         // invalid_grant after the lease was lost or G moved is a lost race, not a revocation.
         if (baseline && (leaseAbort.signal.aborted
@@ -524,7 +528,7 @@ export async function consumeKimiCodingCredential(
     keychain,
     refresh: (credential, opts) => refreshKimiCodingCredential(credential, {
       transport: deps.transport ?? { request: fetchTransport }, now: deps.now, sleep: deps.sleep, signal: opts?.signal,
-      oauthHost: env.KIMI_CODE_OAUTH_HOST ?? env.KIMI_OAUTH_HOST,
+      beforeRetry: opts?.beforeRetry, oauthHost: env.KIMI_CODE_OAUTH_HOST ?? env.KIMI_OAUTH_HOST,
     }),
   }));
 }

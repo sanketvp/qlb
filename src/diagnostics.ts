@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import {
+  CodesignIncompleteError,
   inspectHelperSigning as inspectHelperSigningAt,
   verifyHelperIdentity,
   type CodesignSpawn,
@@ -838,17 +839,27 @@ export async function doctorQlb(
   ));
   if (hostPlatform === 'darwin') {
     const configValue = options.configReader ?? ((key: string) => recordedConfig.get(key) ?? null);
-    const signing = (options.helperSigning ?? inspectHelperSigning)();
     const helperResult = configValue('keychain.helperCheckResult');
     const helperPrompted = configValue('keychain.helperCheckPrompted') === 'true';
     const helperAt = Number(configValue('keychain.helperCheckAt'));
     const helperHash = configValue('keychain.helperCheckBinaryHash');
     const helperIdentityHash = configValue('keychain.helperCheckIdentityHash');
-    const identityVerification = helperIdentityHash === null
-      ? null
-      : (options.helperIdentityVerifier ?? verifyHelperIdentity)(defaultKeychainHelperPath(), helperIdentityHash);
+    let signing: HelperSigningState | null = null;
+    let identityVerification: HelperIdentityVerification | null = null;
+    let incomplete: CodesignIncompleteError | undefined;
+    try {
+      signing = (options.helperSigning ?? inspectHelperSigning)();
+      identityVerification = helperIdentityHash === null
+        ? null
+        : (options.helperIdentityVerifier ?? verifyHelperIdentity)(defaultKeychainHelperPath(), helperIdentityHash);
+    } catch (error) {
+      if (!(error instanceof CodesignIncompleteError)) throw error;
+      incomplete = error;
+    }
     const recent = Number.isFinite(helperAt) && helperAt > 0 && (options.now ?? Date.now)() - helperAt <= HELPER_CHECK_MAX_AGE_MS;
-    if (helperIdentityHash !== null && !identityVerification!.trusted) {
+    if (incomplete) {
+      checks.push({ name: 'keychain:helper', level: 'FAIL', message: incomplete.message });
+    } else if (helperIdentityHash !== null && !identityVerification!.trusted) {
       checks.push({ name: 'keychain:helper', level: 'FAIL', message: `pinned helper identity does not verify: ${identityVerification!.reason}` });
     } else if (helperIdentityHash === null && (!signing || signing.authority !== 'QLB Keychain Helper')) {
       checks.push({ name: 'keychain:helper', level: 'FAIL', message: 'signed QLB Keychain Helper binary is missing or its identity does not match' });
@@ -870,6 +881,8 @@ export async function doctorQlb(
     const liveHash = configValue('keychain.liveItemsAuthorizedIdentityHash');
     if (readAuthorizedAt === null || readHash === null) {
       checks.push({ name: 'keychain:live-items-authorized', level: 'WARN', message: 'unknown: live Keychain item authorization has not been evaluated' });
+    } else if (incomplete && !signing) {
+      checks.push({ name: 'keychain:live-items-authorized', level: 'FAIL', message: incomplete.message });
     } else if (!signing || readHash !== signing.identityHash || (liveAuthorizedAt !== null && liveHash !== signing.identityHash)) {
       checks.push({ name: 'keychain:live-items-authorized', level: 'FAIL', message: 'live Keychain authorization was recorded for a different helper identity' });
     } else {

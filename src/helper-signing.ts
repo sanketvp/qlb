@@ -16,19 +16,54 @@ export interface HelperSigningState {
 export type CodesignSpawn = (
   command: string,
   args: string[],
-  options: { encoding: 'utf8'; timeout: number },
-) => { status: number | null; stdout?: string | Buffer; stderr?: string | Buffer };
+  options: { encoding: 'utf8'; timeout: number; killSignal: 'SIGKILL' },
+) => {
+  status: number | null;
+  signal?: NodeJS.Signals | null;
+  error?: Error;
+  stdout?: string | Buffer;
+  stderr?: string | Buffer;
+};
 
-/** Validates the code signature and reads its metadata; no Keychain values are read. */
+/** codesign did not finish, so the helper's trust is unknown rather than refused. */
+export class CodesignIncompleteError extends Error {
+  readonly code = 'CODESIGN_INCOMPLETE';
+  readonly exitCode = 3;
+
+  constructor(detail: string) {
+    super(`helper check incomplete: codesign ${detail}; retry`);
+    this.name = 'CodesignIncompleteError';
+  }
+}
+
+/** Returns only a run that exited on its own; every other run throws CodesignIncompleteError. */
+function runCodesign(spawn: CodesignSpawn, args: string[]): ReturnType<CodesignSpawn> {
+  let result: ReturnType<CodesignSpawn>;
+  try {
+    // SIGKILL: spawnSync waits for the child to exit, so a child that ignores SIGTERM would outlive the bound.
+    result = spawn('/usr/bin/codesign', args, { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS, killSignal: 'SIGKILL' });
+  } catch (error) {
+    throw new CodesignIncompleteError(`failed to run (${error instanceof Error ? error.name : typeof error})`);
+  }
+  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ETIMEDOUT') throw new CodesignIncompleteError(`timed out after ${CODESIGN_TIMEOUT_MS / 1_000} s`);
+  if (result.error) throw new CodesignIncompleteError(`failed to run (${code ?? result.error.name})`);
+  if (result.signal || result.status === null) throw new CodesignIncompleteError(`was stopped by ${result.signal ?? 'an unknown signal'}`);
+  return result;
+}
+
+/**
+ * Validates the code signature and reads its metadata; no Keychain values are read.
+ * Returns null for a helper codesign refuses; throws CodesignIncompleteError when codesign does not finish.
+ */
 export function inspectHelperSigning(
   path: string,
   spawn: CodesignSpawn = spawnSync,
 ): HelperSigningState | null {
   if (!existsSync(path)) return null;
-  const verification = spawn('/usr/bin/codesign', ['--verify', '--strict', path], { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS });
-  if (verification.status !== 0) return null;
+  if (runCodesign(spawn, ['--verify', '--strict', path]).status !== 0) return null;
   // Authority needs -vv and CDHash needs -vvv on current macOS codesign output.
-  const result = spawn('/usr/bin/codesign', ['-d', '-vvv', '-r-', path], { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS });
+  const result = runCodesign(spawn, ['-d', '-vvv', '-r-', path]);
   if (result.status !== 0) return null;
   const details = `${result.stdout?.toString() ?? ''}\n${result.stderr?.toString() ?? ''}`;
   const authority = /^Authority=(.+)$/m.exec(details)?.[1]?.trim();
@@ -41,7 +76,10 @@ export type HelperIdentityVerification =
   | { trusted: true }
   | { trusted: false; reason: string };
 
-/** Verifies the helper's exact pinned leaf identity using codesign's requirement evaluator. */
+/**
+ * Verifies the helper's exact pinned leaf identity using codesign's requirement evaluator.
+ * Throws CodesignIncompleteError when codesign does not finish.
+ */
 export function verifyHelperIdentity(
   path: string,
   pin: string,
@@ -51,14 +89,7 @@ export function verifyHelperIdentity(
     return { trusted: false, reason: 'pinned helper identity is invalid' };
   }
   if (!existsSync(path)) return { trusted: false, reason: 'helper is missing' };
-  try {
-    const verification = spawn('/usr/bin/codesign', [
-      '--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, path,
-    ], { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS });
-    return verification.status === 0
-      ? { trusted: true }
-      : { trusted: false, reason: 'pinned leaf certificate did not verify' };
-  } catch {
-    return { trusted: false, reason: 'pinned leaf certificate did not verify' };
-  }
+  return runCodesign(spawn, ['--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, path]).status === 0
+    ? { trusted: true }
+    : { trusted: false, reason: 'pinned leaf certificate did not verify' };
 }

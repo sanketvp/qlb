@@ -32,6 +32,8 @@ export async function refreshKimiCodingCredential(
     oauthHost?: string;
     /** An aborted signal stops the retry chain; the in-flight request gets it too. */
     signal?: AbortSignal;
+    /** Runs immediately before each retried POST; a throw stops the chain unsent. */
+    beforeRetry?: () => void;
   },
 ): Promise<OAuthRefreshResult> {
   const oauthHost = (deps.oauthHost ?? KIMI_CODING_OAUTH_HOST).replace(/\/+$/, '');
@@ -39,6 +41,7 @@ export async function refreshKimiCodingCredential(
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
     if (attempt > 0) await (deps.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(1000 * 2 ** (attempt - 1));
     if (deps.signal?.aborted) return { kind: 'transient' };
+    if (attempt > 0) deps.beforeRetry?.();
     try {
       response = await deps.transport.request({
         url: `${oauthHost}/api/oauth/token`,
