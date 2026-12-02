@@ -2423,7 +2423,7 @@ export class Store {
             last_status = excluded.last_status`)
           .run(provider, accountId, result.attemptedAt, status);
       } else if (result.readings) {
-        // An Anthropic poll reports every window the account has, so it replaces the earlier ones.
+        // A successful Anthropic poll supersedes every earlier window reading, even one from the same second.
         if (provider === 'anthropic') {
           this.db.prepare("DELETE FROM snapshots WHERE account_id = ? AND source = 'provider-poll'").run(accountId);
         }
