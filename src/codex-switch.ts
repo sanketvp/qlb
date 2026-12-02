@@ -372,7 +372,7 @@ export async function observeLiveCodex(
       };
     }
     if (attribution.action === 'unclaimed') {
-      return { outcome: 'refused', reason: await refuseUnclaimedLogin(deps, assertHeld, live.doc) };
+      return { outcome: 'refused', reason: await stashUnclaimedAndClearActive(deps, assertHeld, live.doc) };
     }
     if (attribution.action === 'slot-split'
       || (attribution.action === 'drift' && attribution.disposition === 'slot-split')) {
@@ -516,8 +516,7 @@ async function stashUnclaimed(
   }
 }
 
-/** Stashes a live login no slot claims and clears active_login, under the caller's locks. */
-export async function refuseUnclaimedLogin(
+export async function stashUnclaimedAndClearActive(
   deps: Pick<CodexSwitchDeps, 'slots' | 'now' | 'store'>,
   assertHeld: () => void,
   live: CodexAuthDocument,
@@ -533,13 +532,11 @@ interface AttributeAndStashInput {
   target: { accountId: string; document: CodexAuthDocument; fingerprint: string | undefined };
   activeSlotId: string;
   live: CodexAuthDocument;
-  /** §3's aliveBefore: the sessions recorded at publication, or those on the switch row a fence names. */
   recordedSessions: CodexProcess[] | { switchId: number };
   slotHeads: Map<string, string | null>;
   beforeSave?: AttributeLiveDocumentInput['beforeSave'];
 }
 
-/** Attributes a live login seen after publication, stashes it when unclaimed, and re-reads the slot heads it can move. */
 async function attributeAndStash(
   deps: CodexSwitchDeps,
   assertHeld: () => void,

@@ -4,7 +4,7 @@ import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint,
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised } from './cc-locks';
 import { consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
 import { codexIdentityParts, holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
-import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, refuseUnclaimedLogin, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
+import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, stashUnclaimedAndClearActive, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
 
 const NEAR_EXPIRY_MS = 5 * 60_000;
 
@@ -485,7 +485,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
           throw error;
         }
         if (externalAction === 'unclaimed') {
-          return { status: 'refused', reason: await refuseUnclaimedLogin(deps, assertHeld, postPublish.doc) };
+          return { status: 'refused', reason: await stashUnclaimedAndClearActive(deps, assertHeld, postPublish.doc) };
         }
       }
       const activeAfterObserve = deps.store.getCodexActiveLogin();
@@ -623,7 +623,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
           const action = await attributeCodexWon(deps, assertHeld, active, live.doc);
           if (action === 'drift') return finish({ status: 'drift', accountId: deps.store.getCodexActiveLogin() });
           if (action === 'unclaimed') {
-            return finish({ status: 'refused', reason: await refuseUnclaimedLogin(deps, assertHeld, live.doc) });
+            return finish({ status: 'refused', reason: await stashUnclaimedAndClearActive(deps, assertHeld, live.doc) });
           }
           if (action === 'wiped') return finish({ status: 'refused', reason: 'wiped' });
           if (action === 'slot-split') return finish({ status: 'refused', reason: 'slot-split' });
