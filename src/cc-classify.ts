@@ -202,8 +202,6 @@ export function classifyOutgoingCredential(
   const slot = resolvedSlot(input.slots, resolved);
   if (slot?.accountId === outgoing.accountId) return { kind: 'own-rotated', foreignSlotId: null };
   if (slot === null) {
-    // A positive alien requires a complete identity. A partial profile is an
-    // unknown owner: the switch adopts it only on lineage evidence.
     return hasCompleteIdentity(resolved)
       ? { kind: 'alien', foreignSlotId: null }
       : { kind: 'unresolved', foreignSlotId: null };

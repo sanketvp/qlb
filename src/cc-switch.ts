@@ -255,7 +255,7 @@ export function sameAccountCredential(left: string | null, right: string | null)
     && JSON.stringify(canonicalAccountCredential(leftCredential, true)) === JSON.stringify(canonicalAccountCredential(rightCredential, true));
 }
 
-function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCopy: string | null, live: string, ownerProven: boolean): 'adopt' | 'keep' | 'unordered' | 'unattributed' {
+function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCopy: string | null, live: string, kind: 'own-family' | 'own-rotated' | 'unresolved'): 'adopt' | 'keep' | 'unordered' | 'unattributed' {
   const liveFp = credentialFingerprint(live);
   const keychainFp = keychainCopy === null ? null : credentialFingerprint(keychainCopy);
   const recordedFp = slot.fingerprint;
@@ -269,7 +269,7 @@ function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCo
     return order === 'forward' ? 'keep' : 'adopt';
   }
   if (isAncestor(liveFp, recordedFp)) return 'keep';
-  return ownerProven || liveFp === recordedFp || isAncestor(recordedFp, liveFp) ? 'adopt' : 'unattributed';
+  return kind !== 'unresolved' || liveFp === recordedFp || isAncestor(recordedFp, liveFp) ? 'adopt' : 'unattributed';
 }
 
 export function targetOauthAccount(configJson: string | null | undefined, accountId: string): JsonObject | null {
@@ -609,7 +609,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           };
           if (classified.kind === 'own-family' || classified.kind === 'own-rotated' || classified.kind === 'unresolved') {
             if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
-            const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive, classified.kind !== 'unresolved');
+            const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive, classified.kind);
             if (adoption === 'unordered') {
               warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Use Claude Code once so it renews its login, logging in again if it asks, then switch again or run \`qlb claude add --replace ${from}\``);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
