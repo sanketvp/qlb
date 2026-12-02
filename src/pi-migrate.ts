@@ -206,6 +206,7 @@ export function underAuthLock<T>(lock: NonNullable<PiMigrateDeps['withAuthLock']
     throw error;
   }
 }
+export const PI_AUTH_LOCK_STALE_MS = 30_000;
 interface AuthLockOwner { pid: number; nonce: string; }
 const LEGACY_LOCK_OWNER = 'qlb-lock-owner.json';
 function ownerRecordName(owner: AuthLockOwner): string { return `qlb-lock-owner.${owner.pid}.${owner.nonce}`; }
@@ -241,7 +242,8 @@ function claimableLock(lock: string, staleMs: number, now: () => number): { reco
   const records = lockRecords(lock);
   if (records === null) return undefined;
   const directory = lockDirectory(lock);
-  if (directory === null || now() - directory.mtimeMs <= staleMs) return undefined;
+  const threshold = records.length === 0 ? Math.max(staleMs, PI_AUTH_LOCK_STALE_MS) : staleMs;
+  if (directory === null || now() - directory.mtimeMs <= threshold) return undefined;
   const liveOwner = records.some((name) => {
     const owner = recordOwner(lock, name);
     return owner !== null && !ownerIsDead(owner);

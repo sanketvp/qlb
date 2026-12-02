@@ -1400,14 +1400,14 @@ describe('Pi migration S58 credential-first barrier', () => {
     } finally { h.cleanup(); }
   });
 
-  const lockWithoutLiveOwner: Array<{ name: string; plant(lock: string): void }> = [
+  const recordedLockWithoutLiveOwner: Array<{ name: string; plant(lock: string): void }> = [
     { name: 'dead owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'dead' })) },
-    { name: 'no owner', plant: () => {} },
     { name: 'unreadable owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), '{') },
   ];
+  const lockWithoutLiveOwner = [...recordedLockWithoutLiveOwner, { name: 'no owner', plant: () => {} }];
 
-  it('takes over a lock with no live owner only once it is older than staleMs, as a live Pi lock has no QLB owner', () => {
-    for (const fixture of lockWithoutLiveOwner) {
+  it('takes over a QLB-recorded lock with no live owner only once it is older than staleMs', () => {
+    for (const fixture of recordedLockWithoutLiveOwner) {
       for (const { ageMs, enters } of [{ ageMs: 0, enters: false }, { ageMs: 2_000, enters: true }]) {
         const h = setup();
         try {
@@ -1425,6 +1425,45 @@ describe('Pi migration S58 credential-first barrier', () => {
     }
   });
 
+  it('never takes a Pi lock that Pi keeps refreshing on its 15 s cadence through a 20 s hold', () => {
+    for (const timing of [{}, { staleMs: 1_000 }]) {
+      const h = setup();
+      try {
+        const lock = `${h.paths.authJsonPath}.lock`;
+        const acquiredAt = Math.floor(Date.now() / 1_000) * 1_000;
+        mkdirSync(lock);
+        const piLock = statSync(lock).ino;
+        const entered: number[] = [];
+        for (let heldMs = 0; heldMs <= 20_000; heldMs += 500) {
+          if (heldMs % 15_000 === 0 && existsSync(lock)) utimesSync(lock, new Date(acquiredAt + heldMs), new Date(acquiredAt + heldMs));
+          try {
+            withPiAuthLock(h.paths.authJsonPath, () => { entered.push(heldMs); }, { ...timing, retries: 0, retryMs: 1, now: () => acquiredAt + heldMs });
+          } catch (error) { if ((error as { code?: unknown }).code !== 'pi-auth-locked') throw error; }
+        }
+        assert.deepEqual({ entered, piLockKept: existsSync(lock) && statSync(lock).ino === piLock }, { entered: [], piLockKept: true }, JSON.stringify(timing));
+      } finally { h.cleanup(); }
+    }
+  });
+
+  it('takes an abandoned Pi lock only once it is older than Pi\'s own 30 s stale time', () => {
+    for (const timing of [{}, { staleMs: 1_000 }]) {
+      for (const { ageMs, enters } of [{ ageMs: 20_000, enters: false }, { ageMs: 30_000, enters: false }, { ageMs: 30_001, enters: true }]) {
+        const h = setup();
+        try {
+          const lock = `${h.paths.authJsonPath}.lock`;
+          const abandonedAt = Math.floor(Date.now() / 1_000) * 1_000;
+          mkdirSync(lock);
+          utimesSync(lock, new Date(abandonedAt), new Date(abandonedAt));
+          let entered = false;
+          try {
+            withPiAuthLock(h.paths.authJsonPath, () => { entered = true; }, { ...timing, retries: 0, retryMs: 1, now: () => abandonedAt + ageMs });
+          } catch (error) { if ((error as { code?: unknown }).code !== 'pi-auth-locked') throw error; }
+          assert.equal(entered, enters, `${JSON.stringify(timing)}, ${ageMs} ms old`);
+        } finally { h.cleanup(); }
+      }
+    }
+  });
+
   it('neither enters nor removes the lock Pi makes when Pi takes over the same stale lock mid-takeover, even on a reused inode', () => {
     const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
     const mutators = ['rmdirSync', 'unlinkSync', 'writeFileSync', 'utimesSync', 'renameSync', 'rmSync'];
@@ -1434,7 +1473,7 @@ describe('Pi migration S58 credential-first barrier', () => {
       try {
         const lock = `${h.paths.authJsonPath}.lock`;
         mkdirSync(lock); fixture.plant(lock);
-        const old = new Date(Date.now() - 2_000);
+        const old = new Date(Date.now() - 60_000);
         utimesSync(lock, old, old);
         let piLock: number | undefined;
         const piTakesOverOnceEmpty = () => {
@@ -1576,7 +1615,7 @@ describe('Pi migration S58 credential-first barrier', () => {
       try {
         const lock = `${h.paths.authJsonPath}.lock`; const race = join(h.dir, 'race');
         mkdirSync(race); mkdirSync(lock); fixture.plant(lock);
-        utimesSync(lock, new Date(Date.now() - 2_000), new Date(Date.now() - 2_000));
+        utimesSync(lock, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
         const run = (script: string) => new Promise<{ code: number | null; output: string }>((resolveChild, rejectChild) => {
           const proc = spawn(process.execPath, ['-e', script], {
             env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: h.dir, HOME: h.dir, PI_MIGRATE_MODULE: join(process.cwd(), 'dist-test', 'src', 'pi-migrate.js'), PI_AUTH: h.paths.authJsonPath, PI_RACE: race },
