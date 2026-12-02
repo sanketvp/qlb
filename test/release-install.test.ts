@@ -32,7 +32,7 @@ import {
 import { runReleaseCommand } from '../src/commands/release';
 import { releaseCurrentCheck } from '../src/checks/release-current';
 import type { CommandContext } from '../src/registry';
-import { openStore } from '../src/store';
+import { backupBeforeMigrate, openStore, verifyBackup } from '../src/store';
 
 const QLB_HELPER_SIGNING = {
   authority: 'QLB Keychain Helper', binaryHash: 'a'.repeat(40), identityHash: 'b'.repeat(40),
@@ -93,6 +93,14 @@ function compiledSource(dir: string, sha: string): string {
   cpSync(join(repo, 'node_modules', 'yaml'), join(source, 'node_modules', 'yaml'), { recursive: true });
   writeFileSync(join(source, 'dist', '.build-sha'), buildStamp(sha, false, shippedBuildDigest(source)));
   return source;
+}
+
+function openStoreInChild(root: string, dbPath: string) {
+  return spawnSync(process.execPath, ['-e', 'require(process.argv[1]).openStore(process.argv[2]).close()',
+    join(__dirname, '..', 'src', 'store.js'), dbPath], {
+    encoding: 'utf8',
+    env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+  });
 }
 
 describe('release install (AC45)', () => {
@@ -202,6 +210,258 @@ describe('release install (AC45)', () => {
     } finally {
       restored.close();
     }
+  });
+
+  it('installs while another process keeps writing to the database', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-live-writer-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const startedPath = join(root, 'writer-started');
+    const stopPath = join(root, 'stop-writer');
+    const seeded = new DatabaseSync(dbPath);
+    seeded.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE rows (id INTEGER PRIMARY KEY AUTOINCREMENT, value TEXT);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+      INSERT INTO rows (value) SELECT hex(zeroblob(100)) FROM n`);
+
+    const writer = spawn(process.execPath, ['-e', `
+      const { existsSync, writeFileSync } = require('node:fs');
+      const { DatabaseSync } = require('node:sqlite');
+      const [dbPath, startedPath, stopPath] = process.argv.slice(1);
+      const db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000');
+      const insert = db.prepare("INSERT INTO rows (value) VALUES ('live')");
+      const timer = setInterval(() => {
+        insert.run();
+        if (!existsSync(startedPath)) writeFileSync(startedPath, 'started');
+        if (!existsSync(stopPath)) return;
+        clearInterval(timer);
+        db.close();
+      }, 1);
+    `, dbPath, startedPath, stopPath], {
+      env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+    });
+    const writerExit = new Promise<number | null>((resolve, reject) => {
+      writer.once('error', reject);
+      writer.once('exit', resolve);
+    });
+    const rowCount = (db: DatabaseSync): number =>
+      (db.prepare('SELECT count(*) AS n FROM rows').get() as { n: number }).n;
+    try {
+      for (let attempts = 0; !existsSync(startedPath); attempts += 1) {
+        assert.ok(attempts < 500, 'writer did not start');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const before = rowCount(seeded);
+      const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+      const after = rowCount(seeded);
+
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      const restored = new DatabaseSync(installed.backupPath!, { readOnly: true });
+      try {
+        const copied = rowCount(restored);
+        assert.ok(copied >= before && copied <= after, `${copied} copied rows outside ${before}..${after}`);
+        assert.equal((restored.prepare('SELECT max(id) AS id FROM rows').get() as { id: number }).id, copied);
+      } finally {
+        restored.close();
+      }
+    } finally {
+      seeded.close();
+      writeFileSync(stopPath, 'stop');
+    }
+    assert.equal(await writerExit, 0, 'no writer may fail because install holds the lock');
+  });
+
+  it('installs while another process holds the write lock throughout', { timeout: 30_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-held-lock-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const seeded = new DatabaseSync(dbPath);
+    seeded.exec('PRAGMA journal_mode = WAL; CREATE TABLE rows (id INTEGER); INSERT INTO rows VALUES (1)');
+    seeded.close();
+    const holder = new DatabaseSync(dbPath);
+    holder.exec('BEGIN IMMEDIATE; INSERT INTO rows VALUES (2)');
+    try {
+      const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      const restored = new DatabaseSync(installed.backupPath!, { readOnly: true });
+      try {
+        assert.equal((restored.prepare('SELECT count(*) AS n FROM rows').get() as { n: number }).n, 1);
+      } finally {
+        restored.close();
+      }
+    } finally {
+      holder.exec('ROLLBACK');
+      holder.close();
+    }
+  });
+
+  it('waits for another process that briefly has exclusive use of the database', { timeout: 30_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-exclusive-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    openStore(dbPath).close();
+    const holder = spawn(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE');
+      process.stdout.write('held');
+      setTimeout(() => { db.exec('COMMIT'); db.close(); }, 1500);
+    `, dbPath], {
+      env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+    });
+    const holderExit = new Promise<number | null>((resolve, reject) => {
+      holder.once('error', reject);
+      holder.once('exit', resolve);
+    });
+    await new Promise<void>((resolve) => holder.stdout.once('data', () => resolve()));
+
+    const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+    assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+    assert.equal(await holderExit, 0);
+  });
+
+  it('never blocks a forced-401 gate claim, and verifies what it copied', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-gate-claim-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    openStore(dbPath).close();
+    const seeded = new DatabaseSync(dbPath);
+    seeded.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+      INSERT INTO decisions (ts, snapshot_json) SELECT i, hex(zeroblob(200)) FROM n`);
+    seeded.close();
+    const claimRow = (path: string): unknown => {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return db.prepare("SELECT value FROM config WHERE key = 'pi.anthropic.forced401'").get();
+      } finally {
+        db.close();
+      }
+    };
+    const runGateClaim = (hour: number) => spawnSync(process.execPath, ['-e', `
+      const [anthropicGate, store, dbPath, hour] = process.argv.slice(1);
+      const opened = require(store).openStore(dbPath);
+      const now = Date.now() + Number(hour) * 3_600_000;
+      if (!require(anthropicGate).claimForced401(opened, 'account', 'fp-' + hour, now)) process.exitCode = 2;
+      opened.close();
+    `, join(__dirname, '..', 'src', 'gate', 'anthropic.js'), join(__dirname, '..', 'src', 'store.js'), dbPath, String(hour)], {
+      encoding: 'utf8',
+      env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: join(root, 'home') },
+    });
+    const claims: Array<ReturnType<typeof runGateClaim>> = [];
+
+    const installed = await installRelease({
+      sourceDir,
+      appDir: join(root, 'app'),
+      sha: 'test-sha',
+      dbPath,
+      backup: (path) => {
+        const claimThenVerify: typeof verifyBackup = (source, copy) => {
+          claims.push(runGateClaim(2));
+          return verifyBackup(source, copy);
+        };
+        const pending = backupBeforeMigrate(path, undefined, claimThenVerify);
+        // SQLite copies 100 pages per event-loop turn, so this lands mid-copy.
+        claims.push(runGateClaim(1));
+        return pending;
+      },
+    });
+
+    assert.deepEqual(claims.map(({ status }) => status), [0, 0], claims.map(({ stderr }) => stderr).join('\n'));
+    assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+    assert.notEqual(claimRow(dbPath), undefined);
+    assert.equal(claimRow(installed.backupPath!), undefined);
+  });
+
+  it('lets a Store open while a later install backs up a database that holds only the helper pin', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-pin-only-'));
+    const sourceDir = sourceBuild(root);
+    const helper = join(sourceDir, 'native', 'keychain-helper', 'build', 'qlb-keychain-helper');
+    const dbPath = join(root, 'qlb.db');
+    mkdirSync(dirname(helper), { recursive: true });
+    writeFileSync(helper, 'fake helper bytes\n');
+    const options = {
+      sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath, ...validHelperVerifier,
+      verifyHelperIdentity: () => ({ trusted: true as const }),
+    };
+    const first = await installRelease(options);
+    assert.equal(first.backupPath, undefined, 'the first install creates the database');
+
+    const opens: Array<ReturnType<typeof openStoreInChild>> = [];
+    const second = await installRelease({
+      ...options,
+      backup: (path) => backupBeforeMigrate(path, undefined, (source, copy) => {
+        opens.push(openStoreInChild(root, path));
+        return verifyBackup(source, copy);
+      }),
+    });
+
+    assert.deepEqual(opens.map(({ status }) => status), [0], opens.map(({ stderr }) => stderr).join('\n'));
+    const restored = new DatabaseSync(second.backupPath!, { readOnly: true });
+    try {
+      assert.deepEqual(
+        restored.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(({ name }) => name),
+        ['config'],
+      );
+    } finally {
+      restored.close();
+    }
+  });
+
+  it('refuses a rollback-journal database without copying it, and installs once a Store has opened it', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-rollback-journal-'));
+    const sourceDir = sourceBuild(root);
+    const appDir = join(root, 'app');
+    const dbPath = join(root, 'qlb.db');
+    const seeded = new DatabaseSync(dbPath);
+    seeded.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)');
+    seeded.close();
+    const options = { sourceDir, appDir, sha: 'test-sha', dbPath };
+
+    await assert.rejects(installRelease(options), /qlb\.db is not in WAL mode; run `qlb why` once to convert it, then retry/);
+    assert.equal(existsSync(join(root, 'backups')), false);
+    assert.equal(existsSync(join(appDir, 'current')), false);
+
+    const opened = openStoreInChild(root, dbPath);
+    assert.equal(opened.status, 0, opened.stderr);
+    await installRelease(options);
+    assert.equal(readlinkSync(join(appDir, 'current')), 'test-sha');
+  });
+
+  it('installs while a Store open has created the database file but not yet written to it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-empty-database-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const opening = new DatabaseSync(dbPath);
+    try {
+      const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+      assert.equal(readlinkSync(installed.currentPath), 'test-sha');
+      assert.equal(installed.backupPath, undefined);
+    } finally {
+      opening.close();
+    }
+  });
+
+  it('installs over a database file whose only transaction was killed before it committed', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-killed-creation-'));
+    const sourceDir = sourceBuild(root);
+    const dbPath = join(root, 'qlb.db');
+    const killed = spawnSync(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA cache_size = 1; BEGIN IMMEDIATE; CREATE TABLE rows (value TEXT); INSERT INTO rows VALUES (hex(zeroblob(100000)))');
+      process.kill(process.pid, 'SIGKILL');
+    `, dbPath]);
+    assert.equal(killed.signal, 'SIGKILL');
+    assert.equal(existsSync(`${dbPath}-journal`), true);
+    assert.ok(lstatSync(dbPath).size > 0);
+
+    const installed = await installRelease({ sourceDir, appDir: join(root, 'app'), sha: 'test-sha', dbPath });
+
+    assert.equal(readlinkSync(installed.currentPath), 'test-sha');
   });
 
   it('ships a present Keychain helper byte-for-byte, executable, and attested', async () => {
@@ -403,6 +663,7 @@ describe('release install (AC45)', () => {
     writeFileSync(helper, 'fake helper bytes\n');
     const before = new DatabaseSync(dbPath);
     before.exec(`
+      PRAGMA journal_mode = WAL;
       CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT);
       CREATE TABLE relogin_events (id INTEGER PRIMARY KEY, detail TEXT, evidence TEXT);
       PRAGMA user_version = 4;
@@ -434,7 +695,7 @@ describe('release install (AC45)', () => {
     mkdirSync(join(appDir, 'previous'), { recursive: true });
     symlinkSync('previous', join(appDir, 'current'));
     const before = new DatabaseSync(dbPath);
-    before.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 7');
+    before.exec('PRAGMA journal_mode = WAL; CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 7');
     before.close();
 
     await assert.rejects(
@@ -460,7 +721,7 @@ describe('release install (AC45)', () => {
     mkdirSync(dirname(helper), { recursive: true });
     writeFileSync(helper, 'fake helper bytes\n');
     const seeded = new DatabaseSync(dbPath);
-    seeded.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 5');
+    seeded.exec('PRAGMA journal_mode = WAL; CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 5');
     seeded.close();
 
     const migrator = spawn(process.execPath, ['-e', `

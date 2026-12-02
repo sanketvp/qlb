@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { adapters } from './adapters';
 import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
-import { CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, phase, phaseForConnection, type LifecycleOperation } from './lifecycle';
+import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, phase, phaseForConnection, type LifecycleOperation } from './lifecycle';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
 import { config, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
@@ -2375,7 +2375,10 @@ export async function runExecutingCommand(
     const operation = lifecycleOperationFor(match.command.name, match.args);
     if (operation != null) {
       const refusal = lifecycleAdmissionCode(context.config.dbPath, operation);
-      if (refusal != null) {
+      // These two recover an interrupted begin, so the command checks its own fence.
+      const ownsBeginFence = refusal === CUTOVER_BEGIN_IN_PROGRESS
+        && (operation === 'cutover-begin' || operation === 'cutover-abort');
+      if (refusal != null && !ownsBeginFence) {
         const guidance = operation === 'lifecycle-close' && refusal === RETIREMENT_IN_PROGRESS
           ? `; ${FINISH_RETIREMENT_FIRST}`
           : operation === 'lifecycle-close' && refusal === CSWAP_RESTORE_PENDING

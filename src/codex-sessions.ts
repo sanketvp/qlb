@@ -345,6 +345,39 @@ export async function processLstart(pid: number, options: CodexSessionsOptions =
   }
 }
 
+type ProcessLiveness = 'alive' | 'dead' | 'unknown';
+
+export function startTime(lstart: string): number | null {
+  const match = /^(\w{3}) (\w{3}) (\d{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(lstart);
+  if (!match) return null;
+  const [, weekday, month, day, time, year] = match;
+  const utc = `${weekday}, ${day.padStart(2, '0')} ${month} ${year} ${time} GMT`;
+  const moment = Date.parse(utc);
+  // Date.parse accepts a wrong weekday and 30 February.
+  return new Date(moment).toUTCString() === utc ? moment : null;
+}
+
+export async function provenLiveness(
+  recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
+  options: CodexSessionsOptions = {},
+): Promise<ProcessLiveness> {
+  try {
+    process.kill(recorded.pid, 0);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ESRCH') return 'dead';
+    if (code !== 'EPERM') return 'unknown';
+  }
+  let lstart: string | null;
+  try { lstart = await processLstart(recorded.pid, options); } catch { return 'unknown'; }
+  const holder = startTime(lstart ?? '');
+  const owner = startTime(recorded.lstart);
+  if (holder === null || owner === null) return 'unknown';
+  if (holder === owner) return 'alive';
+  // A pid is reused only after its holder ended, so the next holder started later.
+  return owner < holder && holder <= Date.now() ? 'dead' : 'unknown';
+}
+
 function notPublished(row: CodexSwitchLogRow): boolean {
   return row.outcome === 'failed' && row.detail === 'not-published' && row.publishedAt === null;
 }

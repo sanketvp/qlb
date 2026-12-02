@@ -910,7 +910,7 @@ Exit codes:
 | Reason | Direction | Meaning |
 |---|---|---|
 | `phase=<state>`, `undo-in-progress` | both | The lifecycle phase does not admit the command. |
-| `cutover-begin-in-progress` | both | A `qlb cutover begin` has not finished (its marker is still set). |
+| `cutover-begin-in-progress` | both | A `qlb cutover begin` has not finished (its marker is still set). Run `qlb cutover abort`: it backs out a begin whose process has ended. It refuses while that process runs. It also refuses when it cannot prove that the process has ended, and then names the next step. |
 | `cswap-process-alive`, `cswap-process-check-failed` | both | A C-swap process is running, or the process check failed (checked before and again under the locks). |
 | `journal-absent`, `journal-malformed` | both | There is no journal, or it can't be read. |
 | `journal-identity-invalid` | both | The journal names slots the slot inventory does not match. |
