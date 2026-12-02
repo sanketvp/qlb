@@ -20,7 +20,7 @@ import { looksLikeApiKey, readLiveClaudeCredentials } from '../cc-credentials';
 import { withClaudeCredentialLocks } from '../cc-locks';
 import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
-import { ClaudeSlots, claudeSpendHeld } from '../cc-slots';
+import { ClaudeSlots, claudeSpendHold } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
 import { switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
@@ -168,6 +168,10 @@ function pollingState(slots: ReturnType<ClaudeSlots['listSlots']>, polls: Record
   ]));
 }
 
+function spendHeld(store: Store, slot: ReturnType<ClaudeSlots['listSlots']>[number]): boolean {
+  return claudeSpendHold(slot, (key) => store.hasConfig(key) ? { value: store.getConfig(key) } : undefined) !== 'none';
+}
+
 export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots']>, store: Store, polls: Record<string, UsagePollRow>, nowS: number, models: readonly string[]): AutoswitchAccount[] {
   const include = autoBucketIncludes(models);
   return slots.filter((slot) => slot.archivedAt == null).map((slot) => {
@@ -178,7 +182,7 @@ export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots'
     const hardFailureExpired = isHardUsageFailure(row?.lastStatus)
       && (latestProviderReading === undefined || nowS * 1000 - latestProviderReading > 180_000);
     const buckets = (failedAfterReadings && isTransientUsageFailure(row?.lastStatus)) || hardFailureExpired
-      || claudeSpendHeld(slot, (key) => store.getConfig(key))
+      || spendHeld(store, slot)
       ? {}
       : Object.fromEntries(Object.entries(snapshot).flatMap(([label, reading]) => {
         if (include(label)

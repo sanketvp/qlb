@@ -20,7 +20,7 @@ import {
   type HttpRequestDescription,
 } from './anthropic-oauth';
 import { CLAUDE_LOCKED_POST_TIMEOUT_MS, withClaudeConsumeLock, withClaudeSwitchLock } from './cc-locks';
-import { ClaudeSlots, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
+import { ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
 
 export interface RefreshHttpResponse {
   status: number;
@@ -155,8 +155,8 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
         return { kind: 'transient', consumedFp };
       }
       const spend = await deps.slots.beginSpend(input.accountId, consumedFp, now());
-      if (spend.kind === 'held') {
-        warn(`Claude refresh held for account ${input.accountId}: its refresh token was sent at ${new Date(spend.at).toISOString()} with no known answer, so it is not sent again`);
+      if (spend.kind !== 'recorded') {
+        warn(spendHoldWarning(input.accountId, spend));
         return { kind: 'held', consumedFp };
       }
 

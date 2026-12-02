@@ -137,27 +137,39 @@ export interface ClaudeSpendRecord {
   at: number;
 }
 
-export type ClaudeSpendStart = { kind: 'recorded' } | { kind: 'held'; at: number };
+export type ClaudeSpendStart = { kind: 'recorded' } | { kind: 'held'; at: number } | { kind: 'unreadable' };
+
+type ClaudeSpendState = { kind: 'absent' } | ({ kind: 'sent' } & ClaudeSpendRecord) | { kind: 'unreadable' };
+
+export type ConfigRow = { value: unknown } | undefined;
 
 function claudeSpendKey(accountId: string): string {
   return `claude.spend.${accountId}`;
 }
 
-function parseClaudeSpendRecord(value: unknown): ClaudeSpendRecord | null {
-  if (typeof value !== 'string') return null;
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (typeof parsed !== 'object' || parsed === null) return null;
-    const { fp, at } = parsed as Record<string, unknown>;
-    return typeof fp === 'string' && typeof at === 'number' && Number.isFinite(at) ? { fp, at } : null;
-  } catch {
-    return null;
-  }
+function readClaudeSpend(row: ConfigRow): ClaudeSpendState {
+  if (row === undefined) return { kind: 'absent' };
+  let parsed: unknown;
+  try { parsed = typeof row.value === 'string' ? JSON.parse(row.value) : null; } catch { return { kind: 'unreadable' }; }
+  if (typeof parsed !== 'object' || parsed === null) return { kind: 'unreadable' };
+  const { fp, at } = parsed as Record<string, unknown>;
+  return typeof fp === 'string' && fp !== '' && typeof at === 'number' && Number.isFinite(at)
+    ? { kind: 'sent', fp, at }
+    : { kind: 'unreadable' };
 }
 
-export function claudeSpendHeld(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>, readConfig: (key: string) => unknown): boolean {
-  const record = parseClaudeSpendRecord(readConfig(claudeSpendKey(slot.accountId)));
-  return record !== null && record.fp === slot.fingerprint;
+export function spendHoldWarning(accountId: string, start: Exclude<ClaudeSpendStart, { kind: 'recorded' }>): string {
+  return start.kind === 'held'
+    ? `Claude refresh held for account ${accountId}: its refresh token was sent at ${new Date(start.at).toISOString()} with no known answer, so it is not sent again`
+    : `Claude refresh held for account ${accountId}: its spend record cannot be read, so no refresh token is sent until the account is logged in again`;
+}
+
+export type ClaudeSpendHold = 'none' | 'held' | 'unreadable';
+
+export function claudeSpendHold(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>, readConfigRow: (key: string) => ConfigRow): ClaudeSpendHold {
+  const spend = readClaudeSpend(readConfigRow(claudeSpendKey(slot.accountId)));
+  if (spend.kind === 'unreadable') return 'unreadable';
+  return spend.kind === 'sent' && spend.fp === slot.fingerprint ? 'held' : 'none';
 }
 
 export interface ClaudeSlotRepository {
@@ -354,6 +366,7 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
 
   applyAddEffects(input: ClaudeAddEffectsInput): ClaudeAddEffectsResult {
     const existing = this.slots.get(input.accountId);
+    if (existing?.fingerprint !== input.fingerprint) this.spends.delete(input.accountId);
     if (input.mode === 'add') {
       if (existing && existing.archivedAt == null) throw new Error('Claude slot already exists');
       const slotNum = existing?.slotNum ?? Math.max(0, ...[...this.slots.values()].map((slot) => slot.slotNum ?? 0)) + 1;
@@ -472,16 +485,19 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     return row ? toSlot(row) : null;
   }
 
-  private spendRecord(accountId: string): ClaudeSpendRecord | null {
-    const row = this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as { value?: unknown } | undefined;
-    return parseClaudeSpendRecord(row?.value);
+  private spendState(accountId: string): ClaudeSpendState {
+    return readClaudeSpend(this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as ConfigRow);
   }
 
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
     let start: ClaudeSpendStart = { kind: 'recorded' };
     this.transaction(() => {
-      const current = this.spendRecord(accountId);
-      if (current?.fp === record.fp) {
+      const current = this.spendState(accountId);
+      if (current.kind === 'unreadable') {
+        start = current;
+        return;
+      }
+      if (current.kind === 'sent' && current.fp === record.fp) {
         start = { kind: 'held', at: current.at };
         return;
       }
@@ -494,7 +510,8 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   clearSpend(accountId: string, fp: string): boolean {
     let cleared = false;
     this.transaction(() => {
-      if (this.spendRecord(accountId)?.fp !== fp) return;
+      const current = this.spendState(accountId);
+      if (current.kind !== 'sent' || current.fp !== fp) return;
       this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
       cleared = true;
     });
@@ -697,6 +714,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   applyAddEffects(input: ClaudeAddEffectsInput): ClaudeAddEffectsResult {
     if (!this.writeTransactionActive) throw new Error('Claude add effects require a write transaction');
     const existing = this.getSlot(input.accountId);
+    if (existing?.fingerprint !== input.fingerprint) this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(input.accountId));
     let result: ClaudeAddEffectsResult;
     if (input.mode === 'add') {
       if (existing && existing.archivedAt == null) throw new Error('Claude slot already exists');

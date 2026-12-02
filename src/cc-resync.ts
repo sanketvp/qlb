@@ -44,7 +44,7 @@ import {
   type HeldClaudeCredentialLocks,
 } from './cc-locks';
 import { defaultStashTimestamp } from './cc-consume';
-import { ClaudeSlots, type ReadClaudeSlot } from './cc-slots';
+import { ClaudeSlots, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
 import { listCswapProcesses, type CswapProcess } from './cswap-processes';
 import { externalLoginCheck, isSuccessor, recordTransition, type HolderObservation } from './lineage-log';
 import { listReloginEvents, recordRelogin } from './relogin';
@@ -712,8 +712,8 @@ export async function refreshActiveLogin(
         const postedFp = credentialLineage(choice.input);
         if (!postedFp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
         const spend = await deps.slots.beginSpend(input.accountId, postedFp, deps.now());
-        if (spend.kind === 'held') {
-          warn(deps, `Claude refresh held for account ${input.accountId}: its refresh token was sent at ${new Date(spend.at).toISOString()} with no known answer, so it is not sent again`);
+        if (spend.kind !== 'recorded') {
+          warn(deps, spendHoldWarning(input.accountId, spend));
           autoLog(deps, `claude:refresh-held provider=anthropic account=${input.accountId} at=${deps.now()}`);
           return finish({ outcome: 'refused', reason: 'refresh-held' });
         }
