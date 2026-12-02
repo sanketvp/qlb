@@ -1,9 +1,10 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { after, describe, it } from 'node:test';
+import { after, describe, it, type TestContext } from 'node:test';
 import { withCodexAuthLock } from '../src/cc-locks';
 import {
   checkRetirementEligibility,
@@ -12,6 +13,7 @@ import {
   SOAK_MS,
   type RetireHarness,
 } from '../src/retire';
+import { preQlbPath, sidecarPath } from '../src/migration';
 import { openStore, type Store } from '../src/store';
 
 const temps: string[] = [];
@@ -316,6 +318,96 @@ describe('retireNativeStore — extra safety gates', () => {
       assert.equal(sidecar.harness, HARNESS);
       assert.equal(typeof sidecar.fingerprint, 'string');
       assert.ok(sidecar.fingerprint.length > 0);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+function failDirectorySync(t: TestContext, dir: string): { stop(): void } {
+  const opened = new Map<number, string>();
+  let failing = true;
+  const { openSync, fsyncSync } = fs;
+  t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+    const fd = openSync(...args);
+    opened.set(fd, String(args[0]));
+    return fd;
+  }) as typeof openSync);
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (failing && opened.get(fd) === dir) throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EIO' });
+    fsyncSync(fd);
+  });
+  return { stop: () => { failing = false; } };
+}
+
+describe('retireNativeStore — a crash after the rename', () => {
+  const payload = '{"tokens":{"access_token":"fixture-only"}}\n';
+  const retire = (store: Store, fixture: string) => retireNativeStore(store, HARNESS, {
+    nativePathToRemove: fixture,
+    confirmRealRetirement: true,
+    pingFn: async () => true,
+  });
+
+  it('a directory sync failure after the rename stops retirement before RETIRED', async (t) => {
+    const { dir, store } = openTempStore();
+    const fixture = join(dir, 'auth.json');
+    writeFileSync(fixture, payload, { encoding: 'utf8', mode: 0o600 });
+    seedEligible(store);
+    try {
+      failDirectorySync(t, dir);
+      await assert.rejects(() => retire(store, fixture), { code: 'EIO' });
+      assert.equal(existsSync(fixture), false);
+      assert.equal(readFileSync(preQlbPath(fixture), 'utf8'), payload);
+      assert.equal(store.getMigration(HARNESS)?.state, 'QLB_OWNED');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('a re-run after a crash between the rename and RETIRED re-syncs, then finishes the retirement', async (t) => {
+    const { dir, store } = openTempStore();
+    const fixture = join(dir, 'auth.json');
+    writeFileSync(fixture, payload, { encoding: 'utf8', mode: 0o600 });
+    seedEligible(store);
+    try {
+      const { renameSync } = fs;
+      let killed = false;
+      t.mock.method(fs, 'renameSync', (from: string, to: string) => {
+        if (!killed && to === sidecarPath(fixture)) {
+          killed = true;
+          throw Object.assign(new Error('fixture crash before the sidecar'), { code: 'EINTR' });
+        }
+        renameSync(from, to);
+      });
+      await assert.rejects(() => retire(store, fixture), { code: 'EINTR' });
+      assert.equal(existsSync(fixture), false);
+      assert.equal(store.getMigration(HARNESS)?.state, 'QLB_OWNED');
+
+      const sync = failDirectorySync(t, dir);
+      await assert.rejects(() => retire(store, fixture), { code: 'EIO' });
+      assert.equal(store.getMigration(HARNESS)?.state, 'QLB_OWNED');
+
+      sync.stop();
+      const result = await retire(store, fixture);
+      assert.equal(result.state, 'RETIRED');
+      assert.equal(store.getMigration(HARNESS)?.state, 'RETIRED');
+      assert.equal(readFileSync(result.backupPath, 'utf8'), payload);
+      const sidecar = JSON.parse(readFileSync(result.sidecarPath, 'utf8')) as { fingerprint: string };
+      assert.equal(sidecar.fingerprint, createHash('sha256').update(payload).digest('hex'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('a retired harness whose native store is gone still refuses', async () => {
+    const { dir, store } = openTempStore();
+    const fixture = join(dir, 'auth.json');
+    writeFileSync(fixture, payload, { encoding: 'utf8', mode: 0o600 });
+    seedEligible(store);
+    try {
+      await retire(store, fixture);
+      await assert.rejects(() => retire(store, fixture), /REFUSED: native path does not exist/);
+      assert.equal(readFileSync(preQlbPath(fixture), 'utf8'), payload);
     } finally {
       store.close();
     }

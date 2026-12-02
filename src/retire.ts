@@ -20,7 +20,7 @@ import { promisify } from 'node:util';
 import { withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } from './cc-locks';
 import { CODEX_GATE_CONFIG_KEY } from './codex-gate';
 import { config, resolveCodexAuthPath } from './config';
-import { atomicWriteText } from './fsutil';
+import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { preQlbPath, sidecarPath } from './migration';
 import { qlbHomeDir } from './home';
 import type { DecisionRow, MigrationRow, Store } from './store';
@@ -310,32 +310,35 @@ export async function retireNativeStore(
 
   const retire = (held?: HeldCodexAuthLock): RetireNativeStoreResult => {
     const nativePath = assertSafeFilePath(opts.nativePathToRemove);
-    if (!existsSync(nativePath)) {
-      refuse(`REFUSED: native path does not exist: ${nativePath}`);
-    }
-    try {
-      if (statSync(nativePath).isDirectory()) {
-        refuse(`REFUSED: nativePathToRemove is a directory: ${nativePath}`);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      refuse(`REFUSED: cannot stat native path ${nativePath}: ${msg}`);
-    }
-
     const backup = preQlbPath(nativePath);
     const sidecar = sidecarPath(nativePath);
-    if (existsSync(backup)) {
-      refuse(`REFUSED: backup already exists at ${backup}; will not overwrite`);
+    const renamedBeforeCrash = !existsSync(nativePath) && existsSync(backup) && store.getMigration(harness)?.state === 'QLB_OWNED';
+    if (!renamedBeforeCrash) {
+      if (!existsSync(nativePath)) {
+        refuse(`REFUSED: native path does not exist: ${nativePath}`);
+      }
+      try {
+        if (statSync(nativePath).isDirectory()) {
+          refuse(`REFUSED: nativePathToRemove is a directory: ${nativePath}`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        refuse(`REFUSED: cannot stat native path ${nativePath}: ${msg}`);
+      }
+      if (existsSync(backup)) {
+        refuse(`REFUSED: backup already exists at ${backup}; will not overwrite`);
+      }
     }
 
-    const bytes = readFileSync(nativePath);
+    const bytes = readFileSync(renamedBeforeCrash ? backup : nativePath);
     const fingerprint = createHash('sha256').update(bytes).digest('hex');
 
     // Rename is the retirement commit point (mirrors Phase 2 H2). For Codex,
     // the auth lock is held from this fingerprint through sidecar/journal
     // publication, so import-active cannot recreate the retired auth.json.
     held?.assertNotCompromised();
-    renameSync(nativePath, backup);
+    if (!renamedBeforeCrash) renameSync(nativePath, backup);
+    fsyncDirSync(dirname(nativePath));
     held?.assertNotCompromised();
     atomicWriteText(
       sidecar,

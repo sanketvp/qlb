@@ -21,7 +21,7 @@ import { Migration, PI_POOL_STORE, preQlbPath, sidecarPath, stagingOwnerPath } f
 import { piAuthBackupPath } from '../src/pi-auth-backup';
 import { runPiGate, type PiGateDeps } from '../src/pi-gate';
 import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider } from '../src/pi-migrate';
-import { classifyPiPlaceholder } from '../src/pi-placeholder';
+import { classifyPiPlaceholder, isPiPlaceholder } from '../src/pi-placeholder';
 import { piRepairPaths, repairPiPlaceholder } from '../src/pi-repair';
 import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStoreConnection } from '../src/store';
@@ -348,6 +348,26 @@ describe('qlb pi repair', () => {
         });
       }
     }
+  });
+
+  it('a directory sync error after auth.json is replaced fails the repair and keeps the placeholder', async (t) => {
+    own('xai', LOGIN);
+    writeAuthEntry(fx, 'xai', undefined);
+    const agentDir = realpathSync.native(fx.agentDir);
+    const opened = new Map<number, string>();
+    const { openSync, fsyncSync } = fs;
+    t.mock.method(fs, 'openSync', ((...args: Parameters<typeof openSync>) => {
+      const fd = openSync(...args);
+      opened.set(fd, String(args[0]));
+      return fd;
+    }) as typeof openSync);
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (opened.get(fd) === agentDir) throw Object.assign(new Error('sync failed'), { code: 'EIO' });
+      fsyncSync(fd);
+    });
+    const result = await qlb('pi', 'repair', 'xai');
+    assert.equal(result.code, 1, result.out);
+    assert.equal(isPiPlaceholder(readJson<Record<string, unknown>>(fx.authJsonPath).xai), true);
   });
 
   it('a link already at the kept path is replaced, not written through', async () => {
@@ -768,13 +788,6 @@ describe('qlb pi repair', () => {
         repoint('auth.json', 'a.json');
         return () => repoint('auth.json', 'b.json');
       }],
-      ['a link further down the chain is repointed', () => {
-        file('a.json', 'a');
-        heldByPi('b.json');
-        repoint('middle.json', 'a.json');
-        repoint('auth.json', 'middle.json');
-        return () => repoint('middle.json', 'b.json');
-      }],
       ['the directory a link goes through is repointed', () => {
         mkdirSync(inAgent('one'));
         mkdirSync(inAgent('two'));
@@ -829,6 +842,21 @@ describe('qlb pi repair', () => {
         after: () => { assert.ok(after); return after; },
       };
     }
+
+    it('refuses an auth.json that reaches its file through a second link, before it writes', async () => {
+      own('xai', LOGIN);
+      file('a.json', 'a');
+      repoint('middle.json', 'a.json');
+      repoint('auth.json', 'middle.json');
+      const before = authFiles();
+      assert.throws(() => repair(), { code: 'auth-json-symlink-chain', exitCode: 3 });
+      assert.deepEqual(authFiles(), before);
+      assert.deepEqual(keptFiles(), []);
+      assertUnlocked();
+      const refused = await assertChangesNothing(() => qlb('pi', 'repair', 'xai'));
+      assert.equal(refused.code, 3);
+      assert.match(refused.err, /refused: auth-json-symlink-chain: point Pi's auth\.json directly at the real file/);
+    });
 
     for (const [name, arrange] of moves) {
       it(`while it takes the lock: ${name}`, () => {

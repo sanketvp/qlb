@@ -1,16 +1,18 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs = require('node:fs');
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { addCodexAccount, CodexAddError, productionCodexAddDeps, type CodexAddDeps } from '../src/codex-add';
 import { runCodexAddCommand } from '../src/commands/codex-add';
 import { CodexAuthLockCompromised, withCodexAuthLock } from '../src/cc-locks';
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
+import { LinuxEncryptedFileBackend } from '../src/credential-backends';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
@@ -273,6 +275,38 @@ describe('codex add', () => {
         assert.equal(slot?.prev_fingerprint, beforeSlot?.prev_fingerprint);
       } finally { f.store.close(); }
     }
+  });
+
+  it('a file-backend save refused before any write leaves current and :prev untouched and writes nothing back', async (t: TestContext) => {
+    const f = fixture(document('original'));
+    try {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-codex-add-credkey-'));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      f.deps.keychain = backend;
+      await addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth' }, f.deps);
+      f.deps.readAuth = async () => ({ status: 'ok', doc: document('current') });
+      await addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth', replace: 'fixture-user:fixture-account' }, f.deps);
+      const service = qlbKeychainService('openai-codex', 'fixture-user:fixture-account');
+      const beforeCurrent = backend.getSync(service, QLB_KEYCHAIN_ACCOUNT);
+      const beforePrevious = backend.getSync(`${service}:prev`, QLB_KEYCHAIN_ACCOUNT);
+      const beforeFile = readFileSync(backend.filePath);
+      const { fsyncSync, fstatSync } = fs;
+      t.mock.method(fs, 'fsyncSync', (fd: number) => {
+        if (fstatSync(fd).isDirectory()) throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EIO' });
+        return fsyncSync(fd);
+      });
+      t.mock.method(console, 'warn', () => {});
+      f.deps.readAuth = async () => ({ status: 'ok', doc: document('replacement') });
+
+      await assert.rejects(
+        addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth', replace: 'fixture-user:fixture-account' }, f.deps),
+        /is not durable yet/,
+      );
+      assert.deepEqual(readFileSync(backend.filePath), beforeFile);
+      t.mock.restoreAll();
+      assert.equal(backend.getSync(service, QLB_KEYCHAIN_ACCOUNT), beforeCurrent);
+      assert.equal(backend.getSync(`${service}:prev`, QLB_KEYCHAIN_ACCOUNT), beforePrevious);
+    } finally { f.store.close(); }
   });
 
   it('restores current and :prev exactly when a database write fails during replace', async () => {
