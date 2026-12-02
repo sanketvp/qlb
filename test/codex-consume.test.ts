@@ -1089,6 +1089,28 @@ describe('helper preflight before a Codex refresh POST (SAN-252)', () => {
     }
   });
 
+  it('checks the lock, then the helper, right before the POST', async () => {
+    const h = managedFixture();
+    const calls: string[] = [];
+    Object.assign(h.keychain, { assertHelperUsable: () => { calls.push('helper'); } });
+    try {
+      await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => 2,
+        assertHeld: () => { calls.push('held'); },
+        transport: async () => {
+          calls.push('post');
+          return { status: 200, body: JSON.stringify({ refresh_token: 'refresh-b', access_token: 'access-b' }) };
+        },
+      });
+      const post = calls.indexOf('post');
+      assert.deepEqual(calls.slice(post - 2, post), ['held', 'helper']);
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
   it('does not follow a redirect on a Codex refresh POST', async () => {
     const h = managedFixture();
     const requests: string[] = [];
