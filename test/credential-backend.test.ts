@@ -384,6 +384,22 @@ describe('Linux encrypted-file backend', () => {
     });
   }
 
+  it('every credential write syncs the directory holding the store directory, so a retry finishes an earlier failed sync', (t) => {
+    const parent = mkdtempSync(join(tmpdir(), 'qlb-linux-parent-'));
+    const backend = new LinuxEncryptedFileBackend({ dir: join(parent, 'credentials') });
+    const fs = require('node:fs') as typeof import('node:fs');
+    const { fsyncSync, fstatSync } = fs;
+    const parentInode = statSync(parent).ino;
+    let parentSyncs = 0;
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (fstatSync(fd).ino === parentInode) parentSyncs += 1;
+      return fsyncSync(fd);
+    });
+    backend.setSync('qlb-test-parent', 'acct', 'first');
+    backend.setSync('qlb-test-parent', 'acct', 'second');
+    assert.equal(parentSyncs, 2);
+  });
+
   it('a filesystem that refuses chmod keeps the credential and warns, as main did', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-'));
     const backend = new LinuxEncryptedFileBackend({ dir });

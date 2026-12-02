@@ -920,6 +920,26 @@ describe('qlb retire cswap (AC22 retire)', () => {
     } finally { f.cleanup(); }
   });
 
+  it('the production archive sync also syncs the directory that holds the archive directory', (t) => {
+    const f = fixture();
+    try {
+      const ctx = { stdout: () => {}, stderr: () => {}, env: { QLB_HOME: f.root, QLB_TEST_MODE: '1' }, home: f.root,
+        config: { ...defaultConfig(f.root), dbPath: f.store.dbPath }, loadConfig: () => defaultConfig(f.root), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [] };
+      const archiveDir = join(f.root, 'retired-archives');
+      mkdirSync(archiveDir);
+      const archive = join(archiveDir, 'cswap-retired.tar.gz');
+      writeFileSync(archive, 'archive');
+      const fs = require('node:fs') as typeof import('node:fs');
+      const { fsyncSync, fstatSync, statSync } = fs;
+      const parentInode = statSync(f.root).ino;
+      t.mock.method(fs, 'fsyncSync', (fd: number) => {
+        if (fstatSync(fd).ino === parentInode) throw Object.assign(new Error('fixture parent fsync failure'), { code: 'EIO' });
+        return fsyncSync(fd);
+      });
+      assert.throws(() => productionDependencies(f.store, ctx, unavailableCswapAgent, () => []).fsyncArchive!(archive), { code: 'EIO' });
+    } finally { f.cleanup(); }
+  });
+
   it('the production CLI dependencies never use the placeholder C-swap agent', () => {
     const f = fixture();
     try {

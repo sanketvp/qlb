@@ -146,6 +146,31 @@ describe('single-grant stash store', () => {
     }
   });
 
+  it('every file-fallback stash syncs the stash root, so a retry finishes an earlier failed sync', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+    const keychain = new StashFailingKeychain();
+    keychain.failStashWrites = true;
+    let failRoot = true;
+    const synced: string[] = [];
+    const deps = {
+      home,
+      now: () => NOW,
+      directorySync: async (path: string) => {
+        synced.push(path);
+        if (failRoot && path === root(home)) throw new Error('fixture stash root sync failure');
+      },
+    };
+    try {
+      await assert.rejects(persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps), /successor-unpersisted/);
+      failRoot = false;
+      synced.length = 0;
+      await persistStash('xai', oauthCredential('issued-again', 'next-again'), lineage('before-again'), keychain, deps);
+      assert.ok(synced.includes(root(home)), `the stash root is synced (synced: ${synced.join(', ')})`);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('a successor reaches the file fallback on a filesystem that refuses chmod, and warns', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
     const keychain = new StashFailingKeychain();
