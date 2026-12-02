@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 
 import { anthropicModelScope } from '../src/auto';
 import { anthropicTick } from '../src/auto/anthropic';
@@ -86,6 +88,16 @@ function storedThresholds(): unknown {
   } finally {
     db.close();
   }
+}
+
+/** Every file under the store's folder, with its mode and bytes. */
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort().map((name) => {
+    const path = join(dir, name);
+    const stat = statSync(path);
+    const digest = stat.isFile() ? createHash('sha256').update(readFileSync(path)).digest('hex') : 'dir';
+    return `${name} ${(stat.mode & 0o777).toString(8)} ${digest}`;
+  });
 }
 
 function assertSwitch(decision: AutoswitchDecision): void {
@@ -221,5 +233,58 @@ describe('qlb claude threshold: refusals write nothing', () => {
       assert.match(result.err, /unknown Claude account/);
     }
     assert.deepEqual(storedThresholds(), before);
+  });
+
+  describe('a refused or invalid write leaves the store byte-identical', () => {
+    const refusals: Array<{ args: string[]; code: number; err: RegExp }> = [
+      { args: ['--default', '80'], code: 3, err: /refused: phase=pre-cutover/ },
+      { args: ['--weekly', '--clear'], code: 3, err: /refused: phase=pre-cutover/ },
+      { args: ['--default', '49'], code: 2, err: /from 50 to 99\.9/ },
+    ];
+
+    it('on a v1-schema store: no migration, no backup, no chmod', async () => {
+      const db = new DatabaseSync(dbPath);
+      db.exec('CREATE TABLE accounts (id TEXT PRIMARY KEY); CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 1');
+      db.close();
+      chmodSync(dbPath, 0o644);
+      const before = filesUnder(root);
+      for (const args of [['--default', '80'], ['--weekly', '--clear'], ['1', '80']]) {
+        const result = await qlb(...args);
+        assert.equal(result.code, 3, args.join(' '));
+        assert.match(result.err, /refused: schema-migration-required/);
+      }
+      assert.equal((await qlb('--default', '49')).code, 2);
+      assert.deepEqual(filesUnder(root), before);
+    });
+
+    for (const journal of ['wal', 'delete']) {
+      it(`on a current-schema ${journal}-journal store with mode 644`, async () => {
+        seed({ activeWeekly: 81, cutover: false });
+        const db = new DatabaseSync(dbPath);
+        db.exec(`PRAGMA journal_mode = ${journal}`);
+        db.close();
+        chmodSync(dbPath, 0o644);
+        const before = filesUnder(root);
+        for (const { args, code, err } of refusals) {
+          const result = await qlb(...args);
+          assert.equal(result.code, code, args.join(' '));
+          assert.match(result.err, err);
+        }
+        assert.deepEqual(filesUnder(root), before);
+      });
+
+      it(`for an unknown account on a cutover ${journal}-journal store with mode 644`, async () => {
+        seed({ activeWeekly: 81 });
+        const db = new DatabaseSync(dbPath);
+        db.exec(`PRAGMA journal_mode = ${journal}`);
+        db.close();
+        chmodSync(dbPath, 0o644);
+        const before = filesUnder(root);
+        const result = await qlb('nobody', '80');
+        assert.equal(result.code, 3);
+        assert.match(result.err, /refused: unknown Claude account nobody/);
+        assert.deepEqual(filesUnder(root), before);
+      });
+    }
   });
 });
