@@ -12,6 +12,13 @@ const SERVICE = 'qlb-test-credkey';
 const CHILD = join(process.cwd(), 'dist-test', 'test-support', 'credkey-child.js');
 const LOST_KEY = /credential key file .*\.credkey is missing but .*credentials-linux\.json holds saved credentials.*restore/;
 
+const ownNamespace = (kind: string) => {
+  try {
+    return readlinkSync(`/proc/self/ns/${kind}`);
+  } catch {
+    return '';
+  }
+};
 const lockLeftovers = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('.credkey.lock') || name.startsWith('.qlb-.credkey.'));
 
 describe('Linux credential store: lost key (SAN-271)', () => {
@@ -123,7 +130,7 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
     const backend = new LinuxEncryptedFileBackend({ dir });
     backend.setSync(SERVICE, 'saved', 'saved-credential');
     mkdirSync(join(dir, '.credkey.lock'));
-    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), `${readlinkSync('/proc/self/ns/pid')} 1`);
+    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), `${ownNamespace('pid')} ${ownNamespace('time')} 1`);
 
     const begun = performance.now();
     backend.setSync(SERVICE, 'acct', 'credential');
@@ -132,20 +139,25 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
     assert.deepEqual(lockLeftovers(dir), []);
   });
 
-  it('a live-pid holder recorded from another pid namespace is waited for, and the timeout names the remedy', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-other-ns-'));
-    const backend = new LinuxEncryptedFileBackend({ dir });
-    backend.setSync(SERVICE, 'saved', 'saved-credential');
-    const store = readFileSync(backend.filePath);
-    mkdirSync(join(dir, '.credkey.lock'));
-    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), 'pid:[1] 1');
+  for (const [label, identity] of [
+    ['pid', () => `pid:[1] ${ownNamespace('time')} 1`],
+    ['time', () => `${ownNamespace('pid')} time:[1] 1`],
+  ] as const) {
+    it(`a live-pid holder recorded from another ${label} namespace is waited for, and the timeout names the remedy`, () => {
+      const dir = mkdtempSync(join(tmpdir(), `qlb-credstore-other-${label}-ns-`));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      backend.setSync(SERVICE, 'saved', 'saved-credential');
+      const store = readFileSync(backend.filePath);
+      mkdirSync(join(dir, '.credkey.lock'));
+      writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), identity());
 
-    assert.throws(
-      () => backend.setSync(SERVICE, 'acct', 'credential'),
-      /credential key lock .*\.credkey\.lock is still held by .*; if no QLB process is using .*, remove .*\.credkey\.lock/,
-    );
-    assert.deepEqual(readFileSync(backend.filePath), store);
-  });
+      assert.throws(
+        () => backend.setSync(SERVICE, 'acct', 'credential'),
+        /credential key lock .*\.credkey\.lock is still held by .*; if no QLB process is using .*, remove .*\.credkey\.lock/,
+      );
+      assert.deepEqual(readFileSync(backend.filePath), store);
+    });
+  }
 
   it('a kill at any step of a save leaves the old store or the new one, and the next save goes ahead with nothing left behind', () => {
     let completed = false;
