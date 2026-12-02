@@ -24,7 +24,7 @@ import {
 } from '../src/cc-resync';
 import { consumeClaudeSlot } from '../src/cc-consume';
 import { InMemoryCredentialBackend, writeLiveClaudeCredentials } from '../src/cc-credentials';
-import { CREDENTIALS_STALENESS_MS, claudeLockPaths, withClaudeCredentialLocks } from '../src/cc-locks';
+import { CREDENTIALS_STALENESS_MS, ClaudeCodeLockTimeout, claudeLockPaths, withClaudeConfigPathLock, withClaudeCredentialLocks } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { openStore } from '../src/store';
@@ -82,9 +82,9 @@ interface RefreshFixture {
   posts: () => number;
 }
 
-async function refreshFixture(): Promise<RefreshFixture> {
+async function refreshFixture(options: { claudeConfigDir?: string } = {}): Promise<RefreshFixture> {
   const home = mkdtempSync(join(tmpdir(), 'qlb-cc-resync-'));
-  const env = { QLB_TEST_MODE: '1', HOME: home };
+  const env: NodeJS.ProcessEnv = { QLB_TEST_MODE: '1', HOME: home, ...(options.claudeConfigDir ? { CLAUDE_CONFIG_DIR: join(home, options.claudeConfigDir) } : {}) };
   const backend = new InMemoryCredentialBackend();
   const paths = claudePaths({ home, env });
   const liveOptions = { backend, paths, account: 'fixture-user', home, env };
@@ -1003,6 +1003,34 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
         await server.close();
       }
     });
+  }
+
+  for (const profile of ['the default profile', 'a CLAUDE_CONFIG_DIR profile'] as const) {
+    for (const step of ['the successor', 'a restore'] as const) {
+      it(`writes ${step} to the live login while holding the config lock qlb switch takes (${profile})`, async () => {
+        const fixture = await refreshFixture(profile === 'the default profile' ? {} : { claudeConfigDir: 'profile' });
+        let creds = credential('slot');
+        if (step === 'a restore') {
+          await fixture.slots.writeSlot('account-a', credential('slot', NOW + 60 * 60_000), { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+          creds = credential('old', NOW - 1);
+          await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', creds);
+        }
+        const switchConfigPath = claudePaths({ home: fixture.liveOptions.home, env: fixture.liveOptions.env }).globalConfigPath;
+        const set = fixture.backend.set.bind(fixture.backend);
+        const switchLockDuringLiveWrites: string[] = [];
+        fixture.backend.set = async (service, account, value) => {
+          if (service === fixture.liveOptions.paths.keychainService) {
+            switchLockDuringLiveWrites.push(await withClaudeConfigPathLock(switchConfigPath, { env: fixture.liveOptions.env, timeoutMs: 300, retryMinMs: 50, retryJitterMs: 0 }, () => 'free')
+              .catch((error: unknown) => error instanceof ClaudeCodeLockTimeout ? 'held' : 'error'));
+          }
+          return set(service, account, value);
+        };
+
+        const result = await refresh(fixture, {}, { creds });
+        assert.equal(result.outcome, step === 'a restore' ? 'restored' : 'posted');
+        assert.deepEqual(switchLockDuringLiveWrites, ['held']);
+      });
+    }
   }
 });
 
