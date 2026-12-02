@@ -80,8 +80,16 @@ export interface UsagePollResult {
   retryAfterS?: number;
   /** Finite redacted result from the explicitly authorized Codex usage refresh. */
   codexDiagnostic?: CodexUsageDiagnosticAttempt;
-  /** `usagePollVersion` read before this attempt fetched. */
-  startVersion?: number | null;
+  versionBeforeFetch?: number | null;
+}
+
+function isSupersededPoll(
+  stored: { rowid: number; last_fetch_at: number | null } | undefined,
+  result: UsagePollResult,
+): boolean {
+  if (stored?.last_fetch_at == null) return false;
+  return stored.last_fetch_at > result.attemptedAt
+    || (stored.last_fetch_at === result.attemptedAt && stored.rowid !== result.versionBeforeFetch);
 }
 
 /** Every differing provider and QLB percentage is a discrepancy. */
@@ -2409,7 +2417,6 @@ export class Store {
     return readUsagePolls(this.db, provider);
   }
 
-  /** Changes on every successful Anthropic poll of the account. */
   usagePollVersion(provider: string, accountId: string): number | null {
     const row = this.db.prepare('SELECT rowid FROM usage_polls WHERE provider = ? AND account_id = ?')
       .get(provider, accountId) as { rowid: number } | undefined;
@@ -2435,10 +2442,7 @@ export class Store {
         if (provider === 'anthropic') {
           const stored = this.db.prepare('SELECT rowid, last_fetch_at FROM usage_polls WHERE provider = ? AND account_id = ?')
             .get(provider, accountId) as { rowid: number; last_fetch_at: number | null } | undefined;
-          if (stored?.last_fetch_at != null && (stored.last_fetch_at > result.attemptedAt
-            || (stored.last_fetch_at === result.attemptedAt && stored.rowid !== result.startVersion))) {
-            return 'superseded';
-          }
+          if (isSupersededPoll(stored, result)) return 'superseded';
           this.db.prepare("DELETE FROM snapshots WHERE account_id = ? AND source = 'provider-poll'").run(accountId);
         }
         for (const [bucket, reading] of Object.entries(result.readings)) {
