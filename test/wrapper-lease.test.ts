@@ -21,6 +21,7 @@ import { join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import type { AddressInfo } from 'node:net';
+import { collectChild } from '../test-support/child-output';
 
 const ROOT = join(__dirname, '..', '..');
 const CLI = join(__dirname, '..', 'src', 'cli.js');
@@ -244,33 +245,9 @@ function collect(child: ChildProcess): { stdout: string; stderr: string } {
   return out;
 }
 
-function closeAfterDrain(child: ChildProcess, graceMs = 2_000): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => { clearTimeout(t); closePipes(child); resolve(); };
-    const t = setTimeout(done, graceMs);
-    if ([child.stdout, child.stderr].every((stream) => !stream || stream.destroyed)) done();
-    else child.once('close', done);
-  });
-}
-
-function waitExit(child: ChildProcess, timeoutMs = 15_000): Promise<number> {
-  const exitCode = () => child.exitCode ?? 128;
-  if (child.exitCode !== null || child.signalCode !== null) return closeAfterDrain(child).then(exitCode);
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => {
-      reapChild(child);
-      reject(new Error('timeout waiting for exit'));
-    }, timeoutMs);
-    child.on('exit', () => {
-      clearTimeout(t);
-      void closeAfterDrain(child).then(() => resolve(exitCode()));
-    });
-    child.on('error', (err) => {
-      clearTimeout(t);
-      closePipes(child);
-      reject(err);
-    });
-  });
+async function waitExit(child: ChildProcess, timeoutMs = 15_000): Promise<number> {
+  const { code } = await collectChild(child, { deadlineMs: timeoutMs, kill: reapChild });
+  return code ?? 128;
 }
 
 async function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
@@ -379,7 +356,7 @@ describe('fixture cleanup', () => {
   });
 
   it('reaps the wrapper\'s descendants when waiting for its exit times out', async () => {
-    const forkHelper = `const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const forkHelper = `const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore' });
 console.log(helper.pid);
 setInterval(() => {}, 1000);`;
     const wrapper = spawnTracked(process.execPath, ['-e', forkHelper], {});
@@ -387,12 +364,8 @@ setInterval(() => {}, 1000);`;
     await waitFor(() => out.stdout.includes('\n'), 5_000, 'helper started');
     const helper = Number(out.stdout.trim());
     const alive = () => { try { process.kill(helper, 0); return true; } catch { return false; } };
-    try {
-      await assert.rejects(waitExit(wrapper, 100), /timeout waiting for exit/);
-      await waitFor(() => !alive(), 5_000, 'helper reaped');
-    } finally {
-      killPid(helper);
-    }
+    await assert.rejects(waitExit(wrapper, 100), /did not exit within 100 ms/);
+    await waitFor(() => !alive(), 5_000, 'helper reaped');
   });
 });
 
