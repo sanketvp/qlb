@@ -1,5 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,10 +33,11 @@ function execute(dbPath: string, sql: string): void {
   try { db.exec(sql); } finally { db.close(); }
 }
 
-function spend(dbPath: string, accountId: string, fingerprint: string, spent: string): void {
-  execute(dbPath, `UPDATE claude_slots SET fingerprint = '${fingerprint}' WHERE account_id = '${accountId}'`);
+function spend(dbPath: string, accountId: string, slotToken: string, spentToken: string): void {
+  const lineage = (token: string): string => `sha256:${createHash('sha256').update(token).digest('hex')}`;
+  execute(dbPath, `UPDATE claude_slots SET fingerprint = '${lineage(slotToken)}' WHERE account_id = '${accountId}'`);
   const repository = SqliteClaudeSlotRepository.open(dbPath);
-  try { repository.beginSpend(accountId, { fp: spent, at: NOW }); } finally { repository.close(); }
+  try { repository.beginSpend(accountId, { fp: lineage(spentToken), at: NOW }); } finally { repository.close(); }
 }
 
 function activePolledOkAnHourAgo(store: Store, dbPath: string): void {
