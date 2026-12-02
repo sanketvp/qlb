@@ -12,13 +12,16 @@ const SERVICE = 'qlb-test-credkey';
 const CHILD = join(process.cwd(), 'dist-test', 'test-support', 'credkey-child.js');
 const LOST_KEY = /credential key file .*\.credkey is missing but .*credentials-linux\.json holds saved credentials.*restore/;
 
-const ownNamespace = (kind: string) => {
+const readOrEmpty = (read: () => string) => {
   try {
-    return readlinkSync(`/proc/self/ns/${kind}`);
+    return read();
   } catch {
     return '';
   }
 };
+const bootId = () => readOrEmpty(() => readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim());
+const ownNamespace = (kind: string) => readOrEmpty(() => readlinkSync(`/proc/self/ns/${kind}`));
+const deadPid = () => childProcess.spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
 const lockLeftovers = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('.credkey.lock') || name.startsWith('.qlb-.credkey.'));
 
 describe('Linux credential store: lost key (SAN-271)', () => {
@@ -130,7 +133,7 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
     const backend = new LinuxEncryptedFileBackend({ dir });
     backend.setSync(SERVICE, 'saved', 'saved-credential');
     mkdirSync(join(dir, '.credkey.lock'));
-    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), `${ownNamespace('pid')} ${ownNamespace('time')} 1`);
+    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), `${bootId()} ${ownNamespace('pid')} ${ownNamespace('time')} 1`);
 
     const begun = performance.now();
     backend.setSync(SERVICE, 'acct', 'credential');
@@ -140,16 +143,17 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
   });
 
   for (const [label, identity] of [
-    ['pid', () => `pid:[1] ${ownNamespace('time')} 1`],
-    ['time', () => `${ownNamespace('pid')} time:[1] 1`],
+    ['boot', () => `00000000-0000-0000-0000-000000000000 ${ownNamespace('pid')} ${ownNamespace('time')} 1`],
+    ['pid namespace', () => `${bootId()} pid:[1] ${ownNamespace('time')} 1`],
+    ['time namespace', () => `${bootId()} ${ownNamespace('pid')} time:[1] 1`],
   ] as const) {
-    it(`a live-pid holder recorded from another ${label} namespace is waited for, and the timeout names the remedy`, () => {
-      const dir = mkdtempSync(join(tmpdir(), `qlb-credstore-other-${label}-ns-`));
+    it(`a holder recorded from another ${label} is waited for even when its pid is not running here, and the timeout names the remedy`, () => {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-other-scope-'));
       const backend = new LinuxEncryptedFileBackend({ dir });
       backend.setSync(SERVICE, 'saved', 'saved-credential');
       const store = readFileSync(backend.filePath);
       mkdirSync(join(dir, '.credkey.lock'));
-      writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), identity());
+      writeFileSync(join(dir, '.credkey.lock', `${deadPid()}.${'0'.repeat(16)}`), identity());
 
       assert.throws(
         () => backend.setSync(SERVICE, 'acct', 'credential'),
@@ -158,6 +162,38 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
       assert.deepEqual(readFileSync(backend.filePath), store);
     });
   }
+
+  it('a save keeps the staged lock directory of a waiter recorded from another pid namespace', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-other-ns-staged-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    const owner = `${deadPid()}.${'0'.repeat(16)}`;
+    mkdirSync(join(dir, `.credkey.lock.${owner}`));
+    writeFileSync(join(dir, `.credkey.lock.${owner}`, owner), `${bootId()} pid:[1] ${ownNamespace('time')} 1`);
+
+    backend.setSync(SERVICE, 'acct', 'credential');
+
+    assert.deepEqual(lockLeftovers(dir), [`.credkey.lock.${owner}`]);
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+  });
+
+  it('a save goes ahead when a dead waiter\'s staged lock directory disappears while it is being swept', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-sweep-race-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
+    const staged = join(dir, `.credkey.lock.${deadPid()}.${'0'.repeat(16)}`);
+    mkdirSync(staged);
+    const fs = require('node:fs') as typeof import('node:fs');
+    const { lstatSync } = fs;
+    t.mock.method(fs, 'lstatSync', ((path: string, ...rest: unknown[]) => {
+      if (path === staged) rmSync(staged, { recursive: true, force: true });
+      return (lstatSync as (...args: unknown[]) => unknown)(path, ...rest);
+    }) as typeof fs.lstatSync);
+
+    backend.setSync(SERVICE, 'acct', 'credential');
+
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+    assert.deepEqual(lockLeftovers(dir), []);
+  });
 
   it('a kill at any step of a save leaves the old store or the new one, and the next save goes ahead with nothing left behind', () => {
     let completed = false;
