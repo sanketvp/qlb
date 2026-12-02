@@ -825,37 +825,48 @@ function ownerIsAlive(ownedName: string): boolean {
   return match === null || processIsAlive(Number(match[1]));
 }
 
-function ownNamespace(kind: 'pid' | 'time'): string {
+function readOrEmpty(read: () => string): string {
   try {
-    return readlinkSync(`/proc/self/ns/${kind}`);
+    return read();
   } catch {
     return '';
   }
 }
 
-function processIdentity(pid: number): string {
-  try {
+function ownScope(): string {
+  return [
+    readOrEmpty(() => readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()),
+    readOrEmpty(() => readlinkSync('/proc/self/ns/pid')),
+    readOrEmpty(() => readlinkSync('/proc/self/ns/time')),
+  ].join(' ');
+}
+
+function processStartTime(pid: number): string {
+  return readOrEmpty(() => {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return `${ownNamespace('pid')} ${ownNamespace('time')} ${stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]}`;
-  } catch {
-    return '';
-  }
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+  });
+}
+
+function ownIdentity(): string {
+  const started = processStartTime(process.pid);
+  return started === '' ? '' : `${ownScope()} ${started}`;
 }
 
 function holderIsLive(holderPath: string): boolean {
   const name = basename(holderPath);
-  if (!ownerIsAlive(name)) return false;
-  let started: string;
+  let identity = '';
   try {
-    started = readFileSync(holderPath, 'utf8');
+    identity = readFileSync(holderPath, 'utf8');
   } catch (err) {
     if (errno(err) === 'ENOENT') return false;
-    throw err;
   }
-  const [heldPidNs, heldTimeNs, heldStart] = started.split(' ');
-  const [pidNs, timeNs, currentStart] = processIdentity(Number(OWNED_NAME.exec(name)?.[1])).split(' ');
-  return heldStart === undefined || currentStart === undefined
-    || heldPidNs !== pidNs || heldTimeNs !== timeNs || heldStart === currentStart;
+  const fields = identity.split(' ');
+  if (fields.length !== 4) return ownerIsAlive(name);
+  if (fields.slice(0, 3).join(' ') !== ownScope()) return true;
+  if (!ownerIsAlive(name)) return false;
+  const current = processStartTime(Number(OWNED_NAME.exec(name)?.[1]));
+  return current === '' || current === fields[3];
 }
 
 function removeDeadKeyLeftovers(keyPath: string): void {
@@ -863,9 +874,15 @@ function removeDeadKeyLeftovers(keyPath: string): void {
   const prefixes = [`.qlb-${basename(keyPath)}.`, `${basename(keyPath)}.lock.`];
   for (const name of readdirSync(dir)) {
     const prefix = prefixes.find((candidate) => name.startsWith(candidate));
-    if (prefix !== undefined && !ownerIsAlive(name.slice(prefix.length))) {
+    if (prefix === undefined) continue;
+    const owned = name.slice(prefix.length);
+    if (!ownerIsAlive(owned) && !(prefix === prefixes[1] && holderIsLive(join(dir, name, owned)))) {
       const path = join(dir, name);
-      if (lstatSync(path).isDirectory()) chmodPrivate(path, 0o700);
+      try {
+        if (lstatSync(path).isDirectory()) chmodPrivate(path, 0o700);
+      } catch (err) {
+        if (errno(err) !== 'ENOENT') throw err;
+      }
       rmSync(path, { recursive: true, force: true });
     }
   }
@@ -878,7 +895,7 @@ function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   mkdirSync(staged, { mode: 0o700 });
   try {
     chmodPrivate(staged, 0o700);
-    writeFileSync(join(staged, owner), processIdentity(process.pid), { mode: 0o600 });
+    writeFileSync(join(staged, owner), ownIdentity(), { mode: 0o600 });
     acquireKeyLock(staged, lock);
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });
