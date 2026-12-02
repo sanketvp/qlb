@@ -300,13 +300,14 @@ export function withPiAuthLock<T>(authPath: string, fn: (refresh: () => void) =>
     if (attempt >= retries) throw lockedError();
     sleepSync(retryMs);
   }
+  const record = join(lock, ownerRecordName(owner));
   const refresh = () => {
-    if (!ownsSoleRecord(lock, owner)) throw lockLostError();
+    if (!existsSync(record)) throw lockLostError();
     try { utimesSync(lock, new Date(now()), new Date(now())); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw lockLostError();
       throw error;
     }
-    if (!ownsSoleRecord(lock, owner)) throw lockLostError();
+    if (!existsSync(record)) throw lockLostError();
   };
   try { refresh(); return fn(refresh); } finally { releaseLock(lock, owner); }
 }
