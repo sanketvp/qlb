@@ -647,21 +647,23 @@ export async function refreshActiveLogin(
           || (slotFp !== null && isSuccessor(deps.store, 'anthropic', input.accountId, slotFp, fp))));
         return chooseRefreshInput({ creds: decisionCreds, live, backup: backup.credential, backupUsable: slotUsable(backup.credential), slotFp, attributed, forceRefresh: input.forceRecord !== undefined, now: deps.now() });
       };
-      const publish = async (working: string, mergeLive: boolean): Promise<void> => {
+      const liveTarget = (working: string, mergeLive: boolean): string => {
         const shared = mergeLive ? sharedCredentialFields(live) : null;
-        const target = shared ? mergeSharedCredentialFields(working, shared) : working;
-        await configLock(async () => {
-          if (await readLiveClaudeCredentials(liveOptions) !== live) throw new Error('Claude login changed before it was published');
-          await writeLiveClaudeCredentials(target, liveOptions, heldLocks);
-        });
+        return shared ? mergeSharedCredentialFields(working, shared) : working;
+      };
+      const restore = async (): Promise<RefreshOutcome> => {
+        try {
+          await configLock(async () => {
+            if (await readLiveClaudeCredentials(liveOptions) !== live) throw new Error('Claude login changed before it was restored');
+            await writeLiveClaudeCredentials(liveTarget(backup.credential, true), liveOptions, heldLocks);
+          });
+          return finish({ outcome: 'restored', working: backup.credential });
+        } catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
       };
 
       let choice = decide();
       if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
-      if (choice.kind === 'restore') {
-        try { await publish(backup.credential, true); return finish({ outcome: 'restored', working: backup.credential }); }
-        catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
-      }
+      if (choice.kind === 'restore') return restore();
 
       // S36's key is the currently locked slot lineage. It must be checked
       // immediately before spending a grant, not before waiting for locks.
@@ -672,10 +674,7 @@ export async function refreshActiveLogin(
         slotPrevFp = deps.slots.getSlot(input.accountId)?.prevFingerprint ?? slotPrevFp;
         choice = decide();
         if (choice.kind === 'defer') return finish({ outcome: 'deferred', deferReason: choice.reason });
-        if (choice.kind === 'restore') {
-          try { await publish(backup.credential, true); return finish({ outcome: 'restored', working: backup.credential }); }
-          catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
-        }
+        if (choice.kind === 'restore') return restore();
       }
 
       let slotBeforePost = backup.credential;
@@ -744,29 +743,33 @@ export async function refreshActiveLogin(
         };
 
         let spentUnchanged = false;
+        let slotWritten = false;
+        let liveWritten = false;
         try {
-          spentUnchanged = (await deps.slots.readSlot(input.accountId, { fresh: true })).credential === slotBeforePost
-            && await readLiveClaudeCredentials(liveOptions) === live;
+          await configLock(async () => {
+            spentUnchanged = (await deps.slots.readSlot(input.accountId, { fresh: true })).credential === slotBeforePost
+              && await readLiveClaudeCredentials(liveOptions) === live;
+            if (!spentUnchanged) return;
+            try {
+              await deps.slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' });
+              slotWritten = true;
+            } catch {
+              warn(deps, 'Claude refresh successor slot write failed');
+              if (postedFp && workingFp) {
+                try { recordTransition(deps.store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
+                catch { warn(deps, 'Claude refresh successor lineage write failed'); }
+              }
+            }
+            try {
+              await writeLiveClaudeCredentials(liveTarget(working, choice.input !== live), liveOptions, heldLocks);
+              liveWritten = true;
+            } catch { warn(deps, 'Claude refresh successor live write failed'); }
+          });
         } catch {}
         if (!spentUnchanged) {
-          warn(deps, 'Claude refresh successor stashed: the login changed during the refresh');
+          warn(deps, 'Claude refresh successor stashed: the login changed, or could not be checked, after the refresh');
           return stashSuccessor();
         }
-
-        let slotWritten = true;
-        try { await deps.slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' }); }
-        catch {
-          slotWritten = false;
-          warn(deps, 'Claude refresh successor slot write failed');
-          if (postedFp && workingFp) {
-            try { recordTransition(deps.store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
-            catch { warn(deps, 'Claude refresh successor lineage write failed'); }
-          }
-        }
-
-        let liveWritten = true;
-        try { await publish(working, choice.input !== live); }
-        catch { liveWritten = false; warn(deps, 'Claude refresh successor live write failed'); }
         if (slotWritten && liveWritten) return finish({ outcome: 'posted', working });
         if (!slotWritten && liveWritten) return finish({ outcome: 'posted-slot-unwritten', working });
         if (slotWritten) return finish({ outcome: 'posted-live-unwritten', working });
