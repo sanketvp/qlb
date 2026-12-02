@@ -923,6 +923,28 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     assert.equal(posts, 0);
     assert.equal(credentialLineage((await fixture.slots.readSlot('account-a')).credential), credentialLineage(buildCredential('issued', { refreshToken: 'refresh-issued' })));
   });
+  it('a later consume adopts the stashed successor even when it expires before the spent login would have', async () => {
+    const fixture = await refreshFixture();
+    const spent = credential('slot', NOW + 30_000);
+    await fixture.slots.writeSlot('account-a', spent, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', spent);
+    const posted: string[] = [];
+    const postRefresh = async (request: { body?: string }) => {
+      const token = JSON.parse(request.body!).refresh_token as string;
+      const again = posted.includes(token);
+      posted.push(token);
+      if (again) return { status: 400, body: '{"error":"invalid_grant"}' };
+      if (posted.length === 1) await takeOverAndLogIn(fixture, credential('newer-login', NOW + 60 * 60_000));
+      return { status: 200, body: JSON.stringify({ access_token: `access-issued-${posted.length}`, refresh_token: `refresh-issued-${posted.length}`, expires_in: 10 }) };
+    };
+    assert.equal((await refresh(fixture, { postRefresh }, { creds: spent })).outcome, 'stashed');
+    const consumed = await consumeClaudeSlot({
+      slots: fixture.slots, now: () => NOW, withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(), postRefresh,
+    }, { accountId: 'account-a', snapshot: spent });
+    assert.notEqual(consumed.kind, 'dead');
+    assert.deepEqual(posted.filter((token) => token === 'refresh-slot'), ['refresh-slot']);
+    assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+  });
 });
 
 describe('Lockstep usage warnings (K6-8)', () => {
