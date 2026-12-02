@@ -662,15 +662,15 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
   });
 
   const fp = (tag: string): string => credentialFingerprint(credential(tag))!;
-  for (const { where, held, seed } of <{ where: string; held: boolean; seed: (f: SpendFixture) => Promise<(() => void) | void> }[]>[
-    { where: 'the Keychain\'s previous item', held: true, seed: async (f: SpendFixture) => { await f.backend.set('qlb:anthropic:account-a:prev', 'qlb', credential('rt2')); } },
-    { where: 'the slot row\'s previous lineage', held: true, seed: async (f: SpendFixture) => {
+  const locations: { where: string; held: boolean; seed: (f: SpendFixture) => Promise<(() => void) | void> }[] = [
+    { where: 'the Keychain\'s previous item', held: true, seed: async (f) => { await f.backend.set('qlb:anthropic:account-a:prev', 'qlb', credential('rt2')); } },
+    { where: 'the slot row\'s previous lineage', held: true, seed: async (f) => {
       execute(f.dbPath, `DELETE FROM lineage_log; UPDATE claude_slots SET prev_fingerprint = '${fp('rt2')}'`);
     } },
-    { where: 'a stash it was sent to get', held: true, seed: async (f: SpendFixture) => { await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt2'), 'account-a'); } },
-    { where: 'a stash holding it', held: true, seed: async (f: SpendFixture) => { await f.connect().stashUnclaimed('stash-a', credential('rt2'), fp('rt1'), 'account-a'); } },
-    { where: 'a stash with no account', held: true, seed: async (f: SpendFixture) => { await f.connect().stashUnclaimed('stash-a', credential('rt2'), fp('rt8')); } },
-    { where: 'a stash QLB cannot read', held: true, seed: async (f: SpendFixture) => {
+    { where: 'a stash it was sent to get', held: true, seed: async (f) => { await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt2'), 'account-a'); } },
+    { where: 'a stash holding it', held: true, seed: async (f) => { await f.connect().stashUnclaimed('stash-a', credential('rt2'), fp('rt1'), 'account-a'); } },
+    { where: 'a stash with no account', held: true, seed: async (f) => { await f.connect().stashUnclaimed('stash-a', credential('rt2'), fp('rt8')); } },
+    { where: 'a stash QLB cannot read', held: true, seed: async (f) => {
       await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt8'), 'account-a');
       const get = f.backend.get.bind(f.backend);
       f.backend.get = async (service, account) => {
@@ -679,14 +679,15 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
       };
       return () => { f.backend.get = get; };
     } },
-    { where: 'a Pi export record', held: true, seed: async (f: SpendFixture) => {
+    { where: 'a Pi export record', held: true, seed: async (f) => {
       execute(f.dbPath, `INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at)
         VALUES ('anthropic', 'fixture-target', 'account-a', '${fp('rt2')}', ${NOW})`);
     } },
-    { where: 'nowhere, beside a stash of another lineage', held: false, seed: async (f: SpendFixture) => {
+    { where: 'nowhere, beside a stash of another lineage', held: false, seed: async (f) => {
       await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt8'), 'account-a');
     } },
-  ]) {
+  ];
+  for (const { where, held, seed } of locations) {
     for (const write of ['qlb claude add --replace', 'a slot write'] as const) {
       it(`an unreadable record ${held ? 'stays' : 'is released'} when ${write} stores a token found in ${where}`, async () => {
         const f = sqliteFixture();

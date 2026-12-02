@@ -147,13 +147,16 @@ function claudeSpendKey(accountId: string): string {
   return `claude.spend.${accountId}`;
 }
 
+const SPENT_LINEAGE = /^sha256:[0-9a-f]{64}$/;
+const LATEST_DATE_MS = 8.64e15;
+
 function readClaudeSpend(row: ConfigRow): ClaudeSpendState {
   if (row === undefined) return { kind: 'absent' };
   let parsed: unknown;
   try { parsed = typeof row.value === 'string' ? JSON.parse(row.value) : null; } catch { return { kind: 'unreadable' }; }
-  if (typeof parsed !== 'object' || parsed === null) return { kind: 'unreadable' };
+  if (typeof parsed !== 'object' || parsed === null || Object.keys(parsed).sort().join() !== 'at,fp') return { kind: 'unreadable' };
   const { fp, at } = parsed as Record<string, unknown>;
-  return typeof fp === 'string' && fp !== '' && typeof at === 'number' && Number.isFinite(at)
+  return typeof fp === 'string' && SPENT_LINEAGE.test(fp) && typeof at === 'number' && Number.isInteger(at) && at >= 0 && at <= LATEST_DATE_MS
     ? { kind: 'sent', fp, at }
     : { kind: 'unreadable' };
 }
@@ -176,8 +179,9 @@ export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
   clearSpend(accountId: string, fp: string): boolean;
-  /** Inside a slot write: an unreadable record may name any lineage the account has had, so only a new one releases it. */
-  releaseUnreadableSpend(accountId: string, fingerprint: string, storedFingerprint: string | null): void;
+  spendUnreadable(accountId: string): boolean;
+  lineageNamed(accountId: string, fingerprint: string): boolean;
+  dropSpend(accountId: string): void;
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
   strikeDead(accountId: string, strike: ClaudeSlotStrike): 'struck' | 'already-dead' | 'lineage-moved';
   listSlots(): ClaudeSlot[];
@@ -238,7 +242,16 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
     return this.spends.get(accountId)?.fp === fp && this.spends.delete(accountId);
   }
 
-  releaseUnreadableSpend(): void {}
+  spendUnreadable(): boolean { return false; }
+
+  lineageNamed(accountId: string, fingerprint: string): boolean {
+    const slot = this.slots.get(accountId);
+    return slot != null && (slot.fingerprint === fingerprint || slot.prevFingerprint === fingerprint);
+  }
+
+  dropSpend(accountId: string): void {
+    this.spends.delete(accountId);
+  }
 
   listSlots(): ClaudeSlot[] {
     return [...this.slots.values()].map(cloneSlot);
@@ -521,12 +534,19 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     return cleared;
   }
 
-  releaseUnreadableSpend(accountId: string, fingerprint: string, storedFingerprint: string | null): void {
-    if (this.spendState(accountId).kind !== 'unreadable' || fingerprint === storedFingerprint) return;
-    const known = this.db.prepare(`SELECT 1 FROM claude_slots WHERE account_id = ? AND fingerprint = ?
-      UNION ALL SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND ? IN (from_fp, to_fp) LIMIT 1`)
-      .get(accountId, fingerprint, ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
-    if (!known) this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
+  spendUnreadable(accountId: string): boolean {
+    return this.spendState(accountId).kind === 'unreadable';
+  }
+
+  lineageNamed(accountId: string, fingerprint: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM claude_slots WHERE account_id = ? AND ? IN (fingerprint, prev_fingerprint)
+      UNION ALL SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND ? IN (from_fp, to_fp)
+      UNION ALL SELECT 1 FROM pi_export_targets WHERE provider = ? AND slot_account_id = ? AND lineage_fp = ? LIMIT 1`)
+      .get(accountId, fingerprint, ANTHROPIC_PROVIDER, accountId, fingerprint, ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+  }
+
+  dropSpend(accountId: string): void {
+    this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
   }
 
   lineageUsed(accountId: string, fingerprint: string): boolean {
@@ -1119,11 +1139,32 @@ export class ClaudeSlots {
     ));
     if (saveExistingAsPrevious) await this.backend.set(this.previousService(accountId), QLB_KEYCHAIN_ACCOUNT, existing);
     await this.backend.set(this.slotService(accountId), QLB_KEYCHAIN_ACCOUNT, credential);
-    this.options.repository.releaseUnreadableSpend(accountId, nextFingerprint, existing == null ? null : credentialFingerprint(existing));
+    await this.releaseUnreadableSpendForLineageHeldNowhere(accountId, nextFingerprint, [existing, previous]);
     // Even without a lineage edge, a changed credential blob must invalidate
     // display readers in other processes via slots.generation.
     this.options.repository.updateCredentialWithLineage(accountId, slot.fingerprint, nextFingerprint, prevFingerprint, lineage);
     this.invalidateCache();
+  }
+
+  private async releaseUnreadableSpendForLineageHeldNowhere(accountId: string, fingerprint: string, keychain: (string | null)[]): Promise<void> {
+    const repository = this.options.repository;
+    if (!repository.spendUnreadable(accountId)) return;
+    if (keychain.some((copy) => copy != null && this.fingerprint(copy) === fingerprint)) return;
+    if (repository.lineageNamed(accountId, fingerprint)) return;
+    if (await this.stashMayHoldLineage(fingerprint)) return;
+    repository.dropSpend(accountId);
+  }
+
+  private async stashMayHoldLineage(fingerprint: string): Promise<boolean> {
+    try {
+      for (const entry of await this.unclaimedEntries()) {
+        const record = await this.readUnclaimed(entry.stashId);
+        if (record.consumedFp === fingerprint || this.fingerprint(record.credential) === fingerprint) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   /** §4.13: persist a current Claude login without touching the live store. */
@@ -1165,7 +1206,7 @@ export class ClaudeSlots {
         else if (clearArchivedPrevious) await this.deleteIfPresent(this.previousService(input.accountId));
         await this.backend.set(this.slotService(input.accountId), QLB_KEYCHAIN_ACCOUNT, input.credential);
       }
-      this.options.repository.releaseUnreadableSpend(input.accountId, fingerprint, oldCurrent == null ? null : credentialFingerprint(oldCurrent));
+      await this.releaseUnreadableSpendForLineageHeldNowhere(input.accountId, fingerprint, [oldCurrent, oldPrevious]);
       const result = this.options.repository.applyAddEffects({
         accountId: input.accountId, fingerprint, email: input.email, alias: input.alias, orgUuid: input.orgUuid,
         configJson: input.configJson, now: this.now(), mode: input.replace ? 'replace' : 'add',
