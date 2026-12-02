@@ -21,6 +21,7 @@ import { join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import type { AddressInfo } from 'node:net';
+import { startCollecting, type ChildCollector } from '../test-support/child-output';
 
 const ROOT = join(__dirname, '..', '..');
 const CLI = join(__dirname, '..', 'src', 'cli.js');
@@ -231,10 +232,12 @@ function envFor(home: string, port: number, fake: string, extra: NodeJS.ProcessE
   return env;
 }
 
-function spawnTracked(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string }): ChildProcess {
+const collectors = new Map<ChildProcess, ChildCollector>();
+
+function spawnTracked(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string; detached?: boolean }): ChildProcess {
   const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] });
+  collectors.set(child, startCollecting(child));
   children.push(child);
-  child.on('exit', () => closePipes(child));
   return child;
 }
 
@@ -245,28 +248,9 @@ function collect(child: ChildProcess): { stdout: string; stderr: string } {
   return out;
 }
 
-function waitExit(child: ChildProcess, timeoutMs = 15_000): Promise<number> {
-  return new Promise((resolve, reject) => {
-    // The child may have exited before we were called; its 'exit' event is already gone.
-    if (child.exitCode !== null) { closePipes(child); resolve(child.exitCode); return; }
-    if (child.signalCode !== null) { closePipes(child); resolve(128); return; }
-    const t = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      closePipes(child);
-      reject(new Error('timeout waiting for exit'));
-    }, timeoutMs);
-    child.on('exit', (code, signal) => {
-      clearTimeout(t);
-      closePipes(child);
-      if (typeof code === 'number') resolve(code);
-      else resolve(128);
-    });
-    child.on('error', (err) => {
-      clearTimeout(t);
-      closePipes(child);
-      reject(err);
-    });
-  });
+async function waitExit(child: ChildProcess, timeoutMs = 15_000): Promise<number> {
+  const { code } = await collectors.get(child)!.result({ deadlineMs: timeoutMs, kill: reapChild });
+  return code ?? 128;
 }
 
 async function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
@@ -372,6 +356,19 @@ describe('fixture cleanup', () => {
     try { process.kill(helper, 0); } catch { alive = false; }
     assert.equal(alive, false, 'setup helper must not outlive teardown');
     await assertCaseQuiet(dir, port);
+  });
+
+  it('reaps the wrapper\'s descendants when waiting for its exit times out', async () => {
+    const forkHelper = `const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore' });
+console.log(helper.pid);
+setInterval(() => {}, 1000);`;
+    const wrapper = spawnTracked(process.execPath, ['-e', forkHelper], {});
+    const out = collect(wrapper);
+    await waitFor(() => out.stdout.includes('\n'), 5_000, 'helper started');
+    const helper = Number(out.stdout.trim());
+    const alive = () => { try { process.kill(helper, 0); return true; } catch { return false; } };
+    await assert.rejects(waitExit(wrapper, 100), /did not exit within 100 ms/);
+    await waitFor(() => !alive(), 5_000, 'helper reaped');
   });
 });
 
@@ -1029,8 +1026,7 @@ print('SECOND_ACQUIRED')
     const gate = join(dir, 'exit-gate');
     const lock = join(dir, 'proxy.lock');
     // Own process group, like a terminal foreground job, so the whole group can be signalled.
-    const w = spawn('/usr/bin/python3', [WRAPPER, '--exit-on-file', gate], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    children.push(w);
+    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit-on-file', gate], { env, detached: true });
     const out = collect(w);
     await waitFor(() => out.stdout.includes('ANTHROPIC_BASE_URL='), 12_000, 'child');
     const fifo = join(dir, 'hold-final.fifo');

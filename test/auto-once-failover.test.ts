@@ -19,6 +19,7 @@ import { MockKeychain } from '../src/keychain';
 import { reconcileClaudeSwitch } from '../src/journal';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
+import { startCollecting, type ChildOutcome } from '../test-support/child-output';
 
 const decision = { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } as const;
 
@@ -65,25 +66,16 @@ function weeklyUsageFixture(fablePct: number, modelConfig: string | null = null,
   return { root, home, config, store, slots };
 }
 
-async function autoCli(home: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function autoCli(home: string, args: string[]): Promise<ChildOutcome> {
   // Node <26 emits an SQLite ExperimentalWarning on stderr; suppress only
   // that runtime warning so this helper observes the CLI's stderr contract.
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--require', join(__dirname, '..', 'test-support', 'frozen-now.js'), join(__dirname, '..', 'src', 'cli.js'), 'auto', ...args], {
     env: { QLB_TEST_MODE: '1', QLB_TEST_NOW: String(AUTO_NOW), QLB_HOME: home, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  return new Promise((resolve, reject) => {
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
-    child.on('error', reject);
-    child.on('exit', (code) => resolve({ code, stdout, stderr }));
-  });
+  return startCollecting(child).result();
 }
 
-async function dryRunCli(home: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function dryRunCli(home: string): Promise<ChildOutcome> {
   return autoCli(home, ['--once', '--dry-run', '--json']);
 }
 
@@ -432,24 +424,18 @@ describe('auto once failover (G11)', () => {
     const child = spawn(process.execPath, ['-e', script], {
       env: { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const output = await new Promise<string>((resolve, reject) => {
-      let stdout = '';
-      let signaled = false;
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (chunk: string) => {
-        stdout += chunk;
-        if (!signaled && stdout.includes('refresh-started')) {
-          signaled = true;
-          child.kill('SIGTERM');
-        }
-      });
-      child.on('error', reject);
-      child.on('exit', (code, signal) => {
-        if (signal || code !== 0) reject(new Error(`child exit=${code} signal=${signal} output=${stdout}`));
-        else resolve(stdout);
-      });
-    });
-    assert.match(output, /tick-finished/);
+    const output = startCollecting(child);
+    let seen = '';
+    const signalOnce = (chunk: Buffer): void => {
+      seen += chunk.toString('utf8');
+      if (!seen.includes('refresh-started')) return;
+      child.stdout.off('data', signalOnce);
+      child.kill('SIGTERM');
+    };
+    child.stdout.on('data', signalOnce);
+    const result = await output.result();
+    assert.deepEqual([result.code, result.signal], [0, null], result.stdout);
+    assert.match(result.stdout, /tick-finished/);
   });
 
   it('records only successful switches as executed and logs a refusal reason', async () => {

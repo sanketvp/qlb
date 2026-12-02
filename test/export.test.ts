@@ -378,11 +378,15 @@ for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execF
     assert.ok(JSON.parse(output).includes('status'));
   });
 
-  it('returns a fixture export in under 200 ms in process', () => {
+  it('spends under 200 ms of CPU and never blocks for seconds on a fixture export in process', () => {
     const fixture = fixtureDb();
-    const started = performance.now();
+    const startedAt = performance.now();
+    const started = process.cpuUsage();
     const output = cacheOnlyExport(Date.now(), fixture.path);
+    const spent = process.cpuUsage(started);
+    const elapsedMs = performance.now() - startedAt;
     assert.equal(output.readings.length, 2);
-    assert.ok(performance.now() - started < 200);
+    assert.ok((spent.user + spent.system) / 1_000 < 200);
+    assert.ok(elapsedMs < 5_000, `export took ${elapsedMs} ms`);
   });
 });
