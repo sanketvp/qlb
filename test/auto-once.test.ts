@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 
 import { AutoAdmissionRefused, runAuto } from '../src/auto';
 import autoCommand, { runAutoCommand } from '../src/commands/auto';
@@ -1067,5 +1068,71 @@ describe('qlb auto --dry-run with no store (TC-4, H2)', () => {
     } finally {
       close(home);
     }
+  });
+});
+
+describe('qlb auto --dry-run with a WAL but no shared-memory file (SAN-257)', () => {
+  function storeWithWal(walBytes: (wal: Buffer) => Buffer): { root: string; home: string; dbPath: string } {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-dry-wal-'));
+    const home = join(root, 'home');
+    const { dbPath } = defaultConfig(home);
+    openStore(dbPath).close();
+    const source = join(root, 'source.db');
+    copyFileSync(dbPath, source);
+    const writer = new DatabaseSync(source);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0');
+      writer.prepare("INSERT INTO config (key, value) VALUES ('fixture.walOnly', '1')").run();
+      writeFileSync(`${dbPath}-wal`, walBytes(readFileSync(`${source}-wal`)));
+    } finally { writer.close(); }
+    return { root, home, dbPath };
+  }
+
+  async function dryRun(home: string): Promise<ProcessResult> {
+    return collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home)));
+  }
+
+  it('refuses, and changes no file, when the WAL holds frames it cannot read', async () => {
+    const f = storeWithWal((wal) => wal);
+    try {
+      assert.ok(statSync(`${f.dbPath}-wal`).size > 32);
+      assert.equal(existsSync(`${f.dbPath}-shm`), false);
+      const before = snapshot(f.home);
+      const result = await dryRun(f.home);
+      assert.equal(result.code, 3, result.stdout);
+      assert.match(result.stderr, /refused: dry-run-wal-unreadable/);
+      assert.deepEqual(snapshot(f.home), before);
+    } finally { close(f.root); }
+  });
+
+  for (const [name, bytes] of [['empty', 0], ['header-only', 32]] as const) {
+    it(`predicts from the checkpoint, and changes no file, when the WAL is ${name}`, async () => {
+      const f = storeWithWal((wal) => wal.subarray(0, bytes));
+      try {
+        const before = snapshot(f.home);
+        const result = await dryRun(f.home);
+        assert.equal(result.code, 0, result.stderr);
+        assert.equal(JSON.parse(result.stdout).ticks, 1);
+        assert.deepEqual(snapshot(f.home), before);
+      } finally { close(f.root); }
+    });
+  }
+
+  it('reads a live writer\'s WAL and leaves qlb.db and the WAL unchanged', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-dry-live-'));
+    const home = join(root, 'home');
+    const { dbPath } = defaultConfig(home);
+    openStore(dbPath).close();
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0');
+      writer.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('undoing', 1)").run();
+      const stored = () => [dbPath, `${dbPath}-wal`].map((path) => readFileSync(path).toString('hex'));
+      const before = stored();
+      const result = await dryRun(home);
+      assert.equal(result.code, 3, result.stdout);
+      assert.match(result.stderr, /refused: undo-in-progress/);
+      assert.deepEqual(stored(), before);
+    } finally { writer.close(); close(root); }
   });
 });
