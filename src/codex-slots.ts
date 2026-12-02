@@ -163,25 +163,6 @@ export class CodexSlots {
     this.cache.delete(accountId);
   }
 
-  /**
-   * Restores an S36 stash only through the caller's slot transaction and only
-   * if it was consumed from that slot's current lineage.
-   */
-  restoreUnclaimed(
-    timestamp: string,
-    currentFingerprint: string,
-    restore: (document: CodexAuthDocument) => void,
-  ): ReadUnclaimedCodexSlot {
-    const unclaimed = this.readUnclaimed(timestamp, { fresh: true });
-    if (!unclaimed.consumedFp || unclaimed.consumedFp !== currentFingerprint) {
-      throw new Error('unclaimed lineage mismatch');
-    }
-    restore(unclaimed.document);
-    this.options.keychain.deleteSync(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT);
-    this.cache.clear();
-    return unclaimed;
-  }
-
   async stashUnclaimedDurably(
     stashId: string,
     document: CodexAuthDocument,
@@ -353,19 +334,6 @@ export class CodexSlots {
     await rm(this.unclaimedFile(stashId), { force: true });
     await removeStash(this.stashRoot(), { provider: PROVIDER, stashId });
     this.cache.clear();
-  }
-
-  /** Legacy helper retained for pure callers; C10 consume uses find/remove. */
-  async adoptStashedSuccessor(
-    accountId: string,
-    restore: (document: CodexAuthDocument) => void | Promise<void>,
-  ): Promise<boolean> {
-    const current = this.readSlot(accountId, { fresh: true });
-    const stashed = await this.findStashedSuccessor(accountId, current.fingerprint);
-    if (!stashed) return false;
-    await restore(stashed.document);
-    await this.removeStashedSuccessor(stashed.stashId);
-    return true;
   }
 
   private readService(service: string, fresh: boolean): ReadCodexSlot {
@@ -619,8 +587,8 @@ function parseUnclaimed(text: string): UnclaimedRecord {
   try { value = JSON.parse(text); } catch { throw new Error('unclaimed stash is malformed'); }
   const record = object(value);
   // Pre-S36 stashes were the document itself. They remain readable only so
-  // restoreUnclaimed can reject them for their absent lineage rather than
-  // mistaking an upgrade for Keychain corruption.
+  // they are rejected for their absent lineage rather than mistaken for
+  // Keychain corruption.
   const credential = record?.credential ?? value;
   if (!credential || typeof credential !== 'object' || Array.isArray(credential)) {
     throw new Error('unclaimed stash is malformed');

@@ -349,7 +349,7 @@ describe('Codex slots and import-active', () => {
     assert.equal(slots.readSlot(plan.slotId).document.tokens.refresh_token, 'original-refresh');
   });
 
-  it('stores unclaimed native documents and restores the saved predecessor', () => {
+  it('stores unclaimed native documents beside the saved predecessor', () => {
     const keychain = new MockKeychain();
     const plan = planImportActiveCodex(parsedDocument());
     const service = qlbKeychainService('openai-codex', plan.slotId);
@@ -361,25 +361,8 @@ describe('Codex slots and import-active', () => {
     const slots = new CodexSlots({ keychain });
 
     assert.equal(slots.readUnclaimed(slots.stashUnclaimed('fixture-time', unclaimed, codexFingerprint(second))).fingerprint, codexFingerprint(unclaimed));
-    const restored = slots.restoreUnclaimed('fixture-time', codexFingerprint(second), (document) => {
-      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(document));
-    });
-    assert.equal(restored.fingerprint, slots.readSlot(plan.slotId, { fresh: true }).fingerprint);
-    assert.throws(() => slots.readUnclaimed('fixture-time', { fresh: true }), /item not found/);
+    assert.equal(slots.readSlot(plan.slotId, { fresh: true }).fingerprint, codexFingerprint(second));
     assert.equal(slots.readPrevious(plan.slotId, { fresh: true }).fingerprint, codexFingerprint(first));
-  });
-
-  it('refuses an unclaimed restore when its consumed lineage is absent or mismatched', () => {
-    const keychain = new MockKeychain();
-    const slots = new CodexSlots({ keychain });
-    const current = parsedDocument('current-refresh');
-    const unclaimed = parsedDocument('unclaimed-refresh');
-
-    keychain.setSync(qlbKeychainService('openai-codex', 'unclaimed:legacy'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(unclaimed));
-    assert.throws(() => slots.restoreUnclaimed('legacy', codexFingerprint(current), () => {}), /unclaimed lineage mismatch/);
-
-    slots.stashUnclaimed('mismatched', unclaimed, codexFingerprint(parsedDocument('other-refresh')));
-    assert.throws(() => slots.restoreUnclaimed('mismatched', codexFingerprint(current), () => {}), /unclaimed lineage mismatch/);
   });
 
   it('unarchives an active re-import while preserving same-lineage death evidence and slot source', () => {

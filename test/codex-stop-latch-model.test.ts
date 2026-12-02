@@ -73,7 +73,7 @@ function toLatchView(latch: ModelLatch): LatchView {
     case 'unknown':
       return { state: 'unknown', reason: 'unreadable-row' };
     case 'latched':
-      return { state: 'latched', newestStopId: latch.newestStopId, stopIds: [latch.newestStopId] };
+      return { state: 'latched', newestStopId: latch.newestStopId };
     case 'armed':
       return { state: 'armed' };
     default:

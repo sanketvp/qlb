@@ -134,7 +134,7 @@ export function findStops(
 export type LatchState =
   | { state: 'unarmed' }
   | { state: 'armed' }
-  | { state: 'latched'; newestStopId: number; stopIds: number[] };
+  | { state: 'latched'; newestStopId: number };
 
 export type LatchView = LatchState | { state: 'unknown'; reason: string };
 
@@ -151,9 +151,7 @@ export function latchStep(current: LatchState, event: LatchEvent): LatchState {
     case 'stage-close':
       return current.state === 'unarmed' ? { state: 'armed' } : current;
     case 'stop':
-      return current.state === 'latched'
-        ? { state: 'latched', newestStopId: event.id, stopIds: [...current.stopIds, event.id] }
-        : { state: 'latched', newestStopId: event.id, stopIds: [event.id] };
+      return { state: 'latched', newestStopId: event.id };
     case 'clear':
       return current.state === 'latched' && event.throughId === current.newestStopId ? { state: 'armed' } : current;
   }

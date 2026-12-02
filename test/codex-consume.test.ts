@@ -303,14 +303,12 @@ describe('Codex consume gate — AC34', () => {
   it('adopts a matching stashed successor before it can POST the spent predecessor', async () => {
     const fixture = slots(document());
     let posts = 0;
-    (fixture.slots as typeof fixture.slots & { adoptStashedSuccessor: (accountId: string, restore: (next: CodexAuthDocument) => void) => Promise<boolean> }).adoptStashedSuccessor = async (_accountId: string, restore: (next: CodexAuthDocument) => void) => {
-      restore(document('refresh-b', 'access-b'));
-      return true;
-    };
+    const successor = document('refresh-b', 'access-b');
+    const findStashedSuccessor = async () => ({ stashId: 'fixture-stash', document: successor, consumedFp: codexFingerprint(document()) });
 
     const result = await consumeCodexSlot({
       accountId: 'user-a:account-a', snapshot: fixture.current(), trigger: 'scheduled',
-      slots: fixture.slots, holders: async () => [], now: () => 1,
+      slots: { ...fixture.slots, findStashedSuccessor }, holders: async () => [], now: () => 1,
       transport: async () => { posts += 1; return { status: 500, body: '{}' }; },
     });
 
