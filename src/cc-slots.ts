@@ -132,8 +132,56 @@ export interface ClaudeSlotStrike {
   ts: number;
 }
 
+export interface ClaudeSpendRecord {
+  fp: string;
+  at: number;
+}
+
+export type ClaudeSpendStart = { kind: 'recorded' } | { kind: 'held'; at: number } | { kind: 'unreadable' };
+
+type ClaudeSpendState = { kind: 'absent' } | ({ kind: 'sent' } & ClaudeSpendRecord) | { kind: 'unreadable' };
+
+export type ConfigRow = { value: unknown } | undefined;
+
+function claudeSpendKey(accountId: string): string {
+  return `claude.spend.${accountId}`;
+}
+
+const SPENT_LINEAGE = /^sha256:[0-9a-f]{64}$/;
+const LATEST_DATE_MS = 8.64e15;
+
+function readClaudeSpend(row: ConfigRow): ClaudeSpendState {
+  if (row === undefined) return { kind: 'absent' };
+  let parsed: unknown;
+  try { parsed = typeof row.value === 'string' ? JSON.parse(row.value) : null; } catch { return { kind: 'unreadable' }; }
+  if (typeof parsed !== 'object' || parsed === null || Object.keys(parsed).sort().join() !== 'at,fp') return { kind: 'unreadable' };
+  const { fp, at } = parsed as Record<string, unknown>;
+  return typeof fp === 'string' && SPENT_LINEAGE.test(fp) && typeof at === 'number' && Number.isInteger(at) && at >= 0 && at <= LATEST_DATE_MS
+    ? { kind: 'sent', fp, at }
+    : { kind: 'unreadable' };
+}
+
+export function spendHoldWarning(accountId: string, start: Exclude<ClaudeSpendStart, { kind: 'recorded' }>): string {
+  return start.kind === 'held'
+    ? `Claude refresh held for account ${accountId}: its refresh token was sent at ${new Date(start.at).toISOString()} with no known answer, so it is not sent again`
+    : `Claude refresh held for account ${accountId}: its spend record cannot be read, so no refresh token is sent until the account is logged in again`;
+}
+
+export type ClaudeSpendHold = 'none' | 'held' | 'unreadable';
+
+export function claudeSpendHold(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>, readConfigRow: (key: string) => ConfigRow): ClaudeSpendHold {
+  const spend = readClaudeSpend(readConfigRow(claudeSpendKey(slot.accountId)));
+  if (spend.kind === 'unreadable') return 'unreadable';
+  return spend.kind === 'sent' && spend.fp === slot.fingerprint ? 'held' : 'none';
+}
+
 export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
+  beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
+  clearSpend(accountId: string, fp: string): boolean;
+  spendUnreadable(accountId: string): boolean;
+  lineageNamed(accountId: string, fingerprint: string): boolean;
+  dropSpend(accountId: string): void;
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
   strikeDead(accountId: string, strike: ClaudeSlotStrike): 'struck' | 'already-dead' | 'lineage-moved';
   listSlots(): ClaudeSlot[];
@@ -176,10 +224,33 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   private readonly replacedAt = new Map<string, number>();
   activeLogin: { provider: string; accountId: string; setBy: string } | null = null;
   generation = 0;
+  private readonly spends = new Map<string, ClaudeSpendRecord>();
 
   getSlot(accountId: string): ClaudeSlot | null {
     const slot = this.slots.get(accountId);
     return slot ? cloneSlot(slot) : null;
+  }
+
+  beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
+    const sent = this.spends.get(accountId);
+    if (sent?.fp === record.fp) return { kind: 'held', at: sent.at };
+    this.spends.set(accountId, { ...record });
+    return { kind: 'recorded' };
+  }
+
+  clearSpend(accountId: string, fp: string): boolean {
+    return this.spends.get(accountId)?.fp === fp && this.spends.delete(accountId);
+  }
+
+  spendUnreadable(): boolean { return false; }
+
+  lineageNamed(accountId: string, fingerprint: string): boolean {
+    const slot = this.slots.get(accountId);
+    return slot != null && (slot.fingerprint === fingerprint || slot.prevFingerprint === fingerprint);
+  }
+
+  dropSpend(accountId: string): void {
+    this.spends.delete(accountId);
   }
 
   listSlots(): ClaudeSlot[] {
@@ -428,6 +499,54 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
       added_at, last_active_at, source, archived_at FROM claude_slots WHERE account_id = ?`).get(accountId) as Record<string, unknown> | undefined;
     return row ? toSlot(row) : null;
+  }
+
+  private spendState(accountId: string): ClaudeSpendState {
+    return readClaudeSpend(this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as ConfigRow);
+  }
+
+  beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
+    let start: ClaudeSpendStart = { kind: 'recorded' };
+    this.transaction(() => {
+      const current = this.spendState(accountId);
+      if (current.kind === 'unreadable') {
+        start = current;
+        return;
+      }
+      if (current.kind === 'sent' && current.fp === record.fp) {
+        start = { kind: 'held', at: current.at };
+        return;
+      }
+      this.db.prepare(`INSERT INTO config (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(claudeSpendKey(accountId), JSON.stringify(record));
+    });
+    return start;
+  }
+
+  clearSpend(accountId: string, fp: string): boolean {
+    let cleared = false;
+    this.transaction(() => {
+      const current = this.spendState(accountId);
+      if (current.kind !== 'sent' || current.fp !== fp) return;
+      this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
+      cleared = true;
+    });
+    return cleared;
+  }
+
+  spendUnreadable(accountId: string): boolean {
+    return this.spendState(accountId).kind === 'unreadable';
+  }
+
+  lineageNamed(accountId: string, fingerprint: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM claude_slots WHERE account_id = ? AND ? IN (fingerprint, prev_fingerprint)
+      UNION ALL SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND ? IN (from_fp, to_fp)
+      UNION ALL SELECT 1 FROM pi_export_targets WHERE provider = ? AND slot_account_id = ? AND lineage_fp = ? LIMIT 1`)
+      .get(accountId, fingerprint, ANTHROPIC_PROVIDER, accountId, fingerprint, ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
+  }
+
+  dropSpend(accountId: string): void {
+    this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
   }
 
   lineageUsed(accountId: string, fingerprint: string): boolean {
@@ -829,6 +948,8 @@ function credentialContentFingerprint(credential: string): string {
   return `sha256-full:${createHash('sha256').update(credential, 'utf8').digest('hex')}`;
 }
 
+type StashCopy = { kind: 'record'; record: UnclaimedRecord } | { kind: 'unreadable' };
+
 function parseUnclaimed(text: string): UnclaimedRecord {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('unclaimed stash is malformed'); }
@@ -916,6 +1037,20 @@ export class ClaudeSlots {
       try { this.options.onDeadStrike?.(accountId, strike.reason); } catch { /* the strike is already durable */ }
     }
     return outcome;
+  }
+
+  async beginSpend(accountId: string, fp: string, at: number): Promise<ClaudeSpendStart> {
+    assertSlotId(accountId);
+    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+      this.options.repository.beginSpend(accountId, { fp, at }),
+    ));
+  }
+
+  async clearSpend(accountId: string, fp: string): Promise<boolean> {
+    assertSlotId(accountId);
+    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+      this.options.repository.clearSpend(accountId, fp),
+    ));
   }
 
   async createSlot(input: CreateClaudeSlotInput): Promise<ClaudeSlot> {
@@ -1006,10 +1141,33 @@ export class ClaudeSlots {
     ));
     if (saveExistingAsPrevious) await this.backend.set(this.previousService(accountId), QLB_KEYCHAIN_ACCOUNT, existing);
     await this.backend.set(this.slotService(accountId), QLB_KEYCHAIN_ACCOUNT, credential);
+    await this.releaseUnreadableSpendForLineageHeldNowhere(accountId, nextFingerprint, [existing, previous]);
     // Even without a lineage edge, a changed credential blob must invalidate
     // display readers in other processes via slots.generation.
     this.options.repository.updateCredentialWithLineage(accountId, slot.fingerprint, nextFingerprint, prevFingerprint, lineage);
     this.invalidateCache();
+  }
+
+  private async releaseUnreadableSpendForLineageHeldNowhere(accountId: string, fingerprint: string, keychain: (string | null)[]): Promise<void> {
+    const repository = this.options.repository;
+    if (!repository.spendUnreadable(accountId)) return;
+    if (keychain.some((copy) => copy != null && this.fingerprint(copy) === fingerprint)) return;
+    if (repository.lineageNamed(accountId, fingerprint)) return;
+    if (await this.stashMayHoldLineage(fingerprint)) return;
+    repository.dropSpend(accountId);
+  }
+
+  private async stashMayHoldLineage(fingerprint: string): Promise<boolean> {
+    try {
+      for (const entry of await this.unclaimedEntries()) {
+        const copies = await this.unclaimedCopies(entry.stashId);
+        if (copies.length === 0 || copies.some((copy) => copy.kind === 'unreadable'
+          || copy.record.consumedFp === fingerprint || this.fingerprint(copy.record.credential) === fingerprint)) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   /** §4.13: persist a current Claude login without touching the live store. */
@@ -1051,6 +1209,7 @@ export class ClaudeSlots {
         else if (clearArchivedPrevious) await this.deleteIfPresent(this.previousService(input.accountId));
         await this.backend.set(this.slotService(input.accountId), QLB_KEYCHAIN_ACCOUNT, input.credential);
       }
+      await this.releaseUnreadableSpendForLineageHeldNowhere(input.accountId, fingerprint, [oldCurrent, oldPrevious]);
       const result = this.options.repository.applyAddEffects({
         accountId: input.accountId, fingerprint, email: input.email, alias: input.alias, orgUuid: input.orgUuid,
         configJson: input.configJson, now: this.now(), mode: input.replace ? 'replace' : 'add',
@@ -1485,21 +1644,26 @@ export class ClaudeSlots {
   }
 
   private async readUnclaimed(timestamp: string): Promise<UnclaimedRecord> {
-    let keychainError: unknown;
-    try {
-      return parseUnclaimed(await this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT));
-    } catch (error) {
-      keychainError = error;
+    const copies = await this.unclaimedCopies(timestamp);
+    for (const copy of copies) if (copy.kind === 'record') return copy.record;
+    throw new Error(copies.length === 0 ? 'unclaimed credential not found' : 'unclaimed credential unavailable');
+  }
+
+  private async unclaimedCopies(timestamp: string): Promise<StashCopy[]> {
+    const stores = [
+      { read: () => this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT), absent: missingItem },
+      { read: () => this.files.readFile(this.filePath(timestamp), 'utf8'), absent: missingFile },
+    ];
+    const copies: StashCopy[] = [];
+    for (const { read, absent } of stores) {
+      let text: string;
+      try { text = await read(); } catch (error) {
+        if (!absent(error)) copies.push({ kind: 'unreadable' });
+        continue;
+      }
+      try { copies.push({ kind: 'record', record: parseUnclaimed(text) }); } catch { copies.push({ kind: 'unreadable' }); }
     }
-    try {
-      return parseUnclaimed(await this.files.readFile(this.filePath(timestamp), 'utf8'));
-    } catch (fileError) {
-      // Only an honest Keychain miss plus an absent fallback proves that this
-      // is a reservation-only crash window. A malformed body, ACL failure, or
-      // operational Keychain failure may still conceal an issued successor.
-      if (missingItem(keychainError) && missingFile(fileError)) throw new Error('unclaimed credential not found');
-      throw new Error('unclaimed credential unavailable');
-    }
+    return copies;
   }
 
   private async deleteUnclaimed(timestamp: string): Promise<void> {

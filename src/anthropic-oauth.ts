@@ -36,7 +36,7 @@ export interface HttpRequestDescription {
 
 /** The pre-request outcomes from C-swap's `try_refresh_oauth_credentials`. */
 export type RefreshRequestClassification =
-  | { kind: 'request'; request: HttpRequestDescription }
+  | { kind: 'request'; request: HttpRequestDescription; refreshToken: string }
   | { kind: 'no_refresh_token' }
   | { kind: 'transient' };
 
@@ -144,6 +144,10 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+function isToken(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
 function isPythonExpiryNumber(value: unknown): value is number | boolean {
   // `bool` is an `int` subclass in Python, so true is the epoch millisecond 1.
   return typeof value === 'boolean' || isFiniteNumber(value);
@@ -203,6 +207,7 @@ export function buildRefreshRequest(
   if (typeof refreshToken !== 'string') return { kind: 'transient' };
   return {
     kind: 'request',
+    refreshToken,
     request: {
       url: ANTHROPIC_OAUTH_TOKEN_URL,
       method: 'POST',
@@ -225,7 +230,7 @@ export function buildRefreshRequest(
  * 200–257 establish a missing refresh token or `invalid_grant` as permanently dead;
  * `invalid_client` is deterministic but systemic, and all other failures are transient.
  */
-export function classifyRefreshResponse(status: number | null | undefined, body: string): RefreshClassification {
+export function classifyRefreshResponse(status: number | null | undefined, body: string, sentRefreshToken: string): RefreshClassification {
   if (typeof status === 'number' && status >= 200 && status < 300) {
     try {
       const parsed: unknown = JSON.parse(body);
@@ -233,7 +238,9 @@ export function classifyRefreshResponse(status: number | null | undefined, body:
         return { kind: 'transient' };
       }
       if (parsed.scope != null && typeof parsed.scope !== 'string') return { kind: 'transient' };
-      if (parsed.refresh_token != null && typeof parsed.refresh_token !== 'string') return { kind: 'transient' };
+      if (parsed.refresh_token != null && !isToken(parsed.refresh_token)) return { kind: 'transient' };
+      const keepsRefreshToken = parsed.refresh_token == null || parsed.refresh_token === sentRefreshToken;
+      if (keepsRefreshToken && (!isToken(parsed.access_token) || parsed.expires_in <= 0)) return { kind: 'transient' };
       const expiresInMs = parsed.expires_in * 1000;
       if (!Number.isFinite(expiresInMs)) return { kind: 'transient' };
       const result: Extract<RefreshClassification, { kind: 'success' }> = {

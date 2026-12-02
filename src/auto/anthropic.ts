@@ -20,7 +20,7 @@ import { looksLikeApiKey, readLiveClaudeCredentials } from '../cc-credentials';
 import { withClaudeCredentialLocks } from '../cc-locks';
 import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
-import { ClaudeSlots } from '../cc-slots';
+import { ClaudeSlots, claudeSpendHold } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
 import { switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
@@ -123,6 +123,7 @@ function isTransientUsageFailure(status: string | null | undefined): boolean {
 function isHardUsageFailure(status: string | null | undefined): boolean {
   return status === 'foreign-credential' || status === 'live-unattributed' || status === 'no-credentials'
     || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'relogin-needed'
+    || status === 'consume-held' || status === 'refresh-held'
     || status === 'http-401' || status === 'http-403';
 }
 
@@ -167,6 +168,10 @@ function pollingState(slots: ReturnType<ClaudeSlots['listSlots']>, polls: Record
   ]));
 }
 
+function spendHeld(store: Store, slot: ReturnType<ClaudeSlots['listSlots']>[number]): boolean {
+  return claudeSpendHold(slot, (key) => store.hasConfig(key) ? { value: store.getConfig(key) } : undefined) !== 'none';
+}
+
 export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots']>, store: Store, polls: Record<string, UsagePollRow>, nowS: number, models: readonly string[]): AutoswitchAccount[] {
   const include = autoBucketIncludes(models);
   return slots.filter((slot) => slot.archivedAt == null).map((slot) => {
@@ -177,6 +182,7 @@ export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots'
     const hardFailureExpired = isHardUsageFailure(row?.lastStatus)
       && (latestProviderReading === undefined || nowS * 1000 - latestProviderReading > 180_000);
     const buckets = (failedAfterReadings && isTransientUsageFailure(row?.lastStatus)) || hardFailureExpired
+      || spendHeld(store, slot)
       ? {}
       : Object.fromEntries(Object.entries(snapshot).flatMap(([label, reading]) => {
         if (include(label)
@@ -472,16 +478,17 @@ function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
   const settings = deps.store.getAutoswitchSettings();
   const activeAccountId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
   const include = autoBucketIncludes(deps.models ?? []);
-  const polls = pollingState(deps.slots.listSlots(), deps.store.listUsagePolls(PROVIDER));
+  const slots = deps.slots.listSlots();
+  const polls = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
+  const activeSlot = slots.find((slot) => slot.accountId === activeAccountId);
+  const activeHeld = activeSlot !== undefined && spendHeld(deps.store, activeSlot);
   const healthTickAt = configNumber(deps.store, `${AUTO_PREFIX}healthTickAt`);
   const healthIsFresh = activeAccountId !== null
     && configString(deps.store, `${AUTO_PREFIX}healthAccount`) === activeAccountId
     && healthTickAt !== undefined
     && nowMs - healthTickAt >= 0
     && nowMs - healthTickAt <= 60 * 60_000;
-  const accounts = deps.accounts ?? freshAnthropicAccounts(
-    deps.slots.listSlots(), deps.store, polls, nowS, deps.models ?? [],
-  );
+  const accounts = deps.accounts ?? freshAnthropicAccounts(slots, deps.store, polls, nowS, deps.models ?? []);
   // The switch journal's committed row is authoritative. The config value is
   // retained only for legacy/test rows that predate this reader.
   const lastSwitchAtMs = deps.store.latestCommittedAnthropicAutoswitchAt()
@@ -492,9 +499,9 @@ function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
     nowMs,
     settings,
     lastSwitchAtMs,
-    activeCredentialExpired: polls[activeAccountId ?? '']?.lastStatus === 'token-expired',
+    activeCredentialExpired: !activeHeld && polls[activeAccountId ?? '']?.lastStatus === 'token-expired',
     activeUsageUnknown: deps.activeUsageUnknown === true,
-    activeMeasurementGap: activeAccountId !== null && (
+    activeMeasurementGap: activeAccountId !== null && !activeHeld && (
       isTransientUsageFailure(polls[activeAccountId]?.lastStatus)
       || activeAuthorityLapsed(deps.store.getAllSnapshots(activeAccountId), polls[activeAccountId], nowS, include)
     ),
