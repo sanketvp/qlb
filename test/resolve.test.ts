@@ -9,6 +9,8 @@ import type { AccountSnapshot, BucketReading, Confidence } from '../src/types';
 import { openStore } from '../src/store';
 import { snapshotsFromStore, resolveFromSnapshots } from '../src/resolve';
 
+const FETCHED_AT = Date.now();
+
 function reading(
   usedPct: number,
   confidence: Confidence = 'authoritative',
@@ -18,7 +20,7 @@ function reading(
     usedPct,
     source: 'provider-poll',
     confidence,
-    fetchedAt: Date.now(),
+    fetchedAt: FETCHED_AT,
   };
   if (resetAt != null) r.resetAt = resetAt;
   return r;
@@ -41,7 +43,7 @@ function codex(accountId: string): AccountSnapshot {
     usedPct: 10,
     source: 'provider-poll',
     confidence: 'authoritative',
-    fetchedAt: Date.now(),
+    fetchedAt: FETCHED_AT,
   };
   return {
     accountId,
