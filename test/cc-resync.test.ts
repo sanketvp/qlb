@@ -925,6 +925,56 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
   });
 });
 
+describe('Claude active refresh never sends a refresh token twice after an unknown answer (SAN-255)', () => {
+  for (const { name, answer, first } of [
+    { name: 'a network error', answer: async () => { throw new Error('fixture network down'); }, first: 'refresh-failed' },
+    { name: 'a 503', answer: async () => ({ status: 503, body: '' }), first: 'refresh-failed' },
+    { name: 'an unusable 200', answer: async () => ({ status: 200, body: '{}' }), first: 'refresh-failed' },
+    { name: 'a 401 without an OAuth error', answer: async () => ({ status: 401, body: '{}' }), first: 'refresh-failed' },
+    { name: 'invalid_client', answer: async () => ({ status: 401, body: '{"error":"invalid_client"}' }), first: 'invalid_client' },
+  ]) {
+    it(`holds the token after ${name}: the next refresh sends nothing`, async () => {
+      const fixture = await refreshFixture();
+      const posted: string[] = [];
+      const postRefresh = async (request: { body?: string }) => { posted.push(JSON.parse(request.body!).refresh_token); return answer(); };
+      assert.deepEqual(await refresh(fixture, { postRefresh }), { outcome: 'failed', reason: first });
+      const again = await refresh(fixture, { postRefresh, slots: new ClaudeSlots({
+        backend: fixture.backend, repository: SqliteClaudeSlotRepository.open(fixture.store.dbPath),
+        stashDir: join(fixture.liveOptions.home, 'unclaimed'), now: () => NOW,
+      }) });
+      assert.deepEqual(again, { outcome: 'refused', reason: 'refresh-held' });
+      assert.deepEqual(posted, ['refresh-slot']);
+      assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+    });
+  }
+
+  it('sends a token again when the server answered without issuing a new one', async () => {
+    const fixture = await refreshFixture();
+    const posted: string[] = [];
+    let issued = 0;
+    const postRefresh = async (request: { body?: string }) => {
+      posted.push(JSON.parse(request.body!).refresh_token);
+      return { status: 200, body: JSON.stringify({ access_token: `access-kept-${++issued}`, expires_in: 0 }) };
+    };
+    const first = await refresh(fixture, { postRefresh });
+    assert.equal(first.outcome, 'posted');
+    const again = await refresh(fixture, { postRefresh }, { creds: 'working' in first ? first.working : '' });
+    assert.equal(again.outcome, 'posted');
+    assert.deepEqual(posted, ['refresh-slot', 'refresh-slot']);
+  });
+
+  it('a POST that never answers holds the token for every later refresher', async () => {
+    const fixture = await refreshFixture();
+    const posted: string[] = [];
+    const stolenLocks = { withCredentialLocks: async <T>(fn: (held: never) => Promise<T>) => fn({} as never) };
+    void refresh(fixture, { ...stolenLocks, postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return new Promise(() => {}); } });
+    while (posted.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    const again = await refresh(fixture, { ...stolenLocks, postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return { status: 503, body: '' }; } });
+    assert.deepEqual(again, { outcome: 'refused', reason: 'refresh-held' });
+    assert.deepEqual(posted, ['refresh-slot']);
+  });
+});
+
 describe('Lockstep usage warnings (K6-8)', () => {
   function usage(fiveHourPct: unknown, fiveHourReset: unknown, sevenDayPct: unknown, sevenDayReset: unknown): unknown {
     return {

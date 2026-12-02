@@ -74,6 +74,7 @@ const AUDITED_GATE_REFUSAL_CODES = [
   'credential-expiry-unusable',
   'token-expired',
   'refresh-failed',
+  'refresh-held',
   'invalid-client',
   'foreign-credential',
   'relogin-needed',

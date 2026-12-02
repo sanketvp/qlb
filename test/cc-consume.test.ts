@@ -7,7 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 
 import { consumeClaudeSlot, defaultStashTimestamp, type ConsumeGateDeps } from '../src/cc-consume';
-import { ClaudeSlots, InMemoryClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
+import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
+import { claudeRefreshHoldCheck } from '../src/checks/claude-refresh-hold';
+import { openStore, openStoreConnection } from '../src/store';
 import { MockKeychain } from '../src/keychain';
 import { credential as buildCredential } from './support/claude-fixtures';
 
@@ -442,5 +444,120 @@ describe('Keychain helper probe before a Claude refresh POST (SAN-252)', () => {
     const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
     assert.equal(result.kind, 'refreshed');
     assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
+  });
+});
+
+describe('Claude consume gate never sends a refresh token twice after an unknown answer (SAN-255)', () => {
+  function sqliteFixture() {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-cc-consume-spend-'));
+    const dbPath = join(home, 'qlb.db');
+    openStore(dbPath).close();
+    const backend = new MockKeychain();
+    const connect = () => new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW });
+    return { dbPath, backend, connect };
+  }
+  const posted: string[] = [];
+  const gate = (slots: ClaudeSlots, answer: () => Promise<{ status: number; body: string }>): ConsumeGateDeps => ({
+    slots, now: () => NOW,
+    withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(),
+    postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return answer(); },
+  });
+
+  for (const { name, answer } of [
+    { name: 'a network error', answer: async () => { throw new Error('fixture network down'); } },
+    { name: 'a 503', answer: async () => ({ status: 503, body: '' }) },
+    { name: 'an unusable 200', answer: async () => ({ status: 200, body: '{}' }) },
+    { name: 'a 401 without an OAuth error', answer: async () => ({ status: 401, body: '{}' }) },
+    { name: 'invalid_client', answer: async () => ({ status: 401, body: '{"error":"invalid_client"}' }) },
+  ]) {
+    it(`holds the token after ${name}: the next consume sends nothing`, async () => {
+      const f = sqliteFixture();
+      const slots = f.connect();
+      await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+      posted.length = 0;
+      await consumeClaudeSlot(gate(slots, answer), { accountId: 'account-a', snapshot: credential('rt1') });
+      const again = await consumeClaudeSlot(gate(f.connect(), answer), { accountId: 'account-a', snapshot: credential('rt1') });
+      assert.deepEqual(posted, ['refresh-rt1']);
+      assert.equal(again.kind, 'held');
+      assert.equal(slots.getSlot('account-a')?.dead, false);
+    });
+  }
+
+  it('sends the successor of an answered token', async () => {
+    const f = sqliteFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    posted.length = 0;
+    let issued = 0;
+    const answer = async () => ({ status: 200, body: JSON.stringify({ access_token: `access-next-${++issued}`, refresh_token: `refresh-next-${issued}`, expires_in: 0 }) });
+    assert.equal((await consumeClaudeSlot(gate(slots, answer), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'refreshed');
+    const snapshot = (await slots.readSlot('account-a')).credential;
+    assert.equal((await consumeClaudeSlot(gate(slots, answer), { accountId: 'account-a', snapshot })).kind, 'refreshed');
+    assert.deepEqual(posted, ['refresh-rt1', 'refresh-next-1']);
+  });
+
+  it('sends a token again when the server answered without issuing a new one', async () => {
+    const f = sqliteFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    posted.length = 0;
+    let issued = 0;
+    const answer = async () => ({ status: 200, body: JSON.stringify({ access_token: `access-next-${++issued}`, expires_in: 0 }) });
+    assert.equal((await consumeClaudeSlot(gate(slots, answer), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'refreshed');
+    const snapshot = (await slots.readSlot('account-a')).credential;
+    assert.equal((await consumeClaudeSlot(gate(f.connect(), answer), { accountId: 'account-a', snapshot })).kind, 'refreshed');
+    assert.deepEqual(posted, ['refresh-rt1', 'refresh-rt1']);
+  });
+
+  it('a second consumer sends nothing while the first one\'s POST of that token is unanswered (crashed, or paused past its lock)', async () => {
+    const f = sqliteFixture();
+    const first = f.connect();
+    await first.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    posted.length = 0;
+    void consumeClaudeSlot(gate(first, () => new Promise(() => {})), { accountId: 'account-a', snapshot: credential('rt1') });
+    await new Promise((resolve) => setImmediate(resolve));
+    while (posted.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await consumeClaudeSlot(gate(f.connect(), async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') });
+    assert.deepEqual(posted, ['refresh-rt1']);
+    assert.equal(second.kind, 'held');
+  });
+
+  it('a late clear for an answered token leaves a newer token\'s hold in place', async () => {
+    const f = sqliteFixture();
+    const first = f.connect();
+    const second = f.connect();
+    assert.deepEqual(await first.beginSpend('account-a', 'lineage-1', NOW), { kind: 'recorded' });
+    assert.deepEqual(await second.beginSpend('account-a', 'lineage-2', NOW + 1), { kind: 'recorded' });
+    assert.equal(await first.clearSpend('account-a', 'lineage-1'), false);
+    assert.deepEqual(await f.connect().beginSpend('account-a', 'lineage-2', NOW + 2), { kind: 'held', at: NOW + 1 });
+  });
+
+  it('qlb doctor names a held account until a new login replaces its token', async () => {
+    const f = sqliteFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    await slots.createSlot({ accountId: 'account-b', credential: credential('rt9'), source: 'cswap-import' });
+    assert.equal(claudeRefreshHoldCheck(f.dbPath, 'cutover').level, 'PASS');
+    await consumeClaudeSlot(gate(slots, async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') });
+    const held = claudeRefreshHoldCheck(f.dbPath, 'cutover');
+    assert.equal(held.level, 'WARN');
+    assert.match(held.message, /held: account-a;/);
+    assert.equal(claudeRefreshHoldCheck(f.dbPath, 'pre-cutover').level, 'N/A');
+    await slots.writeSlot('account-a', credential('rt2'), { cause: 'fixture' });
+    assert.equal(claudeRefreshHoldCheck(f.dbPath, 'retired').level, 'PASS');
+  });
+
+  it('sends nothing when the spend cannot be recorded first', async () => {
+    const f = sqliteFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    const db = openStoreConnection(f.dbPath);
+    db.exec(`CREATE TRIGGER fixture_refuse_spend BEFORE INSERT ON config WHEN NEW.key LIKE 'claude.spend.%'
+      BEGIN SELECT RAISE(ABORT, 'fixture store refuses'); END`);
+    db.close();
+    posted.length = 0;
+    const result = await consumeClaudeSlot(gate(slots, async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') });
+    assert.deepEqual(posted, []);
+    assert.notEqual(result.kind, 'refreshed');
   });
 });

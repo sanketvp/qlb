@@ -507,6 +507,7 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
       { outcome: { outcome: 'refused', reason: 'store-unmirrored' }, code: 1, error: 'store-unmirrored' },
       { outcome: { outcome: 'refused', reason: 'cswap-process-alive' }, code: 3, error: 'cswap-process-alive' },
       { outcome: { outcome: 'refused', reason: 'cswap-process-check-failed' }, code: 3, error: 'cswap-process-check-failed' },
+      { outcome: { outcome: 'refused', reason: 'refresh-held' }, code: 1, error: 'refresh-held' },
     ];
     for (const entry of cases) {
       const f = await fixture(NOW - 1);
