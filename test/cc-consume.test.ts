@@ -1,7 +1,7 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:9826-10386.
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -468,8 +468,9 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     const dbPath = join(home, 'qlb.db');
     openStore(dbPath).close();
     const backend = new MockKeychain();
-    const connect = () => new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW });
-    return { dbPath, backend, connect };
+    const stashDir = join(home, 'unclaimed');
+    const connect = () => new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(dbPath), stashDir, now: () => NOW });
+    return { dbPath, backend, stashDir, connect };
   }
   type SpendFixture = ReturnType<typeof sqliteFixture>;
   const execute = (dbPath: string, sql: string): void => {
@@ -662,6 +663,10 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
   });
 
   const fp = (tag: string): string => credentialFingerprint(credential(tag))!;
+  const stashFile = (f: SpendFixture, stashId: string, body: object | string): void => {
+    mkdirSync(f.stashDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(f.stashDir, `${stashId}.json`), typeof body === 'string' ? body : JSON.stringify(body), { mode: 0o600 });
+  };
   const locations: { where: string; held: boolean; seed: (f: SpendFixture) => Promise<(() => void) | void> }[] = [
     { where: 'the Keychain\'s previous item', held: true, seed: async (f) => { await f.backend.set('qlb:anthropic:account-a:prev', 'qlb', credential('rt2')); } },
     { where: 'the slot row\'s previous lineage', held: true, seed: async (f) => {
@@ -679,12 +684,32 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
       };
       return () => { f.backend.get = get; };
     } },
+    { where: 'the fallback file of a stash whose Keychain copy holds another lineage', held: true, seed: async (f) => {
+      await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt8'), 'account-a');
+      stashFile(f, 'stash-a', { credential: credential('rt2'), consumedFp: fp('rt1'), accountId: 'account-a' });
+    } },
+    { where: 'the Keychain copy of a stash whose fallback file holds another lineage', held: true, seed: async (f) => {
+      await f.connect().stashUnclaimed('stash-a', credential('rt2'), fp('rt1'), 'account-a');
+      stashFile(f, 'stash-a', { credential: credential('rt9'), consumedFp: fp('rt8'), accountId: 'account-a' });
+    } },
+    { where: 'a stash whose fallback file QLB cannot read, beside a Keychain copy of another lineage', held: true, seed: async (f) => {
+      await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt8'), 'account-a');
+      stashFile(f, 'stash-a', '{');
+    } },
+    { where: 'a stash whose Keychain copy QLB cannot read, beside a fallback file of another lineage', held: true, seed: async (f) => {
+      stashFile(f, 'stash-a', { credential: credential('rt9'), consumedFp: fp('rt8'), accountId: 'account-a' });
+      await f.backend.set('qlb:anthropic:unclaimed:stash-a', 'qlb', '{');
+    } },
     { where: 'a Pi export record', held: true, seed: async (f) => {
       execute(f.dbPath, `INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at)
         VALUES ('anthropic', 'fixture-target', 'account-a', '${fp('rt2')}', ${NOW})`);
     } },
     { where: 'nowhere, beside a stash of another lineage', held: false, seed: async (f) => {
       await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt8'), 'account-a');
+    } },
+    { where: 'nowhere, beside a stash whose two copies hold other lineages', held: false, seed: async (f) => {
+      await f.connect().stashUnclaimed('stash-a', credential('rt9'), fp('rt8'), 'account-a');
+      stashFile(f, 'stash-a', { credential: credential('rt7'), consumedFp: fp('rt6'), accountId: 'account-a' });
     } },
   ];
   for (const { where, held, seed } of locations) {
