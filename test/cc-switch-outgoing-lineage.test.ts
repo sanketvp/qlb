@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { credentialFingerprint } from '../src/anthropic-oauth';
 import { claudePaths } from '../src/cc-paths';
 import { switchClaude, type SwitchClaudeInput } from '../src/cc-switch';
 import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
-import { platformKeychain } from '../src/keychain';
+import { platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { openStore } from '../src/store';
 import { credential } from '../test-support/claude-fixtures';
@@ -22,6 +23,7 @@ const AWAY_AND_BACK: SwitchClaudeInput[] = [{ to: TARGET, trigger: 'manual' }, {
 
 interface Scenario {
   slotHistory: string[];
+  crashedRefresh?: { successor: string; spendRecorded: boolean };
   live: string;
   accepted: string[];
   profile: 'own' | 'unavailable';
@@ -75,6 +77,12 @@ async function runSwitches(scenario: Scenario) {
       }
     }
     for (const blob of refreshed) await slots.writeSlot(OUTGOING, blob, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    if (scenario.crashedRefresh) {
+      const spent = scenario.slotHistory.at(-1)!;
+      if (scenario.crashedRefresh.spendRecorded) await slots.beginSpend(OUTGOING, credentialFingerprint(spent)!, NOW);
+      await platformKeychain.set(qlbKeychainService('anthropic', `${OUTGOING}:prev`), QLB_KEYCHAIN_ACCOUNT, spent);
+      await platformKeychain.set(qlbKeychainService('anthropic', OUTGOING), QLB_KEYCHAIN_ACCOUNT, scenario.crashedRefresh.successor);
+    }
     store.setActiveLogin('anthropic', OUTGOING, 'fixture', NOW);
     await platformKeychain.set(...liveItem, scenario.live);
 
@@ -120,6 +128,15 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     assert.deepEqual([run.last.outcome, run.last.reason, run.dead], ['ok', undefined, false]);
     assert.equal(run.slotAfterFirst, successor);
   });
+
+  for (const spendRecorded of [true, false]) {
+    it(`keeps a successor a crashed refresh left only in the Keychain slot (spend ${spendRecorded ? 'recorded' : 'not recorded'})`, async () => {
+      const run = await runSwitches({ slotHistory: [predecessor], crashedRefresh: { successor, spendRecorded }, live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' });
+      assert.deepEqual(run.posted, [refreshTokenOf(successor)]);
+      assert.deepEqual([run.last.outcome, run.last.reason, run.dead], ['ok', undefined, false]);
+      assert.equal(run.slotAfterFirst, successor);
+    });
+  }
 
   it('republishes the slot\'s successor, not the spent live predecessor', async () => {
     const run = await runSwitches({
