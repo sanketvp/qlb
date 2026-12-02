@@ -924,6 +924,90 @@ describe('single-account consume gate', () => {
   });
 });
 
+describe('helper preflight before a refresh POST (SAN-252)', () => {
+  const PROVIDERS = ['xai', 'kimi-coding'] as const;
+  const refusals: Record<string, () => never> = {
+    'helper refuses': () => { throw new Error('keychain helper signature mismatch'); },
+    'helper probe throws a non-Error': () => { throw 'timeout'; },
+  };
+
+  for (const provider of PROVIDERS) {
+    for (const [name, refuse] of Object.entries(refusals)) {
+      it(`does not POST a P7a-held item while the helper cannot store its successor: ${name} [${provider}]`, async () => {
+        const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+        const service = qlbKeychainService(provider, 'default');
+        const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: refuse });
+        const before = JSON.stringify(oauthCredential('before', 'refresh-before'));
+        keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+        try {
+          await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+            keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+            refresh: async () => assert.fail('no POST while the helper is unusable'),
+          }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'helper-unusable');
+          assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+          assert.equal(existsSync(root(home)), false);
+        } finally { await rm(home, { recursive: true, force: true }); }
+      });
+    }
+
+    it(`does not POST or take the lease for a generic-held item while the helper is unusable [${provider}]`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: refusals['helper refuses'] });
+      const store = new Store(':memory:');
+      const accountId = ADAPTER_ACCOUNT_IDS[provider];
+      const service = qlbKeychainService(provider, 'default');
+      store.upsertAccount(accountId, provider, provider);
+      store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
+      const before = JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 });
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+      let leaseTaken = false;
+      const acquire = store.acquireRefreshLease.bind(store);
+      store.acquireRefreshLease = (...args) => { leaseTaken = true; return acquire(...args); };
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail('no POST while the helper is unusable'),
+        }), /helper-unusable/);
+        assert.equal(leaseTaken, false);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+      } finally { store.close(); await rm(home, { recursive: true, force: true }); }
+    });
+
+    it(`serves a still-valid credential without probing the helper [${provider}]`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: refusals['helper refuses'] });
+      keychain.setSync(qlbKeychainService(provider, 'default'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('valid', 'refresh-valid', NOW + 3_600_000)));
+      try {
+        const result = await consumeSingleCredential(provider, oauthCredential('valid', 'refresh-valid', NOW + 3_600_000), {
+          keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail('a valid credential needs no POST'),
+        });
+        assert.equal(result.outcome, 'winner');
+        assert.equal(result.credential.access, 'valid');
+      } finally { await rm(home, { recursive: true, force: true }); }
+    });
+
+    it(`probes the helper before the POST when the helper is usable [${provider}]`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      const calls: string[] = [];
+      const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: () => { calls.push('helper'); } });
+      keychain.setSync(qlbKeychainService(provider, 'default'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('before', 'refresh-before')));
+      try {
+        const result = await consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            calls.push('post');
+            return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+          },
+        });
+        assert.equal(result.outcome, 'refreshed');
+        assert.deepEqual(calls, ['helper', 'post']);
+      } finally { await rm(home, { recursive: true, force: true }); }
+    });
+  }
+});
+
 describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {
   const PROVIDERS = ['xai', 'kimi-coding'] as const;
 

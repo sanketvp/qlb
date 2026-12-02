@@ -1040,3 +1040,47 @@ describe('Codex consume gate — AC34', () => {
     }
   });
 });
+
+describe('helper preflight before a Codex refresh POST (SAN-252)', () => {
+  it('does not POST while the Keychain helper cannot store the successor', async () => {
+    const h = managedFixture();
+    Object.assign(h.keychain, { assertHelperUsable: () => { throw new Error('keychain helper signature mismatch'); } });
+    const events: Array<{ kind: string; reason?: string }> = [];
+    try {
+      const result = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => 2,
+        record: (event) => events.push({ kind: event.kind, reason: event.reason }),
+        transport: async () => assert.fail('no POST while the helper is unusable'),
+      });
+      assert.equal(result.status, 'transient');
+      assert.deepEqual(events, [{ kind: 'transient', reason: 'helper-unusable' }]);
+      assert.equal(codexFingerprint(h.slots.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(h.initial));
+      assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
+  it('probes the helper before the POST and refreshes when it is usable', async () => {
+    const h = managedFixture();
+    const calls: string[] = [];
+    Object.assign(h.keychain, { assertHelperUsable: () => { calls.push('helper'); } });
+    try {
+      const result = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => 2,
+        transport: async () => {
+          calls.push('post');
+          return { status: 200, body: JSON.stringify({ refresh_token: 'refresh-b', access_token: 'access-b' }) };
+        },
+      });
+      assert.equal(result.status, 'refreshed');
+      assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+});
