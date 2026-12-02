@@ -992,7 +992,7 @@ describe('qlb doctor', () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-doctor-pi-stale-'));
     const config = defaultConfig(home);
     const store = openStore(config.dbPath);
-    store.setConfig('pi.deployedAt', String(Date.parse('Sat Oct 25 12:00:00 2025') / 1_000));
+    store.setConfig('pi.deployedAt', String(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000));
     store.close();
     const row = async (startedAt: string) => {
       const report = await doctorQlb(config, {
