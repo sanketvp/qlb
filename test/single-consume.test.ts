@@ -953,7 +953,7 @@ describe('helper preflight before a refresh POST (SAN-252)', () => {
       });
     }
 
-    it(`does not POST or take the lease for a generic-held item while the helper is unusable [${provider}]`, async () => {
+    it(`does not POST and releases the lease for a generic-held item while the helper is unusable [${provider}]`, async () => {
       const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
       const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: refusals['helper refuses'] });
       const store = new Store(':memory:');
@@ -963,15 +963,12 @@ describe('helper preflight before a refresh POST (SAN-252)', () => {
       store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
       const before = JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 });
       keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
-      let leaseTaken = false;
-      const acquire = store.acquireRefreshLease.bind(store);
-      store.acquireRefreshLease = (...args) => { leaseTaken = true; return acquire(...args); };
       try {
         await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
           keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
           refresh: async () => assert.fail('no POST while the helper is unusable'),
         }), /helper-unusable/);
-        assert.equal(leaseTaken, false);
+        assert.equal(store.getLease(refreshLeaseName(accountId)), null);
         assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
         assert.equal(store.getGrantGeneration(accountId), 0);
       } finally { store.close(); await rm(home, { recursive: true, force: true }); }

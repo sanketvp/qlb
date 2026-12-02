@@ -362,7 +362,6 @@ export async function consumeSingleCredential(
     if (winnerFor(snapshot, current.credential, now()) || current.credential.expires - now() > dueWithinMs) {
       return { credential: current.credential, outcome: 'winner' };
     }
-    assertHelperUsable();
 
     const consumedFp = credentialLineage(current.credential);
     const consumedContentFingerprint = contentFingerprint(current.bytes);
@@ -411,6 +410,7 @@ export async function consumeSingleCredential(
     let result: SingleConsumeResult | typeof RELOOP;
     try {
     result = await deferTermination(async (): Promise<SingleConsumeResult | typeof RELOOP> => {
+      assertHelperUsable();
       const refreshed = await deps.refresh(current.credential, { signal: leaseAbort.signal, beforeRetry: assertHelperUsable });
       if (refreshed.kind === 'dead') {
         // invalid_grant after the lease was lost or G moved is a lost race, not a revocation.
@@ -473,7 +473,7 @@ export async function consumeSingleCredential(
 async function fetchTransport(request: { url: string; method: 'POST'; headers: Record<string, string>; body: string; signal?: AbortSignal }): Promise<{ status: number; body: unknown }> {
   const timeout = AbortSignal.timeout(30_000);
   const response = await fetch(request.url, {
-    method: request.method, headers: request.headers, body: request.body,
+    method: request.method, headers: request.headers, body: request.body, redirect: 'manual',
     signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
   });
   let body: unknown = null;
