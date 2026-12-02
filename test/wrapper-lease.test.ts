@@ -17,7 +17,7 @@ import {
 import * as http from 'node:http';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import type { AddressInfo } from 'node:net';
@@ -56,7 +56,7 @@ function fixtureProxyProcs(dir: string): Array<{ pid: number; cmd: string }> {
     const pid = Number(trimmed.slice(0, sp));
     const cmd = trimmed.slice(sp + 1);
     if (!Number.isInteger(pid) || pid <= 1) continue;
-    if (!cmd.includes(dir)) continue;
+    if (!cmd.includes(dir + sep)) continue;
     if (cmd.includes('proxy --') || cmd.includes('cli.js proxy') || cmd.includes('fake-claude')) {
       out.push({ pid, cmd });
     }
@@ -97,8 +97,16 @@ async function assertCaseQuiet(dir: string, port: number): Promise<void> {
   assert.fail(`fixture still live for ${dir} port ${port}`);
 }
 
+function descendants(pid: number): number[] {
+  const kids = pidsFromOutput(spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout || '');
+  return kids.flatMap((kid) => [kid, ...descendants(kid)]);
+}
+
 function reapChild(child: ChildProcess): void {
+  const pid = child.exitCode === null && child.signalCode === null ? child.pid : undefined;
+  const tree = pid === undefined ? [] : descendants(pid);
   try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  for (const pid of tree) killPid(pid);
   closePipes(child);
 }
 
