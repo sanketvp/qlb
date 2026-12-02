@@ -6,14 +6,14 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-import { atomicWriteText } from './fsutil';
+import { atomicWriteText, fsyncDirSync, publishTarget } from './fsutil';
 import { parseCredentialBlob } from './anthropic-oauth';
 import { ADAPTER_ACCOUNT_IDS } from './migration';
 import { isCredentialNotFound } from './credential-backends';
 import { isNativeOpenRouterKeyNotFound, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { qlbHomeDir } from './home';
 import { isValidEntry } from './pi-handback-source';
-import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
+import { isPiPlaceholder, piPlaceholder, type PiAuthLockPaths } from './pi-placeholder';
 import { genericHoldsSharedItem, resolveSingleGrantKeychain, sharedSingleGrantCoords, singleJournalAccount } from './single-grant-ownership';
 import type { Store } from './store';
 
@@ -163,6 +163,8 @@ export function writePiOwnerEntry(
   }
 }
 function writeJson(path: string, value: unknown): void { mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); atomicWriteText(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 }); }
+function writePiAuth(path: string, auth: JsonObject): void { atomicWriteText(path, `${JSON.stringify(auth, null, 2)}\n`, { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: fsyncDirSync }); }
+function resyncPiAuth(paths: PiMigratePaths): void { fsyncDirSync(dirname(paths.authJsonPath)); }
 function writeJournal(path: string, journal: Journal, refresh?: () => void): void { refresh?.(); mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); atomicWriteText(path, `${JSON.stringify(journal)}\n`, { mode: 0o600 }); }
 function journalPath(paths: PiMigratePaths, provider: PiMigrateProvider): string { return join(paths.journalPath, `pi-migrate-${provider}.json`); }
 function baselinePath(paths: PiMigratePaths, provider: PiMigrateProvider): string { return join(paths.baselineDir, `${provider}.json`); }
@@ -311,6 +313,19 @@ export function withPiAuthLock<T>(authPath: string, fn: (refresh: () => void) =>
     if (!existsSync(record)) throw lockLostError();
   };
   try { refresh(); return fn(refresh); } finally { releaseLock(lock, owner); }
+}
+
+/** Pi before 1.5.1 locks the auth.json path and later versions lock its link target, so a symlinked file needs both. */
+export function withPiAuthLocks<T>({ path, target }: PiAuthLockPaths, fn: (refresh: () => void) => T, timing: AuthLockTiming = {}): T {
+  return withPiAuthLock(path, (refreshLink) => target === path
+    ? fn(refreshLink)
+    : withPiAuthLock(target, (refreshTarget) => fn(() => { refreshLink(); refreshTarget(); }), timing), timing);
+}
+
+function underPiAuthLocksAtTarget<T>(paths: PiMigratePaths, deps: PiMigrateDeps, fn: (refresh: () => void, paths: PiMigratePaths) => T): T {
+  const target = publishTarget(paths.authJsonPath);
+  const lock = deps.withAuthLock ?? ((path, run) => withPiAuthLocks({ path, target }, run, deps.authLockTiming));
+  return underAuthLock(lock, paths.authJsonPath, (refresh) => fn(refresh, { ...paths, authJsonPath: target }));
 }
 
 /** Resolve symlinks even for a not-yet-created leaf, then probe its real parent. */
@@ -565,11 +580,10 @@ function migrateOpenAiCodex(paths: PiMigratePaths, deps: PiMigrateDeps, options:
     return { provider: 'openai-codex', state: preflight.notApplicable ? 'not-applicable' : 'migrated', resumed: preflight.journal !== null, wouldWrite, ...(preflight.notApplicable ? { reason: 'no-pi-credential' as const } : {}) };
   }
   checkPaths(paths, deps);
-  const lock = deps.withAuthLock ?? ((path, fn) => withPiAuthLock(path, fn, deps.authLockTiming));
   let resumed = false;
   let state: PiMigrateResult['state'] = 'migrated';
   let reason: PiMigrateResult['reason'];
-  underAuthLock(lock, paths.authJsonPath, (refresh) => {
+  underPiAuthLocksAtTarget(paths, deps, (refresh, paths) => {
     const preflight = preflightCodexMigration(paths, deps);
     resumed = preflight.journal !== null;
     if (preflight.alreadyMigrated) return;
@@ -611,13 +625,13 @@ function migrateOpenAiCodex(paths: PiMigratePaths, deps: PiMigrateDeps, options:
     if (phaseAtLeast(journal.phase, 'publishing')) {
       if (!isPiPlaceholder(preflight.auth['openai-codex'])) {
         if (canonicalJson(preflight.auth['openai-codex']) !== canonicalJson(baseline)) throw new Error('Pi openai-codex entry changed after publication');
-        preflight.auth['openai-codex'] = piPlaceholder(); refresh(); writeJson(paths.authJsonPath, preflight.auth); deps.afterWrite?.('placeholder');
-      }
+        preflight.auth['openai-codex'] = piPlaceholder(); refresh(); writePiAuth(paths.authJsonPath, preflight.auth); deps.afterWrite?.('placeholder');
+      } else resyncPiAuth(paths);
     } else {
       updatePhase(paths, 'openai-codex', 'publishing', refresh);
       journal = readJournal(paths, 'openai-codex')!;
       deps.afterWrite?.('publishing');
-      preflight.auth['openai-codex'] = piPlaceholder(); refresh(); writeJson(paths.authJsonPath, preflight.auth); deps.afterWrite?.('placeholder');
+      preflight.auth['openai-codex'] = piPlaceholder(); refresh(); writePiAuth(paths.authJsonPath, preflight.auth); deps.afterWrite?.('placeholder');
     }
     if (!isPiQlbOwnerEntry(readPiOwnerProviders(paths.ownerPath)['openai-codex'])) {
       refresh(); writePiOwnerEntry(paths.ownerPath, 'openai-codex', true); deps.afterWrite?.('owner-entry');
@@ -645,11 +659,10 @@ export function migratePiSingleProvider(provider: PiMigrateProvider, paths: PiMi
   const existing = readJournal(paths, provider); const wouldWrite = [managedService(provider), `placeholder:${provider}`, `owner:${provider}`];
   if (options.dryRun) return { provider, state: 'migrated', resumed: existing !== null, wouldWrite };
   checkPaths(paths, deps);
-  const lock = deps.withAuthLock ?? ((path, fn) => withPiAuthLock(path, fn, deps.authLockTiming));
   let journal: Journal;
   let resumed = false;
   let state: PiMigrateResult['state'] = 'not-applicable';
-  underAuthLock(lock, paths.authJsonPath, (refresh) => {
+  underPiAuthLocksAtTarget(paths, deps, (refresh, paths) => {
     const inLockJournal = readJournal(paths, provider);
     journal = inLockJournal ?? { provider, phase: 'started', ownerPid: process.pid, updatedAt: Date.now() };
     resumed = inLockJournal !== null;
@@ -691,7 +704,7 @@ export function migratePiSingleProvider(provider: PiMigrateProvider, paths: PiMi
         refresh(); deps.keychain.setSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT, payload); refresh();
         const verified = deps.keychain.getSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT); if (verified !== payload) throw new Error('managed credential verification failed');
         if (!phaseAtLeast(journal.phase, 'credential-saved')) { updatePhase(paths, provider, 'credential-saved', refresh); journal = { ...journal, phase: 'credential-saved' }; deps.afterWrite?.('credential-saved'); }
-        if (provider !== 'openrouter') { auth[provider] = piPlaceholder(); refresh(); writeJson(paths.authJsonPath, auth); refresh(); deps.afterWrite?.('placeholder'); }
+        if (provider !== 'openrouter') { auth[provider] = piPlaceholder(); refresh(); writePiAuth(paths.authJsonPath, auth); refresh(); deps.afterWrite?.('placeholder'); }
         if (!phaseAtLeast(journal.phase, 'publishing')) { updatePhase(paths, provider, 'publishing', refresh); journal = { ...journal, phase: 'publishing' }; deps.afterWrite?.('publishing'); }
       }
       refresh(); writePiOwnerEntry(paths.ownerPath, provider, true); deps.afterWrite?.('owner-entry'); updatePhase(paths, provider, 'published', refresh); journal = { ...journal, phase: 'published' }; state = 'migrated';
@@ -788,10 +801,10 @@ function rollbackAnthropic(paths: PiMigratePaths, deps: PiMigrateDeps, refresh: 
 
   refresh(); writePiOwnerEntry(paths.ownerPath, 'anthropic', false); refresh(); deps.afterWrite?.('owner-entry');
   if (needsRestore && restore) {
-    auth.anthropic = restore; refresh(); writeJson(paths.authJsonPath, auth); refresh();
+    auth.anthropic = restore; refresh(); writePiAuth(paths.authJsonPath, auth); refresh();
     if (JSON.stringify(readAuth(paths.authJsonPath).anthropic) !== JSON.stringify(restore)) throw new Error('Pi credential rollback verification failed');
     deps.afterWrite?.('entry-restored');
-  }
+  } else resyncPiAuth(paths);
   if (disabledPoolPresent && !livePoolPresent) {
     refresh(); mkdirSync(paths.extensionsDir, { recursive: true, mode: 0o700 }); renameSync(disabledPoolPath, livePoolPath); deps.afterWrite?.('pool-dir-restored');
   } else {
@@ -814,9 +827,8 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
   requireStore(provider, deps);
   assertRollbackProviderImplemented(provider);
   checkPaths(paths, deps, provider);
-  const lock = deps.withAuthLock ?? ((path, fn) => withPiAuthLock(path, fn, deps.authLockTiming));
   let warnings: string[] | undefined;
-  underAuthLock(lock, paths.authJsonPath, (refresh) => {
+  underPiAuthLocksAtTarget(paths, deps, (refresh, paths) => {
     if (provider === 'anthropic') {
       warnings = rollbackAnthropic(paths, deps, refresh);
       return;
@@ -849,10 +861,10 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
       }
       refresh(); writePiOwnerEntry(paths.ownerPath, provider, false); refresh(); deps.afterWrite?.('owner-entry');
       if (needsRestore && restore) {
-        auth[provider] = restore; refresh(); writeJson(paths.authJsonPath, auth); refresh();
+        auth[provider] = restore; refresh(); writePiAuth(paths.authJsonPath, auth); refresh();
         if (JSON.stringify(readAuth(paths.authJsonPath)[provider]) !== JSON.stringify(restore)) throw new Error('Pi credential rollback verification failed');
         deps.afterWrite?.('entry-restored');
-      }
+      } else resyncPiAuth(paths);
       // Preserve state as retry evidence until every other cleanup step has
       // landed. A retry after either earlier step can still complete rollback.
       refresh(); deps.store?.setConfig('pi.openai-codex.migratedAt', ''); deps.afterWrite?.('migrated-at');
@@ -889,9 +901,9 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
     }
     refresh(); writePiOwnerEntry(paths.ownerPath, provider, false); refresh(); deps.afterWrite?.('owner-entry');
     if (needsRestore && auth) {
-      auth[provider] = restore; refresh(); writeJson(paths.authJsonPath, auth); refresh();
+      auth[provider] = restore; refresh(); writePiAuth(paths.authJsonPath, auth); refresh();
       if (JSON.stringify(readAuth(paths.authJsonPath)[provider]) !== JSON.stringify(restore)) throw new Error('Pi credential rollback verification failed');
-    }
+    } else if (auth) resyncPiAuth(paths);
     // Always release QLB's managed item once Pi has either retained its own
     // non-placeholder credential or verified a restored one. This makes a
     // retry converge after a prior delete failure.

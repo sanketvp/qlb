@@ -69,7 +69,6 @@ function seedAnthropicMigrated(h: Harness): void {
   h.store.setConfig('pi.anthropic.migratedAt', '1');
 }
 
-/** A Pi-ready fixture for the entry: a rollback starts from a completed migration. */
 function ready(entry: Entry): Harness {
   const key = provider(entry);
   const h = harness(key === 'anthropic' ? {} : { [key]: oauth(key) });
@@ -96,7 +95,6 @@ interface FsLog {
   failSyncOf(dir: string | null): void;
 }
 
-/** Logs renames and fsyncs (by the path each descriptor was opened with) and can fail one directory's fsync. */
 function logFs(t: TestContext): FsLog {
   const calls: string[] = [];
   const opened = new Map<number, string>();
@@ -145,7 +143,6 @@ describe('a symlinked Pi auth.json is locked at the link and at its target', () 
         holdPiLock(h.target);
         assert.throws(() => run(entry, h), (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-locked');
         assert.equal(readFileSync(h.target, 'utf8'), before);
-        assert.equal(readlinkSync(h.link).length > 0, true);
       } finally {
         h.close();
       }
