@@ -297,7 +297,7 @@ function health(port: number, token: string): Promise<number> {
 }
 
 describe('fixture cleanup', () => {
-  it('kills the fixture proxy and spares a process connected to its port', async () => {
+  it('kills the fixture proxy and spares another suite\'s proxy connected to its port', async () => {
     const dir = tmp();
     const port = await freePort();
     const listen = `require('node:net').createServer(() => {}).listen(${port}, '127.0.0.1', () => console.log('READY'))`;
@@ -305,7 +305,7 @@ describe('fixture cleanup', () => {
     const fixtureOut = collect(fixture);
     await waitFor(() => fixtureOut.stdout.includes('READY'), 5_000, 'fixture listen');
     const connect = `const s = require('node:net').connect(${port}, '127.0.0.1', () => console.log('READY')); s.on('error', () => {}); setInterval(() => {}, 1000)`;
-    const bystander = spawn(process.execPath, ['-e', connect], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const bystander = spawn(process.execPath, ['-e', connect, 'proxy', '--info-path', join(tmp(), 'proxy.json')], { stdio: ['ignore', 'pipe', 'ignore'] });
     try {
       const bystanderOut = collect(bystander);
       await waitFor(() => bystanderOut.stdout.includes('READY'), 5_000, 'bystander connect');
