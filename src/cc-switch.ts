@@ -185,7 +185,10 @@ export function checkClaudeSwitchPreconditions(deps: ClaudeSwitchDeps, input: Sw
   return { kind: 'go', active, outgoingSlot, targetSlot: target };
 }
 function warn(deps: ClaudeSwitchDeps, message: string): void { try { deps.warn?.(message); } catch { /* diagnostics are never transaction effects */ } }
-async function readSlotOrNull(deps: ClaudeSwitchDeps, accountId: string): Promise<string | null> { try { return (await deps.slots.readSlot(accountId, { fresh: true })).credential; } catch { return null; } }
+type SlotRead = { readable: true; credential: string | null } | { readable: false };
+async function readSlotState(deps: ClaudeSwitchDeps, accountId: string): Promise<SlotRead> {
+  try { return { readable: true, credential: (await deps.slots.readSlot(accountId, { fresh: true })).credential }; } catch (error) { return isCredentialNotFound(error) ? { readable: true, credential: null } : { readable: false }; }
+}
 
 /** Build the lock-free, network-permitted Phase-A snapshot. */
 export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchClaudeInput, prechecked: ClaudeSwitchPreconditionsGo | false = false): Promise<PrepareClaudeSwitchResult> {
@@ -197,7 +200,8 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   let liveCredential: string; try { liveCredential = await readLiveClaudeCredentials(live); } catch (error) { return isCredentialNotFound(error) ? { kind: 'refused', reason: 'live-credential-empty' } : { kind: 'refused', reason: 'live-credential-unreadable' }; }
   if (!liveCredential) return { kind: 'refused', reason: 'live-credential-empty' };
   let targetCredential: string; try { targetCredential = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch { return { kind: 'failed', reason: 'target-unreadable' }; }
-  const classifiedSlots: ClassifyClaudeSlot[] = [{ accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: await readSlotOrNull(deps, active) }];
+  const outgoingRead = await readSlotState(deps, active);
+  const classifiedSlots: ClassifyClaudeSlot[] = [{ accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: outgoingRead.readable ? outgoingRead.credential : null }];
   for (const slot of deps.slots.listSlots()) {
     if (slot.accountId === active) continue;
     let credential: string;
@@ -251,11 +255,17 @@ export function sameAccountCredential(left: string | null, right: string | null)
     && JSON.stringify(canonicalAccountCredential(leftCredential, true)) === JSON.stringify(canonicalAccountCredential(rightCredential, true));
 }
 
-function slotSupersedesLive(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): boolean {
+function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): 'adopt' | 'keep' | 'unordered' {
   const liveFp = credentialFingerprint(live);
-  if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return !sameTokenCopyIsNewer(live, slotCredential);
-  if (slotCredential !== null && liveFp === slot.fingerprint) return true;
-  return liveFp !== null && slot.fingerprint !== null && isSuccessor(store, 'anthropic', slot.accountId, liveFp, slot.fingerprint);
+  const descends = (ancestor: string | null, descendant: string | null) => ancestor !== null && descendant !== null && isSuccessor(store, 'anthropic', slot.accountId, ancestor, descendant);
+  if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return sameTokenCopyIsNewer(live, slotCredential) ? 'adopt' : 'keep';
+  if (slotCredential !== null && liveFp === slot.fingerprint) {
+    const slotFp = credentialFingerprint(slotCredential);
+    const slotNewer = descends(liveFp, slotFp);
+    if (slotNewer === descends(slotFp, liveFp)) return 'unordered';
+    return slotNewer ? 'keep' : 'adopt';
+  }
+  return descends(liveFp, slot.fingerprint) ? 'keep' : 'adopt';
 }
 
 export function targetOauthAccount(configJson: string | null | undefined, accountId: string): JsonObject | null {
@@ -568,7 +578,8 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           // Step 5: preserve routed outgoing credentials before switching.
           const outgoingSlot = deps.slots.getSlot(from);
           if (outgoingSlot === null) return refusal(deps, transactionInput, attempt, from, 'active-login-unset');
-          const outgoing = { accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: await readSlotOrNull(deps, from) };
+          const outgoingRead = await readSlotState(deps, from);
+          const outgoing = { accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: outgoingRead.readable ? outgoingRead.credential : null };
           let rawClassification: ReturnType<typeof classifyOutgoingCredential>;
           try { rawClassification = (deps.classifyOutgoing ?? classifyOutgoingCredential)({ outgoing, slots: prepared.slots, liveCredential: outgoingLive, provenance: prepared.prefetch, probeVerdict: transactionInput.probeVerdict }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5); }
           // The stale predecessor is known to be the exact pre-refresh target.
@@ -593,8 +604,11 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             }
           };
           if (classified.kind === 'own-family' || classified.kind === 'own-rotated' || classified.kind === 'unresolved') {
-            if (!slotSupersedesLive(deps.store, outgoingSlot, outgoing.credential, outgoingLive)) {
-              try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
+            if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
+            const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive);
+            if (adoption === 'unordered') warn(deps, `Claude slot ${from} kept: no recorded lineage orders its Keychain copy against the live login, so the live login was not adopted`);
+            if (adoption === 'adopt') {
+              try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }, { ifCurrent: outgoingRead.credential }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
             }
           } else if (classified.kind === 'foreign' || classified.kind === 'alien' || classified.kind === 'known-foreign') {
             const stashFailure = await stashOutgoing();

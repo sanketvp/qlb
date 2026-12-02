@@ -1114,18 +1114,19 @@ export class ClaudeSlots {
     return result;
   }
 
-  async writeSlot(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }): Promise<void> {
+  async writeSlot(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }, options: { ifCurrent?: string | null } = {}): Promise<void> {
     assertSlotId(accountId);
     return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(
-      (onRollback) => this.writeSlotUnlocked(accountId, credential, transition, onRollback),
+      (onRollback) => this.writeSlotUnlocked(accountId, credential, transition, onRollback, options.ifCurrent),
     ));
   }
 
-  private async writeSlotUnlocked(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }, onRollback: RegisterRollback): Promise<void> {
+  private async writeSlotUnlocked(accountId: string, credential: string, transition: { cause: string; by?: string; evidence?: LineageAppend['evidence'] }, onRollback: RegisterRollback, ifCurrent?: string | null): Promise<void> {
     const slot = this.options.repository.getSlot(accountId);
     if (!slot) throw new Error('Claude slot not found');
     const nextFingerprint = this.fingerprint(credential);
     const existing = await this.readExistingCredential(accountId);
+    if (ifCurrent !== undefined && existing !== ifCurrent) throw new Error('Claude slot changed concurrently');
     // Fingerprints identify credential lineage, but refreshes may retain the
     // refresh token while changing access-token or expiry bytes. Only a full
     // byte-for-byte match is an idempotent write.
