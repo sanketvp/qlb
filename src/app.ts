@@ -2321,6 +2321,7 @@ function lifecycleOperationFor(command: string, args: string[]): LifecycleOperat
   if (command === 'status') return 'status';
   if (command === 'report cutover') return 'report-cutover';
   if (command === 'gate') return 'gate';
+  if (command === 'pi repair') return 'pi-repair';
   if (command === 'cutover') {
     if (args[0] === 'begin') return args.includes('--dry-run') ? 'cutover-begin:dry-run' : 'cutover-begin';
     if (args[0] === 'commit') return 'cutover-commit';

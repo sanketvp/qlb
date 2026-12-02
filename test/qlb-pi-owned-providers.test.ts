@@ -6,6 +6,7 @@
 // composer, auth resolution and request runtime, which the jiti fixture in
 // qlb-pi-default-export.test.ts bypasses. Skipped when Pi is not installed.
 
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,8 +25,8 @@ const ROOT = join(__dirname, '..', '..');
 const PI_ROOT = process.env.QLB_TEST_PI_ROOT ?? resolvePiPackageRoot() ?? '/nonexistent-pi';
 const PI_CLI = join(PI_ROOT, 'dist', 'cli.js');
 const piAvailable = existsSync(PI_CLI);
-const FAKE_QLB = join(ROOT, 'test', 'fixtures', 'qlb-pi-owned', 'fake-qlb.js');
-const NETGUARD = join(ROOT, 'test', 'fixtures', 'qlb-pi-owned', 'netguard.cjs');
+const FAKE_QLB = join(ROOT, 'test-support', 'fixtures', 'qlb-pi-owned', 'fake-qlb.js');
+const NETGUARD = join(ROOT, 'test-support', 'fixtures', 'qlb-pi-owned', 'netguard.cjs');
 
 const OAUTH_PROVIDERS = ['anthropic', 'xai', 'kimi-coding'] as const;
 type OAuthProvider = (typeof OAUTH_PROVIDERS)[number];
@@ -61,6 +62,7 @@ interface PiRunOptions {
   auth?: Record<string, unknown> | null;
   letPiChooseModel?: boolean;
   otherExtensionAddsHeader?: boolean;
+  childWritesAfterPiExits?: boolean;
   customApi?: string;
   modelHeaders?: Record<string, string>;
   operatorKey?: boolean;
@@ -174,11 +176,18 @@ export default () => registerApiProvider({ api: 'late-api', stream, streamSimple
   const headerExtension = join(home, 'header-extension.mjs');
   writeFileSync(headerExtension, `export default (pi) => pi.on('session_start', () => pi.registerProvider(${JSON.stringify(provider)}, { headers: { 'x-other-extension': '1' } }));\n`);
 
+  const afterExitExtension = join(home, 'after-exit-extension.mjs');
+  // kill -0 succeeds until Pi is reaped, so the line always follows Pi's exit.
+  writeFileSync(afterExitExtension, `import { spawn } from 'node:child_process';
+export default () => spawn('sh', ['-c', 'while kill -0 ' + process.pid + ' 2>/dev/null; do sleep 0.1; done; echo AFTER-EXIT >&2'], { stdio: ['ignore', 'ignore', 'inherit'], detached: true }).unref();
+`);
+
   try {
     const child = spawn(process.execPath, [
       PI_CLI, '-p', '--no-session', '--offline', '--no-extensions', '-e', join(extensionDir, 'index.ts'),
       '-e', lateApi,
       ...(opts.otherExtensionAddsHeader ? ['-e', headerExtension] : []),
+      ...(opts.childWritesAfterPiExits ? ['-e', afterExitExtension] : []),
       '--no-mcp', '--no-skills', '-nc', '-na', '-nt',
       ...(opts.operatorKey ? ['--api-key', 'OPERATOR-KEY'] : []),
       ...(opts.letPiChooseModel ? [] : ['--model', `${provider}/${model}`]), 'reply ok',
@@ -192,7 +201,7 @@ export default () => registerApiProvider({ api: 'late-api', stream, streamSimple
     const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
     // Pi retries a refused refresh for up to 45 s; one attempt is the whole answer.
     const blockedPoll = setInterval(() => { if (lines(blockedLog).length > 0) child.kill('SIGKILL'); }, 100);
-    const code = await new Promise<number | null>((resolve) => child.on('exit', resolve));
+    const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
     clearTimeout(timer);
     clearInterval(blockedPoll);
     const qlbCalls = lines(env.OWNED_CALLS).map((line) => JSON.parse(line) as string[]);
@@ -211,6 +220,13 @@ export default () => registerApiProvider({ api: 'late-api', stream, streamSimple
     removeHome(home);
   }
 }
+
+describe('the Pi harness', { skip: piAvailable ? false : 'Pi is not installed' }, () => {
+  it('returns every byte written to Pi\'s output, also when Pi exits before it is read', async () => {
+    const run = await runPi('anthropic', ['anthropic'], { auth: {}, customApi: 'openai-completions', childWritesAfterPiExits: true });
+    assert.equal(run.output, 'QLB owns anthropic in Pi and does not serve its openai-completions models\nAFTER-EXIT\n');
+  });
+});
 
 describe('TB-A1b: real Pi 1.6.0 request path for QLB-owned providers', { skip: piAvailable ? false : 'Pi is not installed' }, () => {
   for (const provider of ['xai', 'kimi-coding', 'openrouter'] as const) {

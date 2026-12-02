@@ -1,10 +1,11 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { credential as claudeCredential } from './support/claude-fixtures';
+import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
 import { runKeychainCommand, type LiveSwitchReceipt } from '../src/commands/keychain';
 import { createSwitchAnthropicCommand } from '../src/commands/switch-anthropic';

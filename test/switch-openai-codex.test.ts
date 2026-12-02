@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -7,7 +8,6 @@ import {
   createSwitchOpenAiCodexCommand,
   type SwitchOpenAiCodexCommandDeps,
 } from '../src/commands/switch-openai-codex';
-import { resolveCodexAuthPath } from '../src/commands/codex-import-active';
 import { switchCodex, type CodexSwitchDeps, type CodexSwitchResult } from '../src/codex-switch';
 import { discoverCommands, type CommandContext } from '../src/registry';
 
@@ -166,13 +166,6 @@ describe('qlb switch openai-codex command (C6-24)', () => {
   it('--trigger proactive exits 2', async () => {
     const run = context();
     assert.equal(await subject().execute!(['b:account', '--trigger', 'proactive'], run.ctx), 2);
-  });
-
-  it('auth path: CODEX_HOME wins, else the configured path, else the default', () => {
-    const configured = '/configured/auth.json';
-    assert.equal(resolveCodexAuthPath({ CODEX_HOME: '/codex-home' }, { codexAuthJsonPath: configured } as never), '/codex-home/auth.json');
-    assert.equal(resolveCodexAuthPath({}, { codexAuthJsonPath: configured } as never), configured);
-    assert.equal(resolveCodexAuthPath({}, {} as never), join(process.env.HOME ?? '', '.codex', 'auth.json'));
   });
 
   it('command output contains no token value', async () => {

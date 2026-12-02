@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { codexFingerprint, codexIdentity, codexSlotIdFromAccessToken, readCodexAuthStable, type CodexAuthDocument } from '../codex-auth';
-import { resolveCodexAuthPath } from './codex-import-active';
+import { resolveCodexAuthPath } from '../config';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStoreConnection, type CodexSlotLineageChainRow } from '../store';
 

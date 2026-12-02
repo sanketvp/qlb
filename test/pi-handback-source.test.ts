@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
@@ -49,6 +50,13 @@ function rank(overrides: Partial<Parameters<typeof rankSingleGrantSource>[0]> = 
   };
   return rankSingleGrantSource({ ...defaults, ...overrides });
 }
+
+describe('isValidEntry', () => {
+  it('never accepts the QLB placeholder as a login to hand back', () => {
+    assert.equal(isValidEntry({ type: 'oauth', access: 'qlb-managed', refresh: '', expires: 4_102_444_800_000 }), false);
+    assert.equal(isValidEntry({ type: 'oauth', access: 'native-access-fake', refresh: 'native-refresh-fake', expires: 4_102_444_800_000 }), true);
+  });
+});
 
 describe('T-FD — pure fence arithmetic and digests', () => {
   it('lands the fence above the store and Keychain generations, including an absent Keychain grant', () => {

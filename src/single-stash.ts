@@ -56,7 +56,7 @@ export interface SingleStashDeps {
 /** Resolve QLB state from the process environment, never a caller's provider environment. */
 export function resolveQlbHome(home?: string): string {
   const resolvedHome = home ?? qlbHomeDir();
-  if (process.env.NODE_TEST_CONTEXT !== undefined && resolvedHome === qlbHomeDir({})) {
+  if (process.env.NODE_TEST_CONTEXT && resolvedHome === qlbHomeDir({})) {
     throw new Error('an explicit home is required under node:test when QLB_HOME is unset');
   }
   return resolvedHome;
@@ -327,7 +327,9 @@ export async function adoptStashedSuccessor(
       warn(deps, 'stash-unreadable');
       continue;
     }
-    if (notNewer(record.credential, installed)) {
+    // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
+    const rotatedSuccessor = matching && credentialLineage(record.credential) !== currentFp;
+    if (!rotatedSuccessor && notNewer(record.credential, installed)) {
       try {
         await cleanupReadBody(provider, entry, body.readFrom, keychain, root);
         warn(deps, `stash-obsolete ${entry.stashId} not-newer-than-primary`);

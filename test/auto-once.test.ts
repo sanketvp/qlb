@@ -1,15 +1,18 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 
 import { AutoAdmissionRefused, runAuto } from '../src/auto';
 import autoCommand, { runAutoCommand } from '../src/commands/auto';
 import { claudePaths } from '../src/cc-paths';
+import { SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { claudeSwitchJournalPath, createClaudeSwitchJournal, type ClaudeSwitchJournal } from '../src/cc-switch-journal';
 import type { ClaudeSwitchDeps } from '../src/cc-switch';
 import { defaultConfig, resolveConfig } from '../src/config';
@@ -19,6 +22,7 @@ import { runExecutingCommand } from '../src/app';
 import type { CommandContext } from '../src/registry';
 import { beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
+import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from '../test-support/wal-store';
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 
@@ -694,12 +698,11 @@ describe('qlb auto --once (G12)', () => {
     };
     mkdirSync(join(orphan, '..'), { recursive: true });
     writeFileSync(orphan, `${JSON.stringify(journal)}\n`);
-    writeFileSync(`${config.dbPath}-wal`, 'fixture WAL without shared memory');
-    assert.equal(existsSync(`${config.dbPath}-shm`), false);
     const probe = join(root, 'fetch-probe.cjs');
     const called = join(root, 'fetch-called');
     writeFileSync(probe, `const fs = require('node:fs'); global.fetch = () => { fs.writeFileSync(${JSON.stringify(called)}, 'called'); throw new Error('fetch must not run'); };\n`);
     const before = snapshot(home);
+    const contents = storeContents(config.dbPath);
     try {
       const result = await collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, {
         NODE_OPTIONS: `--require=${probe}`,
@@ -710,8 +713,9 @@ describe('qlb auto --once (G12)', () => {
       assert.equal(Array.isArray(receipt.decisions), true);
       assert.deepEqual(receipt.executed, []);
       assert.equal(existsSync(called), false, 'dry run must not make an HTTP request');
-      assert.equal(existsSync(`${config.dbPath}-shm`), false, 'partial WAL state must use immutable mode');
-      assert.deepEqual(snapshot(home), before, 'dry run must not create, change, or remove a QLB_HOME file');
+      const after = new Map([...snapshot(home)].filter(([name]) => !SIDECAR.test(name)));
+      assert.deepEqual(after, before, 'dry run must not create, change, or remove a QLB_HOME file other than the store\'s -wal and -shm');
+      assert.deepEqual(storeContents(config.dbPath), contents);
     } finally {
       close(root);
     }
@@ -1067,5 +1071,110 @@ describe('qlb auto --dry-run with no store (TC-4, H2)', () => {
     } finally {
       close(home);
     }
+  });
+});
+
+describe('qlb auto --dry-run reads committed WAL changes and leaves the store unchanged (SAN-257)', () => {
+  const RAISE_ACTIVE = "UPDATE snapshots SET used_pct = 95 WHERE account_id = 'active' AND bucket = '7d'";
+
+  function seeded(): { root: string; home: string; dbPath: string } {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-dry-wal-'));
+    const home = join(root, 'home');
+    const { dbPath } = defaultConfig(home);
+    const store = openStore(dbPath);
+    const repository = SqliteClaudeSlotRepository.open(dbPath);
+    try {
+      beginCutover(store, 1);
+      assert.equal(transition(store, 'cutover', 2).ok, true);
+      const fetchedAt = Date.now() - 60_000;
+      for (const [index, accountId] of ['active', 'next'].entries()) {
+        repository.createSlot({ accountId, slotNum: index + 1, configJson: '{}', fingerprint: null, prevFingerprint: null, addedAt: fetchedAt });
+        for (const bucket of ['5h', '7d']) store.upsertSnapshot(accountId, bucket, { usedPct: 10, fetchedAt, source: 'provider-poll', confidence: 'authoritative' });
+      }
+      store.setActiveLogin('anthropic', 'active', 'fixture', fetchedAt);
+    } finally {
+      repository.close();
+      store.close();
+    }
+    return { root, home, dbPath };
+  }
+
+  async function predict(home: string, env: NodeJS.ProcessEnv = {}): Promise<{ kind: string; targetId?: string }> {
+    const result = await collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, env)));
+    assert.equal(result.code, 0, result.stderr);
+    return (JSON.parse(result.stdout) as { decisions: Array<{ kind: string; targetId?: string }> }).decisions[0];
+  }
+
+  function assertSwitchesToNext(decision: { kind: string; targetId?: string }): void {
+    assert.equal(decision.kind, 'switch', JSON.stringify(decision));
+    assert.equal(decision.targetId, 'next');
+  }
+
+  it('(a) reads a live writer\'s committed WAL frames beside its -shm', async () => {
+    const f = seeded();
+    const writer = new DatabaseSync(f.dbPath);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0');
+      writer.exec(RAISE_ACTIVE);
+      assert.equal(existsSync(`${f.dbPath}-shm`), true);
+      const before = storeContents(f.dbPath);
+      assertSwitchesToNext(await predict(f.home));
+      assert.deepEqual(storeContents(f.dbPath), before);
+    } finally { writer.close(); close(f.root); }
+  });
+
+  it('(b) reads committed WAL frames that have no -shm beside them', async () => {
+    const f = seeded();
+    try {
+      commitToWalWithoutShm(f.dbPath, RAISE_ACTIVE);
+      assert.equal(existsSync(`${f.dbPath}-shm`), false);
+      const before = storeContents(f.dbPath);
+      assertSwitchesToNext(await predict(f.home));
+      assert.deepEqual(storeContents(f.dbPath), before);
+    } finally { close(f.root); }
+  });
+
+  it('(b) reads them through a symlinked store path', async () => {
+    const f = seeded();
+    try {
+      commitToWalWithoutShm(f.dbPath, RAISE_ACTIVE);
+      const link = join(f.root, 'linked', 'qlb.db');
+      mkdirSync(join(f.root, 'linked'));
+      symlinkSync(f.dbPath, link);
+      const before = storeContents(f.dbPath);
+      assertSwitchesToNext(await predict(f.home, { QLB_DB_PATH: link }));
+      assert.deepEqual(storeContents(f.dbPath), before);
+    } finally { close(f.root); }
+  });
+
+  it('(c) reads a checkpointed WAL that has no -shm beside it', async () => {
+    const f = seeded();
+    try {
+      commitAndCheckpointWithoutShm(f.dbPath, RAISE_ACTIVE);
+      assert.ok(statSync(`${f.dbPath}-wal`).size > 32);
+      assert.equal(existsSync(`${f.dbPath}-shm`), false);
+      const before = storeContents(f.dbPath);
+      assertSwitchesToNext(await predict(f.home));
+      assert.deepEqual(storeContents(f.dbPath), before);
+    } finally { close(f.root); }
+  });
+
+  it('(d) reads a commit that lands after the store is opened', async () => {
+    const f = seeded();
+    const writer = new DatabaseSync(f.dbPath);
+    try {
+      let before: StoreContents | undefined;
+      const result = await runAuto({ once: true, dryRun: true }, {
+        config: defaultConfig(f.home),
+        assertAdmitted: () => {
+          writer.exec(RAISE_ACTIVE);
+          before = storeContents(f.dbPath);
+          return { ok: true };
+        },
+        log: () => {},
+      });
+      assertSwitchesToNext(result.decisions[0] as { kind: string; targetId?: string });
+      assert.deepEqual(storeContents(f.dbPath), before);
+    } finally { writer.close(); close(f.root); }
   });
 });

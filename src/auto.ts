@@ -1,7 +1,6 @@
 import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
 import { anthropicBreakerRowsDrill, anthropicTick, pollAnthropic, type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult } from './auto/anthropic';
@@ -135,6 +134,7 @@ export function productionRequest(description: HttpRequestDescription): Promise<
     method: description.method,
     headers: description.headers,
     ...(description.body === undefined ? {} : { body: description.body }),
+    redirect: 'manual',
     signal: AbortSignal.timeout(description.timeoutMs),
   }).then(async (response) => {
     const retryAfterS = retryAfterSeconds(response.headers.get('Retry-After'));
@@ -242,13 +242,7 @@ function assertStoreExists(dbPath: string): void {
 
 function productionDryBinding(config: QlbConfig, now: () => number): DryBinding {
   assertStoreExists(config.dbPath);
-  // SQLite may create -wal/-shm sidecars even for a read-only open. A live
-  // WAL is readable only with its shared-memory companion; otherwise immutable
-  // mode avoids creating the missing sidecar.
-  const connectionPath = existsSync(`${config.dbPath}-wal`) && existsSync(`${config.dbPath}-shm`)
-    ? config.dbPath
-    : `${pathToFileURL(config.dbPath).href}?immutable=1`;
-  const db = openStoreConnection(connectionPath, true);
+  const db = openStoreConnection(config.dbPath, true);
   const store = readOnlyStore(db, config.dbPath);
   const slots: Pick<ClaudeSlots, 'listSlots'> = { listSlots: () => readClaudeSlots(db) };
   const models = anthropicModelScope(store);

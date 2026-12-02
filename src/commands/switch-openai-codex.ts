@@ -1,26 +1,17 @@
 import { randomUUID } from 'node:crypto';
 
 import { readCodexAuthStableWithStat } from '../codex-auth';
+import { sendCodexRefresh } from '../codex-consume';
 import { CodexSlots } from '../codex-slots';
-import {
-  CODEX_SWITCH_COMMAND_ENABLED,
-  codexOldAccountLine,
-  codexRecoveryFenceMessage,
-  codexSwitchJournalDir,
-  listCodexOldAccountSessions,
-  switchCodex,
-  type CodexOldAccountSession,
-  type CodexSwitchDeps,
-  type CodexSwitchLatch,
-  type CodexSwitchResult,
-} from '../codex-switch';
+import { CODEX_SWITCH_COMMAND_ENABLED, codexOldAccountLine, codexRecoveryFenceMessage, listCodexOldAccountSessions, switchCodex, type CodexOldAccountSession, type CodexSwitchDeps, type CodexSwitchLatch, type CodexSwitchResult } from '../codex-switch';
+import { codexSwitchJournalDir } from '../codex-switch-journal';
 import { list as listCodexSessions, processLstart } from '../codex-sessions';
 import { listCswapProcesses } from '../cswap-processes';
 import { platformKeychain } from '../keychain';
 import { isCodexStopPointer, readBuildStamp } from '../codex-stop';
 import { assertAdmitted, phase } from '../lifecycle';
 import { openStore, type Store } from '../store';
-import { resolveCodexAuthPath } from './codex-import-active';
+import { resolveCodexAuthPath } from '../config';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 type ParsedArgs = { target: string; json: boolean };
@@ -149,10 +140,7 @@ export function defaultSwitchDeps(
     keychain: platformKeychain,
     authPath: resolveCodexAuthPath(ctx.env, ctx.config),
     list: listCodexSessions,
-    transport: async (request) => {
-      const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body });
-      return { status: response.status, body: await response.text() };
-    },
+    transport: sendCodexRefresh,
     journalDir: codexSwitchJournalDir({ env: ctx.env }),
     admitted: (trigger) => {
       const admission = assertAdmitted(store, trigger === 'manual' ? 'switch:manual' : 'switch:auto');

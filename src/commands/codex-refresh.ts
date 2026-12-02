@@ -1,10 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
   consumeCodexSlot,
+  sendCodexRefresh,
   withCodexConsumeThenSwitchLocks,
   hasCodexSlotIdentity,
   type CodexConsumeResult,
-  type CodexRefreshResponse,
 } from '../codex-consume';
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import { codexRepairHint, readCodexSlotRow } from '../codex-repair';
@@ -12,7 +12,8 @@ import { isCredentialNotFound } from '../credential-backends';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { codexIdentityParts, list, readCodexSwitchHistory, renewers } from '../codex-sessions';
 import { CodexSlots, isMalformedCodexSlot } from '../codex-slots';
-import { codexRecoveryFenceState, codexSwitchJournalDir } from '../codex-switch';
+import { codexRecoveryFenceState } from '../codex-switch';
+import { codexSwitchJournalDir } from '../codex-switch-journal';
 import { ClaudeCodeLockTimeout } from '../cc-locks';
 import { platformKeychain } from '../keychain';
 import { openStore, openStoreConnection, type Store } from '../store';
@@ -119,12 +120,6 @@ export async function runCodexRefreshCommand(args: string[], deps: CodexRefreshC
   return result.status === 'refreshed' || result.status === 'fresh' || result.status === 'codex-won-inactive' ? 0 : 1;
 }
 
-
-async function sendRefresh(request: { url: string; method: 'GET' | 'POST'; headers: Record<string, string>; body?: string }): Promise<CodexRefreshResponse> {
-  const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body });
-  return { status: response.status, body: await response.text() };
-}
-
 function activeCodexSlot(store: Store): string | null {
   const db = new DatabaseSync(store.dbPath, { readOnly: true });
   try {
@@ -193,7 +188,7 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
           if (!read.ok) return read.result;
           const snapshot = read.document;
           const result = await consumeCodexSlot({
-            accountId, snapshot, trigger: 'force', force, allowHeld, slots, store, transport: sendRefresh,
+            accountId, snapshot, trigger: 'force', force, allowHeld, slots, store, transport: sendCodexRefresh,
             inFlightSlots: recoveryFence.state === 'fenced' ? recoveryFence.accounts : undefined,
             assertHeld,
             holders: async (document) => {

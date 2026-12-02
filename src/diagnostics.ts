@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import {
+  CodesignIncompleteError,
   inspectHelperSigning as inspectHelperSigningAt,
   verifyHelperIdentity,
   type CodesignSpawn,
@@ -10,7 +11,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname } from 'node:path';
 import { consumeMarkerPathFor, CSWAP_ANTHROPIC_STORE } from './cswap-consume';
 import { builtInAdapters } from './adapters';
-import { CONFIG_ENV_VARS, OPENROUTER_KEYCHAIN_SERVICE, type QlbConfig } from './config';
+import { CONFIG_ENV_VARS, OPENROUTER_KEYCHAIN_SERVICE, codexAuthPathSetting, resolveCodexAuthPath, type QlbConfig } from './config';
 import { cswapCachePresent } from './cswap-usage';
 import { qlbOwnsAnthropicUsage, readAnthropicUsagePollFreshness } from './anthropic-usage-view';
 import {
@@ -57,6 +58,8 @@ import {
 } from './single-grant-ownership';
 import { ADAPTER_ACCOUNT_IDS, PI_POOL_STORE, projectMigrationStatusDetail } from './migration';
 import { piEvidenceGapCheck } from './checks/pi-evidence-gap';
+import { piPlaceholderChecks } from './checks/pi-placeholder';
+import { piRepairPaths } from './pi-repair';
 import { qlbHomeDir } from './home';
 import { piReleaseAppDir } from './pi-deploy';
 import { probeHostEnvironment, type HostCommandRunner } from './checks/hosts-env';
@@ -369,7 +372,11 @@ export function inspectProviders(
   const xaiOk = !!xai && typeof xai === 'object' &&
     typeof (xai as { access?: unknown }).access === 'string';
 
-  const codex = readJson(config.codexAuthJsonPath);
+  const codexAuthPath = resolveCodexAuthPath(process.env, config);
+  const codexSetting = codexAuthPathSetting(process.env);
+  const codexExamplePath = codexSetting === 'CODEX_HOME' ? { found: '~/.codex', missing: '~/path/to/codex-home' }
+    : { found: '~/.codex/auth.json', missing: '~/path/to/codex-auth.json' };
+  const codex = readJson(codexAuthPath);
   const tokens = codex?.tokens;
   const codexOk = !!tokens && typeof tokens === 'object' &&
     typeof (tokens as { access_token?: unknown }).access_token === 'string';
@@ -415,8 +422,8 @@ export function inspectProviders(
       ? found('xai', `${config.piAuthJsonPath} (xai entry)`, CONFIG_ENV_VARS.piAuthJsonPath, `export ${CONFIG_ENV_VARS.piAuthJsonPath}=~/.pi/agent/auth.json`)
       : missing('xai', `${config.piAuthJsonPath} (xai entry)`, CONFIG_ENV_VARS.piAuthJsonPath, `export ${CONFIG_ENV_VARS.piAuthJsonPath}=~/path/to/pi-auth.json`),
     codexOk
-      ? found('openai-codex', config.codexAuthJsonPath, CONFIG_ENV_VARS.codexAuthJsonPath, `export ${CONFIG_ENV_VARS.codexAuthJsonPath}=~/.codex/auth.json`)
-      : missing('openai-codex', config.codexAuthJsonPath, CONFIG_ENV_VARS.codexAuthJsonPath, `export ${CONFIG_ENV_VARS.codexAuthJsonPath}=~/path/to/codex-auth.json`),
+      ? found('openai-codex', codexAuthPath, codexSetting, `export ${codexSetting}=${codexExamplePath.found}`)
+      : missing('openai-codex', codexAuthPath, codexSetting, `export ${codexSetting}=${codexExamplePath.missing}`),
     kimiOk
       ? found('kimi-coding', config.kimiCredentialsFile, CONFIG_ENV_VARS.kimiCredentialsFile, `export ${CONFIG_ENV_VARS.kimiCredentialsFile}=~/path/to/kimi-credentials.md`)
       : missing('kimi-coding', config.kimiCredentialsFile, CONFIG_ENV_VARS.kimiCredentialsFile, `export ${CONFIG_ENV_VARS.kimiCredentialsFile}=~/path/to/file-containing-sk-kimi-key`),
@@ -517,7 +524,8 @@ export function initializeQlb(
     configured.cswapUsagePath = config.cswapUsagePath;
   }
   if (byProvider.get('xai')?.level === 'PASS') configured.piAuthJsonPath = config.piAuthJsonPath;
-  if (byProvider.get('openai-codex')?.level === 'PASS') configured.codexAuthJsonPath = config.codexAuthJsonPath;
+  const codex = byProvider.get('openai-codex');
+  if (codex?.level === 'PASS' && codex.envVar === CONFIG_ENV_VARS.codexAuthJsonPath) configured.codexAuthJsonPath = config.codexAuthJsonPath;
   if (byProvider.get('kimi-coding')?.level === 'PASS') configured.kimiCredentialsFile = config.kimiCredentialsFile;
   if (byProvider.get('openrouter')?.level === 'PASS') configured.openrouterKeychainService = config.openrouterKeychainService;
   configured.dbPath = config.dbPath;
@@ -839,17 +847,27 @@ export async function doctorQlb(
   ));
   if (hostPlatform === 'darwin') {
     const configValue = options.configReader ?? ((key: string) => recordedConfig.get(key) ?? null);
-    const signing = (options.helperSigning ?? inspectHelperSigning)();
     const helperResult = configValue('keychain.helperCheckResult');
     const helperPrompted = configValue('keychain.helperCheckPrompted') === 'true';
     const helperAt = Number(configValue('keychain.helperCheckAt'));
     const helperHash = configValue('keychain.helperCheckBinaryHash');
     const helperIdentityHash = configValue('keychain.helperCheckIdentityHash');
-    const identityVerification = helperIdentityHash === null
-      ? null
-      : (options.helperIdentityVerifier ?? verifyHelperIdentity)(defaultKeychainHelperPath(), helperIdentityHash);
+    let signing: HelperSigningState | null = null;
+    let identityVerification: HelperIdentityVerification | null = null;
+    let incomplete: CodesignIncompleteError | undefined;
+    try {
+      signing = (options.helperSigning ?? inspectHelperSigning)();
+      identityVerification = helperIdentityHash === null
+        ? null
+        : (options.helperIdentityVerifier ?? verifyHelperIdentity)(defaultKeychainHelperPath(), helperIdentityHash);
+    } catch (error) {
+      if (!(error instanceof CodesignIncompleteError)) throw error;
+      incomplete = error;
+    }
     const recent = Number.isFinite(helperAt) && helperAt > 0 && (options.now ?? Date.now)() - helperAt <= HELPER_CHECK_MAX_AGE_MS;
-    if (helperIdentityHash !== null && !identityVerification!.trusted) {
+    if (incomplete) {
+      checks.push({ name: 'keychain:helper', level: 'FAIL', message: incomplete.message });
+    } else if (helperIdentityHash !== null && !identityVerification!.trusted) {
       checks.push({ name: 'keychain:helper', level: 'FAIL', message: `pinned helper identity does not verify: ${identityVerification!.reason}` });
     } else if (helperIdentityHash === null && (!signing || signing.authority !== 'QLB Keychain Helper')) {
       checks.push({ name: 'keychain:helper', level: 'FAIL', message: 'signed QLB Keychain Helper binary is missing or its identity does not match' });
@@ -871,6 +889,8 @@ export async function doctorQlb(
     const liveHash = configValue('keychain.liveItemsAuthorizedIdentityHash');
     if (readAuthorizedAt === null || readHash === null) {
       checks.push({ name: 'keychain:live-items-authorized', level: 'WARN', message: 'unknown: live Keychain item authorization has not been evaluated' });
+    } else if (incomplete && !signing) {
+      checks.push({ name: 'keychain:live-items-authorized', level: 'FAIL', message: incomplete.message });
     } else if (!signing || readHash !== signing.identityHash || (liveAuthorizedAt !== null && liveHash !== signing.identityHash)) {
       checks.push({ name: 'keychain:live-items-authorized', level: 'FAIL', message: 'live Keychain authorization was recorded for a different helper identity' });
     } else {
@@ -930,7 +950,7 @@ export async function doctorQlb(
     strayTempsCheck({
       directories: [
         ...strayTempDirectories(),
-        dirname(config.codexAuthJsonPath),
+        dirname(resolveCodexAuthPath(process.env, config)),
         dirname(config.piAuthJsonPath),
         dirname(config.anthropicPoolPath),
       ],
@@ -1032,6 +1052,7 @@ export async function doctorQlb(
   }));
   checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
   checks.push(piEvidenceGapCheck(config.dbPath));
+  checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));
 
   const providers = inspectProviders(config, options.command);
   if (options.live) {

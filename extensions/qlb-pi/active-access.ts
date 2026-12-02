@@ -102,6 +102,10 @@ const FIXED_CAUSE_CODES = new Set([
   "store-open-failed",
   "owner-file-malformed",
   "identity-mismatch",
+  "auth-json-missing",
+  "auth-json-malformed",
+  "auth-json-in-backup-dir",
+  "auth-json-number-inexact",
   "auth-json-unstable",
   "refresh-failed",
   "refresh-held",
@@ -118,10 +122,13 @@ const FIXED_CAUSE_CODES = new Set([
   "gate-context-unset",
   "invalid-client",
   "keychain-unavailable",
+  "migration-unfinished",
   "missing-provider-gate",
   "no-credentials",
   "placeholder-missing",
+  "placeholder-replaced",
   "relogin-needed",
+  "shadow-login-missing",
   "store-unmirrored",
   "token-expired",
   "cswap-process-alive",
@@ -145,6 +152,7 @@ const FIXED_CAUSE_CODES = new Set([
   "refresh-deferred-slot-write-failed",
   "refresh-deferred-unexpected",
 ]);
+const REPAIRABLE_CAUSES = new Set(["auth-json-missing", "placeholder-missing", "placeholder-replaced"]);
 const REFUSED_LIFECYCLE_PHASES = new Set(["pre-cutover", "undoing", "rolled-back", "aborted"]);
 
 function safeCause(cause: string): string {
@@ -159,6 +167,8 @@ export function qlbUnavailable(
   cause: string,
   model: UnavailableModel = { id: provider },
 ): QlbUnavailableEvent {
+  const code = safeCause(cause);
+  const command = REPAIRABLE_CAUSES.has(code) ? `qlb pi repair ${provider}` : "qlb doctor";
   return {
     type: "error",
     reason: "error",
@@ -177,7 +187,7 @@ export function qlbUnavailable(
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       },
       stopReason: "error",
-      errorMessage: `QLB unavailable for ${provider} — run qlb doctor (${safeCause(cause)})`,
+      errorMessage: `QLB unavailable for ${provider} — run ${command} (${code})`,
       timestamp: Date.now(),
     },
   };

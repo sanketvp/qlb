@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 
-import type { Store } from '../../src/store';
+import type { Store } from '../src/store';
 
 export function insertAdoptionSlot(
   dbPath: string,

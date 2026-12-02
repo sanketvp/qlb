@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -12,7 +13,7 @@ import { beginCutover } from '../src/lifecycle';
 import { listStashes, recordStash } from '../src/unclaimed-index';
 import { openStore } from '../src/store';
 import type { CommandContext } from '../src/registry';
-import { credential as buildCredential } from './support/claude-fixtures';
+import { credential as buildCredential } from '../test-support/claude-fixtures';
 
 const credential = (tag: string, expiresAt = tag === 'issued' ? 2_000 : 1_000): string => buildCredential(tag, { expiresAt });
 const credentialWithRefresh = (tag: string, refreshToken: string, expiresAt: number): string => buildCredential(tag, { refreshToken, expiresAt });
@@ -508,6 +509,34 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     await assert.rejects(backend.get('qlb:anthropic:unclaimed:obsolete-stash', 'qlb'));
     assert.deepEqual(await listStashes(stashDir, 'anthropic'), []);
     assert.deepEqual(warnings, ['stash-obsolete obsolete-stash not-newer-than-primary']);
+  });
+
+  for (const { name, primary } of [
+    { name: 'the primary expires', primary: credential('one', 2_000) },
+    { name: 'neither expires', primary: credentialWithoutExpiry('one') },
+  ]) {
+    it(`removes a matching stash that kept the refresh token and has no expiry when ${name}`, async () => {
+      const warnings: string[] = [];
+      const { slots, stashDir } = fixture({ warn: (message) => warnings.push(message) });
+      await slots.createSlot({ accountId: 'account-a', credential: primary, source: 'cswap-import' });
+      const current = (await slots.readSlot('account-a')).fingerprint;
+      await slots.stashUnclaimed('no-expiry-stash', buildCredential('issued', { refreshToken: 'refresh-one' }), current, 'account-a');
+
+      assert.equal(await slots.adoptStashedSuccessor('account-a'), null);
+      assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, primary);
+      assert.deepEqual(await listStashes(stashDir, 'anthropic'), []);
+      assert.deepEqual(warnings, ['stash-obsolete no-expiry-stash not-newer-than-primary']);
+    });
+  }
+
+  it('adopts a matching stash that kept the refresh token when only the stash has an expiry', async () => {
+    const { slots } = fixture();
+    await slots.createSlot({ accountId: 'account-a', credential: credentialWithoutExpiry('one'), source: 'cswap-import' });
+    const current = (await slots.readSlot('account-a')).fingerprint;
+    const renewed = credentialWithRefresh('issued', 'refresh-one', 2_000);
+    await slots.stashUnclaimed('renewed-stash', renewed, current, 'account-a');
+
+    assert.equal((await slots.adoptStashedSuccessor('account-a'))?.credential, renewed);
   });
 
   it('restores only when the stash consumed lineage matches the current slot', async () => {

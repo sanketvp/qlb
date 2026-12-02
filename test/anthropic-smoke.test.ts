@@ -1,10 +1,11 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { credential as claudeCredential } from './support/claude-fixtures';
+import { credential as claudeCredential } from '../test-support/claude-fixtures';
 import { InMemoryCredentialBackend } from '../src/cc-credentials';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';

@@ -79,7 +79,7 @@ export function credentialParts(credentials: string): { token: string; expiresAt
 
 export async function sendRefresh(request: HttpRequestDescription): Promise<RefreshHttpResponse> {
   const response = await fetch(request.url, {
-    method: request.method, headers: request.headers, body: request.body, signal: AbortSignal.timeout(request.timeoutMs),
+    method: request.method, headers: request.headers, body: request.body, redirect: 'manual', signal: AbortSignal.timeout(request.timeoutMs),
   });
   return { status: response.status, body: await response.text() };
 }

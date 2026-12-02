@@ -1,12 +1,7 @@
-import { join } from 'node:path';
 import { authTime, idTokenClaimNames, readCodexAuthStable } from '../codex-auth';
-import { config, stripConfigArgs } from '../config';
+import { config, resolveCodexAuthPath, stripConfigArgs } from '../config';
 import { openStore } from '../store';
 import { legacyCommand } from './_legacy';
-
-function codexAuthPath(env: NodeJS.ProcessEnv = process.env): string {
-  return env.CODEX_HOME ? join(env.CODEX_HOME, 'auth.json') : config.codexAuthJsonPath;
-}
 
 function invokedThroughRemovedAlias(argv: string[] = process.argv): boolean {
   return stripConfigArgs(argv).slice(2)[0] === 'codex-probe-claims';
@@ -36,7 +31,7 @@ export async function runCodexProbeClaims(args: string[]): Promise<number> {
     return 1;
   }
 
-  const result = await readCodexAuthStable(codexAuthPath());
+  const result = await readCodexAuthStable(resolveCodexAuthPath(process.env, config));
   if (args[0] === '--record-l40-verified') {
     if (result.status !== 'ok' || authTime(result.doc) === undefined) {
       console.log(JSON.stringify({ recorded: false, reason: result.status === 'ok' ? 'no-auth-time' : result.status }));

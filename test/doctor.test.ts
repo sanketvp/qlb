@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -7,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { CONFIG_ENV_VARS, defaultConfig } from '../src/config';
-import { createCommandRunner, doctorQlb, inspectProviders, registeredDoctorChecks } from '../src/diagnostics';
+import { createCommandRunner, doctorQlb, inspectHelperSigning, inspectProviders, registeredDoctorChecks, verifyHelperIdentity } from '../src/diagnostics';
 import { discoverChecks } from '../src/registry';
 import { MACOS_SECURITY_BIN, MACOS_SECURITY_TIMEOUT_MS, MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { listStashes, recordStash } from '../src/unclaimed-index';
@@ -416,6 +417,40 @@ describe('qlb doctor', () => {
     });
     assert.equal(pin, 'identity-hash');
     assert.equal(report.checks.find((check) => check.name === 'keychain:helper')?.level, 'FAIL');
+  });
+
+  it('asks for a retry, not a rebuild, when the helper codesign check does not finish', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-doctor-codesign-timeout-'));
+    const helper = join(home, 'qlb-keychain-helper');
+    writeFileSync(helper, 'fixture helper');
+    const timedOut = () => ({ status: 0, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) });
+    const signed = { authority: 'QLB Keychain Helper', binaryHash: 'binary-hash', identityHash: 'identity-hash' };
+    const recorded = new Map<string, string>([
+      ['keychain.helperCheckResult', 'ok'],
+      ['keychain.helperCheckPrompted', 'false'],
+      ['keychain.helperCheckAt', '123'],
+      ['keychain.helperCheckBinaryHash', 'binary-hash'],
+      ['keychain.liveItemsReadAuthorizedAt', '123'],
+      ['keychain.liveItemsReadAuthorizedIdentityHash', 'identity-hash'],
+    ]);
+    const pinned = new Map([...recorded, ['keychain.helperCheckIdentityHash', 'c'.repeat(40)]]);
+    try {
+      for (const [values, helperSigning] of [
+        [recorded, () => inspectHelperSigning(helper, timedOut)],
+        [pinned, () => signed],
+      ] as const) {
+        const report = await doctorQlb(defaultConfig(home), {
+          command: () => 'ok', hostCommand: () => '', hostPlatform: 'darwin', configReader: (key) => values.get(key) ?? null,
+          helperSigning,
+          helperIdentityVerifier: (_path, pin) => verifyHelperIdentity(helper, pin, timedOut),
+          now: () => 124,
+        });
+        assert.deepEqual(report.checks.find((check) => check.name === 'keychain:helper'), {
+          name: 'keychain:helper', level: 'FAIL', message: 'helper check incomplete: codesign timed out after 5 s; retry',
+        });
+        assert.doesNotMatch(report.checks.find((check) => check.name === 'keychain:live-items-authorized')!.message, /different helper identity/);
+      }
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it('bounds the production security command runner', () => {
