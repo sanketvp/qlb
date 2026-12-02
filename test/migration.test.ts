@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
-import { piPlaceholder, PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
+import { PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
+import { piPlaceholder } from '../src/pi-placeholder';
 import { piAuthBackupPath, writePiAuthBackup } from '../src/pi-auth-backup';
 import { ANTHROPIC_POOL_HISTORY, NATIVE_AUTH, NATIVE_AUTH_WITH_XAI, type HistoricalPoolArtifact, installHistoricalPoolArtifact } from '../test-support/fixtures/anthropic-pool-history';
 import { runPiGate } from '../src/pi-gate';
@@ -539,7 +540,7 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
         provider: { read: () => ({ token: 'anthropic-token', accountId: 'anthropic-default', source: 'fixture' }) },
       });
       assert.equal(refused, 1);
-      assert.deepEqual(stderr, ['placeholder-missing']);
+      assert.deepEqual(stderr, ['migration-unfinished']);
       const authBefore = readFileSync(h.authPath);
       assert.throws(() => h.mig.resume(), (error: unknown) => error instanceof Error
         && error.message === 'source-witness-unavailable');

@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch';
+import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
 import { join } from 'node:path';
 import {
   appendObservation,

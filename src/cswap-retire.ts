@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { atomicWriteText, fsyncDirSync } from './fsutil';
+import { atomicWriteText, fsyncDirIfSupported } from './fsutil';
 import { codexL13ReceiptAt, safeNonNegativeInt } from './codex-l13-receipt';
 import { hasRecentPiService, receiptHealthHistory } from './receipt-gates';
 import { isSuccessor } from './lineage-log';
@@ -354,7 +354,7 @@ export async function retireCswap(store: Store, dependencies: CswapRetireDepende
   const lock = dependencies.withRetireLock ?? defaultRetireLock;
   try {
     return await lock(retirementLockPath(dependencies.stateDir), async () => {
-      const fsyncJournalDir = dependencies.fsyncJournalDir ?? fsyncDirSync;
+      const fsyncJournalDir = dependencies.fsyncJournalDir ?? fsyncDirIfSupported;
       let journal: RetireJournal | null;
       try {
         journal = readJournal(dependencies.journalDir);

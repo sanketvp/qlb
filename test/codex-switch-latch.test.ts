@@ -10,15 +10,8 @@ import { describe, it } from 'node:test';
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_NAMED_REFUSALS } from '../src/codex-refusals';
 import { importActiveCodexSlot } from '../src/codex-slots';
-import {
-  CODEX_SWITCH_COMMAND_ENABLED,
-  codexSwitchJournalPath,
-  runDueCodexWatches,
-  switchCodex,
-  writeCodexSwitchJournal,
-  type CodexSwitchDeps,
-  type CodexWatch,
-} from '../src/codex-switch';
+import { CODEX_SWITCH_COMMAND_ENABLED, runDueCodexWatches, switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
+import { codexSwitchJournalPath, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { createSwitchOpenAiCodexCommand, defaultSwitchDeps } from '../src/commands/switch-openai-codex';
 import { readBuildStamp } from '../src/codex-stop';
 import { defaultConfig } from '../src/config';

@@ -155,7 +155,7 @@ import {
 import { config } from './config';
 import { codexSlotIdFromAccessToken } from './codex-auth';
 import { codexHeaderAccountId } from './codex-slots';
-import { fsyncDirSync } from './fsutil';
+import { fsyncDirIfSupported } from './fsutil';
 import { qlbHomeDir } from './home';
 import type { KeychainBackend } from './keychain';
 import { openRouterMissingKeyMessage, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey } from './keychain';
@@ -171,7 +171,8 @@ import {
   type SingleGrantKeychainProvider,
 } from './single-grant-ownership';
 import { parseGrant } from './refresh-lease';
-import { hasLegacyPiOwnerEntry, isPiPlaceholder, piPlaceholder, PiOwnerLegacyError, readPiOwnerProviders, withPiAuthLock, writePiOwnerEntry, type AuthLockTiming } from './pi-migrate';
+import { hasLegacyPiOwnerEntry, PiOwnerLegacyError, readPiOwnerProviders, withPiAuthLock, writePiOwnerEntry, type AuthLockTiming } from './pi-migrate';
+import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
 import { validatePiOwnerDocument } from './pi-owner-document';
 import { OPENROUTER_GATE_KEYCHAIN_SERVICE } from './token/openrouter';
 import { refreshLeaseName, type Store } from './store';
@@ -1045,7 +1046,7 @@ export class Migration {
     this.now = config.now ?? Date.now;
     this.anthropicPoolTransport = config.anthropicPoolTransport;
     this.authLockTiming = config.authLockTiming;
-    this.fsyncDirectory = config.fsyncDirectory ?? fsyncDirSync;
+    this.fsyncDirectory = config.fsyncDirectory ?? fsyncDirIfSupported;
     this.piMigrateJournalDir = config.piMigrateJournalDir ?? join(qlbHomeDir(), '.qlb', 'journal');
   }
 

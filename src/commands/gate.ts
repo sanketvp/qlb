@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 
+import { qlbHomeDir } from '../home';
 import { runPiGate, type PiGateProvider } from '../pi-gate';
 import type { CommandContext, CommandDefinition } from '../registry';
 
@@ -51,6 +52,7 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
     // The core's default derives from the usual ~/.qlb location; command
     // dispatch has the authoritative configured Pi path.
     piAgentDir: dirname(ctx.config.piAuthJsonPath),
+    qlbHome: qlbHomeDir(ctx.env),
     ...(provider.retryAfter401Fp === undefined ? {} : { retryAfter401Fp: provider.retryAfter401Fp }),
     ...(provider.noRefresh ? { noRefresh: true } : {}),
   });

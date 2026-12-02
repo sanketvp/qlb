@@ -31,7 +31,8 @@ import { sharedSingleGrantCoords, type RollbackDecision } from '../src/single-gr
 import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, writePiAuthBackup } from '../src/pi-auth-backup';
 import { canonicalDigest, keychainDigest, restoreRecordFor } from '../src/pi-handback-source';
 import { bindDetectAndResync } from '../src/native-resync';
-import { hasLegacyPiOwnerEntry, isPiPlaceholder } from '../src/pi-migrate';
+import { hasLegacyPiOwnerEntry } from '../src/pi-migrate';
+import { isPiPlaceholder } from '../src/pi-placeholder';
 import { openStore } from '../src/store';
 import { seedActiveSlots } from '../test-support/adoption-slots';
 import { uuidPoolTransport } from '../test-support/anthropic-pool-rehearse';

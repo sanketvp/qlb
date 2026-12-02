@@ -7,42 +7,8 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import {
-  attributeForPhase,
-  checkCodexSwitchPreconditions,
-  codexOldAccountLine,
-  listCodexOldAccountSessions,
-  classifyPostPublish,
-  codexWatchTick,
-  runDueCodexWatches,
-  type CodexWatch,
-  resolveRecoveryVerdict,
-  reconcileCodexRecovery,
-  reconcileCodexRecoveryLocked,
-  switchCodex,
-  codexRecoveryFenceState,
-  freshenCodexTarget,
-  preflightCodexLive,
-  publishCodexAuth,
-  type CodexSwitchDeps,
-  type CodexSwitchJournal,
-  type SwitchCodexInput,
-  codexSwitchJournalOwnerLockPath,
-  codexSwitchJournalPath,
-  deleteCodexSwitchJournalIf,
-  executingCodexAttempts,
-  finishCodexSwitchAttempt,
-  markCodexSwitchJournalUnresolved,
-  observeLiveCodex,
-  withCodexSwitchLocks,
-  CodexLiveChanged,
-  probeCodexSwitchJournal,
-  readCodexSwitchJournal,
-  releaseCodexSwitchJournal,
-  releaseCodexSwitchJournalHeld,
-  withCodexSwitchJournalOwner,
-  writeCodexSwitchJournal,
-} from '../src/codex-switch';
+import { attributeForPhase, checkCodexSwitchPreconditions, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
+import { type CodexSwitchJournal, codexSwitchJournalOwnerLockPath, codexSwitchJournalPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/codex-consume';
 import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, readCodexAuthStableWithStat, writeCodexAuthAtomic, type CodexAuthDocument } from '../src/codex-auth';
@@ -56,7 +22,7 @@ import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-co
 import { defaultConfig } from '../src/config';
 import { discoverCommands, type CommandContext } from '../src/registry';
 import { assertAdmitted, beginCutover, type LifecycleOperation } from '../src/lifecycle';
-import { openStore } from '../src/store';
+import { openStore, type Store } from '../src/store';
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'qlb-codex-switch-'));
@@ -156,6 +122,20 @@ function insertSlot(db: DatabaseSync, accountId: string, options: { dead?: boole
     options.dead ? 1 : 0,
     options.pendingAdopt ? 1 : 0,
   );
+}
+
+function onUnclaimedLookup(store: Pick<Store, 'getCodexSlotByIdentity'>, identity: string, then: () => void): void {
+  const lookup = store.getCodexSlotByIdentity.bind(store);
+  store.getCodexSlotByIdentity = (accountId: string) => {
+    const slot = lookup(accountId);
+    if (accountId === identity) then();
+    return slot;
+  };
+}
+
+function dropSwitchLock(h: { store: { dbPath: string } }): void {
+  const switchLock = codexLockPaths(h.store.dbPath, '').switch;
+  for (const entry of readdirSync(switchLock)) if (entry.startsWith('.qlb-owner-')) rmSync(join(switchLock, entry));
 }
 
 function observedDocument(user: string, refresh: string): CodexAuthDocument {
@@ -2110,6 +2090,17 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('a post-publish attribution that loses the lock before the unclaimed stash writes no stash (SAN-240)', async () => {
+    const h = switchHarness();
+    try {
+      const unknown = observedDocument('unknown', 'switch-unknown'); let stashes = 0;
+      h.slots.ensureUnclaimedStash = async () => { stashes += 1; return { stashId: 'unknown', created: true }; };
+      onUnclaimedLookup(h.store, 'unknown:account', () => dropSwitchLock(h));
+      await h.runWith({ hooks: { afterRename: () => { writeFileSync(h.authPath, JSON.stringify(unknown)); } } }).catch(() => undefined);
+      assert.equal(stashes, 0);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('an unstable, missing or unreadable verify keeps the journal, commits no row and exits 1', async () => {
     for (const status of ['unstable', 'missing', 'unreadable'] as const) {
       const h = switchHarness(); let verify = false;
@@ -3105,6 +3096,22 @@ describe('reconcileCodexRecovery — C6-20', () => {
     } finally { close(h); }
   });
 
+  it('a journal or fence recovery that loses its lock between attribution and the unclaimed stash writes no stash (SAN-240)', async () => {
+    for (const path of ['journal', 'fence'] as const) {
+      const h = switchHarness();
+      try {
+        if (path === 'journal') install(h); else configFence(h);
+        codexWrites(h, observedDocument('z', 'z-live'));
+        let lost = false; let stashes = 0;
+        onUnclaimedLookup(h.store, 'z:account', () => { lost = true; });
+        const slots = { ...h.slots, ensureUnclaimedStash: async () => { stashes += 1; return { stashId: 'fixture-stash', created: true }; } };
+        await assert.rejects(h.recoverLocked(() => { if (lost) throw new Error('switch lock compromised'); }, { slots: slots as never }),
+          /switch lock compromised/, path);
+        assert.equal(stashes, 0, path);
+      } finally { close(h); }
+    }
+  });
+
   it('a config-fence re-check that lost the switch lock writes neither a resolution nor a fence (C6-20 r1)', async () => {
     for (const name of ['resolution', 'unresolved'] as const) {
       const h = switchHarness();
@@ -4017,6 +4024,21 @@ describe('Codex watch tick — C6-21', () => {
         return [];
       };
       await assert.rejects(tick(h, watch, 5_000, { slots: slots as never, list }));
+      assert.equal(stashes, 0);
+      assert.equal(rows(h).length, 1);
+      assert.equal(watchRows(h), 1);
+    } finally { close(h); }
+  });
+
+  it('a watch that loses its lock between attribution and the unclaimed stash writes no stash (SAN-240)', async () => {
+    const h = switchHarness();
+    try {
+      const watch = await committedWatch(h);
+      let stashes = 0;
+      const slots = { ...h.slots, ensureUnclaimedStash: async () => { stashes += 1; return { stashId: 'fixture-stash', created: true }; } };
+      codexWrites(h, observedDocument('z', 'z-live'));
+      onUnclaimedLookup(h.store, 'z:account', () => dropSwitchLock(h));
+      await assert.rejects(tick(h, watch, 5_000, { slots: slots as never }));
       assert.equal(stashes, 0);
       assert.equal(rows(h).length, 1);
       assert.equal(watchRows(h), 1);

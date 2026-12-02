@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { appendEvidenceGap, GateFailure, GateRefused, runPiGate } from '../src/pi-gate';
@@ -455,6 +456,95 @@ describe('qlb gate core (S30/S54)', () => {
     });
     assert.equal(result, 1);
     assert.deepEqual(stderr, ['owner-entry-missing']);
+  });
+
+  describe('the auth.json entry of an owned provider', () => {
+    const PLACEHOLDER = { type: 'oauth', access: 'qlb-managed', refresh: '', expires: 4_102_444_800_000 };
+    const LOGIN = { type: 'oauth', access: 'native-access', refresh: 'native-refresh', expires: 4_102_444_800_000 };
+    const v2 = (provider: string) => ({ providers: { [provider]: { mode: 'qlb', since: 1 } } });
+    const v1 = (provider: string) => ({ owner: 'qlb', accounts: [{ provider }] });
+    const settled = (provider: string) => (dbPath: string) => {
+      const store = openStore(dbPath);
+      store.upsertMigration(provider === 'anthropic' ? 'pi-pool' : `pi-${provider}`, 'QLB_OWNED', '{}');
+      store.close();
+    };
+
+    async function gateWith(provider: string, owner: unknown, auth: string | null, prepareDb?: (dbPath: string) => void): Promise<string> {
+      const agentDir = mkdtempSync(join(tmpdir(), 'qlb-gate-entry-'));
+      writeFileSync(join(agentDir, 'qlb-owner.json'), JSON.stringify(owner));
+      if (auth !== null) writeFileSync(join(agentDir, 'auth.json'), auth);
+      const dbPath = fixtureDb();
+      prepareDb?.(dbPath);
+      const stderr: string[] = [];
+      const code = await runPiGate(provider, {
+        dbPath, env: { QLB_PI_TOKEN_CALL: '1' }, deliver: () => undefined, stderr: (line) => stderr.push(line),
+        guard: () => true, admitted: () => ({ ok: true }), piAgentDir: agentDir, cswapProcesses: () => [],
+        provider: { read: () => ({ token: 'fixture-token', accountId: 'fixture', source: 'fixture' }) },
+      });
+      assert.equal(code, stderr.length === 0 ? 0 : 1);
+      return stderr.join('|') || 'served';
+    }
+
+    for (const provider of ['anthropic', 'openai-codex', 'xai', 'kimi-coding']) {
+      it(`${provider}: a v2 claim names each way the placeholder can be gone`, async () => {
+        const cases: Array<[string, string | null]> = [
+          ['served', JSON.stringify({ [provider]: PLACEHOLDER })],
+          ['auth-json-missing', null],
+          ['auth-json-malformed', '{'],
+          ['auth-json-malformed', '[]'],
+          ['placeholder-missing', '{}'],
+          ['placeholder-missing', JSON.stringify({ other: PLACEHOLDER })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: LOGIN })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { type: 'api_key', key: 'typed' } })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: null })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, type: 'api_key' } })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, access: 'native-access' } })],
+          ['placeholder-replaced', JSON.stringify({ [provider]: { ...PLACEHOLDER, refresh: 'native-refresh' } })],
+        ];
+        for (const [expected, auth] of cases) {
+          assert.equal(await gateWith(provider, v2(provider), auth, settled(provider)), expected, `${provider} ${auth}`);
+        }
+        assert.equal(await gateWith(provider, v2(provider), JSON.stringify({ [provider]: PLACEHOLDER })), 'served');
+        assert.equal(await gateWith(provider, v2(provider), '{}'), 'migration-unfinished');
+      });
+    }
+
+    it('reads the auth key the migration staged', async () => {
+      const stagedUnderGrok = (dbPath: string) => {
+        const store = openStore(dbPath);
+        store.upsertMigration('pi-xai', 'QLB_OWNED', JSON.stringify({ authJsonKey: 'grok' }));
+        store.close();
+      };
+      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ grok: PLACEHOLDER }), stagedUnderGrok), 'served');
+      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ grok: LOGIN, xai: PLACEHOLDER }), stagedUnderGrok), 'placeholder-replaced');
+    });
+
+    it('reads the provider key when the migration journal cannot be read', async () => {
+      const dropMigrations = (dbPath: string) => {
+        const db = new DatabaseSync(dbPath);
+        db.exec('DROP TABLE migrations');
+        db.close();
+      };
+      assert.equal(await gateWith('xai', v2('xai'), JSON.stringify({ xai: PLACEHOLDER }), dropMigrations), 'served');
+    });
+
+    it('a v1 claim keeps its own admission rule and its own refusal code', async () => {
+      assert.equal(await gateWith('anthropic', v1('anthropic'), null), 'served');
+      for (const provider of ['openai-codex', 'xai', 'kimi-coding']) {
+        assert.equal(await gateWith(provider, v1(provider), JSON.stringify({ [provider]: LOGIN })), 'served');
+        for (const auth of [null, '{', '{}', JSON.stringify({ [provider]: { type: 'api_key', key: 'typed' } })]) {
+          assert.equal(await gateWith(provider, v1(provider), auth), 'shadow-login-missing', `${provider} ${auth}`);
+        }
+        const both = { ...v1(provider), ...v2(provider) };
+        assert.equal(await gateWith(provider, both, JSON.stringify({ [provider]: PLACEHOLDER })), 'served');
+        assert.equal(await gateWith(provider, both, JSON.stringify({ [provider]: LOGIN })), 'served');
+        assert.equal(await gateWith(provider, both, '{}'), 'shadow-login-missing');
+      }
+    });
+
+    it('OpenRouter needs no auth.json entry', async () => {
+      assert.equal(await gateWith('openrouter', v2('openrouter'), null), 'served');
+    });
   });
 
   it('reports an absent provider module as missing-provider-gate without stdout', async () => {

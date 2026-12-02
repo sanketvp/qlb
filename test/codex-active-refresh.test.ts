@@ -101,6 +101,17 @@ function activeHarness() {
   };
 }
 
+function loseLockOnUnclaimedLookup(h: ReturnType<typeof activeHarness>, identity: string): void {
+  let lost = false;
+  h.deps.withLocks = async (_accountId, fn) => fn(() => { if (lost) throw new Error('auth lock lost'); });
+  const lookup = h.store.getCodexSlotByIdentity.bind(h.store);
+  h.store.getCodexSlotByIdentity = (accountId: string) => {
+    const slot = lookup(accountId);
+    if (accountId === identity) lost = true;
+    return slot;
+  };
+}
+
 function observe(h: ReturnType<typeof harness>, identity: string, at: number): void {
   h.store.recordCodexObservation({ identity, lineageFp: `sha256:${identity}`, by: 'qlb-active', now: at });
 }
@@ -449,6 +460,34 @@ describe('codex active refresh helpers', () => {
       };
       assert.deepEqual(await reconcileActiveCodexLive(h.deps), { status: 'drift', accountId: B });
       assert.equal(reads, 3);
+    } finally { h.close(); }
+  });
+
+  it('a settled republish that loses its lock before stashing an unknown document writes no stash (SAN-240)', async () => {
+    const h = activeHarness();
+    try {
+      const a1 = { ...document(NOW + 120_000, 'fixture-access-a1'), tokens: {
+        ...document(NOW + 120_000, 'fixture-access-a1').tokens, refresh_token: 'fixture-refresh-a1',
+      } };
+      const c0 = { ...document(NOW + 60_000, 'fixture-access-c0'), tokens: {
+        ...document(NOW + 60_000, 'fixture-access-c0').tokens,
+        id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: 'user-c', chatgpt_account_id: 'account-c' } }),
+        account_id: 'account-c',
+      } };
+      let stashes = 0;
+      h.deps.slots = { ...h.deps.slots, ensureUnclaimedStash: async () => { stashes += 1; return { stashId: 'fixture-stash', created: true }; } } as never;
+      importActiveCodexSlot(a1, { store: h.store, keychain: h.keychain, now: () => NOW + 1 });
+      let reads = 0;
+      const readLive = h.deps.readLive;
+      h.deps.readLive = async () => {
+        reads += 1;
+        if (reads === 3) return { status: 'ok' as const, doc: c0, sha256: 'sha256:newer-file', inode: 999 };
+        return readLive();
+      };
+      loseLockOnUnclaimedLookup(h, C);
+      await assert.rejects(reconcileActiveCodexLive(h.deps), /auth lock lost/);
+      assert.equal(stashes, 0);
+      assert.equal(h.store.getCodexActiveLogin(), A);
     } finally { h.close(); }
   });
 
@@ -963,6 +1002,30 @@ describe('codex active refresh helpers', () => {
       };
       assert.deepEqual(await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' }), { status: 'refused', reason: 'unknown-live-identity' });
       assert.equal(h.store.getCodexActiveLogin(), null);
+    } finally { h.close(); }
+  });
+
+  it('a codex-won re-read that loses its lock before stashing an unclaimed identity writes no stash (SAN-240)', async () => {
+    const h = activeHarness();
+    try {
+      const unknown = { ...document(NOW + 600_000, 'fixture-access-codex-won-unknown'), tokens: {
+        ...document(NOW + 600_000, 'fixture-access-codex-won-unknown').tokens,
+        id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: 'user-c', chatgpt_account_id: 'account-c' } }),
+        account_id: 'account-c', refresh_token: 'fixture-refresh-codex-won-unknown',
+      } };
+      let stashes = 0;
+      h.deps.slots = { ...h.deps.slots, ensureUnclaimedStash: async () => { stashes += 1; return { stashId: 'fixture-stash', created: true }; } } as never;
+      h.store.recordCodexObservation({ identity: B, lineageFp: 'sha256:b', by: 'qlb-active', now: NOW - 60_000 });
+      h.deps.list = async () => [];
+      h.deps.transport = async () => {
+        h.deps.list = async () => [process(903, 1_000)];
+        writeFileSync(h.authPath, JSON.stringify(unknown));
+        return { status: 400, body: JSON.stringify({ error: 'refresh_token_reused' }) };
+      };
+      loseLockOnUnclaimedLookup(h, C);
+      assert.deepEqual(await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' }), { status: 'transient' });
+      assert.equal(stashes, 0);
+      assert.equal(h.store.getCodexActiveLogin(), A);
     } finally { h.close(); }
   });
 

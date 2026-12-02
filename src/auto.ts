@@ -20,7 +20,7 @@ import { assertAdmitted, assertAdmittedInConnection, drillActive, type Lifecycle
 import { loadProviderStub } from './provider-loader';
 import { isInstanceOf, redactError, redactSecrets } from './redact';
 import {
-  listAnthropicAutoswitchBreakerRows, openStore, openStoreSnapshot, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
+  listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
   readConfig, readLatestCommittedAnthropicAutoswitchAt, readUsagePolls, Store,
 } from './store';
 
@@ -241,7 +241,7 @@ function assertStoreExists(dbPath: string): void {
 
 function productionDryBinding(config: QlbConfig, now: () => number): DryBinding {
   assertStoreExists(config.dbPath);
-  const db = openStoreSnapshot(config.dbPath);
+  const db = openStoreConnection(config.dbPath, true);
   const store = readOnlyStore(db, config.dbPath);
   const slots: Pick<ClaudeSlots, 'listSlots'> = { listSlots: () => readClaudeSlots(db) };
   const models = anthropicModelScope(store);
