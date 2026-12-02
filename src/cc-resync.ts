@@ -246,7 +246,6 @@ export interface ChooseRefreshInput {
   slotFp: string | null;
   /** A same-pass memo verdict or durable successor proof. */
   attributed: boolean;
-  /** The slot's lineage descends from live's, so live's refresh token was spent or replaced. */
   liveSuperseded: boolean;
   forceRefresh: boolean;
   now: number;
@@ -256,9 +255,9 @@ function postDecision(input: string, slotFp: string | null, source: 'live' | 'sl
   return { kind: 'post', input, inputLineageIsSlot: credentialLineage(input) === slotFp, source };
 }
 
-function backupDecision(input: ChooseRefreshInput): RefreshInputDecision {
+function backupDecision(input: ChooseRefreshInput, mayPostLive: boolean): RefreshInputDecision {
   if (!input.backup || !input.backupUsable) {
-    return input.attributed ? postDecision(input.creds, input.slotFp, 'live') : { kind: 'defer', reason: 'unattributable' };
+    return mayPostLive ? postDecision(input.creds, input.slotFp, 'live') : { kind: 'defer', reason: 'unattributable' };
   }
   if (!input.forceRefresh && !isOAuthTokenExpired(oauthExpiry(input.backup), input.now)) return { kind: 'restore' };
   return postDecision(input.backup, input.slotFp, 'slot');
@@ -270,7 +269,7 @@ function backupDecision(input: ChooseRefreshInput): RefreshInputDecision {
  * spending another grant unless recovery was explicitly forced.
  */
 export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecision {
-  if (!input.live) return backupDecision(input);
+  if (!input.live) return backupDecision(input, input.attributed);
 
   const liveFp = credentialLineage(input.live);
   if (liveFp !== null && liveFp === input.slotFp) return postDecision(input.live, input.slotFp, 'live');
@@ -278,14 +277,14 @@ export function chooseRefreshInput(input: ChooseRefreshInput): RefreshInputDecis
 
   const backupFp = credentialLineage(input.backup);
   if (liveFp !== null && liveFp === backupFp) return postDecision(input.live, input.slotFp, 'live');
-  if (input.liveSuperseded) return backupDecision({ ...input, attributed: false });
+  if (input.liveSuperseded) return backupDecision(input, false);
 
   if (expiryValue(input.live) > expiryValue(input.backup) && hasUsablePair(input.live)) {
     return input.attributed
       ? postDecision(input.live, input.slotFp, 'live')
       : { kind: 'defer', reason: 'live-unattributed-newer' };
   }
-  return backupDecision(input);
+  return backupDecision(input, input.attributed);
 }
 
 export interface RefreshHttpResponse {
