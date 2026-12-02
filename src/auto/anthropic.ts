@@ -213,13 +213,16 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
   const slots = deps.slots.listSlots().filter((slot) => slot.archivedAt == null);
   const activeId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
   const polls = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
+  const versionsBeforeFetch = new Map(slots.map((slot) => [slot.accountId, deps.store.usagePollVersion(PROVIDER, slot.accountId)]));
   const settings = deps.store.getAutoswitchSettings();
   const models = deps.models ?? [];
 
   const record = (accountId: string, previous: Usage | null, next: Usage | null, success: Record<string, BucketReading> | undefined, status: string, isActive: boolean, http429 = false, retryAfterS?: number): void => {
-    deps.store.recordUsagePollResult(PROVIDER, accountId, {
+    const outcome = deps.store.recordUsagePollResult(PROVIDER, accountId, {
       attemptedAt: nowS, status: redactSecrets(status, []), readings: success, http429, retryAfterS,
+      versionBeforeFetch: versionsBeforeFetch.get(accountId) ?? null,
     });
+    if (outcome === 'superseded') return;
     const prior = polls[accountId];
     const threshold = slots.find((slot) => slot.accountId === accountId)?.threshold ?? settings.threshold;
     const [nextDueAt, pollIntervalS] = planAfterFetch({

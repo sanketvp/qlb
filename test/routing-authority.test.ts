@@ -62,6 +62,34 @@ describe('provider routing authority', () => {
     });
   }
 
+  it('decides on the known windows when a companion window is unknown', () => {
+    for (const buckets of [
+      { '5h': { ...direct(), usedPct: null }, '7d': direct(40) },
+      { '5h': direct(40), '7d': { ...direct(), usedPct: null } },
+    ]) {
+      const snapshot: AccountSnapshot = { accountId: 'known', provider: 'anthropic', label: 'known', buckets };
+      const decision = resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: [snapshot] });
+      assert.equal(decision.ok, true, JSON.stringify(buckets));
+      assert.equal(explainWhy({ model: 'claude-sonnet-5', snapshots: [snapshot] }).accountId, 'known');
+    }
+    for (const [snapshot, detail] of [
+      [anthropic('none', { ...direct(), usedPct: null }), 'non-actionable: provider quota buckets unavailable'],
+      [{ ...anthropic('nan', direct(40)), buckets: { '5h': { ...direct(), usedPct: Number.NaN }, '7d': direct(40) } }, 'non-actionable: non-actionable 5h reading'],
+    ] as const) {
+      assert.equal(resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: [snapshot] }).ok, false, detail);
+      assert.equal(explainWhy({ model: 'claude-sonnet-5', snapshots: [snapshot] }).losers[0]?.detail, detail);
+    }
+  });
+
+  it('keeps a Kimi window without a usable limit non-actionable', () => {
+    const snapshot: AccountSnapshot = {
+      accountId: 'kimi', provider: 'kimi-coding', label: 'kimi',
+      buckets: { '5h': direct(10), weekly: { ...direct(), usedPct: null, limit: 0, remaining: 0 } },
+    };
+    assert.equal(resolveFromSnapshots({ model: 'kimi-k3', snapshots: [snapshot] }).ok, false);
+    assert.equal(explainWhy({ model: 'kimi-k3', snapshots: [snapshot] }).losers[0]?.detail, 'non-actionable: non-actionable weekly reading');
+  });
+
   it('routes fresh direct provider readings and reserves EXHAUSTED for direct evidence', () => {
     const available = resolveFromSnapshots({
       model: 'claude-sonnet-5',

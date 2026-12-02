@@ -219,6 +219,11 @@ function unreportedRow(snap: AccountSnapshot, window: string): StatusDisplayRow 
   };
 }
 
+function noFiveHourLimitRow(snap: AccountSnapshot): StatusDisplayRow {
+  const reason = `no 5-hour limit reported by ${snap.provider}`;
+  return { ...unreportedRow(snap, '5h'), used: 'no limit', left: 'no limit', reset: reason, detail: reason };
+}
+
 function routingProvenance(snap: AccountSnapshot, reading: BucketReading, now: number): string {
   if (!snap.error && !snap.failed && snap.probe?.outcome !== 'cached-after-failure'
     && isProviderAuthoritativeReading(reading, now)) return 'provider authority';
@@ -278,6 +283,8 @@ export function statusRowsForAccount(
       seen.add(rawKey);
       const label = window === '7d' && rawKey === 'weekly' ? '7d' : displayWindow(rawKey);
       rows.push(rowFromReading(snap, rawKey, label, snap.buckets[rawKey], now));
+    } else if (window === '5h' && snap.noFiveHourLimit) {
+      rows.push(noFiveHourLimitRow(snap));
     } else {
       rows.push(unreportedRow(snap, window));
     }
