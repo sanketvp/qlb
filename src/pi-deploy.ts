@@ -129,7 +129,7 @@ function replaceDeployment(
   ownerDocumentTarget: string,
   rename: typeof renameSync,
   deviceOf: (path: string) => number,
-  beforePublish: () => void,
+  markPending: () => void,
 ): void {
   const extensionParent = dirname(target);
   const stagingRoot = join(dirname(dirname(target)), '.qlb-pi-staging');
@@ -160,7 +160,7 @@ function replaceDeployment(
     cpSync(source, staging, { recursive: true, dereference: true, errorOnExist: true, force: false });
     cpSync(redactSource, stagedRedact, { dereference: true, errorOnExist: true, force: false });
     cpSync(ownerDocumentSource, stagedOwnerDocument, { dereference: true, errorOnExist: true, force: false });
-    beforePublish();
+    markPending();
     if (existsSync(target)) { rename(target, previous); movedPrevious = true; }
     if (existsSync(redactTarget)) { rename(redactTarget, previousRedact); movedPreviousRedact = true; }
     if (existsSync(ownerDocumentTarget)) { rename(ownerDocumentTarget, previousOwnerDocument); movedPreviousOwnerDocument = true; }
@@ -212,7 +212,6 @@ export function deployPiExtension(options: PiDeployOptions): PiDeployResult {
   }
 }
 
-/** Marks the deployment pending before the first installed file moves, and records it once every file is in place. */
 function publishAndRecord(options: PiDeployOptions, plan: PiDeployPlan): PiDeployResult {
   const releaseRoot = dirname(dirname(plan.source));
   const sharedSrcDir = piSharedSrcDirFor(plan.target);

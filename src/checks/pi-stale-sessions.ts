@@ -18,6 +18,8 @@ export interface PiStaleSessionsOptions {
   list?: () => string;
 }
 
+const PS_TIME_ZONE = 'UTC';
+
 function listProcesses(): string {
   if (process.env.QLB_TEST_MODE === '1') throw new Error('Pi process listing requires an injected fixture in test mode');
   return execFileSync('ps', ['-axo', 'pid=,lstart=,command='], {
@@ -25,8 +27,7 @@ function listProcesses(): string {
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 5_000,
     maxBuffer: 64 * 1024 * 1024,
-    // parseProcesses reads lstart in the C locale's field order, as UTC.
-    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    env: { ...process.env, LC_ALL: 'C', TZ: PS_TIME_ZONE },
   });
 }
 
@@ -49,7 +50,7 @@ function parseProcesses(output: string): { processes: PiProcess[]; malformed: bo
       malformed = true;
       continue;
     }
-    const startedAtMs = Date.parse(`${match[2]} UTC`);
+    const startedAtMs = Date.parse(`${match[2]} ${PS_TIME_ZONE}`);
     if (!Number.isFinite(startedAtMs)) {
       malformed = true;
       continue;
@@ -66,9 +67,10 @@ function toEpochMs(value: number): number {
   return value >= 1e11 ? value : value * 1_000;
 }
 
-/** Latest deployment or Anthropic migration time, in epoch milliseconds; `pending` while a deploy has not recorded. */
-function deploymentThreshold(dbPath: string): number | 'pending' | null {
-  if (!existsSync(dbPath)) return null;
+type DeploymentThreshold = { state: 'absent' } | { state: 'pending' } | { state: 'recorded'; atMs: number };
+
+function deploymentThreshold(dbPath: string): DeploymentThreshold {
+  if (!existsSync(dbPath)) return { state: 'absent' };
   try {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -76,29 +78,29 @@ function deploymentThreshold(dbPath: string): number | 'pending' | null {
         const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value?: unknown } | undefined;
         return typeof row?.value === 'string' ? row.value : null;
       };
-      if (read('pi.deployPending')) return 'pending';
+      if (read('pi.deployPending')) return { state: 'pending' };
       const values = ['pi.deployedAt', 'pi.anthropic.migratedAt']
         .map(read)
         .filter((value): value is string => value != null)
         .map(Number)
         .filter((value) => Number.isFinite(value) && value > 0)
         .map(toEpochMs);
-      return values.length > 0 ? Math.max(...values) : null;
+      return values.length > 0 ? { state: 'recorded', atMs: Math.max(...values) } : { state: 'absent' };
     } finally {
       db.close();
     }
   } catch {
-    return null;
+    return { state: 'absent' };
   }
 }
 
 /** Finds Pi processes whose loaded extension predates deployment or Anthropic migration. */
 export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorCheck {
   const threshold = deploymentThreshold(options.dbPath);
-  if (threshold == null) {
+  if (threshold.state === 'absent') {
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: Pi deployment or Anthropic migration time is absent' };
   }
-  if (threshold === 'pending') {
+  if (threshold.state === 'pending') {
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: the last qlb pi deploy did not record; run qlb pi deploy again' };
   }
 
@@ -113,7 +115,7 @@ export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorChe
   }
 
   // ps and pi.deployedAt are both floored to the second, so an equal start may predate the deployment.
-  const stale = parsed.processes.filter((process) => process.startedAtMs <= threshold);
+  const stale = parsed.processes.filter((process) => process.startedAtMs <= threshold.atMs);
   if (stale.length === 0) {
     return { name: 'pi:stale-sessions', level: 'PASS', message: 'no stale Pi sessions found' };
   }
