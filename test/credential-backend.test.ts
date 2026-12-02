@@ -828,6 +828,7 @@ describe('Linux credential key creation (SAN-269)', () => {
   it('a single failed key directory sync is retried and the save goes ahead', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-retry-'));
     const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
     const { fsyncSync, fstatSync } = fs;
     let failed = false;
     t.mock.method(fs, 'fsyncSync', (fd: number) => {
@@ -840,6 +841,20 @@ describe('Linux credential key creation (SAN-269)', () => {
 
     backend.setSync(SERVICE, 'acct', 'credential');
     assert.equal(failed, true);
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+  });
+
+  it('a filesystem that cannot sync directories at all still saves', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-unsupported-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    const { fsyncSync, fstatSync } = fs;
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (fstatSync(fd).isDirectory()) throw Object.assign(new Error('fixture directory fsync unsupported'), { code: 'EINVAL' });
+      return fsyncSync(fd);
+    });
+    t.mock.method(console, 'warn', () => {});
+
+    backend.setSync(SERVICE, 'acct', 'credential');
     assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
   });
 

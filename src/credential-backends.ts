@@ -19,6 +19,7 @@ import {
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -27,7 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteBytes, atomicWriteText, errno, fsyncDirOrWarn, mkdirDurable, processIsAlive } from './fsutil';
+import { atomicWriteBytes, atomicWriteText, errno, fsyncDirIfSupported, fsyncDirOrWarn, mkdirDurable, processIsAlive } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -686,7 +687,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   setSync(service: string, account: string, jsonValue: string): void {
     try {
       const key = this.loadOrCreateKey();
-      fsyncDirOrWarn(dirname(this.keyPath));
+      syncKeyDirectory(this.keyPath);
       const store = this.readStore();
       store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
       this.writeStore(store);
@@ -757,6 +758,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 const KEY_BYTES = 32;
 const KEY_LOCK_WAIT_MS = 10_000;
 const KEY_LOCK_RETRY_MS = 10;
+const KEY_DIR_SYNC_ATTEMPTS = 3;
 const OWNED_NAME = /^([1-9]\d*)\.[a-f0-9]{16}(?:\.tmp)?$/;
 
 function readKeyFile(keyPath: string): Buffer | null {
@@ -766,6 +768,22 @@ function readKeyFile(keyPath: string): Buffer | null {
     if (errno(err) === 'ENOENT') return null;
     throw err;
   }
+}
+
+function syncKeyDirectory(keyPath: string): void {
+  let failure: unknown;
+  for (let attempt = 0; attempt < KEY_DIR_SYNC_ATTEMPTS; attempt += 1) {
+    try {
+      fsyncDirIfSupported(dirname(keyPath));
+      return;
+    } catch (err) {
+      failure = err;
+    }
+  }
+  throw new Error(
+    `credential key ${keyPath} is not durable yet: its directory could not be synced (${errno(failure) ?? 'unknown error'}); nothing was saved`,
+    { cause: failure },
+  );
 }
 
 function createKeyUnderLock(keyPath: string, storePath: string): Buffer {
@@ -793,7 +811,9 @@ function removeDeadKeyLeftovers(keyPath: string): void {
   for (const name of readdirSync(dir)) {
     const prefix = prefixes.find((candidate) => name.startsWith(candidate));
     if (prefix !== undefined && !ownerIsAlive(name.slice(prefix.length))) {
-      rmSync(join(dir, name), { recursive: true, force: true });
+      const path = join(dir, name);
+      if (lstatSync(path).isDirectory()) chmodPrivate(path, 0o700);
+      rmSync(path, { recursive: true, force: true });
     }
   }
 }
