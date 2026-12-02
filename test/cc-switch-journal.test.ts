@@ -71,6 +71,38 @@ function cleanup(h: Harness): void { rmSync(h.root, { recursive: true, force: tr
 function rawJournal(h: Harness): string { return readFileSync(claudeSwitchJournalPath(h.options), 'utf8'); }
 
 describe('Claude switch journal (K5-2)', () => {
+  it('creating the journal syncs the directory that holds the journal directory', async () => {
+    const h = harness();
+    try {
+      const synced: string[] = [];
+      const options = { ...h.options, fsyncDirectory: (dir: string) => { synced.push(dir); } };
+      await withClaudeSwitchJournalOwner(options, () => { createClaudeSwitchJournal(h.journal, options); });
+      assert.ok(synced.includes(h.root), `the journal directory's parent is synced (synced: ${synced.join(', ')})`);
+    } finally { cleanup(h); }
+  });
+
+  it('a create retried after a failed parent sync syncs the directory that holds the journal directory', async () => {
+    const h = harness();
+    try {
+      const synced: string[] = [];
+      let failParent = true;
+      const options = {
+        ...h.options,
+        fsyncDirectory: (dir: string) => {
+          synced.push(dir);
+          if (failParent && dir === h.root) throw new Error('fixture parent directory sync failure');
+        },
+      };
+      const create = () => withClaudeSwitchJournalOwner(options, () => { createClaudeSwitchJournal(h.journal, options); });
+      await assert.rejects(create(), /fixture parent directory sync failure/);
+      failParent = false;
+      synced.length = 0;
+      await create();
+      assert.ok(synced.includes(h.root), `the retry syncs the journal directory's parent (synced: ${synced.join(', ')})`);
+      assert.equal(readClaudeSwitchJournal(options).state, 'ok');
+    } finally { cleanup(h); }
+  });
+
   it('a journal round-trips at mode 0600 in a 0700 directory and contains no byte of the fixture credential (access or refresh token)', () => {
     const h = harness();
     try {

@@ -20,7 +20,8 @@ import { promisify } from 'node:util';
 import { withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } from './cc-locks';
 import { CODEX_GATE_CONFIG_KEY } from './codex-gate';
 import { config, resolveCodexAuthPath } from './config';
-import { atomicWriteFile, preQlbPath, sidecarPath } from './migration';
+import { atomicWriteText } from './fsutil';
+import { preQlbPath, sidecarPath } from './migration';
 import { qlbHomeDir } from './home';
 import type { DecisionRow, MigrationRow, Store } from './store';
 
@@ -336,7 +337,7 @@ export async function retireNativeStore(
     held?.assertNotCompromised();
     renameSync(nativePath, backup);
     held?.assertNotCompromised();
-    atomicWriteFile(
+    atomicWriteText(
       sidecar,
       JSON.stringify(
         {
@@ -350,6 +351,7 @@ export async function retireNativeStore(
         null,
         2,
       ) + '\n',
+      { mode: 0o600, followSymlinks: false },
     );
 
     const prev = store.getMigration(harness);

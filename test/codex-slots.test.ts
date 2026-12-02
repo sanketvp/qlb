@@ -1198,6 +1198,20 @@ describe('Codex stash file fallback durability', () => {
     return { spent, consume };
   }
 
+  it('a successor reaches the file fallback on a filesystem that refuses chmod, and warns', async (t) => {
+    await withRefusingKeychain(async ({ root, slots }) => {
+      const refuse = () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); };
+      const fs = require('node:fs') as typeof import('node:fs');
+      t.mock.method(fs, 'chmodSync', refuse);
+      t.mock.method(fs, 'fchmodSync', refuse);
+      t.mock.method(fs.promises, 'chmod', async () => refuse());
+      const warnings = t.mock.method(console, 'warn', () => {});
+      await slots.stashUnclaimedDurably('new-stash', successor, successorFp, accountId);
+      assert.deepEqual(bodyFiles(root), ['new-stash.json']);
+      assert.ok(warnings.mock.callCount() >= 1);
+    });
+  });
+
   it('a refreshed login whose stash fails to close is adopted by the next consume, without a second request', async (t) => {
     await withRefusingKeychain(async ({ root, keychain, slots }) => {
       const { spent, consume } = refreshing(slots, keychain);

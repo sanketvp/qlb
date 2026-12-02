@@ -209,7 +209,7 @@ function errorCode(error: unknown): string | undefined {
  * publication completes.
  */
 export async function writeCodexAuthAtomic(path: string, doc: CodexAuthDocument): Promise<number> {
-  return atomicWriteText(path, codexAuthFileText(doc), { mode: 0o600 });
+  return atomicWriteText(path, codexAuthFileText(doc), { mode: 0o600, reportEveryFailure: true });
 }
 
 function defaultSleep(ms: number): Promise<void> {

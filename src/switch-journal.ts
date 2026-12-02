@@ -1,7 +1,7 @@
-import { chmodSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { withProperLockfile } from './cc-locks';
-import { atomicWriteText, errno, fsyncDirIfSupported } from './fsutil';
+import { atomicWriteText, errno, fsyncDirSync, mkdirDurable, type ParentSync } from './fsutil';
 import { qlbHomeDir } from './home';
 
 const ownerHandle = Symbol('switch-journal-owner');
@@ -61,14 +61,17 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     return journalDir;
   };
 
-  const ensureDir = (options: SwitchJournalOptions): string => {
-    mkdirSync(assertDir(options), { recursive: true, mode: 0o700 });
+  const createDir = (options: SwitchJournalOptions, parentSync: ParentSync): string => {
+    mkdirDurable(assertDir(options), 0o700, options.fsyncDirectory ?? fsyncDirSync, parentSync);
     const journalDir = assertDir(options);
     chmodSync(journalDir, 0o700);
     return journalDir;
   };
 
-  const fsync = (options: SwitchJournalOptions): void => (options.fsyncDirectory ?? fsyncDirIfSupported)(dir(options));
+  const ensureDir = (options: SwitchJournalOptions): string => createDir(options, 'created-levels-and-parent');
+
+  const fsync = (options: SwitchJournalOptions, sync: (path: string) => void = fsyncDirSync): void =>
+    (options.fsyncDirectory ?? sync)(dir(options));
 
   const read = (options: O): SwitchJournalRead<J> => {
     try {
@@ -86,13 +89,14 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     const journalDir = ensureDir(options);
     const target = path({ ...options, journalDir });
     assertNotSymlink(target, `${spec.label} path`);
-    atomicWriteText(target, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false });
-    fsync({ ...options, journalDir });
+    atomicWriteText(target, `${JSON.stringify(parsed)}\n`, {
+      mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: options.fsyncDirectory ?? fsyncDirSync,
+    });
     return parsed;
   };
 
   const withOwner = async <T>(options: SwitchJournalOptions, fn: (held: HeldSwitchJournalOwner<P>) => Promise<T> | T): Promise<T> => {
-    const journalDir = ensureDir(options);
+    const journalDir = createDir(options, 'created-levels');
     return withProperLockfile(ownerLockPath({ ...options, journalDir }), {
       timeoutMs: options.ownerLockTimeoutMs ?? spec.ownerLock.timeoutMs,
       stalenessMs: options.ownerLockStalenessMs ?? spec.ownerLock.stalenessMs,

@@ -1,10 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
-  renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -23,6 +21,7 @@ import {
 } from './policy';
 import { resolveFromSnapshots, snapshotsFromStore } from './resolve';
 import { config } from './config';
+import { atomicWriteText } from './fsutil';
 import { codexHeaderAccountId } from './codex-slots';
 import { claudeCodeIdentityHeaders, ensureClaudeCodeSystemPrefix } from './claude-code-identity';
 import {
@@ -162,26 +161,6 @@ function sendJson(
     'Content-Length': payload.length,
   });
   res.end(payload);
-}
-
-function atomicWrite0600(path: string, contents: string): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, contents, { encoding: 'utf8' });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    // Windows cannot honor Unix modes.
-  }
-  renameSync(tmp, path);
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // best-effort
-  }
 }
 
 function parseJsonObject(buf: Buffer): Record<string, unknown> | null {
@@ -471,7 +450,13 @@ export class LoopbackProxy {
       startedBy: this.startedBy,
       lstart,
     };
-    atomicWrite0600(this.infoPath, JSON.stringify(this.info));
+    try {
+      mkdirSync(dirname(this.infoPath), { recursive: true, mode: 0o700 });
+      atomicWriteText(this.infoPath, JSON.stringify(this.info), { mode: 0o600, followSymlinks: false, chmod: 'best-effort' });
+    } catch (error) {
+      await this.closeListener();
+      throw error;
+    }
     this.armIdle();
     return this.info;
   }
@@ -492,17 +477,21 @@ export class LoopbackProxy {
   async stop(): Promise<void> {
     this.stopped = true;
     this.clearIdle();
+    await this.closeListener();
+    try {
+      if (existsSync(this.infoPath)) unlinkSync(this.infoPath);
+    } catch {
+      // best-effort
+    }
+  }
+
+  private async closeListener(): Promise<void> {
     const server = this.server;
     this.server = null;
     if (server) {
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });
-    }
-    try {
-      if (existsSync(this.infoPath)) unlinkSync(this.infoPath);
-    } catch {
-      // best-effort
     }
   }
 

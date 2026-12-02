@@ -2,15 +2,16 @@
 // Credential bytes are stored only in the injected Keychain or a private file.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, link, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { link, open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isCredentialNotFound } from './credential-backends';
-import { fsyncDirSync, isUnsupportedDirectoryFsync } from './fsutil';
+import { fsyncDirSync, warnNotDurable } from './fsutil';
 import { qlbHomeDir } from './home';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import {
   listStashes,
+  privateDirectory,
   recordStash,
   removeStash,
   updateStash,
@@ -103,7 +104,7 @@ function warn(deps: Pick<SingleStashDeps, 'warn'>, message: string): void {
   try { deps.warn?.(message); } catch { /* Diagnostics cannot affect credential safety. */ }
 }
 
-async function fsyncDirectory(
+async function syncDirectoryOrWarn(
   path: string,
   directorySync?: (path: string) => Promise<void> | void,
 ): Promise<void> {
@@ -111,25 +112,10 @@ async function fsyncDirectory(
     if (directorySync) await directorySync(path);
     else fsyncDirSync(path);
   } catch (error) {
-    if (!isUnsupportedDirectoryFsync(error)) throw error;
+    warnNotDurable(path, error);
   }
 }
 
-/** Create the provider directory before publishing body files beneath it. */
-async function ensureStashFileDirectory(
-  root: string,
-  provider: SingleStashProvider,
-  directorySync?: (path: string) => Promise<void> | void,
-): Promise<string> {
-  const directory = stashFileDirectory(root, provider);
-  const created = await mkdir(directory, { recursive: true, mode: 0o700 });
-  await chmod(directory, 0o700);
-  // recordStash creates root before this point. Persist its new child entry too.
-  if (created !== undefined) await fsyncDirectory(root, directorySync);
-  return directory;
-}
-
-/** Publish a fully fsynced fallback with link(2), never replacing a contender's body. */
 async function writeStashFile(
   root: string,
   provider: SingleStashProvider,
@@ -137,7 +123,8 @@ async function writeStashFile(
   record: string,
   directorySync?: (path: string) => Promise<void> | void,
 ): Promise<void> {
-  const directory = await ensureStashFileDirectory(root, provider, directorySync);
+  const directory = stashFileDirectory(root, provider);
+  await privateDirectory(directory);
   const path = stashFilePath(root, provider, stashId);
   const temporary = join(directory, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
   const handle = await open(temporary, 'wx', 0o600);
@@ -149,10 +136,11 @@ async function writeStashFile(
   }
   try {
     await link(temporary, path);
-    await fsyncDirectory(directory, directorySync);
   } finally {
     await rm(temporary, { force: true });
   }
+  await syncDirectoryOrWarn(directory, directorySync);
+  await syncDirectoryOrWarn(root, directorySync);
 }
 
 /**
@@ -198,7 +186,7 @@ export async function persistStash(
       // Keep this non-secret reservation for the both-absent recovery rule.
       break;
     }
-    // The body is already durable. A stale keychain location still discovers
+    // The body is already published. A stale keychain location still discovers
     // the file because adoption always probes Keychain then fallback.
     try { await updateStash(root, { ...entry, location: 'file' }); } catch { /* self-heals */ }
     return;

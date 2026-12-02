@@ -2,10 +2,10 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, fsyncSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { attributeForPhase, checkCodexSwitchPreconditions, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
 import { type CodexSwitchJournal, codexSwitchJournalOwnerLockPath, codexSwitchJournalPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from '../src/codex-switch-journal';
@@ -411,6 +411,15 @@ describe('Codex switch preflight and preconditions', () => {
   });
 });
 
+function failFsync(t: TestContext, kind: 'file' | 'directory', code: string): void {
+  const fs = require('node:fs') as typeof import('node:fs');
+  const { fsyncSync, fstatSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fstatSync(fd).isDirectory() === (kind === 'directory')) throw Object.assign(new Error(`fixture ${kind} fsync failure`), { code });
+    return fsyncSync(fd);
+  });
+}
+
 function journalFixture(root: string, overrides: Partial<CodexSwitchJournal> = {}): CodexSwitchJournal {
   return {
     v: 2, attemptId: 'attempt-1', from: 'from:account', to: 'to:account',
@@ -532,6 +541,29 @@ describe('Codex publish wrapper and post-publish classifier — C6-14', () => {
       mutableFs.openSync = originalOpen;
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('a directory fsync the filesystem does not support is reported as dirFsyncError (SAN-260)', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-publish-'));
+    try {
+      failFsync(t, 'directory', 'EINVAL');
+      const result = await publishCodexAuth(join(root, 'auth.json'), document('target-refresh'));
+      assert.ok(result.stage === 'published');
+      assert.equal((result.dirFsyncError as NodeJS.ErrnoException | undefined)?.code, 'EINVAL');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('a content fsync the filesystem does not support leaves the live file unpublished (SAN-260)', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-publish-'));
+    try {
+      const path = join(root, 'auth.json');
+      writeFileSync(path, '{"outgoing":true}\n');
+      failFsync(t, 'file', 'EINVAL');
+      const result = await publishCodexAuth(path, document('target-refresh'));
+      assert.equal(result.stage, 'rename-threw');
+      assert.equal(readFileSync(path, 'utf8'), '{"outgoing":true}\n');
+      assert.deepEqual(readdirSync(root), ['auth.json']);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('slot B replaced after the swap with the live file still on the published bytes classifies target-changed', () => {
@@ -1763,6 +1795,60 @@ describe('Codex switch journal v2', () => {
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('a journal write fails when its directory cannot be synced, but a committed delete does not (SAN-260)', async (t) => {
+    const h = journalHarness();
+    try {
+      writeCodexSwitchJournal(journalFixture(h.root), h.options);
+      failFsync(t, 'directory', 'EINVAL');
+      await withCodexSwitchJournalOwner(h.options, (held) => {
+        assert.equal(deleteCodexSwitchJournalIf(h.journalDir, 'attempt-1', held, h.options), true);
+      });
+      assert.equal(readCodexSwitchJournal(h.options).state, 'absent');
+      assert.throws(() => writeCodexSwitchJournal(journalFixture(h.root, { attemptId: 'attempt-2' }), h.options), { code: 'EINVAL' });
+    } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a journal write fails when its content cannot be synced', (t) => {
+    const h = journalHarness();
+    try {
+      failFsync(t, 'file', 'EINVAL');
+      assert.throws(() => writeCodexSwitchJournal(journalFixture(h.root), h.options), { code: 'EINVAL' });
+    } finally { rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('the first journal write syncs the directory that holds the new journal directory, retries included', () => {
+    const h = journalHarness();
+    try {
+      const synced: string[] = [];
+      let failParent = true;
+      const options = {
+        ...h.options,
+        fsyncDirectory: (dir: string) => {
+          synced.push(dir);
+          if (failParent && dir === dirname(h.journalDir)) throw new Error('fixture parent directory sync failure');
+        },
+      };
+      assert.throws(() => writeCodexSwitchJournal(journalFixture(h.root), options), /fixture parent directory sync failure/);
+      failParent = false;
+      synced.length = 0;
+      writeCodexSwitchJournal(journalFixture(h.root), options);
+      assert.ok(synced.includes(dirname(h.journalDir)), `the retry syncs the journal directory's parent (synced: ${synced.join(', ')})`);
+      assert.ok(synced.includes(h.journalDir), `the retry syncs the journal directory (synced: ${synced.join(', ')})`);
+    } finally { rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a first journal write under the owner lock syncs the parent of every directory it creates', async () => {
+    const h = journalHarness();
+    try {
+      const synced: string[] = [];
+      const options = { ...h.options, fsyncDirectory: (dir: string) => { synced.push(dir); } };
+      await withCodexSwitchJournalOwner(options, () => { writeCodexSwitchJournal(journalFixture(h.root), options); });
+      for (const dir of [dirname(h.journalDir), dirname(dirname(h.journalDir)), h.root]) {
+        assert.ok(synced.includes(dir), `${dir} is synced (synced: ${synced.join(', ')})`);
+      }
+    } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('a conditional delete or mark with another attempt id leaves the file', async () => {
     const h = journalHarness();
     try {
@@ -1980,9 +2066,10 @@ describe('switchCodex landed and not-landed — C6-18', () => {
   it('a journal delete that fails after the commit returns the committed outcome, never commit-failed', async () => {
     const h = switchHarness();
     try {
-      const journalPath = codexSwitchJournalPath({ journalDir: join(h.root, 'journal') });
-      const result = await h.runWith({ journalOptions: { fsyncDirectory: () => {
-        if (!existsSync(journalPath)) throw Object.assign(new Error('fixture EIO'), { code: 'EIO' });
+      const journalDir = join(h.root, 'journal');
+      const journalPath = codexSwitchJournalPath({ journalDir });
+      const result = await h.runWith({ journalOptions: { fsyncDirectory: (dir) => {
+        if (dir === journalDir && !existsSync(journalPath)) throw Object.assign(new Error('fixture EIO'), { code: 'EIO' });
       } } });
       assert.equal(result.outcome, 'ok'); assert.equal(result.reason, undefined); assert.equal(result.watch?.state, 'pending');
       assert.equal(scalarCount(h.db, `SELECT COUNT(*) AS count FROM switch_log WHERE outcome = 'ok'`), 1);
@@ -2406,7 +2493,10 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     const h = switchHarness();
     try {
       const authLock = codexAuthLockDir({ home: h.root });
-      const result = await h.runWith({ journalOptions: { fsyncDirectory: () => { rmSync(authLock, { recursive: true, force: true }); mkdirSync(authLock, { recursive: true }); } } });
+      const takeOverAtJournalSync = (dir: string) => {
+        if (dir === join(h.root, 'journal')) { rmSync(authLock, { recursive: true, force: true }); mkdirSync(authLock, { recursive: true }); }
+      };
+      const result = await h.runWith({ journalOptions: { fsyncDirectory: takeOverAtJournalSync } });
       assert.deepEqual(result, { outcome: 'refused', reason: 'lock-lost' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
       assert.equal(ownerState(h.root), 'released');

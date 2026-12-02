@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { credentialFingerprint } from '../anthropic-oauth';
@@ -12,7 +12,7 @@ import { withUndoCapability } from '../keychain-allowlist';
 import { listUnclaimedKeychainServices, platformKeychain } from '../keychain';
 import { isCredentialNotFound } from '../credential-backends';
 import { defaultPiMigratePaths } from '../pi-migrate';
-import { fsyncDirIfSupported } from '../fsutil';
+import { fsyncDirSync, fsyncFileSync } from '../fsutil';
 import { drillRowsPresent, phase } from '../lifecycle';
 import { openStore, openStoreConnection, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
@@ -134,9 +134,9 @@ export function productionDependencies(
     cswapItems,
     readSlotFingerprint: (accountId) => fingerprint(platformKeychain.getSync(`qlb:anthropic:${accountId}`, 'qlb')),
     fsyncArchive: (path) => {
-      const fd = openSync(path, 'r');
-      try { fsyncSync(fd); } finally { closeSync(fd); }
-      fsyncDirIfSupported(dirname(path));
+      fsyncFileSync(path);
+      fsyncDirSync(dirname(path));
+      fsyncDirSync(dirname(dirname(path)));
     },
     effects: {
       drainCswap: () => runRetirementDrain(agent),
