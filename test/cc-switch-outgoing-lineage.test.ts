@@ -11,6 +11,7 @@ import { claudePaths } from '../src/cc-paths';
 import { switchClaude, type SwitchClaudeInput } from '../src/cc-switch';
 import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
+import { beginCutover } from '../src/lifecycle';
 import { platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { openStore } from '../src/store';
@@ -126,6 +127,7 @@ async function runSwitches(scenario: Scenario) {
         slotAfterFirst = (await slots.readSlot(OUTGOING, { fresh: true })).credential;
         liveAfterFirst = await platformKeychain.get(...liveItem);
         if (scenario.replaceWithLiveAfterFirst) {
+          beginCutover(store, NOW);
           const oauthAccount = { accountUuid: OUTGOING, emailAddress: identity[OUTGOING].email, organizationUuid: identity[OUTGOING].org };
           await addClaudeLogin({ credential: liveAfterFirst!, config: { oauthAccount }, replace: OUTGOING, slots });
         }
@@ -144,6 +146,8 @@ async function runSwitches(scenario: Scenario) {
 describe('qlb switch adopts the outgoing live login by lineage, not by expiry (SAN-264)', () => {
   const predecessor = credential('predecessor', { expiresAt: NOW + 30_000 });
   const successor = credential('successor', { expiresAt: NOW + 10_000 });
+  const good = credential('good', { expiresAt: NOW + 10_000 });
+  const stale = credential('stale', { expiresAt: NOW + 10_000 });
 
   for (const profile of ['own', 'unavailable'] as const) {
     it(`keeps the slot's successor over a spent live predecessor that expires later (profile ${profile})`, async () => {
@@ -175,7 +179,7 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     ['a refresh successor a crash left only in the Keychain slot (spend recorded)', { slotHistory: [predecessor], crashedWrite: { keychainSlot: successor, spendRecorded: true }, live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' }],
     ['a refresh successor a crash left only in the Keychain slot (spend not recorded)', { slotHistory: [predecessor], crashedWrite: { keychainSlot: successor }, live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' }],
     ['a copy the lineage log records in both orders', { slotHistory: [predecessor], crashedWrite: { keychainSlot: successor }, recordedEdges: [[predecessor, successor], [successor, predecessor]], live: predecessor, accepted: [refreshTokenOf(successor)], profile: 'own' }],
-    ['a spent login interleaved claude add --replace runs left in the Keychain slot', { slotHistory: [credential('good', { expiresAt: NOW + 10_000 })], crashedWrite: { keychainSlot: credential('stale', { expiresAt: NOW + 10_000 }) }, live: credential('good', { expiresAt: NOW + 10_000 }), accepted: ['refresh-good'], profile: 'own' }],
+    ['a spent login interleaved claude add --replace runs left in the Keychain slot', { slotHistory: [good], crashedWrite: { keychainSlot: stale }, live: good, accepted: [refreshTokenOf(good)], profile: 'own' }],
   ];
   for (const [name, scenario] of unordered) {
     it(`refuses the switch before any write when no lineage orders the live login against ${name}`, async () => {
@@ -192,13 +196,12 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
   }
 
   it('switches away and back from the unchanged live login once claude add --replace records it', async () => {
-    const good = credential('good', { expiresAt: NOW + 10_000 });
     const run = await runSwitches({
-      slotHistory: [good], crashedWrite: { keychainSlot: credential('stale', { expiresAt: NOW + 10_000 }) }, live: good, accepted: ['refresh-good'], profile: 'own',
+      slotHistory: [good], crashedWrite: { keychainSlot: stale }, live: good, accepted: [refreshTokenOf(good)], profile: 'own',
       replaceWithLiveAfterFirst: true, switches: [{ to: TARGET, trigger: 'manual' }, ...AWAY_AND_BACK],
     });
     assert.deepEqual(run.results.map((result) => [result.outcome, result.reason]), [['refused', 'outgoing-lineage-unknown'], ['ok', undefined], ['ok', undefined]]);
-    assert.deepEqual(run.posted, ['refresh-good']);
+    assert.deepEqual(run.posted, [refreshTokenOf(good)]);
     assert.equal(run.dead, false);
   });
 

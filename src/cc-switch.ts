@@ -609,7 +609,10 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           if (classified.kind === 'own-family' || classified.kind === 'own-rotated' || classified.kind === 'unresolved') {
             if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
             const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive);
-            if (adoption === 'unordered') warn(deps, `Claude slot ${from} kept: no recorded lineage orders its Keychain copy against the live login, so the live login was not adopted`);
+            if (adoption === 'unordered') {
+              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Run \`qlb claude add --replace ${from}\` while Claude Code holds a working login for it, or switch again after the next refresh records an order`);
+              return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
+            }
             if (adoption === 'adopt') {
               try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }, { ifCurrent: outgoingRead.credential }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
             }
