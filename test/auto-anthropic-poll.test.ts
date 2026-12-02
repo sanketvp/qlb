@@ -12,7 +12,7 @@ import type { ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeCodeLockTimeout, claudeLockPaths } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { credentialLineage, ProbeVerdictMemo, type FetchActiveUsageDeps, type LiveIdentity } from '../src/cc-resync';
-import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
+import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { qlbHomeDir } from '../src/home';
 import { MockKeychain } from '../src/keychain';
 import { CANDIDATE_DEFAULT_INTERVAL_S, JITTER_FRAC, MIN_INTERVAL_S } from '../src/poll-policy';
@@ -1289,16 +1289,21 @@ describe('auto anthropic poll (G8)', () => {
 
   it('does not switch to an account a switch freshen left held while its readings are still fresh (SAN-255)', async () => {
     const target = async (held: boolean) => {
-      const f = await fixture();
-      f.store.upsertSnapshot('active', '5h', {
-        usedPct: 99, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative',
+      const home = mkdtempSync(join(tmpdir(), 'qlb-auto-anthropic-held-'));
+      const store = openStore(join(home, 'qlb.db'));
+      const slots = new ClaudeSlots({
+        backend: new MockKeychain(), repository: SqliteClaudeSlotRepository.open(store.dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW * 1000,
       });
-      f.store.upsertSnapshot('inactive', '5h', {
-        usedPct: 10, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative',
-      });
-      f.store.recordUsagePollResult('anthropic', 'inactive', { attemptedAt: NOW, status: 'ok' });
-      if (held) await f.slots.beginSpend('inactive', f.slots.getSlot('inactive')!.fingerprint!, NOW * 1000);
-      const { decision } = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+      for (const [index, accountId] of ['active', 'inactive'].entries()) {
+        await slots.createSlot({ accountId, credential: credential(accountId), slotNum: index + 1, source: 'fixture' });
+        store.upsertSnapshot(accountId, '5h', {
+          usedPct: accountId === 'active' ? 99 : 10, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative',
+        });
+      }
+      store.setActiveLogin('anthropic', 'active', 'fixture', NOW);
+      store.recordUsagePollResult('anthropic', 'inactive', { attemptedAt: NOW, status: 'ok' });
+      if (held) await slots.beginSpend('inactive', slots.getSlot('inactive')!.fingerprint!, NOW * 1000);
+      const { decision } = await anthropicTick({ store, slots, now: () => NOW * 1000, dryRun: true });
       return decision.kind === 'switch' ? decision.targetId : undefined;
     };
     assert.equal(await target(false), 'inactive');

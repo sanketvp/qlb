@@ -31,6 +31,12 @@ function execute(dbPath: string, sql: string): void {
   try { db.exec(sql); } finally { db.close(); }
 }
 
+function spendNext(dbPath: string, fingerprint: string, spent: string): void {
+  execute(dbPath, `UPDATE claude_slots SET fingerprint = '${fingerprint}' WHERE account_id = 'next'`);
+  const repository = SqliteClaudeSlotRepository.open(dbPath);
+  try { repository.beginSpend('next', { fp: spent, at: NOW }); } finally { repository.close(); }
+}
+
 function commitSwitch(store: Store, committedAt: number): void {
   store.recordSwitch({
     ts: committedAt, provider: 'anthropic', fromAccount: 'next', toAccount: 'active', trigger: 'proactive', outcome: 'ok', committedAt,
@@ -63,6 +69,16 @@ const CASES: ParityCase[] = [
     name: 'ignores a dead slot',
     seed: (_store, dbPath) => { execute(dbPath, "UPDATE claude_slots SET dead = 1 WHERE account_id = 'next'"); },
     expected: { kind: 'stay', reason: 'no-candidates', unhealthyTicks: 0 },
+  },
+  {
+    name: 'does not switch to an account whose refresh token was sent with no known answer',
+    seed: (_store, dbPath) => { spendNext(dbPath, 'lineage-next', 'lineage-next'); },
+    expected: { kind: 'stay', reason: 'no-comparison', unhealthyTicks: 0 },
+  },
+  {
+    name: 'switches to an account whose unanswered send was an older token',
+    seed: (_store, dbPath) => { spendNext(dbPath, 'lineage-next', 'lineage-older'); },
+    expected: proactiveSwitch,
   },
   {
     name: 'treats a failed active poll as a measurement gap',
