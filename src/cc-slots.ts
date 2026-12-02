@@ -10,7 +10,7 @@
 // included in errors, return metadata, or filesystem names.
 
 import { createHash } from 'node:crypto';
-import { chmod, link, lstat, mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
+import { link, lstat, open, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openStoreConnection, persistUsageObservation } from './store';
 import { assertAdmittedInConnection } from './lifecycle';
@@ -18,8 +18,12 @@ import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from 
 import { withClaudeSwitchLock } from './cc-locks';
 import { recordRelogin } from './relogin';
 import { isCredentialNotFound } from './credential-backends';
+import { errno } from './fsutil';
 import { KeychainReadBackoff, platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from './keychain';
-import { isCodexEmergencyStashId, listStashes, recordStash, removeStash, updateStash, type UnclaimedIndexEntry, type UnclaimedIndexWriteOptions } from './unclaimed-index';
+import {
+  isCodexEmergencyStashId, listStashes, recordStash, recoverStashTemps, removeStash, updateStash, writeStashBody,
+  type LiveStashWriters, type StashFileOps, type StashFileOptions, type UnclaimedIndexEntry, type UnclaimedIndexWriteOptions,
+} from './unclaimed-index';
 
 const DISPLAY_CACHE_TTL_MS = 60_000;
 const ANTHROPIC_PROVIDER = 'anthropic';
@@ -855,23 +859,12 @@ export interface RestoreUnclaimedResult {
   cleanupPending: boolean;
 }
 
-export interface ClaudeSlotFileOps {
-  mkdir(path: string, options: { recursive: true; mode: number }): Promise<string | undefined>;
-  chmod(path: string, mode: number): Promise<void>;
-  open(path: string, flags: string, mode?: number): Promise<{
-    writeFile(data: string, encoding: 'utf8'): Promise<void>;
-    sync(): Promise<void>;
-    close(): Promise<void>;
-  }>;
-  link(existingPath: string, newPath: string): Promise<void>;
+export interface ClaudeSlotFileOps extends StashFileOps {
   lstat(path: string): Promise<unknown>;
-  readFile(path: string, encoding: 'utf8'): Promise<string>;
-  readdir(path: string): Promise<string[]>;
-  rm(path: string, options: { force: boolean }): Promise<void>;
 }
 
 const defaultFileOps: ClaudeSlotFileOps = {
-  mkdir, chmod, open, link, lstat, readFile, readdir, rm,
+  open, link, lstat, readFile, readdir, rm,
 };
 
 export interface ClaudeSlotsOptions {
@@ -963,6 +956,10 @@ function parseUnclaimed(text: string): UnclaimedRecord {
     ...(record.consumedFp ? { consumedFp: record.consumedFp } : {}),
     ...(record.accountId ? { accountId: record.accountId } : {}),
   };
+}
+
+function parseUnclaimedOrNull(text: string): UnclaimedRecord | null {
+  try { return parseUnclaimed(text); } catch { return null; }
 }
 
 function credentialExpiry(credential: string): number | null {
@@ -1166,7 +1163,7 @@ export class ClaudeSlots {
 
   private async stashMayHoldLineage(fingerprint: string): Promise<boolean> {
     try {
-      for (const entry of await this.unclaimedEntries()) {
+      for (const entry of await this.recoverUnclaimedEntries()) {
         const copies = await this.unclaimedCopies(entry.stashId);
         if (copies.length === 0 || copies.some((copy) => copy.kind === 'unreadable'
           || copy.record.consumedFp === fingerprint || this.fingerprint(copy.record.credential) === fingerprint)) return true;
@@ -1242,11 +1239,6 @@ export class ClaudeSlots {
     }));
   }
 
-  /**
-   * S36: reserve a durable, non-secret index row before Keychain first, then
-   * retain a private file only when the Keychain write fails. The reservation
-   * is create-only, so no process can overwrite another stash id.
-   */
   async stashUnclaimed(
     timestamp: string,
     credential: string,
@@ -1263,18 +1255,14 @@ export class ClaudeSlots {
       location: 'keychain', createdAt: this.now(), pending: process.pid,
     };
     const { pending: _pending, ...completedIndex } = index;
-    let indexWritable = true;
-    let reservationCreated = false;
+    let reserved = false;
     try {
       await recordStash(this.indexRoot(), index, this.indexOptions());
-      reservationCreated = true;
+      reserved = true;
     } catch (error: unknown) {
-      if (error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new Error('unclaimed credential already exists');
-      }
-      indexWritable = false;
+      if (errno(error) === 'EEXIST') throw new Error('unclaimed credential already exists');
     }
-    if (reservationCreated) {
+    if (reserved) {
       await this.options.afterStashReservation?.();
       try {
         await this.assertUnclaimedFileAbsent(timestamp);
@@ -1282,47 +1270,33 @@ export class ClaudeSlots {
         await this.discardReservation(index);
         throw new Error('unclaimed credential already exists');
       }
-    }
-    let keychainUsable = indexWritable;
-    if (keychainUsable) {
+      let keychainUsable = true;
       try {
         await this.assertUnclaimedAbsent(timestamp);
       } catch (error) {
         if (error instanceof Error && /already exists/.test(error.message)) {
-          if (reservationCreated) await this.discardReservation(index);
+          await this.discardReservation(index);
           throw error;
         }
         keychainUsable = false;
       }
-    }
-    if (keychainUsable) {
-      try {
-        await this.backend.set(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT, record);
-        // Clear the reservation marker only after the Keychain body is durable.
-        try { await updateStash(this.indexRoot(), completedIndex, this.indexOptions()); } catch { /* pending row still discovers the body */ }
-        return { location: 'keychain' };
-      } catch {
-        // The private file is the durable fallback for every Keychain write error.
+      if (keychainUsable) {
+        try {
+          await this.backend.set(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT, record);
+          try { await updateStash(this.indexRoot(), completedIndex, this.indexOptions()); } catch {}
+          return { location: 'keychain' };
+        } catch {}
       }
     }
-    const path = this.filePath(timestamp);
+    try { await updateStash(this.indexRoot(), { ...index, location: 'file' }, this.indexOptions()); } catch {}
     try {
-      await this.writeUnclaimedFile(path, record);
+      await writeStashBody(this.options.stashDir, timestamp, record, this.stashFileOptions());
     } catch (error: unknown) {
-      if (error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new Error('unclaimed credential already exists');
-      }
-      // Leave any index reservation behind as non-secret crash evidence.
+      if (errno(error) === 'EEXIST') throw new Error('unclaimed credential already exists');
       throw new Error('unable to persist unclaimed credential');
     }
-    // Discovery is best effort only after the fallback is durable. A legacy
-    // file remains discoverable by the pre-adoption scan if this update fails.
-    if (indexWritable) {
-      try { await updateStash(this.indexRoot(), { ...completedIndex, location: 'file' }, this.indexOptions()); } catch { /* file scan recovers it */ }
-    } else {
-      try { await recordStash(this.indexRoot(), { ...completedIndex, location: 'file' }, this.indexOptions()); } catch { /* file scan recovers it */ }
-    }
-    return { location: 'file', path };
+    try { await updateStash(this.indexRoot(), { ...completedIndex, location: 'file' }, this.indexOptions()); } catch {}
+    return { location: 'file', path: this.filePath(timestamp) };
   }
 
   /** Moves any surviving S36 fallback files into Keychain without exposing their contents. */
@@ -1383,7 +1357,7 @@ export class ClaudeSlots {
         const current = await this.readExistingCredential(accountId);
         if (current == null) return;
         const currentFingerprint = this.fingerprint(current);
-        for (const entry of await this.unclaimedEntries()) {
+        for (const entry of await this.recoverUnclaimedEntries()) {
           if (entry.accountId != null && entry.accountId !== accountId) continue;
           let record: UnclaimedRecord;
           try {
@@ -1441,7 +1415,7 @@ export class ClaudeSlots {
 
   async newestUnusedIdentityStash(accountId: string): Promise<{ stashId: string; credential: string } | null> {
     assertSlotId(accountId);
-    for (const entry of (await this.unclaimedEntries()).reverse()) {
+    for (const entry of (await this.recoverUnclaimedEntries()).reverse()) {
       if (entry.accountId != null && entry.accountId !== accountId) continue;
       let record: UnclaimedRecord;
       try {
@@ -1480,11 +1454,11 @@ export class ClaudeSlots {
     assertSlotId(accountId);
     return this.withSlotWrite(accountId, async () => {
       await this.options.repository.withWriteTransaction(async (onRollback) => {
+        const entry = (await this.recoverUnclaimedEntries()).find((candidate) => candidate.stashId === timestamp);
         const record = await this.readUnclaimed(timestamp);
         if (record.accountId != null && record.accountId !== accountId) {
           throw new Error('unclaimed stash belongs to a different account');
         }
-        const entry = (await this.unclaimedEntries()).find((candidate) => candidate.stashId === timestamp);
         if (entry?.accountId != null && entry.accountId !== accountId) {
           throw new Error('unclaimed stash belongs to a different account');
         }
@@ -1508,15 +1482,28 @@ export class ClaudeSlots {
     });
   }
 
-  private async unclaimedEntries(): Promise<UnclaimedIndexEntry[]> {
+  private async recoverUnclaimedEntries(): Promise<UnclaimedIndexEntry[]> {
     const entries = new Map<string, UnclaimedIndexEntry>();
     let indexed: UnclaimedIndexEntry[];
+    let unlinked: LiveStashWriters;
     try {
       indexed = await listStashes(this.indexRoot(), ANTHROPIC_PROVIDER);
+      unlinked = await recoverStashTemps(this.options.stashDir, {
+        ...this.stashFileOptions(),
+        ownerFinished: (pid) => !this.pendingWriterMayBeAlive(pid),
+        isComplete: (text) => parseUnclaimedOrNull(text) !== null,
+      });
     } catch {
       throw new Error('unclaimed credential unavailable');
     }
     for (const entry of indexed) entries.set(entry.stashId, entry);
+    for (const [stashId, pid] of unlinked) {
+      if (!entries.has(stashId)) {
+        entries.set(stashId, {
+          provider: ANTHROPIC_PROVIDER, accountId: null, stashId, consumedFp: '', location: 'file', createdAt: 0, pending: pid,
+        });
+      }
+    }
     // Only a row-less fallback file that is neither Codex-indexed nor a Codex
     // emergency body is legacy and potentially belongs to any account. A row
     // for another account must never make that account read it.
@@ -1550,35 +1537,6 @@ export class ClaudeSlots {
       }
     }
     return [...entries.values()].sort((a, b) => a.createdAt - b.createdAt || a.stashId.localeCompare(b.stashId));
-  }
-
-  private async writeUnclaimedFile(path: string, record: string): Promise<void> {
-    await this.files.mkdir(this.options.stashDir, { recursive: true, mode: 0o700 });
-    await this.files.chmod(this.options.stashDir, 0o700);
-    const temporary = `${path}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
-    try {
-      const handle = await this.files.open(temporary, 'wx', 0o600);
-      try {
-        await handle.writeFile(record, 'utf8');
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await this.files.link(temporary, path);
-      await this.files.chmod(path, 0o600);
-      await this.fsyncStashDirectory();
-    } finally {
-      await this.files.rm(temporary, { force: true });
-    }
-  }
-
-  private async fsyncStashDirectory(): Promise<void> {
-    // Node cannot fsync a directory handle on Windows. Do not weaken the
-    // non-Windows durability contract by swallowing failures there.
-    if (this.platform === 'win32') return;
-    if (this.directorySync) return this.directorySync(this.options.stashDir);
-    const handle = await this.files.open(this.options.stashDir, 'r');
-    try { await handle.sync(); } finally { await handle.close(); }
   }
 
   private pendingWriterMayBeAlive(pid: number): boolean {
@@ -1629,6 +1587,10 @@ export class ClaudeSlots {
     return { platform: this.platform, directorySync: this.directorySync };
   }
 
+  private stashFileOptions(): StashFileOptions {
+    return { files: this.files, platform: this.platform, directorySync: this.directorySync };
+  }
+
   private async readExistingCredential(accountId: string): Promise<string | null> {
     try {
       return await this.readWithBackoff(
@@ -1649,26 +1611,37 @@ export class ClaudeSlots {
   }
 
   private async readUnclaimed(timestamp: string): Promise<UnclaimedRecord> {
-    const copies = await this.unclaimedCopies(timestamp);
-    for (const copy of copies) if (copy.kind === 'record') return copy.record;
-    throw new Error(copies.length === 0 ? 'unclaimed credential not found' : 'unclaimed credential unavailable');
+    let found = false;
+    for (const read of this.unclaimedStores(timestamp)) {
+      const copy = await read();
+      if (copy?.kind === 'record') return copy.record;
+      found ||= copy !== null;
+    }
+    throw new Error(found ? 'unclaimed credential unavailable' : 'unclaimed credential not found');
   }
 
   private async unclaimedCopies(timestamp: string): Promise<StashCopy[]> {
-    const stores = [
-      { read: () => this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT), absent: missingItem },
-      { read: () => this.files.readFile(this.filePath(timestamp), 'utf8'), absent: missingFile },
-    ];
     const copies: StashCopy[] = [];
-    for (const { read, absent } of stores) {
-      let text: string;
-      try { text = await read(); } catch (error) {
-        if (!absent(error)) copies.push({ kind: 'unreadable' });
-        continue;
-      }
-      try { copies.push({ kind: 'record', record: parseUnclaimed(text) }); } catch { copies.push({ kind: 'unreadable' }); }
+    for (const read of this.unclaimedStores(timestamp)) {
+      const copy = await read();
+      if (copy) copies.push(copy);
     }
     return copies;
+  }
+
+  private unclaimedStores(timestamp: string): (() => Promise<StashCopy | null>)[] {
+    const store = (read: () => Promise<string>, absent: (error: unknown) => boolean) => async (): Promise<StashCopy | null> => {
+      let text: string;
+      try { text = await read(); } catch (error) {
+        return absent(error) ? null : { kind: 'unreadable' };
+      }
+      const record = parseUnclaimedOrNull(text);
+      return record ? { kind: 'record', record } : { kind: 'unreadable' };
+    };
+    return [
+      store(() => this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT), missingItem),
+      store(() => this.files.readFile(this.filePath(timestamp), 'utf8'), missingFile),
+    ];
   }
 
   private async deleteUnclaimed(timestamp: string): Promise<void> {

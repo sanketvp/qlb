@@ -486,7 +486,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
   it('fails closed when fallback discovery cannot read its directory', async () => {
     const { slots, stashDir } = fixture({
       files: {
-        mkdir: fs.mkdir, chmod: fs.chmod, open: fs.open, link: fs.link, lstat: fs.lstat, readFile: fs.readFile, rm: fs.rm,
+        open: fs.open, link: fs.link, lstat: fs.lstat, readFile: fs.readFile, rm: fs.rm,
         readdir: async (path) => {
           if (path === stashDir) throw Object.assign(new Error('fixture unreadable directory'), { code: 'EACCES' });
           return fs.readdir(path);

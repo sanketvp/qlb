@@ -2,7 +2,7 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { listStashes, recordStash, removeStash } from '../src/unclaimed-index';
@@ -77,11 +77,31 @@ describe('unclaimed stash index', () => {
       location: 'file' as const, createdAt: 1_000,
     };
 
-    it('syncs the row\'s directory and the index directory, leaving the stash root to the body writer', async () => {
+    it('syncs the row\'s directory and the index directory', async () => {
       const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-'));
+      await recordStash(root, { ...entry, stashId: 'first' });
       const synced: string[] = [];
       await recordStash(root, entry, { directorySync: async (path) => { synced.push(path); } });
       assert.deepEqual(synced, [join(root, 'index', 'openai-codex'), join(root, 'index')]);
+    });
+
+    it('a first row also syncs the parent of every directory it creates, the stash root\'s parent included', async () => {
+      const root = join(mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-')), 'unclaimed');
+      const synced: string[] = [];
+      await recordStash(root, entry, { directorySync: async (path) => { synced.push(path); } });
+      for (const dir of [dirname(root), root, join(root, 'index'), join(root, 'index', 'openai-codex')]) {
+        assert.ok(synced.includes(dir), `${dir} is synced (synced: ${synced.join(', ')})`);
+      }
+    });
+
+    it('a first row whose created-directory syncs fail is still recorded, and warns', async (t) => {
+      const warnings = t.mock.method(console, 'warn', () => {});
+      const root = join(mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-')), 'unclaimed');
+      await recordStash(root, entry, {
+        directorySync: async (path) => { if (path === root || path === dirname(root)) throw new Error('fixture directory sync failure'); },
+      });
+      assert.deepEqual(await listStashes(root, 'openai-codex'), [entry]);
+      assert.ok(warnings.mock.callCount() >= 1);
     });
 
     it('a retry that finds the row re-syncs it before answering that it exists', async () => {
