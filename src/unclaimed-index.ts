@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as fsPromises from 'node:fs/promises';
-import { link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { chmodBestEffort, errno, warnNotDurable } from './fsutil';
@@ -271,6 +271,17 @@ const STASH_TEMP: Record<StashTempShape, RegExp> = {
 
 const tempsBeingWritten = new Set<string>();
 
+/** Writers hold the consume lock, which goes stale after this long. */
+const STASH_WRITE_STALE_MS = 60_000;
+
+async function writtenLongAgo(temporary: string): Promise<boolean> {
+  try {
+    return Date.now() - (await lstat(temporary)).mtimeMs > STASH_WRITE_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
 export async function withStashTemp<T>(shape: StashTempShape, stashId: string, write: (name: string) => Promise<T>): Promise<T> {
   const suffix = `tmp.${process.pid}.${randomBytes(8).toString('hex')}`;
   const name = shape === 'hidden' ? `.${stashId}.${suffix}` : `${stashId}.json.${suffix}`;
@@ -352,13 +363,15 @@ export async function recoverStashTemps(dir: string, options: StashTempRecoveryO
     if (!match) continue;
     const stashId = match[1]!;
     const pid = Number(match[2]);
-    const finished = pid === process.pid ? !tempsBeingWritten.has(name) : options.ownerFinished(pid);
+    const temporary = join(dir, name);
+    const finished = pid === process.pid
+      ? !tempsBeingWritten.has(name)
+      : options.ownerFinished(pid) || await writtenLongAgo(temporary);
     if (!finished) {
       running.set(stashId, pid);
       continue;
     }
     if (options.mayPublish && !options.mayPublish(stashId)) continue;
-    const temporary = join(dir, name);
     let text: string;
     try {
       text = await files.readFile(temporary, 'utf8');
@@ -366,7 +379,7 @@ export async function recoverStashTemps(dir: string, options: StashTempRecoveryO
       if (errno(error) === 'ENOENT') continue;
       throw error;
     }
-    if (options.isComplete(text)) await publishRecoveredBody(files, temporary, stashBodyPath(dir, stashId), text);
+    if (options.isComplete(text) && !await publishRecoveredBody(files, temporary, stashBodyPath(dir, stashId), text)) continue;
     await files.rm(temporary, { force: true }).catch(() => {});
     recovered = true;
   }
@@ -374,13 +387,16 @@ export async function recoverStashTemps(dir: string, options: StashTempRecoveryO
   return running;
 }
 
-async function publishRecoveredBody(files: StashFileOps, temporary: string, path: string, text: string): Promise<void> {
+/** False when a different body already holds the id, so the temp stays as the only copy. */
+async function publishRecoveredBody(files: StashFileOps, temporary: string, path: string, text: string): Promise<boolean> {
   try {
     await files.link(temporary, path);
   } catch (error) {
-    if (publishedByAnotherReader(error)) return;
-    if (errno(error) !== 'EEXIST' || await files.readFile(path, 'utf8') !== text) throw error;
+    if (publishedByAnotherReader(error)) return true;
+    if (errno(error) !== 'EEXIST') throw error;
+    return await files.readFile(path, 'utf8') === text;
   }
+  return true;
 }
 
 function publishedByAnotherReader(linkError: unknown): boolean {
