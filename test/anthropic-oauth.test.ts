@@ -482,7 +482,7 @@ describe('Anthropic OAuth pure port', () => {
   it('keeps valid usage windows when another oracle window has non-numeric utilization', { skip: ORACLE_SKIP }, () => {
     for (const [utilization, expected] of [
       [null, { '5h': { usedPct: null }, '7d': { usedPct: 34 } }],
-      ['12', { '7d': { usedPct: 34 } }],
+      ['12', { '5h': { usedPct: null }, '7d': { usedPct: 34 } }],
     ] as const) {
       const input = { five_hour: { utilization }, seven_day: { utilization: 34 } };
       const oracle = runUsageOracle(input);
@@ -499,11 +499,16 @@ describe('Anthropic OAuth pure port', () => {
       '5h': { usedPct: null, resetsAt },
       '7d': { usedPct: 40, resetsAt },
     });
-    for (const fiveHour of [null, undefined, {}]) {
-      assert.deepEqual(parseUsageResponse({ five_hour: fiveHour, seven_day: seven }).buckets, {
-        '7d': { usedPct: 40, resetsAt },
-      });
+    assert.deepEqual(parseUsageResponse({ five_hour: null, seven_day: seven }).buckets, {
+      '7d': { usedPct: 40, resetsAt },
+    });
+    for (const fiveHour of [undefined, {}, 0, false, '', [], { utilization: '12', resets_at: resetsAt }, { utilization: Number.NaN }]) {
+      assert.deepEqual(parseUsageResponse({ five_hour: fiveHour, seven_day: seven }).buckets['5h']?.usedPct, null, JSON.stringify(fiveHour));
     }
+    assert.deepEqual(parseUsageResponse({ seven_day: seven }).buckets, {
+      '5h': { usedPct: null },
+      '7d': { usedPct: 40, resetsAt },
+    });
     assert.deepEqual(parseUsageResponse({ five_hour: { utilization: 12, resets_at: resetsAt }, seven_day: seven }).buckets, {
       '5h': { usedPct: 12, resetsAt },
       '7d': { usedPct: 40, resetsAt },

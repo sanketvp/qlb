@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 
 import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
-import { anthropicTick, pollAnthropic } from '../src/auto/anthropic';
+import { anthropicTick, freshAnthropicAccounts, pollAnthropic } from '../src/auto/anthropic';
 import { anthropicStoreSnapshots } from '../src/anthropic-usage-view';
 import type { ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeCodeLockTimeout, claudeLockPaths } from '../src/cc-locks';
@@ -1443,5 +1443,63 @@ describe('the five_hour window of a Claude usage response', () => {
     const { status, fiveHour } = await afterPoll({ five_hour: { utilization: 12, resets_at: resetsAt }, seven_day: { utilization: 40, resets_at: resetsAt } });
     assert.equal(status.noFiveHourLimit, undefined);
     assert.equal(fiveHour?.used, '12%');
+  });
+
+  for (const [name, body] of [
+    ['a malformed utilization', { five_hour: { utilization: '12' }, seven_day: { utilization: 40 } }],
+    ['an empty window', { five_hour: {}, seven_day: { utilization: 40 } }],
+    ['no five_hour key', { seven_day: { utilization: 40 } }],
+  ] as const) {
+    it(`reads ${name} as unknown 5-hour usage, never as no limit`, async () => {
+      const { status, fiveHour } = await afterPoll(body);
+      assert.equal(status.noFiveHourLimit, undefined);
+      assert.equal(fiveHour?.used, 'unknown');
+    });
+  }
+
+  async function pollAt(f: Awaited<ReturnType<typeof fixture>>, atS: number, response: { status: number; body: string }) {
+    f.now(atS);
+    f.response(response);
+    f.store.writeUsagePollPlans('anthropic', { active: { nextDueAt: atS, pollIntervalS: 300 } });
+    await pollAnthropic(f.deps());
+  }
+
+  function current(f: Awaited<ReturnType<typeof fixture>>) {
+    const status = anthropicStoreSnapshots(f.slots.listSlots(), f.store, NOW).snapshots.find((snapshot) => snapshot.accountId === 'active');
+    assert.ok(status);
+    const auto = freshAnthropicAccounts(f.slots.listSlots(), f.store, f.store.listUsagePolls('anthropic'), NOW, [])
+      .find((account) => account.accountId === 'active');
+    return { status, fiveHour: statusRowsForAccount(status, NOW * 1000)[0], auto };
+  }
+
+  for (const [name, earlierS] of [['a later second', NOW - 60], ['the same second', NOW]] as const) {
+    it(`lets a no-limit poll in ${name} replace every earlier window`, async () => {
+      const f = await fixture();
+      await pollAt(f, earlierS, { status: 200, body: JSON.stringify({ five_hour: { utilization: 80 }, seven_day: { utilization: 40 } }) });
+      await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: null }) });
+      const { status, fiveHour, auto } = current(f);
+      assert.deepEqual(status.buckets, {});
+      assert.equal(status.error, undefined);
+      assert.equal(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
+      assert.deepEqual(auto?.buckets, {});
+    });
+  }
+
+  it('lets an unknown 5-hour reading in the same second replace a measured one', async () => {
+    const f = await fixture();
+    await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: 95 } }) });
+    await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: null } }) });
+    const { fiveHour, auto } = current(f);
+    assert.equal(fiveHour?.used, 'unknown');
+    assert.deepEqual(auto?.buckets, {});
+  });
+
+  it('does not show no limit once a later poll of the account fails', async () => {
+    const f = await fixture();
+    await pollAt(f, NOW - 30, { status: 200, body: JSON.stringify({ five_hour: null, seven_day: { utilization: 40 } }) });
+    await pollAt(f, NOW, { status: 500, body: '' });
+    const { status, fiveHour } = current(f);
+    assert.equal(status.noFiveHourLimit, undefined);
+    assert.notEqual(fiveHour?.detail, 'no 5-hour limit reported by anthropic');
   });
 });

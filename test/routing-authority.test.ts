@@ -62,6 +62,25 @@ describe('provider routing authority', () => {
     });
   }
 
+  it('decides on the known windows when a companion window is unknown', () => {
+    for (const buckets of [
+      { '5h': { ...direct(), usedPct: null }, '7d': direct(40) },
+      { '5h': direct(40), '7d': { ...direct(), usedPct: null } },
+    ]) {
+      const snapshot: AccountSnapshot = { accountId: 'known', provider: 'anthropic', label: 'known', buckets };
+      const decision = resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: [snapshot] });
+      assert.equal(decision.ok, true, JSON.stringify(buckets));
+      assert.equal(explainWhy({ model: 'claude-sonnet-5', snapshots: [snapshot] }).accountId, 'known');
+    }
+    for (const [name, snapshot] of [
+      ['no known window', anthropic('none', { ...direct(), usedPct: null })],
+      ['a malformed companion window', { ...anthropic('nan', direct(40)), buckets: { '5h': { ...direct(), usedPct: Number.NaN }, '7d': direct(40) } }],
+    ] as const) {
+      const decision = resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: [snapshot] });
+      assert.equal(decision.ok, false, name);
+    }
+  });
+
   it('routes fresh direct provider readings and reserves EXHAUSTED for direct evidence', () => {
     const available = resolveFromSnapshots({
       model: 'claude-sonnet-5',
