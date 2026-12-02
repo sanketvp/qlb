@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -15,6 +15,7 @@ import { MockKeychain } from '../src/keychain';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
 import type { CommandContext } from '../src/registry';
+import { commitAndCheckpointWithoutShm, commitToWalOnly, SIDECAR, storeContents, type StoreContents } from './support/wal-store';
 
 const NOW = 1_700_000_000_000;
 
@@ -90,13 +91,11 @@ function storedThresholds(): unknown {
   }
 }
 
-function fileFingerprints(dir: string): string[] {
-  return readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort().map((name) => {
-    const path = join(dir, name);
-    const stat = statSync(path);
-    const digest = stat.isFile() ? createHash('sha256').update(readFileSync(path)).digest('hex') : 'dir';
-    return `${name} ${(stat.mode & 0o777).toString(8)} ${digest}`;
-  });
+function storeState(): { contents: StoreContents; entries: string[] } {
+  return {
+    contents: storeContents(dbPath),
+    entries: readdirSync(root, { recursive: true, encoding: 'utf8' }).filter((name) => !SIDECAR.test(name)).sort(),
+  };
 }
 
 function setJournalAndMode(journal: string): void {
@@ -241,7 +240,7 @@ describe('qlb claude threshold: refusals write nothing', () => {
     assert.deepEqual(storedThresholds(), before);
   });
 
-  describe('a refused or invalid write leaves the store byte-identical', () => {
+  describe('a refused or invalid write leaves the store unmigrated, its mode unchanged, and adds no backup', () => {
     const refusals: Array<{ args: string[]; code: number; err: RegExp }> = [
       { args: ['--default', '80'], code: 3, err: /refused: phase=pre-cutover/ },
       { args: ['--weekly', '--clear'], code: 3, err: /refused: phase=pre-cutover/ },
@@ -253,38 +252,107 @@ describe('qlb claude threshold: refusals write nothing', () => {
       db.exec('CREATE TABLE accounts (id TEXT PRIMARY KEY); CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT); PRAGMA user_version = 1');
       db.close();
       chmodSync(dbPath, 0o644);
-      const before = fileFingerprints(root);
+      const before = storeState();
       for (const args of [['--default', '80'], ['--weekly', '--clear'], ['1', '80']]) {
         const result = await qlb(...args);
         assert.equal(result.code, 3, args.join(' '));
         assert.match(result.err, /refused: schema-migration-required/);
       }
       assert.equal((await qlb('--default', '49')).code, 2);
-      assert.deepEqual(fileFingerprints(root), before);
+      assert.deepEqual(storeState(), before);
     });
 
     for (const journal of ['wal', 'delete']) {
       it(`on a current-schema ${journal}-journal store with mode 644`, async () => {
         seed({ activeWeekly: 81, cutover: false });
         setJournalAndMode(journal);
-        const before = fileFingerprints(root);
+        const before = storeState();
         for (const { args, code, err } of refusals) {
           const result = await qlb(...args);
           assert.equal(result.code, code, args.join(' '));
           assert.match(result.err, err);
         }
-        assert.deepEqual(fileFingerprints(root), before);
+        assert.deepEqual(storeState(), before);
       });
 
       it(`for an unknown account on a cutover ${journal}-journal store with mode 644`, async () => {
         seed({ activeWeekly: 81 });
         setJournalAndMode(journal);
-        const before = fileFingerprints(root);
+        const before = storeState();
         const result = await qlb('nobody', '80');
         assert.equal(result.code, 3);
         assert.match(result.err, /refused: unknown Claude account nobody/);
-        assert.deepEqual(fileFingerprints(root), before);
+        assert.deepEqual(storeState(), before);
       });
     }
+  });
+});
+
+describe('qlb claude threshold reads committed WAL changes and leaves the store unchanged (SAN-257)', () => {
+  const SET_80 = "INSERT INTO config (key, value) VALUES ('autoswitch.threshold', '80') ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+
+  async function shown(): Promise<string> {
+    const result = await qlb();
+    assert.equal(result.code, 0, result.err);
+    return result.out;
+  }
+
+  it('(a) reads a live writer\'s committed WAL frames beside its -shm', async () => {
+    seed({ activeWeekly: 10 });
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0');
+      writer.exec(SET_80);
+      const before = storeContents(dbPath);
+      assert.match(await shown(), /default\s+80\b/);
+      assert.deepEqual(storeContents(dbPath), before);
+    } finally { writer.close(); }
+  });
+
+  it('(b) reads committed WAL frames that have no -shm beside them', async () => {
+    seed({ activeWeekly: 10 });
+    commitToWalOnly(dbPath, SET_80);
+    assert.equal(existsSync(`${dbPath}-shm`), false);
+    const before = storeContents(dbPath);
+    assert.match(await shown(), /default\s+80\b/);
+    assert.deepEqual(storeContents(dbPath), before);
+  });
+
+  it('(c) reads a checkpointed WAL that has no -shm beside it', async () => {
+    seed({ activeWeekly: 10 });
+    commitAndCheckpointWithoutShm(dbPath, SET_80);
+    assert.equal(existsSync(`${dbPath}-shm`), false);
+    const before = storeContents(dbPath);
+    assert.match(await shown(), /default\s+80\b/);
+    assert.deepEqual(storeContents(dbPath), before);
+  });
+
+  it('(d) shows only committed lines, in commit order, while another process commits, and loses none of its commits', async () => {
+    seed({ activeWeekly: 10, config: { 'autoswitch.threshold': '50' } });
+    const commits = 400;
+    const writer = spawn(process.execPath, ['-e', `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA busy_timeout = 5000');
+      const set = db.prepare("INSERT INTO config (key, value) VALUES ('autoswitch.threshold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+      for (let i = 1; i <= ${commits}; i += 1) set.run(String((500 + i) / 10));
+      db.close();
+    `, dbPath], { stdio: ['ignore', 'ignore', 'inherit'] });
+    let exit: number | null | undefined;
+    writer.on('close', (code) => { exit = code; });
+    const seen: number[] = [];
+    while (exit === undefined) {
+      seen.push(Number(/default\s+(\S+)/.exec(await shown())?.[1]));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    assert.equal(exit, 0);
+    const committed = new Set(Array.from({ length: commits + 1 }, (_, i) => (500 + i) / 10));
+    for (const value of seen) assert.ok(committed.has(value), `shown ${value} was never committed`);
+    assert.deepEqual(seen, [...seen].sort((a, b) => a - b));
+    assert.match(await shown(), /default\s+90\b/);
+    const db = openStoreConnection(dbPath, true);
+    try {
+      assert.equal((db.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check, 'ok');
+    } finally { db.close(); }
   });
 });
