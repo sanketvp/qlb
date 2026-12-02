@@ -152,7 +152,7 @@ import {
 import { config } from './config';
 import { codexSlotIdFromAccessToken } from './codex-auth';
 import { codexHeaderAccountId } from './codex-slots';
-import { atomicWriteText, fsyncDirSync, publishTarget } from './fsutil';
+import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import type { KeychainBackend } from './keychain';
 import { openRouterMissingKeyMessage, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey } from './keychain';
@@ -1305,7 +1305,7 @@ export class Migration {
   private writePoolAnthropicPlaceholder(): void {
     const auth = this.readPoolAuthForPublication();
     auth.anthropic = piPlaceholder();
-    atomicWriteText(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
+    atomicWriteText(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
   }
 
   /** Whether resume must finish the only permitted v1-to-v2 conversion window. */
@@ -3246,11 +3246,11 @@ export class Migration {
   private writeSingleGrantPlaceholder(authKey: string): void {
     const auth = this.readSingleGrantAuth();
     auth[authKey] = piPlaceholder();
-    atomicWriteText(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
+    atomicWriteText(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
   }
 
   private resyncPlaceholderLeftByEarlierAttempt(): void {
-    this.fsyncDirectory(dirname(publishTarget(this.poolFilePath)));
+    this.fsyncDirectory(dirname(this.poolFilePath));
   }
 
   private preCommitRollback(): MigrationStatus {
