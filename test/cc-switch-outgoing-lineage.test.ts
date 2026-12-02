@@ -49,19 +49,20 @@ async function runSwitches(scenario: Scenario) {
   const posted: string[] = [];
   let issued = 0;
   let attempt = 0;
+  const reply = (status: number, body: unknown) => ({ status, headers: new Headers(), text: async () => JSON.stringify(body) });
   const fetchFn = async (url: string, init: { body?: string; headers: Record<string, string> }) => {
     if (new URL(url).pathname.endsWith('/oauth/token')) {
       const token = (JSON.parse(init.body ?? '{}') as { refresh_token: string }).refresh_token;
       posted.push(token);
-      if (!scenario.accepted.includes(token)) return { status: 400, text: async () => '{"error":"invalid_grant"}' };
+      if (!scenario.accepted.includes(token)) return reply(400, { error: 'invalid_grant' });
       issued += 1;
       scenario.accepted.push(`issued-${issued}`);
-      return { status: 200, text: async () => JSON.stringify({ access_token: `issued-access-${issued}`, refresh_token: `issued-${issued}`, expires_in: 3600 }) };
+      return reply(200, { access_token: `issued-access-${issued}`, refresh_token: `issued-${issued}`, expires_in: 3600 });
     }
     if (scenario.profile === 'own' && init.headers.Authorization === `Bearer ${oauthOf(scenario.live).accessToken}`) {
-      return { status: 200, text: async () => JSON.stringify({ account: { uuid: OUTGOING, email: identity[OUTGOING].email }, organization: { uuid: identity[OUTGOING].org } }) };
+      return reply(200, { account: { uuid: OUTGOING, email: identity[OUTGOING].email }, organization: { uuid: identity[OUTGOING].org } });
     }
-    return { status: 500, text: async () => '{}' };
+    return reply(500, {});
   };
 
   const setup = await makeProductionSwitchDeps({ processLstart: async () => '' }, context, store, () => {});
