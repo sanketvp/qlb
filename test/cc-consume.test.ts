@@ -15,6 +15,7 @@ import { claudeRefreshHoldCheck } from '../src/checks/claude-refresh-hold';
 import { beginCutover } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
 import { MockKeychain } from '../src/keychain';
+import { recordStash } from '../src/unclaimed-index';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
@@ -699,6 +700,11 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     { where: 'a stash whose Keychain copy QLB cannot read, beside a fallback file of another lineage', held: true, seed: async (f) => {
       stashFile(f, 'stash-a', { credential: credential('rt9'), consumedFp: fp('rt8'), accountId: 'account-a' });
       await f.backend.set('qlb:anthropic:unclaimed:stash-a', 'qlb', '{');
+    } },
+    { where: 'a stash reserved by a writer that has not written it yet', held: true, seed: async (f) => {
+      await recordStash(f.stashDir, {
+        provider: 'anthropic', accountId: 'account-a', stashId: 'stash-a', consumedFp: fp('rt8'), location: 'keychain', createdAt: NOW, pending: process.pid,
+      });
     } },
     { where: 'a Pi export record', held: true, seed: async (f) => {
       execute(f.dbPath, `INSERT INTO pi_export_targets (provider, target, slot_account_id, lineage_fp, recorded_at)

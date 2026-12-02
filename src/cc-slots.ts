@@ -948,6 +948,8 @@ function credentialContentFingerprint(credential: string): string {
   return `sha256-full:${createHash('sha256').update(credential, 'utf8').digest('hex')}`;
 }
 
+type StashCopy = { kind: 'record'; record: UnclaimedRecord } | { kind: 'unreadable' };
+
 function parseUnclaimed(text: string): UnclaimedRecord {
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error('unclaimed stash is malformed'); }
@@ -1158,8 +1160,9 @@ export class ClaudeSlots {
   private async stashMayHoldLineage(fingerprint: string): Promise<boolean> {
     try {
       for (const entry of await this.unclaimedEntries()) {
-        const record = await this.readUnclaimed(entry.stashId);
-        if (record.consumedFp === fingerprint || this.fingerprint(record.credential) === fingerprint) return true;
+        const copies = await this.unclaimedCopies(entry.stashId);
+        if (copies.length === 0 || copies.some((copy) => copy.kind === 'unreadable'
+          || copy.record.consumedFp === fingerprint || this.fingerprint(copy.record.credential) === fingerprint)) return true;
       }
       return false;
     } catch {
@@ -1641,21 +1644,26 @@ export class ClaudeSlots {
   }
 
   private async readUnclaimed(timestamp: string): Promise<UnclaimedRecord> {
-    let keychainError: unknown;
-    try {
-      return parseUnclaimed(await this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT));
-    } catch (error) {
-      keychainError = error;
+    const copies = await this.unclaimedCopies(timestamp);
+    for (const copy of copies) if (copy.kind === 'record') return copy.record;
+    throw new Error(copies.length === 0 ? 'unclaimed credential not found' : 'unclaimed credential unavailable');
+  }
+
+  private async unclaimedCopies(timestamp: string): Promise<StashCopy[]> {
+    const stores = [
+      { read: () => this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT), absent: missingItem },
+      { read: () => this.files.readFile(this.filePath(timestamp), 'utf8'), absent: missingFile },
+    ];
+    const copies: StashCopy[] = [];
+    for (const { read, absent } of stores) {
+      let text: string;
+      try { text = await read(); } catch (error) {
+        if (!absent(error)) copies.push({ kind: 'unreadable' });
+        continue;
+      }
+      try { copies.push({ kind: 'record', record: parseUnclaimed(text) }); } catch { copies.push({ kind: 'unreadable' }); }
     }
-    try {
-      return parseUnclaimed(await this.files.readFile(this.filePath(timestamp), 'utf8'));
-    } catch (fileError) {
-      // Only an honest Keychain miss plus an absent fallback proves that this
-      // is a reservation-only crash window. A malformed body, ACL failure, or
-      // operational Keychain failure may still conceal an issued successor.
-      if (missingItem(keychainError) && missingFile(fileError)) throw new Error('unclaimed credential not found');
-      throw new Error('unclaimed credential unavailable');
-    }
+    return copies;
   }
 
   private async deleteUnclaimed(timestamp: string): Promise<void> {
