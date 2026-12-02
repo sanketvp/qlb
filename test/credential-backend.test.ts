@@ -782,22 +782,107 @@ describe('Linux credential key creation (SAN-269)', () => {
     assert.equal(warnings.mock.callCount(), 0);
   });
 
-  it('a key whose directory cannot be synced is kept and warns', (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-'));
-    const backend = new LinuxEncryptedFileBackend({ dir });
+  const failDirectorySyncs = (t: TestContext, passing = 0) => {
     const { fsyncSync, fstatSync } = fs;
+    const seen = { directorySyncs: 0 };
     t.mock.method(fs, 'fsyncSync', (fd: number) => {
-      if (fstatSync(fd).isDirectory()) throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EIO' });
+      if (fstatSync(fd).isDirectory()) {
+        seen.directorySyncs += 1;
+        if (seen.directorySyncs > passing) throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EIO' });
+      }
       return fsyncSync(fd);
     });
+    return seen;
+  };
+
+  it('a save is refused before any credential is written while the new key directory cannot be synced, and succeeds once it can', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    failDirectorySyncs(t);
+    t.mock.method(console, 'warn', () => {});
+
+    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), /credential key .*\.credkey is not durable yet: its directory could not be synced \(EIO\)/);
+    assert.equal(existsSync(backend.filePath), false);
+    const key = readFileSync(backend.keyPath);
+    assert.equal(key.length, 32);
+
+    t.mock.restoreAll();
+    backend.setSync(SERVICE, 'acct', 'credential');
+    assert.deepEqual(readFileSync(backend.keyPath), key);
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+  });
+
+  it('a key found on disk is not used for a save until its directory syncs, so saved credentials stay untouched', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-peer-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
+    const store = readFileSync(backend.filePath);
+    failDirectorySyncs(t);
+    t.mock.method(console, 'warn', () => {});
+
+    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), /is not durable yet/);
+    assert.deepEqual(readFileSync(backend.filePath), store);
+    assert.equal(backend.getSync(SERVICE, 'saved'), 'saved-credential');
+  });
+
+  it('a single failed key directory sync is retried and the save goes ahead', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-retry-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    const { fsyncSync, fstatSync } = fs;
+    let failed = false;
+    t.mock.method(fs, 'fsyncSync', (fd: number) => {
+      if (fstatSync(fd).isDirectory() && !failed) {
+        failed = true;
+        throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EIO' });
+      }
+      return fsyncSync(fd);
+    });
+
+    backend.setSync(SERVICE, 'acct', 'credential');
+    assert.equal(failed, true);
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+  });
+
+  it('once the key directory has synced, a credential file whose directory cannot be synced is kept and warns', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-store-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
+    const key = readFileSync(backend.keyPath);
+    failDirectorySyncs(t, 1);
     const warnings = t.mock.method(console, 'warn', () => {});
 
     backend.setSync(SERVICE, 'acct', 'credential');
-    const key = readFileSync(backend.keyPath);
-    assert.equal(key.length, 32);
     assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes(dir)));
     assert.equal(backend.getSync(SERVICE, 'acct'), 'credential');
     assert.deepEqual(readFileSync(backend.keyPath), key);
+  });
+
+  it('a crash at any step of the first save under any umask never blocks the next save', (t) => {
+    const stuck: string[] = [];
+    for (const mask of [0o022, 0o077, 0o277, 0o477]) {
+      let completed = false;
+      let steps = 0;
+      for (let step = 1; step <= 300 && !completed; step += 1) {
+        steps = step;
+        const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-umask-crash-'));
+        const backend = new LinuxEncryptedFileBackend({ dir });
+        const child = runChild('crash-at', dir, backend.filePath, 'first', String(step), mask.toString(8));
+        completed = child.status === 0;
+        if (!completed) assert.equal(child.signal, 'SIGKILL', `umask ${mask.toString(8)} step ${step}: ${child.stderr}`);
+        const previous = process.umask(mask);
+        try {
+          backend.setSync(SERVICE, 'next', `after-step-${step}`);
+          assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'next'), `after-step-${step}`);
+        } catch (err) {
+          stuck.push(`umask ${mask.toString(8)} step ${step}: ${(err as Error).message}`);
+        } finally {
+          process.umask(previous);
+        }
+      }
+      assert.equal(completed, true, `umask ${mask.toString(8)}`);
+      t.diagnostic(`umask ${mask.toString(8).padStart(4, '0')}: steps ${steps}, stuckSteps ${stuck.filter((line) => line.startsWith(`umask ${mask.toString(8)} `)).length}`);
+    }
+    assert.deepEqual(stuck, []);
   });
 });
 

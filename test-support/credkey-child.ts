@@ -30,6 +30,7 @@ const COUNTED_CALLS = [
 
 if (mode === 'crash-at') {
   failLinks();
+  if (barrier) process.umask(parseInt(barrier, 8));
   let remaining = Number(ready);
   for (const name of COUNTED_CALLS) {
     const original = real[name] as (...args: unknown[]) => unknown;
