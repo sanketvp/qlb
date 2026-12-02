@@ -234,7 +234,6 @@ function envFor(home: string, port: number, fake: string, extra: NodeJS.ProcessE
 function spawnTracked(cmd: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string }): ChildProcess {
   const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
-  child.on('exit', () => closePipes(child));
   return child;
 }
 
@@ -245,21 +244,26 @@ function collect(child: ChildProcess): { stdout: string; stderr: string } {
   return out;
 }
 
+function closeAfterDrain(child: ChildProcess, graceMs = 2_000): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(t); closePipes(child); resolve(); };
+    const t = setTimeout(done, graceMs);
+    if ([child.stdout, child.stderr].every((stream) => !stream || stream.destroyed)) done();
+    else child.once('close', done);
+  });
+}
+
 function waitExit(child: ChildProcess, timeoutMs = 15_000): Promise<number> {
+  const exitCode = () => child.exitCode ?? 128;
+  if (child.exitCode !== null || child.signalCode !== null) return closeAfterDrain(child).then(exitCode);
   return new Promise((resolve, reject) => {
-    // The child may have exited before we were called; its 'exit' event is already gone.
-    if (child.exitCode !== null) { closePipes(child); resolve(child.exitCode); return; }
-    if (child.signalCode !== null) { closePipes(child); resolve(128); return; }
     const t = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      closePipes(child);
+      reapChild(child);
       reject(new Error('timeout waiting for exit'));
     }, timeoutMs);
-    child.on('exit', (code, signal) => {
+    child.on('exit', () => {
       clearTimeout(t);
-      closePipes(child);
-      if (typeof code === 'number') resolve(code);
-      else resolve(128);
+      void closeAfterDrain(child).then(() => resolve(exitCode()));
     });
     child.on('error', (err) => {
       clearTimeout(t);
