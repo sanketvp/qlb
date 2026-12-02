@@ -255,7 +255,7 @@ export function sameAccountCredential(left: string | null, right: string | null)
     && JSON.stringify(canonicalAccountCredential(leftCredential, true)) === JSON.stringify(canonicalAccountCredential(rightCredential, true));
 }
 
-function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCopy: string | null, live: string): 'adopt' | 'keep' | 'unordered' {
+function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCopy: string | null, live: string, kind: 'own-family' | 'own-rotated' | 'unresolved'): 'adopt' | 'keep' | 'unordered' | 'unattributed' {
   const liveFp = credentialFingerprint(live);
   const keychainFp = keychainCopy === null ? null : credentialFingerprint(keychainCopy);
   const recordedFp = slot.fingerprint;
@@ -268,7 +268,8 @@ function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCo
     if (order === 'unordered') return 'unordered';
     return order === 'forward' ? 'keep' : 'adopt';
   }
-  return isAncestor(liveFp, recordedFp) ? 'keep' : 'adopt';
+  if (isAncestor(liveFp, recordedFp)) return 'keep';
+  return kind !== 'unresolved' || liveFp === recordedFp || isAncestor(recordedFp, liveFp) ? 'adopt' : 'unattributed';
 }
 
 export function targetOauthAccount(configJson: string | null | undefined, accountId: string): JsonObject | null {
@@ -608,13 +609,17 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           };
           if (classified.kind === 'own-family' || classified.kind === 'own-rotated' || classified.kind === 'unresolved') {
             if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
-            const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive);
+            const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive, classified.kind);
             if (adoption === 'unordered') {
               warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Use Claude Code once so it renews its login, logging in again if it asks, then switch again or run \`qlb claude add --replace ${from}\``);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
             }
+            if (adoption === 'unattributed') {
+              warn(deps, `Claude slot ${from}: QLB could not confirm that the live Claude login belongs to this account, so neither was changed. Use Claude Code once so it renews its login, logging in again as this account if it asks, then switch again`);
+              return refusal(deps, transactionInput, attempt, from, 'outgoing-identity-unknown');
+            }
             if (adoption === 'adopt') {
-              try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }, { ifCurrent: outgoingRead.credential }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
+              try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : 'lineage' }, { ifCurrent: outgoingRead.credential }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
             }
           } else if (classified.kind === 'foreign' || classified.kind === 'alien' || classified.kind === 'known-foreign') {
             const stashFailure = await stashOutgoing();

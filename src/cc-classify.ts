@@ -202,8 +202,6 @@ export function classifyOutgoingCredential(
   const slot = resolvedSlot(input.slots, resolved);
   if (slot?.accountId === outgoing.accountId) return { kind: 'own-rotated', foreignSlotId: null };
   if (slot === null) {
-    // A positive alien requires a complete identity. Partial profile shapes
-    // are schema drift and must retain the fail-open path.
     return hasCompleteIdentity(resolved)
       ? { kind: 'alien', foreignSlotId: null }
       : { kind: 'unresolved', foreignSlotId: null };

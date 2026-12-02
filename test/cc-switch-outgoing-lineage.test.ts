@@ -265,13 +265,15 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     assert.equal(run.slotAfterFirst, successor);
   });
 
-  it('adopts the live login into an outgoing slot whose Keychain item is missing', async () => {
-    const run = await runSwitches({ slotHistory: [predecessor], keychainSlotMissing: true, live: predecessor, accepted: [refreshTokenOf(predecessor)], profile: 'own' });
-    assert.equal(run.results[0].outcome, 'ok');
-    assert.equal(run.slotAfterFirst, predecessor);
-    assert.deepEqual(run.posted, [refreshTokenOf(predecessor)]);
-    assert.equal(run.last.outcome, 'ok');
-  });
+  for (const profile of ['own', 'unavailable'] as const) {
+    it(`adopts the live login into an outgoing slot whose Keychain item is missing (profile ${profile})`, async () => {
+      const run = await runSwitches({ slotHistory: [predecessor], keychainSlotMissing: true, live: predecessor, accepted: [refreshTokenOf(predecessor)], profile });
+      assert.equal(run.results[0].outcome, 'ok');
+      assert.equal(run.slotAfterFirst, predecessor);
+      assert.deepEqual(run.posted, [refreshTokenOf(predecessor)]);
+      assert.equal(run.last.outcome, 'ok');
+    });
+  }
 
   it('fails the switch when a missing outgoing Keychain item appears between the step-5 read and the adoption write', async () => {
     const run = await runSwitches({
@@ -305,16 +307,33 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     assert.equal(run.slotAfterFirst, successor);
   });
 
-  for (const profile of ['own', 'unavailable'] as const) {
-    it(`adopts a rotated live successor that expires sooner than the slot (profile ${profile})`, async () => {
-      const old = credential('old', { expiresAt: NOW + 30_000 });
-      const rotated = credential('rotated', { expiresAt: NOW + 10_000 });
-      const run = await runSwitches({ slotHistory: [old], live: rotated, accepted: [refreshTokenOf(rotated)], profile });
-      assert.equal(run.slotAfterFirst, rotated);
-      assert.deepEqual(run.posted, [refreshTokenOf(rotated)]);
-      assert.equal(run.last.outcome, 'ok');
-    });
-  }
+  it('adopts a rotated live successor that expires sooner than the slot (profile own)', async () => {
+    const old = credential('old', { expiresAt: NOW + 30_000 });
+    const rotated = credential('rotated', { expiresAt: NOW + 10_000 });
+    const run = await runSwitches({ slotHistory: [old], live: rotated, accepted: [refreshTokenOf(rotated)], profile: 'own' });
+    assert.equal(run.slotAfterFirst, rotated);
+    assert.deepEqual(run.posted, [refreshTokenOf(rotated)]);
+    assert.equal(run.last.outcome, 'ok');
+  });
+
+  it('refuses a rotated live login with no profile and no lineage edge, changing neither login (SAN-274)', async () => {
+    const old = credential('old', { expiresAt: NOW + 30_000 });
+    const rotated = credential('rotated', { expiresAt: NOW + 10_000 });
+    const run = await runSwitches({ slotHistory: [old], live: rotated, accepted: [refreshTokenOf(rotated)], profile: 'unavailable', switches: [{ to: TARGET, trigger: 'manual' }] });
+    assert.deepEqual([run.last.outcome, run.last.reason, run.last.exitCode], ['refused', 'outgoing-identity-unknown', 3]);
+    assert.equal(run.slotAfterFirst, old);
+    assert.equal(run.live, rotated);
+    assert.deepEqual(run.posted, []);
+  });
+
+  it('adopts a live login the lineage log records as the slot\'s successor when the profile is unavailable', async () => {
+    const old = credential('old', { expiresAt: NOW + 30_000 });
+    const rotated = credential('rotated', { expiresAt: NOW + 10_000 });
+    const run = await runSwitches({ slotHistory: [old], recordedEdges: [[old, rotated]], live: rotated, accepted: [refreshTokenOf(rotated)], profile: 'unavailable', switches: [{ to: TARGET, trigger: 'manual' }] });
+    assert.deepEqual([run.last.outcome, run.last.outgoingKind], ['ok', 'unresolved']);
+    assert.equal(run.slotAfterFirst, rotated);
+    assert.deepEqual(run.posted, []);
+  });
 
   const slotCopy = credential('same', { accessToken: 'access-slot', expiresAt: NOW + 2 * 60 * 60_000 });
   for (const [name, liveExpiry] of [['no expiry', undefined], ['an earlier expiry', NOW + 60 * 60_000], ['the same expiry', NOW + 2 * 60 * 60_000]] as const) {
