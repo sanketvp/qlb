@@ -1392,12 +1392,33 @@ describe('Pi migration S58 credential-first barrier', () => {
     } finally { h.cleanup(); }
   });
 
+  const lockWithoutLiveOwner: Array<{ name: string; plant(lock: string): void }> = [
+    { name: 'dead owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'dead' })) },
+    { name: 'no owner', plant: () => {} },
+    { name: 'unreadable owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), '{') },
+  ];
+
+  it('takes over a lock with no live owner only once it is older than staleMs, as a live Pi lock has no QLB owner', () => {
+    for (const fixture of lockWithoutLiveOwner) {
+      for (const { ageMs, enters } of [{ ageMs: 0, enters: false }, { ageMs: 2_000, enters: true }]) {
+        const h = setup();
+        try {
+          const lock = `${h.paths.authJsonPath}.lock`;
+          mkdirSync(lock); fixture.plant(lock);
+          const at = new Date(Date.now() - ageMs);
+          utimesSync(lock, at, at);
+          let entered = false;
+          const run = () => withPiAuthLock(h.paths.authJsonPath, () => { entered = true; }, { staleMs: 1_000, retries: 0, retryMs: 1 });
+          if (enters) run();
+          else assert.throws(run, (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-locked');
+          assert.equal(entered, enters, `${fixture.name}, ${ageMs} ms old`);
+        } finally { h.cleanup(); }
+      }
+    }
+  });
+
   it('admits no caller while the taker of a stale lock holds it, however a slower taker interleaves', async () => {
-    const fixtures: Array<{ name: string; plant(lock: string): void }> = [
-      { name: 'dead owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'dead' })) },
-      { name: 'no owner', plant: () => {} },
-      { name: 'unreadable owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), '{') },
-    ];
+    const fixtures = lockWithoutLiveOwner;
     const prelude = `
       const fs = require('node:fs'); const path = require('node:path');
       const { withPiAuthLock } = require(process.env.PI_MIGRATE_MODULE);
