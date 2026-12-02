@@ -1494,6 +1494,8 @@ describe('Pi migration S58 credential-first barrier', () => {
         store: h.store,
         withAuthLock: (path, holderA) => withPiAuthLock(path, (refreshA) => {
           const lock = `${path}.lock`;
+          // Holder A's record is replaced by one that looks dead.
+          for (const name of readdirSync(lock)) rmSync(join(lock, name));
           writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'misjudged-stale' }));
           utimesSync(lock, new Date(now() - 2), new Date(now() - 2));
           return withPiAuthLock(path, () => {
