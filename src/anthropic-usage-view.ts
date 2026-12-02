@@ -270,6 +270,7 @@ function readOnlyStoreData(dbPath: string): {
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('BEGIN');
     const pollRows = db.prepare(`SELECT account_id, last_fetch_at, last_attempt_at, next_due_at,
       poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until
       FROM usage_polls WHERE provider = 'anthropic'`).all() as Array<Record<string, unknown>>;
@@ -306,6 +307,7 @@ function readOnlyStoreData(dbPath: string): {
       accountSnapshots[String(row.bucket)] = reading;
       snapshots.set(accountId, accountSnapshots);
     }
+    db.exec('COMMIT');
     return {
       slots: slots.map((row) => ({
         accountId: String(row.account_id),
