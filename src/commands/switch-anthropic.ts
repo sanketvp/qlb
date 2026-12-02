@@ -24,7 +24,7 @@ type FetchLike = (input: string, init: {
   method: string;
   headers: Record<string, string>;
   body?: string;
-  redirect: 'manual';
+  redirect: 'manual' | 'follow';
   signal: AbortSignal;
 }) => Promise<{ status: number; text(): Promise<string> }>;
 
@@ -109,7 +109,7 @@ async function request(fetchFn: FetchLike, description: HttpRequestDescription):
     method: description.method,
     headers: description.headers,
     ...(description.body === undefined ? {} : { body: description.body }),
-    redirect: 'manual',
+    redirect: description.method === 'POST' ? 'manual' : 'follow',
     signal: AbortSignal.timeout(description.timeoutMs),
   });
   return { status: response.status, body: await response.text() };

@@ -30,7 +30,9 @@ function refreshRequest(url: string): HttpRequestDescription {
   return { ...built.request, url };
 }
 
-async function switchDeps(fetchFn?: typeof fetch) {
+type SwitchFetch = NonNullable<Parameters<typeof makeProductionSwitchDeps>[0]['fetchFn']>;
+
+async function switchDeps(fetchFn?: SwitchFetch) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-switch-redirect-'));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
   const dbPath = join(home, 'qlb.db');
@@ -119,10 +121,10 @@ describe('Claude usage and profile GETs follow a redirect (SAN-268)', () => {
     it(`qlb switch resolves the profile from ${path}`, async () => {
       const server = await redirectingGetServer(307, PROFILE);
       const asked: string[] = [];
-      const { deps, close } = await switchDeps(((input: string, init: RequestInit) => {
+      const { deps, close } = await switchDeps((input, init) => {
         asked.push(input);
         return fetch(`${server.origin}${path}`, init);
-      }) as typeof fetch);
+      });
       try {
         const account = await deps.resolveProfile('access-token');
         assert.deepEqual(asked, [ANTHROPIC_OAUTH_PROFILE_URL]);
