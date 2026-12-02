@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs, {
@@ -24,10 +25,10 @@ import { classifyPiPlaceholder } from '../src/pi-placeholder';
 import { piRepairPaths, repairPiPlaceholder } from '../src/pi-repair';
 import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStoreConnection } from '../src/store';
-import { ANTHROPIC_POOL_HISTORY, installHistoricalPoolArtifact, type HistoricalPoolArtifact } from './fixtures/anthropic-pool-history';
+import { ANTHROPIC_POOL_HISTORY, installHistoricalPoolArtifact, type HistoricalPoolArtifact } from '../test-support/fixtures/anthropic-pool-history';
 import {
   createDrillFixture, cutOver, gate, nativeGrant, ownerClaims, PLACEHOLDER, readJson, stageAndRehearse, writeAuthEntry, type DrillFixture,
-} from './support/pi-rollback-scenarios';
+} from '../test-support/pi-rollback-scenarios';
 
 const PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
 type Provider = (typeof PROVIDERS)[number];

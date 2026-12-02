@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -14,7 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
 import { openStore, openStoreConnection } from '../src/store';
 
-const support = join(__dirname, '..', '..', 'test', 'support');
+const support = join(__dirname, '..', '..', 'test-support');
 const holderPath = join(support, 'hold-exclusive.cjs');
 const observerPath = join(support, 'store-init-observe.cjs');
 const compiledStorePath = join(__dirname, '..', 'src', 'store.js');

@@ -56,7 +56,7 @@ export interface SingleStashDeps {
 /** Resolve QLB state from the process environment, never a caller's provider environment. */
 export function resolveQlbHome(home?: string): string {
   const resolvedHome = home ?? qlbHomeDir();
-  if (process.env.NODE_TEST_CONTEXT !== undefined && resolvedHome === qlbHomeDir({})) {
+  if (process.env.NODE_TEST_CONTEXT && resolvedHome === qlbHomeDir({})) {
     throw new Error('an explicit home is required under node:test when QLB_HOME is unset');
   }
   return resolvedHome;

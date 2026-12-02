@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 
-import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../../src/keychain';
-import { runPiGate } from '../../src/pi-gate';
-import { consumeKimiCodingCredential } from '../../src/single-consume';
-import { openStore } from '../../src/store';
-import { resolve } from '../../src/token/kimi-coding';
+import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { runPiGate } from '../src/pi-gate';
+import { consumeKimiCodingCredential } from '../src/single-consume';
+import { openStore } from '../src/store';
+import { resolve } from '../src/token/kimi-coding';
 import { FileKeychain } from './file-keychain';
 
 const [command, provider, dbPath, credentialPath, tracePath, readyPath, startPath, home] = process.argv.slice(2);

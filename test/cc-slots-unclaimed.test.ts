@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -12,7 +13,7 @@ import { beginCutover } from '../src/lifecycle';
 import { listStashes, recordStash } from '../src/unclaimed-index';
 import { openStore } from '../src/store';
 import type { CommandContext } from '../src/registry';
-import { credential as buildCredential } from './support/claude-fixtures';
+import { credential as buildCredential } from '../test-support/claude-fixtures';
 
 const credential = (tag: string, expiresAt = tag === 'issued' ? 2_000 : 1_000): string => buildCredential(tag, { expiresAt });
 const credentialWithRefresh = (tag: string, refreshToken: string, expiresAt: number): string => buildCredential(tag, { refreshToken, expiresAt });
