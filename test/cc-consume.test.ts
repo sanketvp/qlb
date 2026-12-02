@@ -403,3 +403,44 @@ describe('Claude consume gate (K3 / AC6)', () => {
     assert.equal(new Set(ids).size, ids.length);
   });
 });
+
+describe('Keychain helper probe before a Claude refresh POST (SAN-252)', () => {
+  const refusals: Record<string, () => never> = {
+    'the helper refuses': () => { throw new Error('keychain helper signature mismatch'); },
+    'the probe throws a non-Error': () => { throw 'timeout'; },
+  };
+
+  for (const [name, refuse] of Object.entries(refusals)) {
+    it(`does not POST or change the slot while the Keychain helper is unusable: ${name}`, async () => {
+      const { slots, backend, deps, posts } = fixture();
+      await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+      Object.assign(backend, { assertHelperUsable: refuse });
+      const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
+      assert.equal(result.kind, 'transient');
+      assert.equal(posts(), 0);
+      assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, credential('before'));
+    });
+  }
+
+  it('serves a changed, fresh slot without probing the helper', async () => {
+    const { slots, backend, deps, posts } = fixture();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+    await slots.writeSlot('account-a', credential('racer', NOW + 600_000), { cause: 'post' });
+    Object.assign(backend, { assertHelperUsable: refusals['the helper refuses'] });
+    const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
+    assert.equal(result.kind, 'current');
+    assert.equal(posts(), 0);
+  });
+
+  it('probes the helper before the POST and refreshes when it is usable', async () => {
+    const { slots, backend, deps } = fixture();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+    const calls: string[] = [];
+    Object.assign(backend, { assertHelperUsable: () => { calls.push('helper'); } });
+    const post = deps.postRefresh;
+    deps.postRefresh = async (request) => { calls.push('post'); return post(request); };
+    const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') });
+    assert.equal(result.kind, 'refreshed');
+    assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
+  });
+});

@@ -1182,3 +1182,34 @@ describe('Claude rotated backup resync (K6-5)', () => {
     assert.equal(listReloginEvents(f.store.dbPath).length, 0);
   });
 });
+
+describe('Keychain helper probe before the active Claude refresh POST (SAN-252)', () => {
+  const issued = { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+  const refusals: Record<string, () => never> = {
+    'the helper refuses': () => { throw new Error('keychain helper signature mismatch'); },
+    'the probe throws a non-Error': () => { throw 'timeout'; },
+  };
+
+  for (const [name, refuse] of Object.entries(refusals)) {
+    it(`does not POST or change the slot, live login or stashes while the Keychain helper is unusable: ${name}`, async () => {
+      const fixture = await refreshFixture();
+      Object.assign(fixture.backend, { assertHelperUsable: refuse });
+      let posts = 0;
+      const result = await refresh(fixture, { postRefresh: async () => { posts += 1; return issued; } });
+      assert.equal(posts, 0);
+      assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-failed' });
+      assert.equal((await fixture.slots.readSlot('account-a', { fresh: true })).credential, credential('slot'));
+      assert.equal(await fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user'), credential('slot'));
+      assert.deepEqual(await ClaudeSlots.listUnclaimedStashIndex(join(fixture.liveOptions.home, 'unclaimed')), []);
+    });
+  }
+
+  it('probes the helper before the POST and refreshes when it is usable', async () => {
+    const fixture = await refreshFixture();
+    const calls: string[] = [];
+    Object.assign(fixture.backend, { assertHelperUsable: () => { calls.push('helper'); } });
+    const result = await refresh(fixture, { postRefresh: async () => { calls.push('post'); return issued; } });
+    assert.equal(result.outcome, 'posted');
+    assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
+  });
+});
