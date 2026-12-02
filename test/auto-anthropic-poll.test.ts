@@ -25,6 +25,7 @@ const credential = (tag: string, expiresAt = (NOW + 3600) * 1000) => claudeCrede
 
 async function fixture(activeThreshold?: number) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-auto-anthropic-'));
+  process.env.QLB_HOME = home;
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
   const store = openStore(':memory:');
   const backend = new MockKeychain();
