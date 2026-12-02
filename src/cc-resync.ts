@@ -353,7 +353,7 @@ function warn(deps: RefreshActiveLoginDeps, message: string): void {
 }
 
 function autoLog(deps: RefreshActiveLoginDeps, line: string): void {
-  try { (deps.autoLog ?? ((entry) => defaultAutoLog(deps.store, entry)))(line); } catch { /* diagnostics never affect a credential safety path */ }
+  try { (deps.autoLog ?? ((entry) => defaultAutoLog(deps.store, entry)))(line); } catch {}
 }
 
 function refreshedCredential(current: string, response: Extract<ReturnType<typeof classifyRefreshResponse>, { kind: 'success' }>, now: number): string | null {
