@@ -1417,12 +1417,12 @@ describe('Pi migration S58 credential-first barrier', () => {
     }
   });
 
-  it('neither enters nor removes the lock Pi makes when Pi takes over the same stale lock mid-takeover', () => {
+  it('neither enters nor removes the lock Pi makes when Pi takes over the same stale lock mid-takeover, even on a reused inode', () => {
     const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
     const mutators = ['rmdirSync', 'unlinkSync', 'writeFileSync', 'utimesSync', 'renameSync', 'rmSync'];
-    for (const fixture of lockWithoutLiveOwner) {
+    const real = Object.fromEntries([...mutators, 'statSync'].map((name) => [name, fs[name]]));
+    for (const reusedInode of [false, true]) for (const fixture of lockWithoutLiveOwner) {
       const h = setup();
-      const real = Object.fromEntries(mutators.map((name) => [name, fs[name]]));
       try {
         const lock = `${h.paths.authJsonPath}.lock`;
         mkdirSync(lock); fixture.plant(lock);
@@ -1433,12 +1433,18 @@ describe('Pi migration S58 credential-first barrier', () => {
           if (piLock !== undefined) return;
           try { real.rmdirSync(lock); } catch { return; }
           mkdirSync(lock);
-          piLock = statSync(lock).ino;
+          piLock = real.statSync(lock).ino;
         };
         for (const name of mutators) {
           fs[name] = (...args: any[]) => {
             if (String(args[0]).startsWith(lock)) piTakesOverOnceEmpty();
             return real[name](...args);
+          };
+        }
+        if (reusedInode) {
+          fs.statSync = (...args: any[]) => {
+            const stats = real.statSync(...args);
+            return String(args[0]) === lock ? { ...stats, dev: 1, ino: 1 } : stats;
           };
         }
         let outcome = 'entered';
@@ -1450,7 +1456,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         assert.deepEqual(
           { outcome, enteredWhilePiHeld, piTookOver: piLock !== undefined, piLockKept: existsSync(lock) && statSync(lock).ino === piLock },
           { outcome: 'pi-auth-locked', enteredWhilePiHeld: false, piTookOver: true, piLockKept: true },
-          fixture.name,
+          `${fixture.name}${reusedInode ? ', reused inode' : ''}`,
         );
       } finally { Object.assign(fs, real); h.cleanup(); }
     }
