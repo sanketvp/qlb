@@ -463,7 +463,7 @@ describe('Anthropic OAuth pure port', () => {
       ],
     };
     assert.deepEqual(parseUsageResponse(firstBinding), {
-      buckets: { '7d:Fable': { usedPct: 95, resetsAt: '2099-01-08T00:00:00+00:00' } },
+      buckets: { '5h': { usedPct: null }, '7d:Fable': { usedPct: 95, resetsAt: '2099-01-08T00:00:00+00:00' } },
     });
   });
 
@@ -475,7 +475,7 @@ describe('Anthropic OAuth pure port', () => {
       ],
     };
     assert.deepEqual(parseUsageResponse(lastBinding), {
-      buckets: { '7d:Fable': { usedPct: 95, resetsAt: '2099-01-08T00:00:00+00:00' } },
+      buckets: { '5h': { usedPct: null }, '7d:Fable': { usedPct: 95, resetsAt: '2099-01-08T00:00:00+00:00' } },
     });
   });
 

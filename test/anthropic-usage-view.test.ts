@@ -243,12 +243,16 @@ describe('QLB-owned Anthropic store projection', () => {
         usedPct: 40, fetchedAt: NOW_S * 1000, source: 'provider-poll', confidence: 'authoritative',
       });
       poll('only', NOW_S, {});
-      const ids = ['ultra', 'changed', 'unknown', 'measured', 'expired', 'reset', 'never', 'failed', 'stale', 'unpolled', 'only'];
+      poll('older', NOW_S, { '7d': 40 });
+      store.upsertSnapshot('older', '5h', {
+        usedPct: 80, fetchedAt: (NOW_S - 60) * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      const ids = ['ultra', 'changed', 'unknown', 'measured', 'expired', 'reset', 'never', 'failed', 'stale', 'unpolled', 'only', 'older'];
       const snapshots = anthropicStoreSnapshots(ids.map((id) => slot(id)), store, NOW_S).snapshots;
       const flags = Object.fromEntries(snapshots.map((snapshot) => [snapshot.accountId, snapshot.noFiveHourLimit]));
       assert.deepEqual(flags, {
         ultra: true, changed: true, unknown: undefined, measured: undefined, expired: undefined, reset: undefined, never: undefined,
-        failed: undefined, stale: undefined, unpolled: undefined, only: true,
+        failed: undefined, stale: undefined, unpolled: undefined, only: true, older: undefined,
       });
       assert.equal(snapshots.find((snapshot) => snapshot.accountId === 'only')?.error, undefined);
     } finally {
