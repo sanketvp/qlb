@@ -1,8 +1,9 @@
 // TB-A2 (T-B plan): characterization drill for every rollback branch the live
 // Pi provider cutover runbook relies on. Each case runs the real generic
 // migration, owner map and gate code on its own fixture (see
-// test/support/pi-rollback-scenarios.ts) and asserts the runbook-visible state.
+// test-support/pi-rollback-scenarios.ts) and asserts the runbook-visible state.
 
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -27,7 +28,7 @@ import {
   statusJson,
   writeAuthEntry,
   type DrillFixture,
-} from './support/pi-rollback-scenarios';
+} from '../test-support/pi-rollback-scenarios';
 
 let fx: DrillFixture;
 
@@ -189,7 +190,7 @@ describe('TB-A2: Pi provider rollback drill', () => {
     assert.deepEqual(ownerClaims(fx), ['anthropic', 'xai']);
     const served = await gate(fx, 'xai');
     assert.notEqual(served.code, 0);
-    assert.ok(served.stderr.includes('placeholder-missing'), served.stderr.join('\n'));
+    assert.ok(served.stderr.includes('migration-unfinished'), served.stderr.join('\n'));
     assertAnthropicUntouched();
   });
 

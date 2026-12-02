@@ -42,12 +42,18 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
+  reportEveryFailure?: boolean;
+  beforeRename?: () => void;
 };
 
 export function errno(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error
     ? (error as NodeJS.ErrnoException).code
     : undefined;
+}
+
+export function isAbsent(path: string): boolean {
+  try { lstatSync(path); return false; } catch (error) { return errno(error) === 'ENOENT'; }
 }
 
 /** Windows and some filesystems cannot open or fsync directory handles. */
@@ -174,7 +180,7 @@ function writeAll(fd: number, data: Uint8Array): void {
  * the directory's business and is not promised.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true } = options;
+  const { mode = 0o600, followSymlinks = true, reportEveryFailure = false, beforeRename } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
@@ -185,11 +191,12 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     try {
       fsyncSync(fd);
     } catch (error) {
-      if (!FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
+      if (reportEveryFailure || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
     }
     const inode = fstatSync(fd).ino;
     closeSync(fd);
     fd = -1;
+    beforeRename?.();
     renameSync(temp.path, target);
     return inode;
   } catch (error) {
@@ -202,8 +209,11 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     }
     try {
       unlinkSync(temp.path);
-    } catch {
+    } catch (cleanup) {
       // It may already have been removed by a failed or successful rename.
+      if (reportEveryFailure && errno(cleanup) !== 'ENOENT') {
+        throw new Error(`${(error as Error).message}; its temporary file is left at ${temp.path}`, { cause: error });
+      }
     }
     throw error;
   }
@@ -211,26 +221,25 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
 
 /**
  * Request durability for prior directory-entry updates. Call this after an
- * atomic rename when recovery depends on its ordering. On macOS this is best
- * effort rather than a power-loss guarantee because Node exposes no
- * F_FULLFSYNC.
+ * atomic rename when recovery depends on its ordering.
  */
 export function fsyncDirSync(dir: string): void {
-  let fd: number;
+  syncDir(dir, () => false);
+}
+
+export function fsyncDirIfSupported(dir: string): void {
+  syncDir(dir, isUnsupportedDirectoryFsync);
+}
+
+function syncDir(dir: string, tolerated: (error: unknown) => boolean): void {
+  let fd: number | undefined;
   try {
     fd = openSync(dir, constants.O_RDONLY);
+    fsyncSync(fd);
   } catch (error) {
-    if (isUnsupportedDirectoryFsync(error)) return;
-    throw error;
-  }
-  try {
-    try {
-      fsyncSync(fd);
-    } catch (error) {
-      if (!isUnsupportedDirectoryFsync(error)) throw error;
-    }
+    if (!tolerated(error)) throw error;
   } finally {
-    closeSync(fd);
+    if (fd !== undefined) closeSync(fd);
   }
 }
 

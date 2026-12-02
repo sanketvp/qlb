@@ -88,6 +88,7 @@ Beyond the core and per-provider lines, doctor also reports provider-usage compa
 | `undo:lineage-match` | always; `N/A` outside terminal undo phases and `WARN` when lifecycle state is unavailable | Reads QLB and C-swap Keychain credentials without changing either. `PASS` when every lineage matches and no encrypted fallback remains. `WARN` when a readable C-swap credential rotated after a completed hand-back. `FAIL` for malformed hand-back structure, missing or malformed C-swap credentials, required-state/refusal failures, unavailable credential reads, or a leftover encrypted fallback. `N/A` when the lifecycle was not produced by undo or is outside terminal undo phases. |
 | `pi:extension` | always, except when Pi and the extension are installed but the QLB repo root cannot be located | `PASS` when the installed `~/.pi/agent/extensions/qlb-pi` tree and its shared sources match this repo, or when Pi / the extension is not installed. Shared sources are `redact.ts` and `pi-owner-document.ts` beside the resolved extensions directory (`~/.pi/agent/src/` when `extensions` is a real directory). `WARN` when the installed copy has drifted (the fix is `qlb pi deploy`, which publishes the current release rather than a hand copy) or the Pi package behind the launcher on `PATH` cannot be located (set `QLB_PI_PACKAGE_ROOT`). |
 | `pi:extension-drift` | always | Compares that same install with the extension inside `~/.qlb/app/current`, not with the git checkout. `PASS` when `pi.deployedAt` is recorded and the installed hash, the recorded `pi.extensionHash`, and the current-release hash are the same (`installed qlb-pi deployment hash matches the current release`). `WARN` when nothing has been deployed (`not deployed`), the deployment record cannot be read, or the current release cannot be planned. `FAIL` when the hash differs (`installed qlb-pi deployment hash differs from the current release`), a legacy `.qlb-pi-` staging directory is still under `extensions`, or the installed tree is unavailable. `qlb release install` followed by `qlb pi deploy` makes this row pass. `pi:extension` passes with it when this repo's `extensions/qlb-pi` matches those same bytes. |
+| `pi:placeholder:<provider>` | `cutting-over`, `cutover`, or `retired`, for each of Anthropic, OpenAI Codex, xAI and Kimi that a v2 owner entry claims; one `pi:placeholder` row otherwise, `N/A` or, when lifecycle state is unavailable, `WARN` | `PASS` when Pi's `auth.json` holds the QLB placeholder. `FAIL` names why it does not, with the same code `qlb gate` refuses with, and the message and `detail.fix` name the next step: [`qlb pi repair <provider>`](#qlb-pi-repair), or what has to be finished or restored first. `WARN` when a Pi owner file is malformed. Reads only. `FAIL` blocks S64. |
 | `pi:seam:<name>` | Pi and the extension are installed | One line per Pi API the extension depends on (`anthropicMessagesApi`, `registerProvider`, `model_select`, `after_provider_response`); flags a Pi upgrade that removed one. |
 | `pi:typecheck` | `--live` only | Typechecks the extension against the Pi you actually run. |
 | `hermes:checkout` | no Hermes checkout at `$HERMES_HOME/hermes-agent` (default: `~/.hermes/hermes-agent`) | `PASS`; all other Hermes checks are skipped. |
@@ -117,9 +118,13 @@ Exit `0` only when every row is `PASS` or `DEFERRED`; exit `1` for `FAIL` or `EX
 
 Run QLB's Anthropic autoswitch loop. `--once` performs one live tick; `--dry-run` makes a decision without mutating state or switching credentials. The normal loop refuses to run while an active lifecycle drill is in progress.
 
+It switches proactively when the active account reaches its switch line, 90% by default. See and set the lines with [`qlb claude threshold`](#qlb-claude-threshold).
+
 If QLB recognizes an admission refusal but cannot read its reason as text, it prints `qlb auto: refused: [unreadable]` to stderr and exits `3`. If a live tick throws an unrecognized error that QLB cannot describe, it logs `auto: tick error: [unreadable]`. The continuous loop then waits for its next tick.
 
 A dry run never creates a store. When the resolved store path (`QLB_DB_PATH`, `--db-path`, `config.json`, or the default `~/.qlb/qlb.db`) does not exist, `qlb auto --dry-run` prints `qlb auto: refused: no-store` to stderr, prints nothing to stdout (with or without `--json`), and exits `3` without opening SQLite or making a usage request. A store path that exists but cannot be read, or a file that is not a valid store, still exits `1`.
+
+A dry run reads the store through a read-only SQLite connection. It sees every committed change, including changes still in `qlb.db-wal`, as the live loop would. It never changes the database's rows, schema or file mode, and never discards a committed WAL frame. Like any SQLite reader, it may create `qlb.db-shm`, and an empty `qlb.db-wal`, beside the database. `qlb claude threshold` reads the store the same way.
 
 On the verified Gate 5 host, `pi-pool` is `QLB_OWNED` and this loop is the Pi auto-switcher. It runs under the per-user LaunchAgent `com.modus.qlb-auto` (`~/Library/LaunchAgents/com.modus.qlb-auto.plist`). `qlb auto install-agent` writes that plist (mode `0600`) and does not call `launchctl`. The plist runs the release CLI:
 
@@ -867,6 +872,45 @@ still clears it and reports `resumed: "cleared-invalid"` with
 
 Flags: `[--json]`.
 
+## `qlb claude threshold`
+
+Usage: `qlb claude threshold [--default|--weekly|<account-id|slot> <pct|--clear>]`.
+
+Shows or sets the usage line at which `qlb auto` switches Claude accounts. Set it below the level at which Claude Code warns, so that QLB switches first. `qlb auto` reads the lines on every tick, so a change takes effect on the next tick.
+
+```
+$ qlb claude threshold --default 80
+default  80
+weekly   same as 5h
+slot 1  <account-id>  5h 80  weekly 80  default
+slot 2  <account-id>  5h 75  weekly 75  override
+```
+
+| Form | Sets |
+|---|---|
+| `qlb claude threshold` | Nothing. Prints the lines in effect. |
+| `--default <pct>` | The line for every account without an override (`autoswitch.threshold`, default 90). |
+| `--weekly <pct>` | The line for the 7d and other non-5h windows of every account (`autoswitch.weeklyThreshold`). Unset, these windows use the account's 5h line. |
+| `<account-id\|slot> <pct>` | One account's 5h line (`claude_slots.threshold`). Its weekly line follows it unless `--weekly` is set. The account is matched by account id, then by slot number. |
+| any target with `--clear` | Removes that value, so the line falls back as described above. |
+
+`qlb import cswap` copies claude-swap's `weeklyThreshold` into `--weekly`. When it is set, `--default` and a per-account line move only the 5h line. The `weekly` row of the output shows this. The `--default` and `--weekly` values are shared with the Codex auto tick, which `qlb auto` does not run yet.
+
+Reaching the line does not by itself switch. `qlb auto` also needs another account that qualifies. With the default `best` strategy, the rule depends on whether any other account is still under its own line:
+
+- Some account is under its line. A peer qualifies only when its headroom under its own line exceeds the active account's by at least 10 points (`autoswitch.hysteresisPct`). Peers over their line are skipped. With a line of 80 and the active account at 81%, a peer at 75% does not qualify yet; a peer at 69% does. Leave room for that margin when you choose the line.
+- Every measured account is over its line. The 10-point margin does not apply. A peer whose limiting window resets more than 5 minutes before the active account's qualifies when either reset is within 4 hours, or when both accounts have 3 points of headroom or less. Otherwise a peer qualifies when its headroom under 100% is at least twice the active account's. With a line of 80, the active account at 90% resetting in 60 minutes and a peer at 85% resetting in 10 minutes, `qlb auto` switches to the peer.
+
+`<pct>` is a plain decimal from 50 to 99.9, for example `80` or `82.5`. The account lines print as `override` when the account has its own value and `default` otherwise.
+
+The bare form opens the database read-only, is admitted in every phase, and prints the defaults when no database exists. A write uses the admission operation `claude-threshold`, admitted in the `cutting-over`, `cutover` and `retired` phases. A write checks every refusal on a read-only connection before it opens the database for writing, and checks admission again in the transaction that writes. It never migrates the database or changes its file mode. A successful write prints the new lines.
+
+Exit codes:
+
+- `0`: shown, or written.
+- `2`: bad usage, or a `<pct>` that is not a number from 50 to 99.9. Nothing is written.
+- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is `no-store` when the database does not exist, `schema-migration-required` when the database is not at the current schema (a `qlb` command that opens the store for writing, such as `qlb auto`, migrates it), a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`), or `unknown Claude account <id>` for an account that is missing or archived. The database's contents and file mode are left unchanged, and no backup is made. SQLite may create its `-shm` and `-wal` files beside the database.
+
 ## `qlb claude journal resolve`
 
 Usage: `qlb claude journal resolve --forward|--back`.
@@ -1063,6 +1107,22 @@ token-call-refused
 
 `qlb-pi` maps that stderr line through the fixed cause list in `extensions/qlb-pi/active-access.ts`, so Pi shows `QLB unavailable for anthropic — run qlb doctor (token-call-refused)` instead of a raw parent-process dump. The cause list is data: `token-call-refused` is one of the codes safe to display.
 
+For a provider a v2 owner entry claims, other than OpenRouter, the gate also requires QLB's placeholder in Pi's `auth.json`. It refuses with exit `1` and one of these codes:
+
+| Code | `auth.json` | Pi says |
+| --- | --- | --- |
+| `auth-json-missing` | is missing | run `qlb pi repair <provider>` |
+| `placeholder-missing` | has no entry for the provider | run `qlb pi repair <provider>` |
+| `placeholder-replaced` | has another entry for the provider, such as a login | run `qlb pi repair <provider>` |
+| `auth-json-malformed` | cannot be read as a JSON object, or its path cannot be resolved | run `qlb doctor` |
+| `auth-json-in-backup-dir` | lacks the placeholder and leads into the directory where QLB keeps the copies `qlb pi repair` makes | run `qlb doctor` |
+| `auth-json-number-inexact` | lacks the placeholder and holds a number that a rewrite would change | run `qlb doctor` |
+| `migration-unfinished` | lacks the placeholder while a migration or rollback of the provider is part way | run `qlb doctor` |
+
+`qlb doctor` and `qlb pi repair` name the same code.
+
+A v1 owner claim has no placeholder; Pi keeps its own login. When that login is missing the gate refuses with `shadow-login-missing`: run `pi --no-extensions`, then `/login`.
+
 A successful call prints one JSON object on the secret channel and nothing else. The object is `{ token, accountId, source }` plus `chatgptAccountId` and `expiresAt` only when the provider supplied them. Do not log it.
 
 ## `qlb release install`
@@ -1096,6 +1156,53 @@ deployed <hash> from ~/.qlb/app/<sha>/extensions/qlb-pi to ~/.pi/agent/extension
 `--dry-run` prints `would deploy …` and writes nothing. `--json` prints `{ "source", "target", "hash", "dryRun" }` and does not include the timestamp. A repeated or unknown flag exits `2` with `qlb pi deploy: expected [--dry-run] [--json]`. A missing `current` release exits `1` with `qlb pi deploy: current release is missing or invalid under ~/.qlb/app; run qlb release install first`. Publishing across volumes exits `1`. The thrown text is `qlb pi deploy: the Pi extensions folder and ~/.pi/agent are on different volumes; this layout is not supported`, and the command wrapper prefixes `qlb pi deploy:` again.
 
 Before the first installed file moves, deploy sets `pi.deployPending`; the transaction that records `pi.deployedAt` and `pi.extensionHash` clears it. If a deploy fails or is killed after that point, `pi:stale-sessions` reports `unknown: the last qlb pi deploy did not record; run qlb pi deploy again` and `qlb cutover commit` refuses with `pi-stale-sessions-unknown` until a deploy records. One deploy runs at a time: a second one waits a few seconds for `~/.qlb/locks/pi-deploy.lock`, then exits `1` with `another qlb pi deploy holds <path>; if none is running, remove that directory and deploy again`. A lock left by a deploy that died is taken over after one second.
+
+## `qlb pi repair`
+
+Puts QLB's placeholder back into Pi's `auth.json` for one provider QLB owns. Use it when Pi or `qlb doctor` reports `auth-json-missing`, `placeholder-missing` or `placeholder-replaced`.
+
+```text
+qlb pi repair anthropic|openai-codex|xai|kimi-coding [--json]
+```
+
+```console
+$ qlb pi repair xai
+xai: placeholder restored (placeholder-replaced)
+The auth.json it changed is kept whole, logins included, at ~/.qlb/backups/pi-replaced/xai.<digest>.json; delete that file when you no longer need it.
+```
+
+The command works under Pi's auth lock. It resolves `auth.json` once, locks that file, and reads and replaces only that file. If the path cannot be resolved, or leads into the directory where it keeps copies, it locks and writes nothing. Otherwise, if the name leads elsewhere after the lock is taken, or the bytes are no longer the ones it read, it refuses with `auth-json-changed`. It changes only that provider's entry, reads no Keychain item and starts no login. Before it replaces an entry it copies the whole `auth.json`, byte for byte, to a mode-0600 file, reads the copy back, and syncs the file and its directories to disk. The copy can hold live logins, those of other providers included. Nothing reads it later.
+
+The command parses `auth.json` and writes it back with two-space indentation, as Pi itself does for every login, refresh and logout. Formatting can change, of two entries with one name only the last remains, and bytes that are not UTF-8 are replaced. A number that JavaScript cannot keep, such as `1e999` or `9007199254740993`, stops the repair instead. A second run changes nothing. `--json` prints `{ "ok", "provider", "state", "fault", "keptAt" }` with `state` `repaired` or `present`, or `{ "ok": false, "provider", "code", "message" }` for a refusal in the table below, with `keptAt` when a copy was already kept.
+
+A later `qlb migrate rollback` or `qlb pi rollback` restores what it would have restored without the overwrite. The exception: if `qlb native-resync` copied the replacing login into QLB's Keychain item before the repair, a later rollback may restore the login from commit time, or the replacing login's own lineage if QLB has refreshed it since. The replacing login stays in the kept file.
+
+Exit `0` repaired or already present, `2` usage, `3` refused with nothing written. A lock that another run takes over, and `auth-json-changed`, exit `3` before the first write and `1` after a copy was kept. A copy or a new `auth.json` that cannot be synced to disk, for any reason, exits `1` with `auth.json` unchanged. A temporary file that cannot be removed exits `1` and is named. Every failure after a copy was kept names the copy. Refusals:
+
+| Code | Meaning |
+| --- | --- |
+| `owner-entry-missing` | QLB does not own the provider in Pi. |
+| `owner-file-malformed` | A Pi owner file exists but cannot be read or is not valid. Restore a valid one. |
+| `owner-file-legacy-v1` | A v1 owner claim has no placeholder. For `shadow-login-missing`, run `pi --no-extensions`, then `/login`. |
+| `auth-json-malformed` | Restore a valid `auth.json` at a path that can be resolved, then run the command again. |
+| `migration-unfinished` | A migration or rollback of the provider is part way. Finish it first. |
+| `auth-json-in-backup-dir` | `auth.json` leads to a file in `~/.qlb/backups/pi-replaced/`, or that directory cannot be read to rule it out. A repair could overwrite the copy it makes. Move the file out of that directory, point `auth.json` at it, then run the command again. |
+| `auth-json-number-inexact` | A rewrite would change a number in `auth.json`. Correct that number, then run the command again. |
+| `auth-json-changed` | `auth.json` moved, or a writer that ignores the lock changed it, during the repair. It was not written. Run the command again. |
+| `pi-auth-locked` | Pi or another QLB run holds the auth lock. Try again. |
+
+A lifecycle phase that does not admit `qlb gate` does not admit this command. That refusal comes before the command runs, so it is text on stderr even with `--json`.
+
+### Finishing a migration
+
+For `migration-unfinished`:
+
+1. Run `qlb migrate resume --provider <provider> --confirm-real-cutover`. If it finishes, stop.
+2. If it refuses with `owner-file-orphan` for `openai-codex` or `anthropic`, do what that refusal says and stop.
+3. If it refuses because the entry changed or is invalid, or with `owned-by-pi-migrate` or `owner-file-orphan`, remove the provider's entry: start `pi --no-extensions` and run `/logout`. Copy the entry first if you want to keep it.
+4. After `owned-by-pi-migrate` or `owner-file-orphan`, run `qlb pi rollback <provider>`. Otherwise run `qlb migrate rollback --provider <provider> --confirm-real-cutover`.
+
+Step 3 comes first because a rollback that finds a login in the entry keeps that login instead of handing back the migrated one.
 
 ## `/qlb` (Pi in-session command)
 

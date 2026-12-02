@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-import { credentialWithRefresh } from './support/claude-fixtures';
+import { credentialWithRefresh } from '../test-support/claude-fixtures';
 import { defaultConfig } from '../src/config';
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { createCutoverCommand } from '../src/commands/cutover';
@@ -16,7 +17,7 @@ import type { CswapAgent } from '../src/cswap-agent';
 import type { CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
 
-const support = join(__dirname, '..', '..', 'test', 'support');
+const support = join(__dirname, '..', '..', 'test-support');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { buildV4Store } = require(join(support, 'v4-fixture.cjs')) as {
   buildV4Store: (path: string, rows?: Array<Record<string, unknown>>) => string;

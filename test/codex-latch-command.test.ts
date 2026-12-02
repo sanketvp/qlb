@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -13,7 +14,8 @@ import type { CodexRecoveryFence } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { admitCodexAction, evaluateStages } from '../src/codex-stage';
 import { readBuildStamp, readCodexLatch, readCodexStageInputFrom, toStageLog } from '../src/codex-stop';
-import { switchCodex, writeCodexSwitchJournal, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
+import { switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
+import { writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import command, { codexLatchClear, createCodexLatchCommand, type CodexLatchDeps, type CodexLatchRequest } from '../src/commands/codex-latch';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { PHASE_RULES } from '../src/lifecycle';

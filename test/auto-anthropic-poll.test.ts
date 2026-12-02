@@ -1,10 +1,11 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { credential as claudeCredential } from './support/claude-fixtures';
+import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
 import { anthropicTick, pollAnthropic } from '../src/auto/anthropic';
 import { anthropicStoreSnapshots } from '../src/anthropic-usage-view';

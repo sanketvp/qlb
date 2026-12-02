@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, relative } from 'node:path';
-import { qlbHomeDir } from './home';
+import { isSandboxedTestProcess, qlbHomeDir } from './home';
 
 /**
  * The only production Keychain CLI accepted by this leaf.
@@ -181,7 +181,7 @@ export class KeychainClientDisabledInTests extends Error {
   readonly reason = 'disabled-in-tests';
 
   constructor() {
-    super('Keychain client execution is disabled while QLB_TEST_MODE=1');
+    super('Keychain client execution is disabled in test processes and while QLB_TEST_MODE=1');
     this.name = 'KeychainClientDisabledInTests';
   }
 }
@@ -287,7 +287,7 @@ function isUnderTmp(candidate: string): boolean {
 }
 
 function clientAllowed(file: string, kind: KeychainKind): boolean {
-  if (process.env.QLB_TEST_MODE !== '1') {
+  if (process.env.QLB_TEST_MODE !== '1' && !isSandboxedTestProcess()) {
     return kind === 'security' ? file === KEYCHAIN_SECURITY_BIN : isAbsolute(file);
   }
   try {

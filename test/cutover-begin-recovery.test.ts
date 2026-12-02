@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -21,7 +22,7 @@ type Step = keyof CswapAgent;
 type Results = Partial<Record<Step, CswapAgentResult>>;
 type Behaviors = Partial<Record<Step, 'die' | 'hang' | CswapAgentResult>>;
 
-const CHILD = join(__dirname, '..', '..', 'test', 'support', 'cutover-child.cjs');
+const CHILD = join(__dirname, '..', '..', 'test-support', 'cutover-child.cjs');
 const OWNER_KEY = 'cutover.beginOwner';
 const OTHER_START = 'Sat Oct 25 12:00:00 2025';
 const FIRST_BOOT = '6B1F2A3C-0D4E-4F50-8A61-7B8C9D0E1F20';

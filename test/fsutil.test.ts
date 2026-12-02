@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import {
   closeSync,
@@ -7,6 +8,7 @@ import {
   lstatSync,
   lutimesSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -25,6 +27,7 @@ type Fsutil = {
   atomicWriteBytes(path: string, data: Uint8Array, options?: { mode?: number; followSymlinks?: boolean }): number;
   atomicWriteText(path: string, text: string, options?: { mode?: number; followSymlinks?: boolean }): number;
   fsyncDirSync(dir: string): void;
+  fsyncDirIfSupported(dir: string): void;
   publishTarget(path: string): string;
   listStrayTemps(dir: string, options?: { isProcessAlive?: (pid: number) => boolean }): string[];
   sweepStrayTemps(dir: string, options?: { isProcessAlive?: (pid: number) => boolean }): number;
@@ -33,6 +36,8 @@ type Fsutil = {
 // Kept as require so this red-first test compiles before src/fsutil.ts exists.
 const fsutil = require('../src/fsutil') as Fsutil;
 const mutableFs = require('node:fs') as {
+  closeSync: typeof closeSync;
+  openSync: typeof openSync;
   renameSync: typeof renameSync;
   fchmodSync: typeof fchmodSync;
   fsyncSync: typeof fsyncSync;
@@ -184,25 +189,28 @@ describe('fsutil atomic publish primitives', () => {
     assert.equal(readFileSync(target, 'utf8'), 'new');
   }));
 
-  it('tolerates unsupported directory fsync but surfaces real errors', () => withFixture((dir) => {
-    const original = mutableFs.fsyncSync;
-    try {
-      for (const code of ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']) {
-        mutableFs.fsyncSync = () => {
-          const error = new Error('unsupported') as NodeJS.ErrnoException;
-          error.code = code;
-          throw error;
-        };
-        fsutil.fsyncDirSync(dir);
+  for (const step of ['openSync', 'fsyncSync'] as const) {
+    it(`a directory ${step} error is always reported, unless the caller asked to sync only where supported`, (t) => withFixture((dir) => {
+      let code = '';
+      t.mock.method(mutableFs, step, () => { throw Object.assign(new Error('sync failed'), { code }); });
+      for (code of ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EISDIR', 'EPERM']) {
+        assert.throws(() => fsutil.fsyncDirSync(dir), { code });
+        fsutil.fsyncDirIfSupported(dir);
       }
-      mutableFs.fsyncSync = () => {
-        const error = new Error('io failure') as NodeJS.ErrnoException;
-        error.code = 'EIO';
-        throw error;
-      };
-      assert.throws(() => fsutil.fsyncDirSync(dir), { code: 'EIO' });
-    } finally {
-      mutableFs.fsyncSync = original;
+      for (code of ['EIO', 'EACCES', 'ENOENT']) {
+        assert.throws(() => fsutil.fsyncDirSync(dir), { code });
+        assert.throws(() => fsutil.fsyncDirIfSupported(dir), { code });
+      }
+    }));
+  }
+
+  it('a directory close error is always reported', (t) => withFixture((dir) => {
+    const { closeSync } = mutableFs;
+    let code = '';
+    t.mock.method(mutableFs, 'closeSync', (fd: number) => { closeSync(fd); throw Object.assign(new Error('close failed'), { code }); });
+    for (code of ['EINVAL', 'EPERM', 'EIO']) {
+      assert.throws(() => fsutil.fsyncDirSync(dir), { code });
+      assert.throws(() => fsutil.fsyncDirIfSupported(dir), { code });
     }
   }));
 

@@ -71,7 +71,7 @@ const results = [
   run('non-node-control', () => cp.spawnSync('sh', ['-c', '/* inert */'])),
 ];
 
-const nativeModule = path.join(__dirname, '..', '..', 'dist', 'native-resync.js');
+const nativeModule = path.join(__dirname, '..', 'dist', 'native-resync.js');
 if (fs.existsSync(nativeModule)) {
   results.push(run('default-native-reader', () => {
     const { createNativeCredentialReader } = require(nativeModule);

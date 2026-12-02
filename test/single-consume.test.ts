@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -5,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { DEFAULT_HEARTBEAT_MS } from '../src/refresh-lease';
@@ -15,6 +17,7 @@ import {
   SingleConsumeFailure,
   type OAuthCredential,
   type SingleConsumeStore,
+  type SingleRefreshResult,
 } from '../src/single-consume';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { refreshXaiCredential, XAI_CLIENT_ID, XAI_REFRESH_URL } from '../src/oauth/xai-refresh';
@@ -385,7 +388,7 @@ describe('single-account consume gate', () => {
         deleteSync() {},
       };
       consumeSingleCredential('xai', { access: 'before', expires: 1730000000030 }, {
-        keychain, store: { getMigration: () => null }, home: process.env.QLB_HOME, lock: createInMemorySingleConsumeLock(), now: () => 1730000000000,
+        keychain, store: { getMigration: () => null, runImmediate: (work) => work() }, home: process.env.QLB_HOME, lock: createInMemorySingleConsumeLock(), now: () => 1730000000000,
         refresh: async () => { posted = true; const delivered = new Promise((resolve) => { process.once('SIGTERM', resolve); setTimeout(resolve, 50); }); process.kill(process.pid, 'SIGTERM'); await delivered; return { kind: 'success', credential: { type: 'oauth', access: 'after', refresh: 'after-refresh', expires: 1730003600000 } }; },
       }).catch(() => process.exit(1));
     `;
@@ -1097,6 +1100,210 @@ describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {
         assert.ok(warnings.some((message) => /release/.test(message)));
         store.releaseRefreshLease = releaseRefreshLease;
       } finally { await cleanup(); }
+    }
+  });
+
+  it('P13 refuses and stashes when the item leaves generic ownership during its POST', async () => {
+    for (const provider of PROVIDERS) {
+      const races = {
+        'owner only': () => undefined,
+        'owner and G': (store: Store, accountId: string) => assert.equal(store.bumpGrantGeneration(accountId, 0), 1),
+        'owner and lease': (store: Store, accountId: string) => store.stealLease(refreshLeaseName(accountId), 'other-holder'),
+      };
+      for (const [name, race] of Object.entries(races)) {
+        const { home, keychain, store, accountId, service, before, cleanup } = await genericHeld(provider);
+        const generationAfterRace = name === 'owner and G' ? 1 : 0;
+        try {
+          await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+            keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+            refresh: async () => {
+              store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+              race(store, accountId);
+              return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+            },
+          }), /cas-conflict/, name);
+          assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before, name);
+          assert.equal(store.getGrantGeneration(accountId), generationAfterRace, name);
+          assert.equal((await listStashes(root(home), provider, 'default')).length, 1, name);
+        } finally { await cleanup(); }
+      }
+    }
+  });
+
+  it('P13 refuses and stashes when a P7a-held item becomes generic-held during its POST', async () => {
+    for (const provider of PROVIDERS) {
+      const { home, keychain, store, accountId, service, cleanup } = await genericHeld(provider);
+      const detail = store.getMigration(`pi-${provider}`)!.detail_json;
+      store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+      const before = JSON.stringify(oauthCredential('before', 'refresh-before'));
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', detail);
+            return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+          },
+        }), /cas-conflict/);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1);
+      } finally { await cleanup(); }
+    }
+  });
+
+  it('P13 does not adopt a stashed successor into an item that left generic ownership during adoption', async () => {
+    for (const provider of PROVIDERS) {
+      const { home, keychain, store, accountId, service, before, cleanup } = await genericHeld(provider);
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => {
+            store.stealLease(refreshLeaseName(accountId), 'other-holder');
+            return { kind: 'success', credential: oauthCredential('stashed', 'refresh-stashed', NOW + 3_600_000) };
+          },
+        }), /cas-conflict/);
+        store.releaseRefreshLease(accountId, 'other-holder');
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1);
+
+        const getSync = keychain.getSync.bind(keychain);
+        keychain.getSync = (readService, account) => {
+          if (readService !== service) store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+          return getSync(readService, account);
+        };
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail('adoption precedes any POST'),
+        }), /cas-conflict/);
+        assert.equal(getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1);
+      } finally { await cleanup(); }
+    }
+  });
+
+  it('P13 holds the store write lock from the owner check through the Keychain write', async () => {
+    for (const provider of PROVIDERS) {
+      for (const held of ['p7a', 'generic'] as const) {
+        const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+        const dbPath = join(home, 'qlb.db');
+        const store = new Store(dbPath);
+        const keychain = new MockKeychain();
+        const accountId = ADAPTER_ACCOUNT_IDS[provider];
+        const service = qlbKeychainService(provider, 'default');
+        store.upsertAccount(accountId, provider, provider);
+        if (held === 'generic') {
+          store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
+          keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 }));
+        } else {
+          store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+          keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('before', 'refresh-before')));
+        }
+        let ownershipMoved: boolean | undefined;
+        const setSync = keychain.setSync.bind(keychain);
+        keychain.setSync = (writeService, account, value) => {
+          if (writeService === service && ownershipMoved === undefined) {
+            const raw = new DatabaseSync(dbPath);
+            try {
+              raw.exec('PRAGMA busy_timeout = 0');
+              raw.prepare('UPDATE migrations SET state = ? WHERE store = ?').run(held === 'generic' ? 'NATIVE' : 'QLB_OWNED', `pi-${provider}`);
+              ownershipMoved = true;
+            } catch (error) {
+              if (!/locked|busy/i.test(String(error))) throw error;
+              ownershipMoved = false;
+            } finally { raw.close(); }
+          }
+          setSync(writeService, account, value);
+        };
+        try {
+          const result = await consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+            keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+            refresh: async () => ({ kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) }),
+          });
+          assert.equal(result.outcome, 'refreshed', `${provider} ${held}`);
+          assert.equal(ownershipMoved, false, `${provider} ${held}`);
+        } finally { store.close(); await rm(home, { recursive: true, force: true }); }
+      }
+    }
+  });
+
+  it('P13 reads the owner after BEGIN IMMEDIATE, not before it', async () => {
+    for (const provider of PROVIDERS) {
+      for (const held of ['p7a', 'generic'] as const) {
+        const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+        const dbPath = join(home, 'qlb.db');
+        const store = new Store(dbPath);
+        const keychain = new MockKeychain();
+        const accountId = ADAPTER_ACCOUNT_IDS[provider];
+        const service = qlbKeychainService(provider, 'default');
+        const genericDetail = JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] });
+        store.upsertAccount(accountId, provider, provider);
+        const before = held === 'generic'
+          ? JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 })
+          : JSON.stringify(oauthCredential('before', 'refresh-before'));
+        store.upsertMigration(`pi-${provider}`, held === 'generic' ? 'QLB_OWNED' : 'NATIVE', held === 'generic' ? genericDetail : '{}');
+        keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+        let posted = false;
+        let ownershipMoved = false;
+        const runImmediate = store.runImmediate.bind(store);
+        store.runImmediate = <T>(work: () => T): T => {
+          if (posted && !ownershipMoved) {
+            ownershipMoved = true;
+            const raw = new DatabaseSync(dbPath);
+            try {
+              raw.prepare('UPDATE migrations SET state = ?, detail_json = ? WHERE store = ?')
+                .run(held === 'generic' ? 'NATIVE' : 'QLB_OWNED', held === 'generic' ? '{}' : genericDetail, `pi-${provider}`);
+            } finally { raw.close(); }
+          }
+          return runImmediate(work);
+        };
+        try {
+          await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+            keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+            refresh: async () => {
+              posted = true;
+              return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+            },
+          }), /cas-conflict/, `${provider} ${held}`);
+          assert.equal(ownershipMoved, true, `${provider} ${held}`);
+          assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before, `${provider} ${held}`);
+          assert.equal((await listStashes(root(home), provider, 'default')).length, 1, `${provider} ${held}`);
+        } finally { store.close(); await rm(home, { recursive: true, force: true }); }
+      }
+    }
+  });
+
+  it('adopts a stashed successor that expires sooner instead of re-posting its spent refresh token', async () => {
+    for (const provider of PROVIDERS) {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      const dbPath = join(home, 'qlb.db');
+      const store = new Store(dbPath);
+      const keychain = new MockKeychain();
+      const service = qlbKeychainService(provider, 'default');
+      store.upsertMigration(`pi-${provider}`, 'NATIVE', '{}');
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('before', 'refresh-before')));
+      const writer = new DatabaseSync(dbPath);
+      const spent = new Set<string>();
+      let posts = 0;
+      const refresh = async (credential: OAuthCredential): Promise<SingleRefreshResult> => {
+        posts += 1;
+        if (spent.has(credential.refresh)) return { kind: 'dead' };
+        spent.add(credential.refresh);
+        writer.exec('BEGIN IMMEDIATE');
+        return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 10_000) };
+      };
+      const deps = { keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW, refresh };
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), deps), /persist-failed/, provider);
+        writer.exec('ROLLBACK');
+        assert.equal((await listStashes(root(home), provider, 'default')).length, 1, provider);
+
+        const result = await consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), deps);
+        assert.equal(posts, 1, provider);
+        assert.equal(result.credential.access, 'after', provider);
+        assert.equal(JSON.parse(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT)).refresh, 'refresh-after', provider);
+        assert.deepEqual(await listStashes(root(home), provider, 'default'), [], provider);
+      } finally { writer.close(); store.close(); await rm(home, { recursive: true, force: true }); }
     }
   });
 });

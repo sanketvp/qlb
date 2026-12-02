@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,9 +6,10 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
-import { piPlaceholder, PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
+import { PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
+import { piPlaceholder } from '../src/pi-placeholder';
 import { piAuthBackupPath, writePiAuthBackup } from '../src/pi-auth-backup';
-import { ANTHROPIC_POOL_HISTORY, NATIVE_AUTH, NATIVE_AUTH_WITH_XAI, type HistoricalPoolArtifact, installHistoricalPoolArtifact } from './fixtures/anthropic-pool-history';
+import { ANTHROPIC_POOL_HISTORY, NATIVE_AUTH, NATIVE_AUTH_WITH_XAI, type HistoricalPoolArtifact, installHistoricalPoolArtifact } from '../test-support/fixtures/anthropic-pool-history';
 import { runPiGate } from '../src/pi-gate';
 import {
   Migration,
@@ -23,8 +25,8 @@ import {
 } from '../src/migration';
 import { parseGrant } from '../src/refresh-lease';
 import { openStore } from '../src/store';
-import { seedActiveSlots } from './support/adoption-slots';
-import { uuidPoolTransport } from './support/anthropic-pool-rehearse';
+import { seedActiveSlots } from '../test-support/adoption-slots';
+import { uuidPoolTransport } from '../test-support/anthropic-pool-rehearse';
 
 const FIXTURE_ACCOUNTS = [
   {
@@ -538,7 +540,7 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
         provider: { read: () => ({ token: 'anthropic-token', accountId: 'anthropic-default', source: 'fixture' }) },
       });
       assert.equal(refused, 1);
-      assert.deepEqual(stderr, ['placeholder-missing']);
+      assert.deepEqual(stderr, ['migration-unfinished']);
       const authBefore = readFileSync(h.authPath);
       assert.throws(() => h.mig.resume(), (error: unknown) => error instanceof Error
         && error.message === 'source-witness-unavailable');

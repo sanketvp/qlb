@@ -1,12 +1,11 @@
-import { mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, writeCodexAuthAtomic, type CodexAuthDocument, type CodexAuthStableWithStatResult, type CodexIdentity } from './codex-auth';
 import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
-import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions, type HeldProperLockfile, withProperLockfile } from './cc-locks';
+import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions } from './cc-locks';
 import { consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck } from './codex-consume';
-import { fsyncDirSync, atomicWriteText, publishTarget } from './fsutil';
-import { qlbHomeDir } from './home';
+import { fsyncDirIfSupported, publishTarget } from './fsutil';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { admitCodexAction, deriveLatch } from './codex-stage';
 import { readBuildStamp, recordCodexStop, sweepCodexStops, toStageLog, type CodexStopContext } from './codex-stop';
@@ -23,6 +22,7 @@ import {
   stillTheSameProcess,
   type CodexProcess,
 } from './codex-sessions';
+import { CODEX_SWITCH_JOURNAL_STALENESS_MS, type CodexSwitchJournal, type CodexSwitchJournalOptions, type HeldCodexSwitchJournalOwner, codexSwitchJournalOwnerLockPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, isCodexProcess, markCodexSwitchJournalAdoptingTarget, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from './codex-switch-journal';
 import type { CswapProcess } from './cswap-processes';
 import { CodexStashUnverifiable, isMalformedCodexSlot, type CodexSlots } from './codex-slots';
 import { isCredentialNotFound } from './credential-backends';
@@ -372,16 +372,7 @@ export async function observeLiveCodex(
       };
     }
     if (attribution.action === 'unclaimed') {
-      assertHeld();
-      try {
-        await configured.slots.ensureUnclaimedStash(live.doc, deps.now());
-      } catch (error) {
-        if (error instanceof CodexStashUnverifiable) return { outcome: 'refused', reason: 'stash-unverifiable' };
-        throw error;
-      }
-      assertHeld();
-      deps.store.setActiveLogin(PROVIDER, null, 'adopt');
-      return { outcome: 'refused', reason: 'unknown-live-identity' };
+      return { outcome: 'refused', reason: await stashUnclaimedAndClearActive(deps, assertHeld, live.doc) };
     }
     if (attribution.action === 'slot-split'
       || (attribution.action === 'drift' && attribution.disposition === 'slot-split')) {
@@ -433,7 +424,7 @@ export async function publishCodexAuth(path: string, doc: CodexAuthDocument): Pr
   try {
     // The atomic write follows a final-path symlink, so the rename lands beside
     // the resolved target; that is the directory entry to make durable.
-    fsyncDirSync(dirname(publishTarget(path)));
+    fsyncDirIfSupported(dirname(publishTarget(path)));
     return { stage: 'published', inode };
   } catch (dirFsyncError: unknown) {
     return { stage: 'published', inode, dirFsyncError };
@@ -508,6 +499,70 @@ export async function attributeForPhase(
     if (error instanceof CodexRepublishForbidden) return { action: 'republish-forbidden', slotId: error.slotId };
     throw error;
   }
+}
+
+async function stashUnclaimed(
+  deps: Pick<CodexSwitchDeps, 'slots' | 'now'>,
+  assertHeld: () => void,
+  live: CodexAuthDocument,
+): Promise<'stashed' | 'stash-unverifiable'> {
+  assertHeld();
+  try {
+    await deps.slots!.ensureUnclaimedStash!(live, deps.now());
+    return 'stashed';
+  } catch (error) {
+    if (error instanceof CodexStashUnverifiable) return 'stash-unverifiable';
+    throw error;
+  }
+}
+
+export async function stashUnclaimedAndClearActive(
+  deps: Pick<CodexSwitchDeps, 'slots' | 'now' | 'store'>,
+  assertHeld: () => void,
+  live: CodexAuthDocument,
+): Promise<'stash-unverifiable' | 'unknown-live-identity'> {
+  if (await stashUnclaimed(deps, assertHeld, live) === 'stash-unverifiable') return 'stash-unverifiable';
+  assertHeld();
+  deps.store.setActiveLogin(PROVIDER, null, 'adopt');
+  return 'unknown-live-identity';
+}
+
+interface AttributeAndStashInput {
+  phase: Exclude<CodexAttributionPhase, 'pre'>;
+  target: { accountId: string; document: CodexAuthDocument; fingerprint: string | undefined };
+  activeSlotId: string;
+  live: CodexAuthDocument;
+  recordedSessions: CodexProcess[] | { switchId: number };
+  slotHeads: Map<string, string | null>;
+  beforeSave?: AttributeLiveDocumentInput['beforeSave'];
+}
+
+async function attributeAndStash(
+  deps: CodexSwitchDeps,
+  assertHeld: () => void,
+  input: AttributeAndStashInput,
+): Promise<CodexPhaseAttribution> {
+  const { keychain, list } = observationDeps(deps);
+  const history = deps.dbPath ? readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir }) : { rows: [], observations: [] };
+  const current = await list();
+  const liveIdentity = codexIdentity(input.live);
+  const { recordedSessions } = input;
+  const recorded = 'switchId' in recordedSessions
+    ? recordedOpenSessions(history.rows.find((row) => row.id === recordedSessions.switchId)?.open_sessions_json)
+    : recordedSessions;
+  const renewed = (sessions: CodexProcess[]) => liveIdentity !== null
+    && renewers(codexIdentityParts(liveIdentity), sessions, history.rows, history.observations).length > 0;
+  const attribution = await attributeForPhase({ assertHeld }, input.phase, {
+    store: deps.store, keychain, slot: input.target, activeSlotId: input.activeSlotId, activeSetBy: 'adopt', live: input.live,
+    holderObservation: { aliveBefore: renewed(recorded), aliveAfter: renewed(current) },
+    l40Verified: deps.store.getConfig('codex.l40Verified') === '1', now: deps.now,
+    ...(input.beforeSave ? { beforeSave: input.beforeSave } : {}),
+  });
+  const result: CodexPhaseAttribution = attribution.action === 'unclaimed'
+    && await stashUnclaimed(deps, assertHeld, input.live) === 'stash-unverifiable' ? { action: 'stash-unverifiable' } : attribution;
+  input.slotHeads.set(input.target.accountId, deps.store.getCodexSlot(input.target.accountId)?.fingerprint ?? null);
+  if (liveIdentity) input.slotHeads.set(liveIdentity, deps.store.getCodexSlot(liveIdentity)?.fingerprint ?? null);
+  return result;
 }
 
 export type CodexRecoveryEffect =
@@ -667,134 +722,6 @@ export function resolveRecoveryVerdict(
     throw new Error('§3.1 cannot resolve a classified ok with a moved target slot without attribution');
   }
   throw new Error('§3.1 cannot resolve this classified Codex observation without attribution');
-}
-
-export const CODEX_SWITCH_JOURNAL_STALENESS_MS = 5 * 60_000;
-export const CODEX_SWITCH_JOURNAL_TIMEOUT_MS = 10_000;
-const CODEX_SWITCH_JOURNAL_FILE = 'switch-openai-codex.json';
-
-/** Credential-free durable record for an unfinished Codex publication. */
-export interface CodexSwitchJournal {
-  v: 2;
-  attemptId: string;
-  from: string;
-  to: string;
-  target: { identity: CodexIdentity; fingerprint: string };
-  adoptingTarget: string[];
-  trigger: string;
-  decision: { leftHeadroom: number | null; leftRecoveryAtMs: number | null; leftTrigger: string | null } | null;
-  openSessions: CodexProcess[];
-  outgoing: { sha256: string; inode: number };
-  publishedAt: number;
-  owner: { pid: number; lstart: string; state: 'active' | 'released' };
-  unresolved?: { reason: string; involvedAccounts: string[] | '*'; since: number };
-}
-
-export type CodexSwitchJournalRead =
-  | { state: 'absent' }
-  | { state: 'ok'; journal: CodexSwitchJournal }
-  | { state: 'malformed' };
-
-export interface CodexSwitchJournalOptions {
-  journalDir?: string;
-  home?: string;
-  env?: NodeJS.ProcessEnv;
-  now?: () => number;
-  sameProcess?: (owner: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<boolean>;
-  fsyncDirectory?: (path: string) => void;
-  ownerLockTimeoutMs?: number;
-  ownerLockStalenessMs?: number;
-  ownerLockRetryMinMs?: number;
-  ownerLockRetryJitterMs?: number;
-  onOwnerLockCompromised?: (error: Error) => void;
-}
-
-const journalOwnerHandle = Symbol('codex-switch-journal-owner');
-
-/** Opaque capability valid only in withCodexSwitchJournalOwner's callback. */
-export interface HeldCodexSwitchJournalOwner {
-  readonly [journalOwnerHandle]: true;
-  readonly journalDir: string;
-  assertHeld(): void;
-}
-
-/** Attempts currently being executed by this Node process, keyed by attempt id. */
-export const executingCodexAttempts = new Set<string>();
-
-export function codexSwitchJournalDir(options: CodexSwitchJournalOptions = {}): string {
-  if (options.journalDir) return options.journalDir;
-  return join(options.home ?? qlbHomeDir(options.env), '.qlb', 'journal');
-}
-
-export function codexSwitchJournalPath(options: CodexSwitchJournalOptions = {}): string {
-  return join(codexSwitchJournalDir(options), CODEX_SWITCH_JOURNAL_FILE);
-}
-
-export function codexSwitchJournalOwnerLockPath(options: CodexSwitchJournalOptions = {}): string {
-  return `${codexSwitchJournalPath(options)}.lock`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-function nonEmptyString(value: unknown): value is string { return typeof value === 'string' && value.length > 0; }
-function finiteNumber(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value); }
-function isCodexProcess(value: unknown): value is CodexProcess {
-  return isRecord(value) && Number.isSafeInteger(value.pid) && (value.pid as number) > 0
-    && nonEmptyString(value.lstart) && nonEmptyString(value.host);
-}
-
-/** Parse only the v2 credential-free shape; old or partial records fail closed. */
-function parseCodexSwitchJournal(value: unknown): CodexSwitchJournal | null {
-  if (!isRecord(value) || value.v !== 2 || !nonEmptyString(value.attemptId)
-    || !nonEmptyString(value.from) || !nonEmptyString(value.to) || !nonEmptyString(value.trigger)
-    || !isRecord(value.target) || !isRecord(value.target.identity)
-    || !nonEmptyString(value.target.identity.chatgpt_user_id) || !nonEmptyString(value.target.identity.account_id)
-    || !nonEmptyString(value.target.fingerprint) || !Array.isArray(value.adoptingTarget)
-    || !value.adoptingTarget.every(nonEmptyString) || !Array.isArray(value.openSessions)
-    || !value.openSessions.every(isCodexProcess) || !isRecord(value.outgoing)
-    || !nonEmptyString(value.outgoing.sha256) || !Number.isSafeInteger(value.outgoing.inode)
-    || !finiteNumber(value.publishedAt) || !isRecord(value.owner)
-    || !Number.isSafeInteger(value.owner.pid) || (value.owner.pid as number) <= 0
-    || !nonEmptyString(value.owner.lstart)
-    || (value.owner.state !== 'active' && value.owner.state !== 'released')) return null;
-  let decision: CodexSwitchJournal['decision'];
-  if (value.decision === null) decision = null;
-  else if (isRecord(value.decision)
-    && (value.decision.leftHeadroom === null || finiteNumber(value.decision.leftHeadroom))
-    && (value.decision.leftRecoveryAtMs === null || finiteNumber(value.decision.leftRecoveryAtMs))
-    && (value.decision.leftTrigger === null || nonEmptyString(value.decision.leftTrigger))) {
-    decision = { leftHeadroom: value.decision.leftHeadroom as number | null,
-      leftRecoveryAtMs: value.decision.leftRecoveryAtMs as number | null,
-      leftTrigger: value.decision.leftTrigger as string | null };
-  } else return null;
-  let unresolved: CodexSwitchJournal['unresolved'];
-  if (value.unresolved !== undefined) {
-    if (!isRecord(value.unresolved) || !nonEmptyString(value.unresolved.reason) || !finiteNumber(value.unresolved.since)
-      || (value.unresolved.involvedAccounts !== '*' && (!Array.isArray(value.unresolved.involvedAccounts)
-        || !value.unresolved.involvedAccounts.every(nonEmptyString)))) return null;
-    unresolved = { reason: value.unresolved.reason,
-      involvedAccounts: value.unresolved.involvedAccounts === '*' ? '*' : [...value.unresolved.involvedAccounts],
-      since: value.unresolved.since };
-  }
-  return { v: 2, attemptId: value.attemptId, from: value.from, to: value.to,
-    target: { identity: { chatgpt_user_id: value.target.identity.chatgpt_user_id, account_id: value.target.identity.account_id }, fingerprint: value.target.fingerprint },
-    adoptingTarget: [...value.adoptingTarget], trigger: value.trigger, decision,
-    openSessions: value.openSessions.map(({ pid, lstart, host }) => ({ pid, lstart, host })),
-    outgoing: { sha256: value.outgoing.sha256, inode: value.outgoing.inode as number }, publishedAt: value.publishedAt,
-    owner: { pid: value.owner.pid as number, lstart: value.owner.lstart, state: value.owner.state },
-    ...(unresolved === undefined ? {} : { unresolved }) };
-}
-
-/** Read a journal without treating corrupt or obsolete content as absent. */
-export function readCodexSwitchJournal(options: CodexSwitchJournalOptions = {}): CodexSwitchJournalRead {
-  try {
-    const journal = parseCodexSwitchJournal(JSON.parse(readFileSync(codexSwitchJournalPath(options), 'utf8')));
-    return journal === null ? { state: 'malformed' } : { state: 'ok', journal };
-  } catch (error: unknown) {
-    if (typeof error === 'object' && error !== null && (error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'absent' };
-    return { state: 'malformed' };
-  }
 }
 
 export type CodexRecoveryFenceState = { state: 'none' } | {
@@ -979,100 +906,6 @@ export async function freshenCodexTarget(
 function expiresAfter(document: CodexAuthDocument, instant: number): boolean {
   const expiry = accessExpiry(document);
   return expiry !== null && expiry > instant;
-}
-
-/** Persist only the parsed, allowlisted fields, so extra caller properties never reach disk. */
-function persistCodexSwitchJournal(journal: CodexSwitchJournal, options: CodexSwitchJournalOptions): void {
-  const parsed = parseCodexSwitchJournal(journal);
-  if (parsed === null) throw new Error('Invalid Codex switch journal');
-  const path = codexSwitchJournalPath(options);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  atomicWriteText(path, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false });
-  (options.fsyncDirectory ?? fsyncDirSync)(dirname(path));
-}
-
-/** The attempt's own write: atomic mode-0600 bytes plus a dir fsync, and registers the attempt as executing. */
-export function writeCodexSwitchJournal(journal: CodexSwitchJournal, options: CodexSwitchJournalOptions = {}): void {
-  persistCodexSwitchJournal(journal, options);
-  executingCodexAttempts.add(journal.attemptId);
-}
-
-/** Call in an attempt's finally block after its conditional release attempt. */
-export function finishCodexSwitchAttempt(attemptId: string): void { executingCodexAttempts.delete(attemptId); }
-
-/** Serialize mutations of one journal with the opt-in proper-lockfile protocol. */
-export async function withCodexSwitchJournalOwner<T>(options: CodexSwitchJournalOptions, fn: (held: HeldCodexSwitchJournalOwner) => Promise<T> | T): Promise<T> {
-  const journalDir = codexSwitchJournalDir(options);
-  return withProperLockfile(codexSwitchJournalOwnerLockPath({ ...options, journalDir }), {
-    timeoutMs: options.ownerLockTimeoutMs ?? CODEX_SWITCH_JOURNAL_TIMEOUT_MS,
-    stalenessMs: options.ownerLockStalenessMs ?? CODEX_SWITCH_JOURNAL_STALENESS_MS,
-    retryMinMs: options.ownerLockRetryMinMs, retryJitterMs: options.ownerLockRetryJitterMs,
-    // Always opt in: a journal owner must never silently publish after takeover.
-    onCompromised: (error) => { options.onOwnerLockCompromised?.(error); },
-  }, async (proper: HeldProperLockfile) => {
-    const result = await fn({ [journalOwnerHandle]: true, journalDir, assertHeld: () => proper.assertNotCompromised() });
-    // A lease lost during fn must surface as a failure, never as a reported success.
-    proper.assertNotCompromised();
-    return result;
-  });
-}
-
-function assertJournalOwner(held: HeldCodexSwitchJournalOwner, options: CodexSwitchJournalOptions): void {
-  if (!held || held[journalOwnerHandle] !== true || held.journalDir !== codexSwitchJournalDir(options)) throw new Error('Codex switch journal owner lock must be held');
-  held.assertHeld();
-}
-function unionAccounts(oldAccounts: string[] | '*', accounts: string[] | '*'): string[] | '*' {
-  return oldAccounts === '*' || accounts === '*' ? '*' : [...new Set([...oldAccounts, ...accounts])].sort();
-}
-
-/** Conditional append-only unresolved fence update; deleted/replaced journals are untouched. */
-export function markCodexSwitchJournalUnresolved(held: HeldCodexSwitchJournalOwner, attemptId: string, reason: string, involvedAccounts: string[] | '*', options: CodexSwitchJournalOptions = {}): boolean {
-  const resolved = { ...options, journalDir: held.journalDir };
-  assertJournalOwner(held, resolved);
-  const current = readCodexSwitchJournal(resolved);
-  if (current.state !== 'ok' || current.journal.attemptId !== attemptId) return false;
-  const previous = current.journal.unresolved;
-  persistCodexSwitchJournal({ ...current.journal, unresolved: { reason: previous?.reason === 'target-changed' ? 'target-changed' : reason,
-    involvedAccounts: unionAccounts(previous?.involvedAccounts ?? [], involvedAccounts),
-    since: previous?.since ?? (options.now ?? Date.now)() } }, resolved);
-  return true;
-}
-
-/** Conditional append-only target-adoption attribution; never recreates a removed journal. */
-export function markCodexSwitchJournalAdoptingTarget(held: HeldCodexSwitchJournalOwner, attemptId: string, fingerprint: string, options: CodexSwitchJournalOptions = {}): boolean {
-  const resolved = { ...options, journalDir: held.journalDir };
-  assertJournalOwner(held, resolved);
-  const current = readCodexSwitchJournal(resolved);
-  if (current.state !== 'ok' || current.journal.attemptId !== attemptId) return false;
-  persistCodexSwitchJournal({ ...current.journal, adoptingTarget: [...current.journal.adoptingTarget, fingerprint] }, resolved);
-  return true;
-}
-
-/** Conditional deletion prevents recovery of one attempt deleting a successor's journal. */
-export function deleteCodexSwitchJournalIf(journalDir: string, attemptId: string, held: HeldCodexSwitchJournalOwner, options: CodexSwitchJournalOptions = {}): boolean {
-  const resolved = { ...options, journalDir };
-  assertJournalOwner(held, resolved);
-  const current = readCodexSwitchJournal(resolved);
-  if (current.state !== 'ok' || current.journal.attemptId !== attemptId) return false;
-  unlinkSync(codexSwitchJournalPath(resolved));
-  (options.fsyncDirectory ?? fsyncDirSync)(journalDir);
-  return true;
-}
-
-/** Conditional release under a held owner lock: change only a matching journal's owner.state. */
-export function releaseCodexSwitchJournalHeld(held: HeldCodexSwitchJournalOwner, attemptId: string, options: CodexSwitchJournalOptions = {}): boolean {
-  const resolved = { ...options, journalDir: held.journalDir };
-  assertJournalOwner(held, resolved);
-  const current = readCodexSwitchJournal(resolved);
-  if (current.state !== 'ok' || current.journal.attemptId !== attemptId) return false;
-  persistCodexSwitchJournal({ ...current.journal, owner: { ...current.journal.owner, state: 'released' } }, resolved);
-  return true;
-}
-
-/** When the owner lock was lost: re-acquire a ten-second owner lease, then release conditionally. */
-export async function releaseCodexSwitchJournal(attemptId: string, options: CodexSwitchJournalOptions = {}): Promise<boolean> {
-  return withCodexSwitchJournalOwner({ ...options, ownerLockTimeoutMs: CODEX_SWITCH_JOURNAL_TIMEOUT_MS },
-    (held) => releaseCodexSwitchJournalHeld(held, attemptId, options));
 }
 
 export type CodexSwitchJournalProbe<T = undefined> =
@@ -1361,16 +1194,9 @@ export async function reconcileCodexRecoveryLocked(
     }
     if (target && live && targetRow) {
       const targetFp = codexFingerprint(target);
-      const history = deps.dbPath ? readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir }) : { rows: [], observations: [] };
-      const currentSessions = await list();
-      attribution = await attributeForPhase({ assertHeld }, 'recovery', {
-        store: deps.store, keychain, slot: { accountId: journal.to, document: target, fingerprint: targetRow?.fingerprint ?? undefined },
-        activeSlotId: journal.from, activeSetBy: 'adopt', live,
-        holderObservation: {
-          aliveBefore: liveIdentity !== null && renewers(codexIdentityParts(liveIdentity), journal.openSessions, history.rows, history.observations).length > 0,
-          aliveAfter: liveIdentity !== null && renewers(codexIdentityParts(liveIdentity), currentSessions, history.rows, history.observations).length > 0,
-        },
-        l40Verified: deps.store.getConfig('codex.l40Verified') === '1', now: deps.now,
+      attribution = await attributeAndStash(deps, () => { assertHeld(); held.assertHeld(); }, {
+        phase: 'recovery', target: { accountId: journal.to, document: target, fingerprint: targetRow.fingerprint ?? undefined },
+        activeSlotId: journal.from, live, recordedSessions: journal.openSessions, slotHeads,
         beforeSave: (_db, _dbPath, slotId) => {
           if (slotId !== journal.to || codexFingerprint(live) === targetFp) return undefined;
           assertHeld(); held.assertHeld();
@@ -1380,15 +1206,6 @@ export async function reconcileCodexRecoveryLocked(
           return undefined;
         },
       });
-      if (attribution.action === 'unclaimed') {
-        try { await slots.ensureUnclaimedStash!(live, deps.now()); }
-        catch (error) {
-          if (error instanceof CodexStashUnverifiable) attribution = { action: 'stash-unverifiable' };
-          else throw error;
-        }
-      }
-      slotHeads.set(journal.to, deps.store.getCodexSlot(journal.to)?.fingerprint ?? null);
-      if (liveIdentity) slotHeads.set(liveIdentity, deps.store.getCodexSlot(liveIdentity)?.fingerprint ?? null);
     }
     const verdict = resolveRecoveryVerdict(classified, attribution, {
       phase: 'recovery', journal, targetSlotFingerprint: deps.store.getCodexSlot(journal.to)?.fingerprint ?? '', slotHeads, live,
@@ -1496,23 +1313,10 @@ export async function reconcileCodexRecoveryLocked(
     verifySlotHeads(slotHeads);
   }
   if (target && live && targetRow) {
-    // §3 holder evidence: aliveBefore from the fence's switch row snapshot, aliveAfter from the current list().
-    const history = deps.dbPath ? readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir }) : { rows: [], observations: [] };
-    const recorded = recordedOpenSessions(history.rows.find((row) => row.id === fence.switchId)?.open_sessions_json);
-    const currentSessions = await list();
-    attribution = await attributeForPhase({ assertHeld }, 'recovery', { store: deps.store, keychain,
-      slot: { accountId: fence.to, document: target, fingerprint: targetRow.fingerprint ?? undefined }, activeSlotId: fence.from,
-      activeSetBy: 'adopt', live, holderObservation: {
-        aliveBefore: liveIdentity !== null && renewers(codexIdentityParts(liveIdentity), recorded, history.rows, history.observations).length > 0,
-        aliveAfter: liveIdentity !== null && renewers(codexIdentityParts(liveIdentity), currentSessions, history.rows, history.observations).length > 0,
-      },
-      l40Verified: deps.store.getConfig('codex.l40Verified') === '1', now: deps.now });
-    if (attribution.action === 'unclaimed') {
-      try { await slots.ensureUnclaimedStash!(live, deps.now()); }
-      catch (error) { if (error instanceof CodexStashUnverifiable) attribution = { action: 'stash-unverifiable' }; else throw error; }
-    }
-    slotHeads.set(fence.to, deps.store.getCodexSlot(fence.to)?.fingerprint ?? null);
-    if (liveIdentity) slotHeads.set(liveIdentity, deps.store.getCodexSlot(liveIdentity)?.fingerprint ?? null);
+    attribution = await attributeAndStash(deps, assertHeld, {
+      phase: 'recovery', target: { accountId: fence.to, document: target, fingerprint: targetRow.fingerprint ?? undefined },
+      activeSlotId: fence.from, live, recordedSessions: { switchId: fence.switchId }, slotHeads,
+    });
   }
   // An external observation may repair/adopt B during attribution. Every other
   // external outcome must still leave B backed by its current head and identity.
@@ -1673,22 +1477,11 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
     const target = targetValidation.document;
     let attribution: CodexPhaseAttribution | undefined;
     if (typeof classified === 'object' && classified.status === 'external') {
-      const history = deps.dbPath ? readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir }) : { rows: [], observations: [] };
-      const current = await list();
       // After the committed switch, B is the active login.
-      attribution = await attributeForPhase({ assertHeld }, 'watch', { store: deps.store, keychain,
-        slot: { accountId: watch.target, document: target, fingerprint: targetFp }, activeSlotId: watch.target,
-        activeSetBy: 'adopt', live, holderObservation: {
-          aliveBefore: liveIdentity !== null && renewers(codexIdentityParts(liveIdentity), watch.openSessions, history.rows, history.observations).length > 0,
-          aliveAfter: liveIdentity !== null && renewers(codexIdentityParts(liveIdentity), current, history.rows, history.observations).length > 0,
-        }, l40Verified: deps.store.getConfig('codex.l40Verified') === '1', now: deps.now });
-      if (attribution.action === 'unclaimed') {
-        assertHeld();
-        try { await slots.ensureUnclaimedStash!(live, deps.now()); }
-        catch (error) { if (error instanceof CodexStashUnverifiable) attribution = { action: 'stash-unverifiable' }; else throw error; }
-      }
-      slotHeads.set(watch.target, deps.store.getCodexSlot(watch.target)?.fingerprint ?? null);
-      if (liveIdentity) slotHeads.set(liveIdentity, deps.store.getCodexSlot(liveIdentity)?.fingerprint ?? null);
+      attribution = await attributeAndStash(deps, assertHeld, {
+        phase: 'watch', target: { accountId: watch.target, document: target, fingerprint: targetFp },
+        activeSlotId: watch.target, live, recordedSessions: watch.openSessions, slotHeads,
+      });
     }
     if (typeof classified === 'object' && classified.status === 'external') {
       const freshTargetValidation = readValidatedTargetSlot(slots, watch.target, deps.store.getCodexSlot(watch.target)?.fingerprint ?? '');
@@ -2037,32 +1830,18 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
               if (liveIdentity !== null) slotHeads.set(liveIdentity, deps.store.getCodexSlot(liveIdentity)?.fingerprint ?? null);
 
               if (typeof classified === 'object' && classified.status === 'external' || classified === 'target-changed') {
-                const phaseDeps = observationDeps(deps);
                 if (!currentTarget) throw new Error('Codex target slot disappeared during post-publish verification');
-                const currentTargetDocument = phaseDeps.slots.readSlot(input.target, { fresh: true }).document;
+                const currentTargetDocument = observationDeps(deps).slots.readSlot(input.target, { fresh: true }).document;
                 const currentTargetFp = codexFingerprint(currentTargetDocument);
-                const currentSessions = await phaseDeps.list();
-                const postHistory = deps.dbPath
-                  ? readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir })
-                  : { rows: [], observations: [] };
-                const liveIdentityParts = liveIdentity === null ? null : codexIdentityParts(liveIdentity);
-                attribution = await attributeForPhase({ assertHeld }, 'post', {
-                  store: deps.store,
-                  keychain: phaseDeps.keychain,
-                  slot: { accountId: input.target, document: currentTargetDocument, fingerprint: currentTarget.fingerprint ?? undefined },
+                attribution = await attributeAndStash(deps, () => { assertHeld(); held.assertHeld(); }, {
+                  phase: 'post',
+                  target: { accountId: input.target, document: currentTargetDocument, fingerprint: currentTarget.fingerprint ?? undefined },
                   activeSlotId: journal.from,
-                  activeSetBy: 'adopt',
                   live: liveDocument!,
                   // Post-publish aliveBefore comes from the journal snapshot,
                   // so a holder that exits before verification still counts.
-                  holderObservation: {
-                    aliveBefore: liveIdentityParts !== null && renewers(liveIdentityParts, journal.openSessions,
-                      postHistory.rows, postHistory.observations).length > 0,
-                    aliveAfter: liveIdentityParts !== null && renewers(liveIdentityParts, currentSessions,
-                      postHistory.rows, postHistory.observations).length > 0,
-                  },
-                  l40Verified: deps.store.getConfig('codex.l40Verified') === '1',
-                  now: deps.now,
+                  recordedSessions: journal.openSessions,
+                  slotHeads,
                   // The durable acknowledgement has to precede the target-slot
                   // adoption: a crash after attribution must not reclassify B′ as
                   // an import that replaced the original target.  It is written
@@ -2077,18 +1856,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                     return undefined;
                   },
                 });
-                if (attribution.action === 'unclaimed') {
-                  assertHeld(); held.assertHeld();
-                  try {
-                    await phaseDeps.slots.ensureUnclaimedStash!(liveDocument!, deps.now());
-                  } catch (error) {
-                    if (error instanceof CodexStashUnverifiable) attribution = { action: 'stash-unverifiable' };
-                    else throw error;
-                  }
-                }
                 currentTarget = deps.store.getCodexSlot(input.target);
-                slotHeads.set(input.target, currentTarget?.fingerprint ?? null);
-                if (liveIdentity !== null) slotHeads.set(liveIdentity, deps.store.getCodexSlot(liveIdentity)?.fingerprint ?? null);
               }
 
               const verdict = resolveRecoveryVerdict(classified, attribution, {
