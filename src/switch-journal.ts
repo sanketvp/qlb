@@ -54,7 +54,7 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
   const assertDir = (options: SwitchJournalOptions): string => {
     const journalDir = dir(options);
     try {
-      if (!lstatSync(journalDir).isDirectory()) throw new Error(`${spec.label} directory must be a directory, not a symlink`);
+      if (!lstatSync(journalDir).isDirectory()) throw new Error(`${spec.label} directory must be a real directory, not a file or a symlink`);
     } catch (error) {
       if (errno(error) !== 'ENOENT') throw error;
     }
