@@ -696,6 +696,10 @@ export async function refreshActiveLogin(
         } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
       }
       if (request.kind !== 'request') return finish({ outcome: 'failed', reason: 'refresh-failed' });
+      try { deps.slots.assertHelperUsable(); } catch {
+        warn(deps, `Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
+        return finish({ outcome: 'failed', reason: 'refresh-failed' });
+      }
 
       return (deps.deferSignals ?? defaultDeferSignals)(async () => {
         let response: RefreshHttpResponse;

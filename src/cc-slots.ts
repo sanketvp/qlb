@@ -29,6 +29,7 @@ export interface ClaudeSlotBackend {
   get(service: string, account: string): Promise<string>;
   set(service: string, account: string, value: string): Promise<void>;
   delete(service: string, account: string): Promise<void>;
+  assertHelperUsable?(): void;
 }
 
 export interface ClaudeSlot {
@@ -887,6 +888,10 @@ export class ClaudeSlots {
 
   listSlots(): ClaudeSlot[] {
     return this.options.repository.listSlots();
+  }
+
+  assertHelperUsable(): void {
+    this.backend.assertHelperUsable?.();
   }
 
   getSlot(accountId: string): ClaudeSlot | null {
