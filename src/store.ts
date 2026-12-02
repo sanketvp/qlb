@@ -472,8 +472,7 @@ type BackupVerifier = (source: DatabaseSync, copy: DatabaseSync) => boolean;
 const LIFECYCLE_ONE_OPEN_INDEX_SQL = `CREATE UNIQUE INDEX lifecycle_one_open ON lifecycle ((1))
   WHERE state IN ('cutting-over','cutover','undoing','rolled-back','retired','aborted')`;
 
-// The store schema, declared once: every table and index as a fresh store
-// creates it. sqlite_master keeps each statement's text, whitespace included.
+// sqlite_master keeps each statement's text, whitespace included.
 const CORE_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, provider TEXT, label TEXT, status TEXT, created_at INTEGER, grant_generation INTEGER DEFAULT 0);
   CREATE TABLE IF NOT EXISTS snapshots (account_id TEXT, bucket TEXT, used_pct REAL, used REAL, limit_val REAL, remaining REAL, reset_at INTEGER, fetched_at INTEGER, source TEXT, confidence TEXT, PRIMARY KEY (account_id, bucket));
@@ -485,8 +484,6 @@ const CORE_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS policies (harness TEXT, virtual_model TEXT, real_model TEXT, effort TEXT, fallback_json TEXT, session_mode TEXT, created_at INTEGER, PRIMARY KEY (harness, virtual_model));
 `;
 
-// Every open checks these user_version 5 tables against their declared columns,
-// and a migration corrects a pre-release v5 store to match.
 const V5_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, session TEXT, harness TEXT, requested_model TEXT, effort TEXT, served_model TEXT, account_id TEXT, mode TEXT, reason TEXT, snapshot_json TEXT, strategy TEXT, provider TEXT);
   CREATE TABLE IF NOT EXISTS claude_slots (account_id TEXT PRIMARY KEY, slot_num INTEGER UNIQUE, email TEXT, alias TEXT, org_uuid TEXT, config_json TEXT NOT NULL, fingerprint TEXT, prev_fingerprint TEXT, threshold REAL, dead INTEGER NOT NULL DEFAULT 0, dead_reason TEXT, dead_at INTEGER, healed_at INTEGER, added_at INTEGER NOT NULL, last_active_at INTEGER, source TEXT, archived_at INTEGER);
@@ -506,10 +503,6 @@ const V5_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS codex_live_observations (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, identity TEXT, lineage_fp TEXT, by TEXT NOT NULL);
 `;
 
-// Added after user_version 6 without a version bump: an open migrates when one
-// is missing. codex_stage_events.kind and codex_watch_verdicts.verdict carry no
-// CHECK, so a row a newer build wrote reads as unreadable (and so latched)
-// instead of failing the open.
 const LATER_TABLES_SQL = `
     CREATE TABLE IF NOT EXISTS usage_discrepancies (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -635,9 +628,7 @@ function loadTableShapes(sql: string): Map<string, V5TableShape> {
 const v5TableShapes = loadTableShapes(V5_TABLES_SQL);
 const storeTableShapes = loadTableShapes(STORE_TABLES_SQL);
 
-// Columns earlier builds appended to an existing table, in the order a
-// migration still appends them, ahead of any other missing v5 column. An
-// appended column lands last, so this order is part of the stored schema.
+// An appended column lands last, so this order is part of the stored schema.
 const APPENDED_COLUMNS = ([
   ['accounts', ['grant_generation']],
   ['decisions', ['strategy', 'provider']],
@@ -1262,11 +1253,8 @@ function repairMissingV5Columns(db: DatabaseSync, verifiedBackupPath: string): v
   }
 }
 
-function convertProviderlessUsagePolls(db: DatabaseSync, verifiedBackupPath: string): void {
+function convertProviderlessUsagePolls(db: DatabaseSync): void {
   if (!hasTable(db, 'usage_polls') || hasColumn(db, 'usage_polls', 'provider')) return;
-  // Checked before the backup too, so this remains a defensive assertion
-  // for future callers that invoke this migration path directly.
-  assertProviderlessUsagePollsCanBeMigrated(db, verifiedBackupPath);
   const rows = db.prepare('SELECT account_id FROM usage_polls').all() as Array<{ account_id: string }>;
   const providerFor = db.prepare('SELECT provider FROM accounts WHERE id = ?');
   const pollIntervalValue = hasColumn(db, 'usage_polls', 'poll_interval_s') ? 'poll_interval_s' : 'NULL';
@@ -1313,11 +1301,6 @@ function hasCodexStageTables(db: DatabaseSync): boolean {
   return hasTable(db, 'codex_stage_events') && hasTable(db, 'codex_watch_verdicts');
 }
 
-/**
- * A store that gains the Codex stage-event log while it already holds Codex
- * switch history (a restored backup) records initialize-required, so the latch
- * reads unknown until the owner initializes it.
- */
 function requireCodexStageInitialize(db: DatabaseSync, now: number): void {
   const codexHistory = db.prepare("SELECT 1 FROM switch_log WHERE provider = 'openai-codex' LIMIT 1").get();
   if (codexHistory) {
@@ -2064,19 +2047,17 @@ export class Store {
         // Refuse exactness failures before making a new backup: a permanently
         // uncorrectable store must not accumulate one copy per open attempt.
         preflightV5Correction(this.db, latestExistingBackupPath(this.dbPath));
-        // This is deliberately inside the migration lock.
         const verifiedBackupPath = this.dbPath !== ':memory:'
           ? backupBeforeMigrateSync(this.dbPath, this.db)
           : ':memory:';
         const hadCodexStageEvents = hasTable(this.db, 'codex_stage_events');
-        convertProviderlessUsagePolls(this.db, verifiedBackupPath);
+        convertProviderlessUsagePolls(this.db);
         this.db.exec(STORE_TABLES_SQL);
         appendMissingColumns(this.db);
         repairMissingV5Columns(this.db, verifiedBackupPath);
         this.db.prepare(`UPDATE usage_polls SET unpersisted_at = last_attempt_at * 1000
           WHERE provider = 'anthropic' AND last_status = 'consume-consume-gate-unpersisted'
             AND unpersisted_at IS NULL`).run();
-        // The partial index reads lifecycle.state, so it waits until every table is repaired.
         if (!lifecycleOneOpenIndexMatches(this.db)) {
           this.db.exec('DROP INDEX IF EXISTS lifecycle_one_open');
           this.db.exec(`${LIFECYCLE_ONE_OPEN_INDEX_SQL};`);

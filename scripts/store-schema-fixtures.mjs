@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Rebuilds test-support/fixtures/store-schema/*.sql: the stores that past QLB
-// builds left behind, each filled with sample rows. Every commit on main that
-// changed the store schema is compiled into a temporary folder and opens two
-// stores: a fresh one, and one carried forward from the previous commit's.
-// Usage: node scripts/store-schema-fixtures.mjs
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
