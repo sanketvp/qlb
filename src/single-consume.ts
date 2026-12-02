@@ -257,24 +257,25 @@ function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: 
   return { generation, bytes };
 }
 
-/**
- * W1: inside one BEGIN IMMEDIATE, the journal still
- * holds the item, and G and the item are still the baseline read before the
- * POST (equal bytes imply the stamp equals G); then CAS G -> G+1 and stamp.
- */
-function genericWrite(
+type Holding = { owner: 'p7a' } | { owner: 'generic'; baseline: GenericBaseline };
+
+function writePrimary(
   provider: SingleConsumeProvider,
   credential: OAuthCredential,
-  baseline: GenericBaseline | null,
+  holding: Holding,
   keychain: SingleStashKeychain,
   deps: Pick<SingleConsumeDeps, 'store' | 'home' | 'p7aJournalPath'>,
   refreshLeaseHolder?: string,
-): GenericBaseline & StoredCredential {
+): StoredCredential & { holding: Holding; leaseReleased: boolean } {
   const { store } = deps;
   return store.runImmediate(() => {
-    if (sharedItemOwner(provider, deps) !== 'generic') throw new SingleConsumeFailure('generic-ownership-unreadable');
-    // No baseline: the journal took the item after it was read.
-    if (!baseline) throw new SingleConsumeFailure('cas-conflict');
+    if (sharedItemOwner(provider, deps) !== holding.owner) throw new SingleConsumeFailure('cas-conflict');
+    if (holding.owner === 'p7a') {
+      const bytes = JSON.stringify(credential);
+      keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, bytes);
+      return { credential, bytes, holding, leaseReleased: false };
+    }
+    const { baseline } = holding;
     const accountId = ADAPTER_ACCOUNT_IDS[provider];
     if (store.getGrantGeneration(accountId) !== baseline.generation) throw new SingleConsumeFailure('cas-conflict');
     // A POST made under the refresh lease writes only while this holder still holds it.
@@ -293,7 +294,12 @@ function genericWrite(
     keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, written);
     if (store.bumpGrantGeneration(accountId, baseline.generation) !== 1) throw new SingleConsumeFailure('cas-conflict');
     if (refreshLeaseHolder) (store as RefreshLeaseStore).deleteLeaseIfHolder(refreshLeaseName(accountId), refreshLeaseHolder);
-    return { generation, bytes: written, credential: stamped };
+    return {
+      credential: stamped,
+      bytes: written,
+      holding: { owner: 'generic', baseline: { generation, bytes: written } },
+      leaseReleased: refreshLeaseHolder !== undefined,
+    };
   });
 }
 
@@ -321,7 +327,9 @@ export async function consumeSingleCredential(
     // A generic-held item may not spend a refresh token unless W2 admits it.
     const owner = sharedItemOwner(provider, deps);
     let current = readStoredCredential(provider, keychain);
-    let baseline = owner === 'generic' ? genericBaseline(provider, current.bytes, deps.store) : null;
+    let holding: Holding = owner === 'generic'
+      ? { owner, baseline: genericBaseline(provider, current.bytes, deps.store) }
+      : { owner };
     const adoptedFromFp = credentialLineage(current.credential);
     let adopted: StashCredential | null;
     try {
@@ -330,13 +338,9 @@ export async function consumeSingleCredential(
         warn: deps.warn,
         installPrimary: (credential) => {
           try {
-            if (sharedItemOwner(provider, deps) !== 'generic') {
-              keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(credential));
-              return credential;
-            }
             // Hand back the stamped bytes actually written, and refresh from them.
-            const written = genericWrite(provider, credential as OAuthCredential, baseline, keychain, deps);
-            baseline = written;
+            const written = writePrimary(provider, credential as OAuthCredential, holding, keychain, deps);
+            holding = written.holding;
             return written.credential as StashCredential;
           } catch (error) {
             if (error instanceof SingleConsumeFailure) throw error;
@@ -369,7 +373,8 @@ export async function consumeSingleCredential(
     let refreshLeaseHolder: string | undefined;
     let leaseReleased = false;
     let heartbeat: NodeJS.Timeout | undefined;
-    if (owner === 'generic') {
+    if (holding.owner === 'generic') {
+      const { generation } = holding.baseline;
       const accountId = ADAPTER_ACCOUNT_IDS[provider];
       const leaseStore = deps.store as SingleConsumeStore & RefreshLeaseStore;
       const holderId = `${PROCESS_UUID}:${randomUUID()}`;
@@ -377,12 +382,12 @@ export async function consumeSingleCredential(
         accountId,
         holderId,
         process.pid,
-        baseline!.generation,
+        generation,
         DEFAULT_LEASE_TTL_MS,
       );
       if (acquired === 'stale_gen') throw new SingleConsumeFailure('cas-conflict');
       if (acquired === 'busy') {
-        const waited = await waitForRefreshLease(leaseStore, accountId, baseline!.generation, {
+        const waited = await waitForRefreshLease(leaseStore, accountId, generation, {
           timeoutMs: DEFAULT_WAIT_TIMEOUT_MS,
           pollMs: DEFAULT_WAIT_POLL_MS,
         });
@@ -394,7 +399,7 @@ export async function consumeSingleCredential(
         // A throw here would be an uncaught exception mid-POST; treat it as a lost lease.
         let held = false;
         try {
-          held = leaseStore.heartbeatRefreshLease(accountId, holderId, baseline!.generation, DEFAULT_LEASE_TTL_MS);
+          held = leaseStore.heartbeatRefreshLease(accountId, holderId, generation, DEFAULT_LEASE_TTL_MS);
         } catch {
           warn(deps, 'refresh lease heartbeat failed');
         }
@@ -414,8 +419,8 @@ export async function consumeSingleCredential(
       const refreshed = await deps.refresh(current.credential, { signal: leaseAbort.signal, beforeRetry: assertHelperUsable });
       if (refreshed.kind === 'dead') {
         // invalid_grant after the lease was lost or G moved is a lost race, not a revocation.
-        if (baseline && (leaseAbort.signal.aborted
-          || deps.store.getGrantGeneration(ADAPTER_ACCOUNT_IDS[provider]) !== baseline.generation)) {
+        if (holding.owner === 'generic' && (leaseAbort.signal.aborted
+          || deps.store.getGrantGeneration(ADAPTER_ACCOUNT_IDS[provider]) !== holding.baseline.generation)) {
           warn(deps, 'invalid_grant after a lost refresh race');
           return RELOOP;
         }
@@ -439,14 +444,9 @@ export async function consumeSingleCredential(
 
       let persisted: OAuthCredential;
       try {
-        persisted = sharedItemOwner(provider, deps) === 'generic'
-          ? genericWrite(provider, refreshed.credential, baseline, keychain, deps, refreshLeaseHolder).credential
-          : (() => {
-            keychain.setSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(refreshed.credential));
-            return refreshed.credential;
-          })();
-        // genericWrite deleted the lease inside its committed transaction.
-        leaseReleased = true;
+        const written = writePrimary(provider, refreshed.credential, holding, keychain, deps, refreshLeaseHolder);
+        persisted = written.credential;
+        leaseReleased = written.leaseReleased;
       } catch (error) {
         await persistStash(provider, refreshed.credential as StashCredential, consumedFp, keychain, { home, now: deps.now });
         if (error instanceof SingleConsumeFailure) throw error;

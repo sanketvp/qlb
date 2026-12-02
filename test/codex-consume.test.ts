@@ -18,7 +18,8 @@ import {
 import { ClaudeCodeLockTimeout } from '../src/cc-locks';
 import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
-import { codexRecoveryFenceState, writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch';
+import { codexRecoveryFenceState } from '../src/codex-switch';
+import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
 import type { CodexProcess } from '../src/codex-sessions';
 import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
 import { MockKeychain } from '../src/keychain';

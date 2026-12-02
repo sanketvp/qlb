@@ -58,6 +58,8 @@ import {
 } from './single-grant-ownership';
 import { ADAPTER_ACCOUNT_IDS, PI_POOL_STORE, projectMigrationStatusDetail } from './migration';
 import { piEvidenceGapCheck } from './checks/pi-evidence-gap';
+import { piPlaceholderChecks } from './checks/pi-placeholder';
+import { piRepairPaths } from './pi-repair';
 import { qlbHomeDir } from './home';
 import { piReleaseAppDir } from './pi-deploy';
 import { probeHostEnvironment, type HostCommandRunner } from './checks/hosts-env';
@@ -1048,6 +1050,7 @@ export async function doctorQlb(
   }));
   checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
   checks.push(piEvidenceGapCheck(config.dbPath));
+  checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));
 
   const providers = inspectProviders(config, options.command);
   if (options.live) {

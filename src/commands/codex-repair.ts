@@ -11,7 +11,8 @@ import {
   type CodexRepairResult,
   type CodexSlotItemState,
 } from '../codex-repair';
-import { codexRecoveryFenceState, codexSwitchJournalDir, type CodexRecoveryFenceState } from '../codex-switch';
+import { codexRecoveryFenceState, type CodexRecoveryFenceState } from '../codex-switch';
+import { codexSwitchJournalDir } from '../codex-switch-journal';
 import { platformKeychain, type KeychainBackend } from '../keychain';
 import { assertAdmitted, assertAdmittedInConnection } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';

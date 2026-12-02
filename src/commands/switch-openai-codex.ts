@@ -3,18 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { readCodexAuthStableWithStat } from '../codex-auth';
 import { sendCodexRefresh } from '../codex-consume';
 import { CodexSlots } from '../codex-slots';
-import {
-  CODEX_SWITCH_COMMAND_ENABLED,
-  codexOldAccountLine,
-  codexRecoveryFenceMessage,
-  codexSwitchJournalDir,
-  listCodexOldAccountSessions,
-  switchCodex,
-  type CodexOldAccountSession,
-  type CodexSwitchDeps,
-  type CodexSwitchLatch,
-  type CodexSwitchResult,
-} from '../codex-switch';
+import { CODEX_SWITCH_COMMAND_ENABLED, codexOldAccountLine, codexRecoveryFenceMessage, listCodexOldAccountSessions, switchCodex, type CodexOldAccountSession, type CodexSwitchDeps, type CodexSwitchLatch, type CodexSwitchResult } from '../codex-switch';
+import { codexSwitchJournalDir } from '../codex-switch-journal';
 import { list as listCodexSessions, processLstart } from '../codex-sessions';
 import { listCswapProcesses } from '../cswap-processes';
 import { platformKeychain } from '../keychain';
