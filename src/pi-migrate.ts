@@ -282,7 +282,7 @@ function tryAcquireLock(lock: string, owner: AuthLockOwner, staleMs: number, now
   const claimed = claimLockDirectory(lock, staleMs, now);
   if (claimed === null) return false;
   try { writeFileSync(join(lock, ownerRecordName(owner)), '', { flag: 'wx', mode: 0o600 }); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if (['ENOENT', 'EINVAL'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
     throw error;
   }
   if (!sameLockDirectory(claimed, lockDirectory(lock))) {
