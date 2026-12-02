@@ -24,7 +24,7 @@ function assertPiLockPins(source: string): void {
   const defaultStale = [...source.matchAll(/\{stale:([\de]+),update:null,/g)].map((match) => Number(match[1]));
   assert.ok(asyncLocks.length > 0 && syncLocks.length > 0 && defaultStale.length > 0, `pi bundle under ${PI_ROOT}`);
   for (const options of asyncLocks) {
-    assert.equal(Number(/stale:([\de]+)/.exec(options)?.[1]), PI_AUTH_LOCK_STALE_MS, options);
+    assert.equal(Number(/stale:([\de]+)(?:,|$)/.exec(options)?.[1]), PI_AUTH_LOCK_STALE_MS, options);
     assert.doesNotMatch(options, /update:/);
   }
   for (const options of syncLocks) assert.doesNotMatch(options, /stale:/);
