@@ -5,6 +5,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it } from 'node:test';
 
 import { DEFAULT_HEARTBEAT_MS } from '../src/refresh-lease';
@@ -1054,6 +1056,74 @@ describe('helper preflight before a refresh POST (SAN-252)', () => {
       assert.equal(result.access, 'after');
       assert.deepEqual(calls, ['helper', 'post', 'sleep', 'helper', 'post', 'sleep', 'helper', 'post']);
     } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
+  for (const provider of PROVIDERS) {
+    it(`does not POST when the helper becomes unusable while the refresh lease is acquired [${provider}]`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+      let helperUsable = true;
+      let checks = 0;
+      const keychain = Object.assign(new MockKeychain(), {
+        assertHelperUsable: () => { checks += 1; if (!helperUsable) throw new Error('keychain helper signature mismatch'); },
+      });
+      const store = new Store(':memory:');
+      const accountId = ADAPTER_ACCOUNT_IDS[provider];
+      const service = qlbKeychainService(provider, 'default');
+      store.upsertAccount(accountId, provider, provider);
+      store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
+      const before = JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 });
+      keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+      const acquire = store.acquireRefreshLease.bind(store);
+      store.acquireRefreshLease = (...args) => {
+        const acquired = acquire(...args);
+        helperUsable = false;
+        return acquired;
+      };
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail(`POST sent with helperUsable=${helperUsable} checks=${checks}`),
+        }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'helper-unusable');
+        assert.equal(store.getLease(refreshLeaseName(accountId)), null);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+        assert.equal(store.getGrantGeneration(accountId), 0);
+        assert.equal(existsSync(root(home)), false);
+      } finally { store.close(); await rm(home, { recursive: true, force: true }); }
+    });
+  }
+
+  it('does not follow a redirect on a Kimi refresh POST', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`);
+      if (request.url === '/api/oauth/token') {
+        response.writeHead(307, { Location: '/elsewhere/token' }).end();
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ access_token: 'after', refresh_token: 'refresh-after', expires_in: 3600 }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const oauthHost = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    let checks = 0;
+    const keychain = Object.assign(new MockKeychain(), { assertHelperUsable: () => { checks += 1; } });
+    const service = qlbKeychainService('kimi-coding', 'default');
+    const before = JSON.stringify(oauthCredential('before', 'refresh-before'));
+    keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+    try {
+      await assert.rejects(consumeKimiCodingCredential(oauthCredential('before', 'refresh-before'), {
+        keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+        env: { KIMI_CODE_OAUTH_HOST: oauthHost }, sleep: async () => {},
+      }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'refresh-failed');
+      assert.deepEqual(requests, ['POST /api/oauth/token']);
+      assert.equal(checks, 1);
+      assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), before);
+      assert.equal(existsSync(root(home)), false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });
 
