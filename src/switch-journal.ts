@@ -23,7 +23,6 @@ export type SwitchJournalRead<J> =
   | { state: 'ok'; journal: J }
   | { state: 'malformed' };
 
-/** Opaque capability valid only in its store's withOwner callback, for that store's provider. */
 export interface HeldSwitchJournalOwner<P extends string> {
   readonly [ownerHandle]: P;
   readonly journalDir: string;
@@ -46,7 +45,6 @@ export function assertNotSymlink(path: string, what: string): void {
   }
 }
 
-/** One durable, symlink-refusing journal file per provider in the QLB journal directory. */
 export function switchJournalStore<P extends string, J, O extends SwitchJournalOptions>(spec: SwitchJournalSpec<P, J, O>) {
   const dir = (options: SwitchJournalOptions = {}): string =>
     options.journalDir || join(options.home ?? qlbHomeDir(options.env), '.qlb', 'journal');
@@ -72,7 +70,6 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
 
   const fsync = (options: SwitchJournalOptions): void => (options.fsyncDirectory ?? fsyncDirSync)(dir(options));
 
-  /** Reads without treating corrupt, mismatched or obsolete records, or a symlinked directory, as absent. */
   const read = (options: O): SwitchJournalRead<J> => {
     try {
       assertDir(options);
@@ -83,7 +80,6 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     }
   };
 
-  /** Persists only the parsed fields, never through a symlink, followed by a directory fsync. */
   const persist = (journal: J, options: O): J => {
     const parsed = spec.parse(journal, options);
     if (parsed === null) throw new Error(`Invalid ${spec.label}`);
@@ -95,7 +91,6 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     return parsed;
   };
 
-  /** Serializes journal mutations and fails closed if a stale holder was taken over. */
   const withOwner = async <T>(options: SwitchJournalOptions, fn: (held: HeldSwitchJournalOwner<P>) => Promise<T> | T): Promise<T> => {
     const journalDir = ensureDir(options);
     return withProperLockfile(ownerLockPath({ ...options, journalDir }), {
@@ -117,7 +112,6 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     held.assertHeld();
   };
 
-  /** Removes the journal file; false when it was already gone. */
   const unlink = (options: SwitchJournalOptions): boolean => {
     assertDir(options);
     try {

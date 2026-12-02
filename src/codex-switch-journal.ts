@@ -116,7 +116,6 @@ function unionAccounts(oldAccounts: string[] | '*', accounts: string[] | '*'): s
   return oldAccounts === '*' || accounts === '*' ? '*' : [...new Set([...oldAccounts, ...accounts])].sort();
 }
 
-/** The journal of `attemptId` under a held owner lock, or null when it was deleted or replaced. */
 function ownedJournal(held: HeldCodexSwitchJournalOwner, attemptId: string, options: CodexSwitchJournalOptions, journalDir = held.journalDir) {
   const resolved = { ...options, journalDir };
   store.assertOwner(held, resolved);
