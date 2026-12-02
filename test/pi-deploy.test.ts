@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -389,6 +390,29 @@ describe('qlb pi deploy (P12)', () => {
     assert.equal(readFileSync(join(target, 'index.ts'), 'utf8'), 'export const version = 1;\n');
   });
 
+  it('keeps the gate closed after a deploy is killed mid-publish, and the next deploy runs at once', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-killed-'));
+    const f = fixture(root);
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025 UTC') });
+    writeFileSync(join(f.extension, 'index.ts'), 'export const version = 2;\n');
+    const options = JSON.stringify({ home: f.home, appDir: f.appDir, dbPath: f.dbPath });
+    const killed = spawnSync(process.execPath, ['-e', `
+      const { renameSync } = require('node:fs');
+      let renames = 0;
+      require(${JSON.stringify(join(__dirname, '..', 'src', 'pi-deploy.js'))}).deployPiExtension({ ...${options},
+        rename: (from, to) => { if (++renames === 2) process.kill(process.pid, 'SIGKILL'); renameSync(from, to); } });
+    `], { env: process.env });
+    assert.equal(killed.signal, 'SIGKILL');
+    const piBeforeKilledDeploy = () => '  301 Sun Oct 26 12:00:00 2025 pi\n';
+    assert.match(piStaleSessionsCheck({ dbPath: f.dbPath, list: piBeforeKilledDeploy }).message, /did not record/);
+
+    const started = performance.now();
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Mon Oct 27 12:00:00 2025 UTC') });
+    assert.ok(performance.now() - started < 4_000);
+    assert.equal(readFileSync(join(f.home, '.pi', 'agent', 'extensions', 'qlb-pi', 'index.ts'), 'utf8'), 'export const version = 2;\n');
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '  302 Tue Oct 28 12:00:00 2025 pi\n' }).level, 'PASS');
+  });
+
   it('leaves the installed extension untouched when the deployment record cannot be written', () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-pi-locked-'));
     const f = fixture(root);
@@ -442,11 +466,13 @@ describe('qlb pi deploy (P12)', () => {
         '  403 Mon Oct 20 12:00:00 2025 /usr/local/bin/node /opt/fixture/bin/pi',
         '  407 Mon Oct 20 12:00:00 2025 node -r /opt/fixture/hook.cjs /opt/fixture/bin/pi',
         '  408 Mon Oct 20 12:00:00 2025 node --import tsx /opt/fixture/bin/pi',
+        '  409 Mon Oct 20 12:00:00 2025 /opt/fixture/Application Support/fnm/bin/node /opt/fixture/bin/pi',
+        '  410 Mon Oct 20 12:00:00 2025 /opt/fixture/Application Support/bin/pi',
         '  404 Mon Oct 20 12:00:00 2025 node ordinary-app.js',
         '  405 Mon Oct 20 12:00:00 2025 node /opt/fixture/bin/pip install',
         '  406 Mon Oct 20 12:00:00 2025 node',
       ].join('\n'),
     });
-    assert.deepEqual((check.detail as Array<{ pid: number }>).map((entry) => entry.pid), [401, 402, 403, 407, 408]);
+    assert.deepEqual((check.detail as Array<{ pid: number }>).map((entry) => entry.pid), [401, 402, 403, 407, 408, 409, 410]);
   });
 });
