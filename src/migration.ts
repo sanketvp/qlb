@@ -112,12 +112,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { isCredentialNotFound } from './credential-backends';
 import {
-  chmodSync,
   closeSync,
   fchmodSync,
   fstatSync,
   existsSync,
-  fsyncSync,
   mkdirSync,
   lstatSync,
   openSync,
@@ -126,7 +124,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -155,7 +152,7 @@ import {
 import { config } from './config';
 import { codexSlotIdFromAccessToken } from './codex-auth';
 import { codexHeaderAccountId } from './codex-slots';
-import { fsyncDirIfSupported } from './fsutil';
+import { atomicWriteText, fsyncDirSync, publishTarget } from './fsutil';
 import { qlbHomeDir } from './home';
 import type { KeychainBackend } from './keychain';
 import { openRouterMissingKeyMessage, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey } from './keychain';
@@ -581,33 +578,6 @@ function asState(raw: string | null | undefined): MigrationState {
     return raw;
   }
   return 'NATIVE';
-}
-
-/**
- * tmp + fsync + rename. Used for the staging owner file (S2) so a crash
- * mid-write cannot leave a truncated qlb-owner.json.staging.
- */
-export function atomicWriteFile(targetPath: string, contents: string, mode = 0o600): void {
-  const dir = dirname(targetPath);
-  const tmp = join(dir, `.${targetPath.split(sep).pop()}.${process.pid}.tmp`);
-  const fd = openSync(tmp, 'w', mode);
-  try {
-    writeSync(fd, contents, undefined, 'utf8');
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    chmodSync(tmp, mode);
-  } catch {
-    // best-effort
-  }
-  renameSync(tmp, targetPath);
-  try {
-    chmodSync(targetPath, mode);
-  } catch {
-    // best-effort
-  }
 }
 
 /** Only a definite ENOENT is absent; lstat-visible entries include dangling symlinks. */
@@ -1046,7 +1016,7 @@ export class Migration {
     this.now = config.now ?? Date.now;
     this.anthropicPoolTransport = config.anthropicPoolTransport;
     this.authLockTiming = config.authLockTiming;
-    this.fsyncDirectory = config.fsyncDirectory ?? fsyncDirIfSupported;
+    this.fsyncDirectory = config.fsyncDirectory ?? fsyncDirSync;
     this.piMigrateJournalDir = config.piMigrateJournalDir ?? join(qlbHomeDir(), '.qlb', 'journal');
   }
 
@@ -1335,7 +1305,7 @@ export class Migration {
   private writePoolAnthropicPlaceholder(): void {
     const auth = this.readPoolAuthForPublication();
     auth.anthropic = piPlaceholder();
-    atomicWriteFile(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n');
+    atomicWriteText(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, syncDirectory: this.fsyncDirectory });
   }
 
   /** Whether resume must finish the only permitted v1-to-v2 conversion window. */
@@ -2132,7 +2102,7 @@ export class Migration {
       this.store.upsertAccount(account.id, account.provider, account.label, 'imported-unvalidated');
     }
 
-    atomicWriteFile(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n');
+    this.writeStagingOwnerFile(owner);
     return this.status();
   }
 
@@ -2647,7 +2617,7 @@ export class Migration {
 
     this.keychain.setSync(service, account, JSON.stringify(payload));
     this.store.upsertAccount(id, this.provider, label, 'imported-unvalidated');
-    atomicWriteFile(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n');
+    this.writeStagingOwnerFile(owner);
     return this.status();
   }
 
@@ -2763,7 +2733,7 @@ export class Migration {
     this.store.setAccountStatus(id, 'imported-unvalidated');
     grant.generation = this.store.getGrantGeneration(id) ?? 0;
     this.keychain.setSync(keychain.service, keychain.account, JSON.stringify(grant));
-    atomicWriteFile(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n');
+    this.writeStagingOwnerFile(owner);
     return this.status();
   }
 
@@ -2807,6 +2777,12 @@ export class Migration {
 
   private readStagingOwnerFile(): OwnerFile | null {
     return this.readOwnerFileAt(this.stagingPath());
+  }
+
+  private writeStagingOwnerFile(owner: OwnerFile): void {
+    atomicWriteText(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n', {
+      mode: 0o600, followSymlinks: false, syncDirectory: this.fsyncDirectory,
+    });
   }
 
   /** A malformed regular staging file must be explicitly rolled back, not silently deleted by resume. */
@@ -3037,7 +3013,7 @@ export class Migration {
       for (const a of owner?.accounts ?? []) {
         fingerprints[a.id] = a.fingerprint;
       }
-      atomicWriteFile(
+      atomicWriteText(
         sidecarPath(native),
         JSON.stringify(
           {
@@ -3048,6 +3024,7 @@ export class Migration {
           null,
           2,
         ) + '\n',
+        { mode: 0o600, followSymlinks: false },
       );
     }
     this.recordAnthropicPoolExtension(this.disableAnthropicPoolExtension());
@@ -3226,7 +3203,11 @@ export class Migration {
       || STATE_RANK[current.state] >= STATE_RANK.QLB_OWNED) return;
     const authKey = this.singleGrantAuthKey();
     const auth = this.readSingleGrantAuth();
-    if (isPiPlaceholder(auth[authKey])) return;
+    if (isPiPlaceholder(auth[authKey])) {
+      // An earlier attempt may have published the placeholder and then failed to sync it.
+      this.fsyncDirectory(dirname(publishTarget(this.poolFilePath)));
+      return;
+    }
     const cycle = this.ensureAuthBackupCycle();
     const existing = readPiAuthBackup(this.poolFilePath, authKey);
     if (existing?.cycleId === cycle) {
@@ -3269,7 +3250,7 @@ export class Migration {
   private writeSingleGrantPlaceholder(authKey: string): void {
     const auth = this.readSingleGrantAuth();
     auth[authKey] = piPlaceholder();
-    atomicWriteFile(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n');
+    atomicWriteText(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, syncDirectory: this.fsyncDirectory });
   }
 
   private preCommitRollback(): MigrationStatus {

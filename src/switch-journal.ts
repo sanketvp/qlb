@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { withProperLockfile } from './cc-locks';
-import { atomicWriteText, errno, fsyncDirIfSupported } from './fsutil';
+import { atomicWriteText, errno, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 
 const ownerHandle = Symbol('switch-journal-owner');
@@ -68,7 +68,8 @@ export function switchJournalStore<P extends string, J, O extends SwitchJournalO
     return journalDir;
   };
 
-  const fsync = (options: SwitchJournalOptions): void => (options.fsyncDirectory ?? fsyncDirIfSupported)(dir(options));
+  const fsync = (options: SwitchJournalOptions, sync: (path: string) => void = fsyncDirSync): void =>
+    (options.fsyncDirectory ?? sync)(dir(options));
 
   const read = (options: O): SwitchJournalRead<J> => {
     try {

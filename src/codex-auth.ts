@@ -200,8 +200,9 @@ function errorCode(error: unknown): string | undefined {
 
 /**
  * Atomically publishes an auth document through fsutil and returns its inode.
- * The shared writer creates a private mode-0600 temporary file, fsyncs it, and
- * writes through a final-path symlink rather than replacing that symlink.
+ * The shared writer creates a private mode-0600 temporary file, fsyncs it
+ * (reporting every failure), and writes through a final-path symlink rather
+ * than replacing that symlink.
  *
  * Production callers must hold withCodexAuthLock across their live-file read,
  * attribution decision, and this write. The lock is intentionally not acquired
@@ -209,7 +210,7 @@ function errorCode(error: unknown): string | undefined {
  * publication completes.
  */
 export async function writeCodexAuthAtomic(path: string, doc: CodexAuthDocument): Promise<number> {
-  return atomicWriteText(path, codexAuthFileText(doc), { mode: 0o600 });
+  return atomicWriteText(path, codexAuthFileText(doc), { mode: 0o600, reportEveryFailure: true });
 }
 
 function defaultSleep(ms: number): Promise<void> {

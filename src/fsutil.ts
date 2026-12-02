@@ -44,6 +44,12 @@ export type AtomicWriteOptions = {
   followSymlinks?: boolean;
   reportEveryFailure?: boolean;
   beforeRename?: () => void;
+  /**
+   * Make the publish durable: the content fsync reports every failure, and
+   * this syncs the target's directory after the rename. A throw from it means
+   * the file is published but may not survive a crash.
+   */
+  syncDirectory?: (dir: string) => void;
 };
 
 export function errno(error: unknown): string | undefined {
@@ -57,7 +63,7 @@ export function isAbsent(path: string): boolean {
 }
 
 /** Windows and some filesystems cannot open or fsync directory handles. */
-export function isUnsupportedDirectoryFsync(error: unknown): boolean {
+function isUnsupportedDirectoryFsync(error: unknown): boolean {
   const code = errno(error);
   return code === 'EISDIR' || code === 'EPERM' || FSYNC_UNSUPPORTED.has(code ?? '');
 }
@@ -175,12 +181,11 @@ function writeAll(fd: number, data: Uint8Array): void {
 /**
  * Atomically publish bytes beside `path` and return the inode of the published
  * file. Failures before rename leave the destination untouched and remove the
- * private temporary file. No ordinary fallible operation follows rename: the
- * content is fsynced before publish, but durability of the rename itself is
- * the directory's business and is not promised.
+ * private temporary file. The content is fsynced before publish; the rename
+ * is durable only when the caller passes `syncDirectory`.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true, reportEveryFailure = false, beforeRename } = options;
+  const { mode = 0o600, followSymlinks = true, reportEveryFailure = false, beforeRename, syncDirectory } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
@@ -191,13 +196,14 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     try {
       fsyncSync(fd);
     } catch (error) {
-      if (reportEveryFailure || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
+      if (reportEveryFailure || syncDirectory || !FSYNC_UNSUPPORTED.has(errno(error) ?? '')) throw error;
     }
     const inode = fstatSync(fd).ino;
     closeSync(fd);
     fd = -1;
     beforeRename?.();
     renameSync(temp.path, target);
+    syncDirectory?.(dirname(target));
     return inode;
   } catch (error) {
     if (fd >= 0) {
@@ -220,13 +226,16 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
 }
 
 /**
- * Request durability for prior directory-entry updates. Call this after an
- * atomic rename when recovery depends on its ordering.
+ * Make prior directory-entry updates durable and report every failure. Call
+ * this when a later step relies on the entry surviving a crash. Windows cannot
+ * fsync a directory handle, so there it does nothing (#508).
  */
-export function fsyncDirSync(dir: string): void {
+export function fsyncDirSync(dir: string, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32') return;
   syncDir(dir, () => false);
 }
 
+/** Only for an entry whose loss after a crash is harmless. */
 export function fsyncDirIfSupported(dir: string): void {
   syncDir(dir, isUnsupportedDirectoryFsync);
 }

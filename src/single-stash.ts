@@ -6,7 +6,7 @@ import { chmod, link, mkdir, open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isCredentialNotFound } from './credential-backends';
-import { fsyncDirSync, isUnsupportedDirectoryFsync } from './fsutil';
+import { fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import {
@@ -107,12 +107,8 @@ async function fsyncDirectory(
   path: string,
   directorySync?: (path: string) => Promise<void> | void,
 ): Promise<void> {
-  try {
-    if (directorySync) await directorySync(path);
-    else fsyncDirSync(path);
-  } catch (error) {
-    if (!isUnsupportedDirectoryFsync(error)) throw error;
-  }
+  if (directorySync) await directorySync(path);
+  else fsyncDirSync(path);
 }
 
 /** Create the provider directory before publishing body files beneath it. */

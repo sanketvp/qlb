@@ -1,5 +1,6 @@
 import type { CodexIdentity } from './codex-auth';
 import type { CodexProcess } from './codex-sessions';
+import { fsyncDirIfSupported } from './fsutil';
 import { switchJournalStore, type HeldSwitchJournalOwner, type SwitchJournalOptions, type SwitchJournalRead } from './switch-journal';
 
 export const CODEX_SWITCH_JOURNAL_STALENESS_MS = 5 * 60_000;
@@ -146,7 +147,7 @@ export function markCodexSwitchJournalAdoptingTarget(held: HeldCodexSwitchJourna
 export function deleteCodexSwitchJournalIf(journalDir: string, attemptId: string, held: HeldCodexSwitchJournalOwner, options: CodexSwitchJournalOptions = {}): boolean {
   const owned = ownedJournal(held, attemptId, options, journalDir);
   if (!owned || !store.unlink(owned.resolved)) return false;
-  store.fsync(owned.resolved);
+  store.fsync(owned.resolved, fsyncDirIfSupported);
   return true;
 }
 

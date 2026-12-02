@@ -1,10 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
-  renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -23,6 +21,7 @@ import {
 } from './policy';
 import { resolveFromSnapshots, snapshotsFromStore } from './resolve';
 import { config } from './config';
+import { atomicWriteText } from './fsutil';
 import { codexHeaderAccountId } from './codex-slots';
 import { claudeCodeIdentityHeaders, ensureClaudeCodeSystemPrefix } from './claude-code-identity';
 import {
@@ -162,26 +161,6 @@ function sendJson(
     'Content-Length': payload.length,
   });
   res.end(payload);
-}
-
-function atomicWrite0600(path: string, contents: string): void {
-  const dir = dirname(path);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, contents, { encoding: 'utf8' });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    // Windows cannot honor Unix modes.
-  }
-  renameSync(tmp, path);
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // best-effort
-  }
 }
 
 function parseJsonObject(buf: Buffer): Record<string, unknown> | null {
@@ -471,7 +450,8 @@ export class LoopbackProxy {
       startedBy: this.startedBy,
       lstart,
     };
-    atomicWrite0600(this.infoPath, JSON.stringify(this.info));
+    mkdirSync(dirname(this.infoPath), { recursive: true, mode: 0o700 });
+    atomicWriteText(this.infoPath, JSON.stringify(this.info), { mode: 0o600, followSymlinks: false });
     this.armIdle();
     return this.info;
   }

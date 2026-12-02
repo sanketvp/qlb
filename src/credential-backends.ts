@@ -21,10 +21,10 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -216,11 +216,7 @@ export function ensurePrivateDir(dir: string): void {
 
 function atomicWritePrivate(path: string, contents: string): void {
   ensurePrivateDir(dirname(path));
-  const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, contents, { encoding: 'utf8', mode: 0o600 });
-  chmodPrivate(tmp, 0o600);
-  renameSync(tmp, path);
-  chmodPrivate(path, 0o600);
+  atomicWriteText(path, contents, { mode: 0o600, followSymlinks: false, syncDirectory: fsyncDirSync });
 }
 
 abstract class SyncCredentialBackend implements CredentialBackend {

@@ -5,7 +5,7 @@ import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions } from './cc-locks';
 import { consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck } from './codex-consume';
-import { fsyncDirIfSupported, publishTarget } from './fsutil';
+import { fsyncDirSync, publishTarget } from './fsutil';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { admitCodexAction, deriveLatch } from './codex-stage';
 import { readBuildStamp, recordCodexStop, sweepCodexStops, toStageLog, type CodexStopContext } from './codex-stop';
@@ -424,7 +424,7 @@ export async function publishCodexAuth(path: string, doc: CodexAuthDocument): Pr
   try {
     // The atomic write follows a final-path symlink, so the rename lands beside
     // the resolved target; that is the directory entry to make durable.
-    fsyncDirIfSupported(dirname(publishTarget(path)));
+    fsyncDirSync(dirname(publishTarget(path)));
     return { stage: 'published', inode };
   } catch (dirFsyncError: unknown) {
     return { stage: 'published', inode, dirFsyncError };

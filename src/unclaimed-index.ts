@@ -2,7 +2,7 @@
 // The credential bytes remain in the Keychain or the S36 fallback file.
 
 import { chmod, link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /**
  * Exact name of a Codex lock-loss emergency stash: defaultCodexStashId(now)
@@ -104,6 +104,12 @@ export async function fsyncDirectory(path: string, options: UnclaimedIndexWriteO
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
+/** Persist a row's name in its provider directory and the provider directory's name in `index`. */
+async function syncRowDirectories(dir: string, options: UnclaimedIndexWriteOptions): Promise<void> {
+  await fsyncDirectory(dir, options);
+  await fsyncDirectory(dirname(dir), options);
+}
+
 /**
  * Atomically write a non-secret index row. Initial creation uses link(2) so a
  * contender cannot overwrite another process's stash reservation; updates use
@@ -124,7 +130,11 @@ async function writeEntry(path: string, contents: string, options: UnclaimedInde
     if (options.replace) await rename(temporary, path);
     else await link(temporary, path);
     await chmod(path, 0o600);
-    await fsyncDirectory(dir, options);
+    await syncRowDirectories(dir, options);
+  } catch (error) {
+    // The row may be one an earlier attempt linked but could not sync.
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') await syncRowDirectories(dir, options);
+    throw error;
   } finally {
     await rm(temporary, { force: true });
   }
