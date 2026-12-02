@@ -340,6 +340,14 @@ export function withPiAuthLocks<T>({ path, target: given }: { path: string; targ
 
 function writesPiAuth(provider: PiMigrateProvider): boolean { return provider !== 'openrouter'; }
 
+function assertPiReads(link: string, provider: PiMigrateProvider, sees: (entry: unknown) => boolean): void {
+  const entry = readAuth(link)[provider];
+  if (sees(entry)) return;
+  const reads = entry === undefined ? 'no entry' : isPiPlaceholder(entry) ? 'the QLB placeholder' : 'a credential QLB did not write';
+  throw refusal('auth-json-changed', `Pi reads ${reads} for ${provider} through ${link}, so a link changed after QLB wrote it. QLB kept its Keychain item and left the migration state as it was. Point auth.json directly at the real file, then run qlb pi rollback ${provider}`);
+}
+function readsAs(expected: unknown): (entry: unknown) => boolean { return (entry) => canonicalJson(entry) === canonicalJson(expected); }
+
 function underPiAuthLocks<T>(provider: PiMigrateProvider, paths: PiMigratePaths, deps: PiMigrateDeps, fn: (refresh: () => void, paths: PiMigratePaths) => T): T {
   const seam = deps.withAuthLock;
   const lock: PiAuthLocks = seam
@@ -605,6 +613,7 @@ function migrateOpenAiCodex(paths: PiMigratePaths, deps: PiMigrateDeps, options:
   let resumed = false;
   let state: PiMigrateResult['state'] = 'migrated';
   let reason: PiMigrateResult['reason'];
+  const link = paths.authJsonPath;
   underPiAuthLocks('openai-codex', paths, deps, (refresh, paths) => {
     const preflight = preflightCodexMigration(paths, deps);
     resumed = preflight.journal !== null;
@@ -662,6 +671,7 @@ function migrateOpenAiCodex(paths: PiMigratePaths, deps: PiMigrateDeps, options:
       updatePhase(paths, 'openai-codex', 'published', refresh);
       journal = readJournal(paths, 'openai-codex')!;
     }
+    assertPiReads(link, 'openai-codex', isPiPlaceholder);
     refresh(); deps.store!.setConfig('pi.openai-codex.state', 'migrated');
     refresh(); deps.store!.setConfig('pi.openai-codex.migratedAt', String(Date.now()));
     deps.afterWrite?.('before-committed');
@@ -684,6 +694,7 @@ export function migratePiSingleProvider(provider: PiMigrateProvider, paths: PiMi
   let journal: Journal;
   let resumed = false;
   let state: PiMigrateResult['state'] = 'not-applicable';
+  const link = paths.authJsonPath;
   underPiAuthLocks(provider, paths, deps, (refresh, paths) => {
     const inLockJournal = readJournal(paths, provider);
     journal = inLockJournal ?? { provider, phase: 'started', ownerPid: process.pid, updatedAt: Date.now() };
@@ -732,6 +743,7 @@ export function migratePiSingleProvider(provider: PiMigrateProvider, paths: PiMi
       refresh(); writePiOwnerEntry(paths.ownerPath, provider, true); deps.afterWrite?.('owner-entry'); updatePhase(paths, provider, 'published', refresh); journal = { ...journal, phase: 'published' }; state = 'migrated';
     }
     if (state !== 'migrated') return;
+    if (writesPiAuth(provider)) assertPiReads(link, provider, isPiPlaceholder);
     const managed = deps.keychain.getSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT); const parsed = JSON.parse(managed) as { refresh?: string; access?: string }; const lineage = fingerprint(typeof parsed.refresh === 'string' && parsed.refresh ? parsed.refresh : String(parsed.access ?? ''));
     const store = deps.store;
     const sharedAccountId = ADAPTER_ACCOUNT_IDS[provider as PiSingleProvider];
@@ -756,7 +768,7 @@ function lstatPresent(path: string): boolean {
 }
 
 /** S49's owner-first Anthropic rollback; P7-8 later adds pool-file rewriting. */
-function rollbackAnthropic(paths: PiMigratePaths, deps: PiMigrateDeps, refresh: () => void): string[] {
+function rollbackAnthropic(paths: PiMigratePaths, link: string, deps: PiMigrateDeps, refresh: () => void): string[] {
   const store = deps.store!;
   const journal = readJournal(paths, 'anthropic');
   const state = store.getConfig('pi.anthropic.state');
@@ -832,6 +844,7 @@ function rollbackAnthropic(paths: PiMigratePaths, deps: PiMigrateDeps, refresh: 
   } else {
     deps.afterWrite?.('pool-dir-restored');
   }
+  assertPiReads(link, 'anthropic', readsAs(needsRestore ? restore : current));
   // Preserve state as retry evidence until every other cleanup step has
   // landed. A retry after any earlier step can still complete rollback.
   refresh(); store.setConfig('pi.anthropic.migratedAt', ''); deps.afterWrite?.('migrated-at');
@@ -850,9 +863,10 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
   assertRollbackProviderImplemented(provider);
   checkPaths(paths, deps, provider);
   let warnings: string[] | undefined;
+  const link = paths.authJsonPath;
   underPiAuthLocks(provider, paths, deps, (refresh, paths) => {
     if (provider === 'anthropic') {
-      warnings = rollbackAnthropic(paths, deps, refresh);
+      warnings = rollbackAnthropic(paths, link, deps, refresh);
       return;
     }
     if (provider === 'openai-codex') {
@@ -887,6 +901,7 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
         if (JSON.stringify(readAuth(paths.authJsonPath)[provider]) !== JSON.stringify(restore)) throw new Error('Pi credential rollback verification failed');
         deps.afterWrite?.('entry-restored');
       } else resyncPiAuth(paths);
+      assertPiReads(link, provider, readsAs(needsRestore && restore ? restore : current));
       // Preserve state as retry evidence until every other cleanup step has
       // landed. A retry after either earlier step can still complete rollback.
       refresh(); deps.store?.setConfig('pi.openai-codex.migratedAt', ''); deps.afterWrite?.('migrated-at');
@@ -931,6 +946,7 @@ export function rollbackPiSingleProvider(provider: PiMigrateProvider, paths: PiM
     // retry converge after a prior delete failure.
     // The stash checks the lock before its own writes; the delete gets a fresh check after it.
     stashKeptGenericCopy(provider, deps, () => readJournal(paths, provider), refresh);
+    if (auth) assertPiReads(link, provider, readsAs(needsRestore ? restore : current));
     refresh();
     try { deps.keychain.deleteSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT); } catch (error) {
       if (!isCredentialNotFound(error)) throw error;
