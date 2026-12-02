@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it, type TestContext } from 'node:test';
 
+import { atomicWriteText } from '../src/fsutil';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { defaultPiMigratePaths, migratePiSingleProvider, rollbackPiSingleProvider, type PiMigrateDeps, type PiMigratePaths, type PiMigrateProvider } from '../src/pi-migrate';
 import { isPiPlaceholder, piPlaceholder } from '../src/pi-placeholder';
@@ -169,6 +170,29 @@ describe('a symlinked Pi auth.json is locked at the link and at its target', () 
         assert.equal(readlinkSync(h.link), link);
         assert.equal(isPiPlaceholder(entryOf(h, key)), entry.startsWith('migrate'));
         assert.deepEqual([existsSync(`${h.link}.lock`), existsSync(`${h.target}.lock`)], [false, false]);
+      } finally {
+        h.close();
+      }
+    });
+
+    it(`${entry} writes the file Pi reads when the link is replaced while it waits for the link lock`, () => {
+      const h = ready(entry);
+      try {
+        const original = readFileSync(h.target, 'utf8');
+        holdPiLock(h.link);
+        let replaced = false;
+        const now = () => {
+          if (!replaced) {
+            replaced = true;
+            atomicWriteText(h.link, original, { mode: 0o600, followSymlinks: false });
+            rmSync(`${h.link}.lock`, { recursive: true });
+          }
+          return Date.now();
+        };
+        run(entry, h, { authLockTiming: { retries: 5, retryMs: 1, now } });
+        const read = JSON.parse(readFileSync(h.link, 'utf8')) as Record<string, unknown>;
+        assert.equal(isPiPlaceholder(read[provider(entry)]), entry.startsWith('migrate'));
+        assert.equal(readFileSync(h.target, 'utf8'), original);
       } finally {
         h.close();
       }
