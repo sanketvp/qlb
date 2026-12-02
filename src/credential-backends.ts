@@ -18,17 +18,16 @@ import {
 } from 'node:crypto';
 import {
   chmodSync,
-  closeSync,
   existsSync,
-  fsyncSync,
-  linkSync,
-  openSync,
+  mkdirSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteText, errno, fsyncDirOrWarn, mkdirDurable } from './fsutil';
+import { atomicWriteBytes, atomicWriteText, errno, fsyncDirOrWarn, mkdirDurable, processIsAlive } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -730,12 +729,9 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   private loadOrCreateKey(): Buffer {
     ensurePrivateDir(this.dir);
-    try {
-      return readCredentialKey(this.keyPath);
-    } catch (err) {
-      if (errno(err) !== 'ENOENT') throw err;
-    }
-    return createCredentialKeyOnce(this.keyPath);
+    const key = readKeyFile(this.keyPath);
+    if (key?.length === KEY_BYTES) return key;
+    return withKeyLock(this.keyPath, () => createKeyUnderLock(this.keyPath, this.filePath));
   }
 
   private readStore(): LinuxFileStore {
@@ -758,44 +754,96 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   }
 }
 
-function readCredentialKey(keyPath: string): Buffer {
-  const key = readFileSync(keyPath);
-  if (key.length !== 32) {
-    throw new Error(`credential key file ${keyPath} is not 32 bytes`);
+const KEY_BYTES = 32;
+const KEY_LOCK_WAIT_MS = 10_000;
+const KEY_LOCK_RETRY_MS = 10;
+const OWNED_NAME = /^([1-9]\d*)\.[a-f0-9]{16}(?:\.tmp)?$/;
+
+function readKeyFile(keyPath: string): Buffer | null {
+  try {
+    return readFileSync(keyPath);
+  } catch (err) {
+    if (errno(err) === 'ENOENT') return null;
+    throw err;
   }
+}
+
+function createKeyUnderLock(keyPath: string, storePath: string): Buffer {
+  removeDeadKeyLeftovers(keyPath);
+  const existing = readKeyFile(keyPath);
+  if (existing?.length === KEY_BYTES) return existing;
+  if (existing && existsSync(storePath)) {
+    throw new Error(`credential key file ${keyPath} is not ${KEY_BYTES} bytes`);
+  }
+  const key = randomBytes(KEY_BYTES);
+  atomicWriteBytes(keyPath, key, {
+    mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: fsyncDirOrWarn,
+  });
   return key;
 }
 
-const HARD_LINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+function ownerIsAlive(ownedName: string): boolean {
+  const match = OWNED_NAME.exec(ownedName);
+  return match === null || processIsAlive(Number(match[1]));
+}
 
-function createCredentialKeyOnce(keyPath: string): Buffer {
-  const key = randomBytes(32);
-  const temp = join(dirname(keyPath), `.qlb-${basename(keyPath)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
-  try {
-    writeNewFileSynced(temp, key);
-    try {
-      linkSync(temp, keyPath);
-    } catch (err) {
-      if (!HARD_LINK_UNSUPPORTED.has(errno(err) ?? '')) throw err;
-      writeNewFileSynced(keyPath, key);
+function removeDeadKeyLeftovers(keyPath: string): void {
+  const dir = dirname(keyPath);
+  const prefixes = [`.qlb-${basename(keyPath)}.`, `${basename(keyPath)}.lock.`];
+  for (const name of readdirSync(dir)) {
+    const prefix = prefixes.find((candidate) => name.startsWith(candidate));
+    if (prefix !== undefined && !ownerIsAlive(name.slice(prefix.length))) {
+      rmSync(join(dir, name), { recursive: true, force: true });
     }
-    return key;
-  } catch (err) {
-    if (errno(err) !== 'EEXIST') throw err;
-    return readCredentialKey(keyPath);
-  } finally {
-    rmSync(temp, { force: true });
   }
 }
 
-function writeNewFileSynced(path: string, data: Buffer): void {
-  const fd = openSync(path, 'wx', 0o600);
+function withKeyLock<T>(keyPath: string, fn: () => T): T {
+  const lock = `${keyPath}.lock`;
+  const owner = `${process.pid}.${randomBytes(8).toString('hex')}`;
+  const staged = `${lock}.${owner}`;
+  mkdirSync(staged, { mode: 0o700 });
   try {
-    chmodPrivate(path, 0o600);
-    writeFileSync(fd, data);
-    fsyncSync(fd);
+    chmodPrivate(staged, 0o700);
+    writeFileSync(join(staged, owner), '', { mode: 0o600 });
+    acquireKeyLock(staged, lock);
+  } catch (err) {
+    rmSync(staged, { recursive: true, force: true });
+    throw err;
+  }
+  try {
+    return fn();
   } finally {
-    closeSync(fd);
+    renameSync(lock, staged);
+    rmSync(staged, { recursive: true, force: true });
+  }
+}
+
+function acquireKeyLock(staged: string, lock: string): void {
+  const deadline = performance.now() + KEY_LOCK_WAIT_MS;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      renameSync(staged, lock);
+      return;
+    } catch (err) {
+      if (errno(err) !== 'ENOTEMPTY' && errno(err) !== 'EEXIST') throw err;
+    }
+    let holders: string[];
+    try {
+      holders = readdirSync(lock);
+    } catch (err) {
+      if (errno(err) === 'ENOENT') continue;
+      throw err;
+    }
+    if (!holders.some(ownerIsAlive)) {
+      for (const holder of holders) rmSync(join(lock, holder), { force: true });
+      continue;
+    }
+    if (performance.now() > deadline) {
+      throw new Error(`credential key lock ${lock} is still held by ${holders.join(', ')}`);
+    }
+    Atomics.wait(pause, 0, 0, KEY_LOCK_RETRY_MS);
   }
 }
 

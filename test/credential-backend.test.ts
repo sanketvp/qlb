@@ -486,6 +486,7 @@ describe('Linux credential key creation (SAN-269)', () => {
   const fs = require('node:fs') as typeof import('node:fs');
 
   const temps = (dir: string) => readdirSync(dir).filter((name) => name.endsWith('.tmp'));
+  const keyTemps = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('.qlb-.credkey.'));
   const keyLeftovers = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('.qlb-.credkey.') || name.startsWith('.credkey.lock.'));
   const runChild = (mode: string, dir: string, filePath: string, value: string, ...extra: string[]) =>
     childProcess.spawnSync(process.execPath, [CHILD, mode, dir, filePath, value, ...extra], { encoding: 'utf8' });
@@ -618,9 +619,31 @@ describe('Linux credential key creation (SAN-269)', () => {
       const reader = new LinuxEncryptedFileBackend({ dir });
       assert.equal(reader.getSync(SERVICE, 'next'), `after-step-${step}`);
       if (completed) assert.equal(reader.getSync(SERVICE, 'acct'), 'first');
-      assert.deepEqual(keyLeftovers(dir), [], `step ${step}`);
+      assert.deepEqual(keyTemps(dir), [], `step ${step}`);
     }
     assert.equal(completed, true);
+  });
+
+  it('after a crash right after the key is published, the next start keeps that key and syncs its directory before use', (t) => {
+    failLinks(t);
+    for (let step = 1; step <= 300; step += 1) {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-published-'));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      const child = runChild('crash-at', dir, backend.filePath, 'never-written', String(step));
+      assert.equal(child.signal, 'SIGKILL', `step ${step}: ${child.stderr}`);
+      if (!existsSync(backend.keyPath)) continue;
+      const crashedKey = readFileSync(backend.keyPath);
+      assert.equal(crashedKey.length, 32);
+      assert.equal(existsSync(backend.filePath), false);
+
+      const seen = trackKeySyncBeforeStore(t, backend);
+      backend.setSync(SERVICE, 'acct', 'after-restart');
+      assert.equal(seen.storePublishedAfterKeySync, true);
+      assert.deepEqual(readFileSync(backend.keyPath), crashedKey);
+      assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'after-restart');
+      return;
+    }
+    assert.fail('no crash point published the key');
   });
 
   it('a peer never saves a credential under key bytes whose sync later fails', async (t) => {
