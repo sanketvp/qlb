@@ -469,10 +469,9 @@ const WAL_HEADER_BYTES = 32;
 
 /**
  * Opens a read-only connection that leaves no file behind. SQLite creates
- * -wal/-shm sidecars even for a read-only open; a live WAL is readable only
- * with its shared-memory companion, so immutable mode is used unless both
- * exist. Immutable mode reads only the checkpoint, so a WAL holding frames
- * without its -shm is refused. SQLite keeps the sidecars beside the real file.
+ * -wal/-shm sidecars even for a read-only open, so immutable mode is used
+ * unless both exist. Immutable mode reads only the checkpoint. SQLite keeps
+ * the sidecars beside the real file.
  */
 export function openStoreSnapshot(dbPath: string): DatabaseSync {
   const real = realpathSync(dbPath);
