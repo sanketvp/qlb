@@ -17,7 +17,6 @@ import {
 } from '../extensions/qlb-pi/providers/openrouter';
 import openRouterGate, { read as readOpenRouterGate } from '../src/gate/openrouter';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { OPENROUTER_CREDITS_URL, probeOpenRouterUsage } from '../src/usage/openrouter';
 import { locatePi, piAgentDir, piIntegrationChecks } from '../src/pi-integration';
 
 class Events implements AsyncIterable<unknown> {
@@ -367,7 +366,7 @@ describe('Pi deployed extension drift', () => {
   });
 });
 
-describe('OpenRouter gate and usage', () => {
+describe('OpenRouter gate', () => {
   it('reads only the QLB-owned default credential and never refreshes', () => {
     const keychain = new MockKeychain();
     keychain.setSync(
@@ -385,29 +384,4 @@ describe('OpenRouter gate and usage', () => {
     assert.throws(() => readOpenRouterGate({ keychain: new MockKeychain() }), /credential unavailable/);
   });
 
-  it('probes credits through an injected fetch and returns metadata rather than the body', async () => {
-    const requests: Array<{ input: string; authorization: string | null }> = [];
-    const result = await probeOpenRouterUsage({
-      resolve: () => ({ token: 'fixture-openrouter-key', accountId: 'default', source: 'keychain' }),
-      fetchFn: async (input, init) => {
-        assert.ok(init?.signal);
-        requests.push({ input, authorization: new Headers(init?.headers).get('authorization') });
-        return new Response(JSON.stringify({ data: { total_credits: 100, total_usage: 25 } }), { status: 200 });
-      },
-    });
-
-    assert.deepEqual(requests, [{ input: OPENROUTER_CREDITS_URL, authorization: 'Bearer fixture-openrouter-key' }]);
-    assert.deepEqual(result, { status: 200, source: 'credits', keys: ['data'], usedPct: 25 });
-    assert.equal(JSON.stringify(result).includes('fixture-openrouter-key'), false);
-  });
-
-  it('does not make a network request when its QLB-owned credential is unavailable', async () => {
-    let calls = 0;
-    const result = await probeOpenRouterUsage({
-      resolve: () => { throw new Error('credential unavailable'); },
-      fetchFn: async () => { calls += 1; return new Response('{}'); },
-    });
-    assert.equal(calls, 0);
-    assert.deepEqual(result, { status: null, source: 'unknown', keys: [] });
-  });
 });

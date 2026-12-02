@@ -17,7 +17,6 @@ import { qlbHomeDir } from './home';
 import { reconcileClaudeSwitch } from './journal';
 import { platformKeychain } from './keychain';
 import { assertAdmitted, assertAdmittedInConnection, drillActive, type LifecycleResult } from './lifecycle';
-import { loadProviderStub } from './provider-loader';
 import { isInstanceOf, redactError, redactSecrets } from './redact';
 import {
   listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
@@ -26,11 +25,6 @@ import {
 
 const INTERVAL_MS = 60_000;
 export const AUTO_BINDINGS = ['anthropic'] as const;
-
-/** Provider module loader. The polling loop is added by slice K7. */
-export function loadAutoProvider(provider: string): unknown {
-  return loadProviderStub(provider, join(__dirname, 'auto'));
-}
 
 export interface RunAutoOptions {
   once?: boolean;

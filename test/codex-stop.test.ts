@@ -106,9 +106,7 @@ describe('codex stop sweep', () => {
         assert.equal(row.lifecycleId, 7);
         assert.equal(row.recordedAt, T0 + 10_000);
       }
-      assert.deepEqual(readCodexLatch(store), {
-        state: 'set', newestStopId: rows.at(-1)!.id, stopIds: rows.map((row) => row.id),
-      });
+      assert.deepEqual(readCodexLatch(store), { state: 'set', newestStopId: rows.at(-1)!.id });
     } finally {
       store.close();
     }
@@ -173,7 +171,7 @@ describe('codex stop sweep', () => {
       store.recordRelogin({ ts: T0 + 3, provider: PROVIDER, accountId: 'acct-a', kind: 'wiped' });
       const [second] = sweepCodexStops(ctx).recorded;
       // The latch lists only the stops since the last clear.
-      assert.deepEqual(readCodexLatch(store), { state: 'set', newestStopId: second, stopIds: [second] });
+      assert.deepEqual(readCodexLatch(store), { state: 'set', newestStopId: second });
     } finally {
       store.close();
     }

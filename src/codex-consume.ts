@@ -109,8 +109,6 @@ type SlotStore = Pick<CodexSlots, 'readSlot' | 'writeSlot' | 'stashUnclaimed'> &
   stashSuccessorEmergency?: (accountId: string, successor: CodexAuthDocument, consumedFp: string, now: number) => Promise<{ stashId: string }>;
   findStashedSuccessor?: (accountId: string, consumedFp: string) => Promise<StashedSuccessor | null>;
   removeStashedSuccessor?: (stashId: string) => Promise<void>;
-  /** Compatibility seam for older pure consume fixtures. Production uses find/remove above. */
-  adoptStashedSuccessor?: (accountId: string, restore: (document: CodexAuthDocument) => void | Promise<void>) => Promise<boolean> | boolean;
 };
 
 export type CodexConsumeStatus =
@@ -438,7 +436,7 @@ function retainSuccessorInSlot(options: CodexConsumeOptions, predecessor: CodexA
   } catch { /* an unavailable or raced slot cannot be overwritten blindly */ }
 }
 
-type PersistResult = 'committed' | 'cas-lost' | 'stashed' | 'successor-unpersisted';
+type PersistResult = 'committed' | 'stashed' | 'successor-unpersisted';
 
 /**
  * The single C10 write order: DB CAS check, Keychain write, metadata + lineage
@@ -539,30 +537,14 @@ async function persistTransition(
 }
 
 async function adoptSuccessor(options: CodexConsumeOptions, current: CurrentSlot, now: number): Promise<CodexConsumeResult | null> {
-  if (options.slots.findStashedSuccessor) {
-    let stashed: StashedSuccessor | null;
-    try { stashed = await options.slots.findStashedSuccessor(options.accountId, current.fingerprint); } catch { return { status: 'transient' }; }
-    if (!stashed) return null;
-    const persisted = await persistTransition(options, current, stashed.document, now, 'stash-adopt', false, true);
-    if (persisted !== 'committed') return { status: 'stashed', document: stashed.document, stashId: stashed.stashId };
-    // The recovery body remains until the metadata transaction commits. Cleanup
-    // failure retains a harmless safety copy whose consumed fingerprint is old.
-    try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch { /* later sweep */ }
-    return { status: 'fresh', document: stashed.document };
-  }
-  // Compatibility for the original injected pure-test helper.
-  if (!options.slots.adoptStashedSuccessor) return null;
-  try {
-    const adopted = await options.slots.adoptStashedSuccessor(options.accountId, (successor) => {
-      assertHeld(options);
-      options.slots.writeSlot(options.accountId, successor, current.document);
-    });
-    if (!adopted) return null;
-    const adoptedCurrent = options.slots.readSlot(options.accountId, { fresh: true });
-    return { status: 'fresh', document: adoptedCurrent.document };
-  } catch (error) {
-    return { status: absentSlot(error) ? 'slot-removed' : 'transient' };
-  }
+  if (!options.slots.findStashedSuccessor) return null;
+  let stashed: StashedSuccessor | null;
+  try { stashed = await options.slots.findStashedSuccessor(options.accountId, current.fingerprint); } catch { return { status: 'transient' }; }
+  if (!stashed) return null;
+  const persisted = await persistTransition(options, current, stashed.document, now, 'stash-adopt', false, true);
+  if (persisted !== 'committed') return { status: 'stashed', document: stashed.document, stashId: stashed.stashId };
+  try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch {}
+  return { status: 'fresh', document: stashed.document };
 }
 
 /** The open lifecycle row, for stamping only: a failed read stamps null rather than refusing. */
@@ -685,9 +667,6 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
 
   const persisted = await persistTransition(options, current, successor, now, 'post', options.allowHeld === true, false);
   if (persisted === 'committed') return { status: 'refreshed', document: successor };
-  if (persisted === 'cas-lost') {
-    return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now, 'consume-gate-metadata-cas-conflict');
-  }
   if (persisted === 'successor-unpersisted') {
     return {
       status: 'successor-unpersisted', document: successor,

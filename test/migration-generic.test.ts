@@ -18,7 +18,6 @@ import {
   createSingleGrantMigration,
   createStaticKeyMigration,
   parseApiKeyPayload,
-  stageGenericGrant,
   stagingOwnerPath,
   type ApiKeyPayload,
   type MigrationConfig,
@@ -31,7 +30,7 @@ import { sharedSingleGrantCoords, type RollbackDecision } from '../src/single-gr
 import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, writePiAuthBackup } from '../src/pi-auth-backup';
 import { canonicalDigest, keychainDigest, restoreRecordFor } from '../src/pi-handback-source';
 import { bindDetectAndResync } from '../src/native-resync';
-import { hasLegacyPiOwnerEntry, withPiAuthLock } from '../src/pi-migrate';
+import { withPiAuthLock } from '../src/pi-migrate';
 import { isPiPlaceholder } from '../src/pi-placeholder';
 import { openStore } from '../src/store';
 import { seedActiveSlots } from '../test-support/adoption-slots';
@@ -237,7 +236,7 @@ function currentExactBackupDecision(h: Harness, provider: SingleGrantProvider = 
 function setup(
   provider: SingleGrantProvider,
   kc: MockKeychain = new MockKeychain(),
-  config: Pick<MigrationConfig, 'fsyncDirectory' | 'afterStep' | 'afterWrite' | 'sleepSync' | 'now' | 'authLockTiming' | 'beforeOwnerFileRename'> = {},
+  config: Pick<MigrationConfig, 'fsyncDirectory' | 'afterStep' | 'afterWrite' | 'sleepSync' | 'now' | 'authLockTiming'> = {},
 ): Harness & {
   mig: Migration;
 } {
@@ -5240,58 +5239,6 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
     }
   });
 
-  it('T-OD6-13c shared-map ownership is the durable claim after P7b6 publication', async () => {
-    const swaps: Array<[string, (staging: string, dir: string) => void]> = [
-      ['symlink swap', (staging, dir) => {
-        const target = join(dir, 'post-validation-target.json');
-        writeFileSync(target, readFileSync(staging), { mode: 0o644 });
-        chmodSync(target, 0o644);
-        rmSync(staging);
-        symlinkSync(target, staging);
-      }],
-      ['regular mismatched file', (staging) => {
-        const owner = JSON.parse(readFileSync(staging, 'utf8')) as { accounts: Array<Record<string, unknown>> };
-        owner.accounts[0]!.id = 'wrong-account';
-        writeFileSync(staging, JSON.stringify(owner, null, 2) + '\n');
-      }],
-    ];
-
-    for (const [swapName, swap] of swaps) {
-      let h: (Harness & { mig: Migration }) | undefined;
-      let journalAtSwap: ReturnType<ReturnType<typeof openStore>['getMigration']> | undefined;
-      h = setup('xai', new MockKeychain(), {
-        beforeOwnerFileRename: () => {
-          const staging = stagingOwnerPath(join(h!.dir, 'qlb-owner.json'), 'xai');
-          swap(staging, h!.dir);
-          journalAtSwap = h!.store.getMigration('pi-xai');
-        },
-      });
-      try {
-        h.mig.stage();
-        await h.mig.rehearse(mockRehearse([]));
-        const nativeBefore = readFileSync(h.authPath);
-        const assertRefusalPreservesState = (command: 'first commit' | 'commit retry' | 'resume retry', fn: () => unknown) => {
-          assert.throws(
-            fn,
-            (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === `cannot commit: invalid published owner ${h!.ownerPath}; run \`qlb migrate rollback\``
-              && (error as { exitCode?: unknown }).exitCode === 3,
-            `${swapName}/${command} refuses the invalid published owner`,
-          );
-          assert.ok(journalAtSwap, `${swapName}/${command}: the seam captured the pre-rename journal`);
-          assert.equal(journalAtSwap.state, 'VALIDATED', `${swapName}/${command}: journal phase remains VALIDATED`);
-          assert.deepEqual(h!.store.getMigration('pi-xai'), journalAtSwap, `${swapName}/${command}: journal stays unchanged`);
-          assert.deepEqual(readFileSync(h!.authPath), nativeBefore, `${swapName}/${command}: native auth stays untouched`);
-        };
-
-        assert.equal(h!.mig.commit().state, 'QLB_OWNED', `${swapName}: v2 publication ignores the unpublishable legacy staging swap`);
-        assert.equal(isPiPlaceholder(JSON.parse(readFileSync(h!.authPath, 'utf8')).xai), true, `${swapName}: placeholder follows the v2 owner entry`);
-        assert.equal(JSON.parse(readFileSync(ownerMapPath(h!), 'utf8')).providers.xai.mode, 'qlb', `${swapName}: shared map owns xai`);
-      } finally {
-        h.cleanup();
-      }
-    }
-  });
-
   it('T-OD6-13c resume finishes a claim-rename crash before a pre-commit rollback marker and preserves K_m', async () => {
     const kc = new DeleteTrackingKeychain();
     const h = setup('xai', kc);
@@ -5492,7 +5439,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
   it('no stage can create a bare-id Codex takeover after activation', () => {
     const h = setup('openai-codex');
     try {
-      const staged = stageGenericGrant(h.store, h.kc, 'openai-codex', h.authPath, 'openai-codex', h.ownerPath);
+      const staged = createSingleGrantMigration(h.store, h.kc, 'openai-codex', h.authPath, h.ownerPath, 'openai-codex').stage();
       const db = (h.store as unknown as { db: import('node:sqlite').DatabaseSync }).db;
       assert.equal(staged.state, 'MIRRORED');
       assert.equal(db.prepare("SELECT 1 FROM accounts WHERE id = 'fixture-account'").get(), undefined);
@@ -5506,18 +5453,11 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
     } finally { h.cleanup(); }
   });
 
-  it('stageGenericGrant helper stages xai without modifying the fixture file', () => {
+  it('stage stages xai without modifying the fixture file', () => {
     const h = setup('xai');
     try {
       const before = readFileSync(h.authPath);
-      const staged = stageGenericGrant(
-        h.store,
-        h.kc,
-        'xai',
-        h.authPath,
-        'xai',
-        h.ownerPath,
-      );
+      const staged = createSingleGrantMigration(h.store, h.kc, 'xai', h.authPath, h.ownerPath, 'xai').stage();
       assert.equal(staged.state, 'MIRRORED');
       assert.ok(readFileSync(stagingOwnerPath(join(h.dir, 'qlb-owner.json'), 'xai'), 'utf8').length > 0);
       assert.deepEqual(readFileSync(h.authPath), before);

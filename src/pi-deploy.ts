@@ -60,10 +60,6 @@ export function piRedactTarget(home: string): string {
   return join(piSharedSrcDir(home), 'redact.ts');
 }
 
-export function piOwnerDocumentTarget(home: string): string {
-  return join(piSharedSrcDir(home), 'pi-owner-document.ts');
-}
-
 export function piDeploymentDigest(extension: string, redact: string, ownerDocument: string): string {
   return createHash('sha256')
     .update(releaseDigest(extension))

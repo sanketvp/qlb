@@ -51,7 +51,7 @@ export interface CodexStopContext {
 
 export type CodexLatchRead =
   | { state: 'clear' }
-  | { state: 'set'; newestStopId: number; stopIds: number[] }
+  | { state: 'set'; newestStopId: number }
   | { state: 'unreadable'; reason: string };
 
 const STAGE_STATUSES: ReadonlySet<string> = new Set<StageStatus>(['pass', 'not-yet', 'stop']);
@@ -98,7 +98,7 @@ export function readCodexLatch(store: Pick<Store, 'readCodexStageLog'>): CodexLa
     case 'unknown':
       return { state: 'unreadable', reason: latch.reason };
     case 'latched':
-      return { state: 'set', newestStopId: latch.newestStopId, stopIds: latch.stopIds };
+      return { state: 'set', newestStopId: latch.newestStopId };
     default:
       return { state: 'clear' };
   }

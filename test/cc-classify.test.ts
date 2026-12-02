@@ -1,13 +1,11 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) —
-// tests/test_switcher.py::{TestProvenanceGuard,TestSelfSwitchProvenance,TestUuidConflictClassification,TestDegradedReadProvenance}
+// tests/test_switcher.py::{TestProvenanceGuard,TestUuidConflictClassification}
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
   classifyOutgoingCredential,
-  decideSelfSwitchAction,
-  mayConsumeCredential,
   prefetchLiveIdentity,
   type ClassifyClaudeSlot,
   type PrefetchedLiveIdentity,
@@ -143,27 +141,5 @@ describe('Claude outgoing credential classification (K4 / AC5)', () => {
       readLive: async () => live,
       resolveProfile: async () => ({ uuid: 'uuid-a', email: 'a@example.test', organizationUuid: 'org-a' }),
     }), prefetch(live, { uuid: 'uuid-a', email: 'a@example.test', organizationUuid: 'org-a' }));
-  });
-
-  it('keeps a diverged self-switch a no-op when the identity is unresolved', () => {
-    const live = credential('diverged');
-    assert.equal(decideSelfSwitchAction({ outgoing: accountA, liveCredential: live, provenance: prefetch(live, null) }), 'noop-diverged');
-  });
-
-  it('keeps a self-switch a no-op when Phase-B bytes differ from the resolved Phase-A bytes', () => {
-    const phaseALive = credential('self-phase-a');
-    const phaseBLive = credential('self-phase-b');
-    assert.equal(
-      decideSelfSwitchAction({
-        outgoing: accountA,
-        liveCredential: phaseBLive,
-        provenance: prefetch(phaseALive, { uuid: 'uuid-a', email: 'a@example.test', organizationUuid: 'org-a' }),
-      }),
-      'noop-diverged',
-    );
-  });
-
-  it('never permits a degraded read to spend a refresh token', () => {
-    assert.equal(mayConsumeCredential({ degraded: true }), false);
   });
 });

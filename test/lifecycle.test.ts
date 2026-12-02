@@ -19,7 +19,6 @@ import {
   drillRowsPresent,
   commitCutover,
   extendWindow,
-  isOperational,
   lifecycleCheck,
   markDrillBegan,
   markDrillDone,
@@ -286,7 +285,6 @@ describe('lifecycle (AC49)', () => {
       assert.equal(assertAdmitted(store, 'auto:dry-run').ok, true);
       const db = new DatabaseSync(store.dbPath);
       try { db.prepare("UPDATE lifecycle SET state = 'retired'").run(); } finally { db.close(); }
-      assert.equal(isOperational(phase(store).state), true);
       assert.equal(assertAdmitted(store, 'gate').ok, true);
       assert.equal(assertAdmitted(store, 'switch:manual').ok, true);
       assert.equal(assertAdmitted(store, 'auto').ok, true);

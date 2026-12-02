@@ -72,11 +72,6 @@ export type ClassifiedOutgoingCredential =
     foreignSlotId: null;
   };
 
-export interface CredentialReadProvenance {
-  /** A Keychain-fallback read may be a consumed predecessor and cannot be spent. */
-  degraded: boolean;
-}
-
 /** The Step-5 own-family identity: refresh-token lineage, independent of shared fields or JSON order. */
 export function sameCredentialLineage(left: string | null, right: string): boolean {
   if (left == null) return false;
@@ -220,27 +215,3 @@ export function classifyOutgoingCredential(
   return { kind: 'foreign', foreignSlotId: slot.accountId };
 }
 
-/**
- * Deliberately stricter than the oracle: a resolved Phase-A profile result
- * reconciles only when its bytes equal the Phase-B live read. Callers must
- * pass those fresh Phase-B bytes as `liveCredential`, not the Phase-A bytes.
- */
-export function decideSelfSwitchAction(input: {
-  outgoing: ClassifyClaudeSlot;
-  liveCredential: string | null;
-  provenance: PrefetchedLiveIdentity;
-}): 'noop' | 'noop-diverged' | 'reconcile' {
-  // The upstream keeps an unreadable or empty live store as a no-op rather
-  // than overwriting it with an unverified backup.
-  if (!input.liveCredential || input.outgoing.credential === input.liveCredential || sameCredentialLineage(input.outgoing.credential, input.liveCredential)) {
-    return 'noop';
-  }
-  return input.provenance.resolved === null || input.provenance.liveCredential !== input.liveCredential
-    ? 'noop-diverged'
-    : 'reconcile';
-}
-
-/** Degraded Keychain-fallback bytes may be served/adopted, never consumed. */
-export function mayConsumeCredential(provenance: CredentialReadProvenance): boolean {
-  return !provenance.degraded;
-}

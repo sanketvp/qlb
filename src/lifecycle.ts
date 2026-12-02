@@ -145,10 +145,6 @@ export function phase(store: Pick<Store, 'dbPath'>): LifecycleRow {
   return withDb(store, phaseForConnection);
 }
 
-export function isOperational(state: LifecycleState): boolean {
-  return state === 'cutover' || state === 'retired';
-}
-
 /** Full lifecycle admission precedes locks and journal reconciliation (S43/S59).
  * pi rollback keeps its historical phase availability, so it checks only the
  * retirement fence before and again inside its retirement lock. */
@@ -260,20 +256,6 @@ export function beginRetirementFence(store: Store): LifecycleResult {
     : { ok: false, code: 'retirement-fence-state-lost', row: phase(store) };
 }
 
-/** Clear the C-swap restore fence only after the plist is restored. */
-export function clearCswapRestorePending(store: Store): LifecycleResult {
-  const current = phase(store);
-  if (!['rolled-back', 'aborted'].includes(current.state) || current.note !== CSWAP_RESTORE_PENDING) {
-    return { ok: false, code: 'cswap-restore-state-lost', row: current };
-  }
-  const changed = withDb(store, (db) => db.prepare(
-    "UPDATE lifecycle SET note = NULL WHERE id = ? AND state IN ('rolled-back', 'aborted') AND note = ?",
-  ).run(current.id, CSWAP_RESTORE_PENDING).changes);
-  return changed === 1
-    ? { ok: true, row: phase(store) }
-    : { ok: false, code: 'cswap-restore-state-lost', row: phase(store) };
-}
-
 /** The retirement journal is durable before this terminal fence is cleared. */
 export function clearRetirementFence(store: Store): LifecycleResult {
   const current = phase(store);
@@ -290,13 +272,6 @@ export function clearRetirementFence(store: Store): LifecycleResult {
 
 export function retirementLockPath(stateDir: string): string {
   return join(stateDir, 'journal', 'retire-cswap.json.lock');
-}
-
-export function assertRetirementFenceClear(store: Store): LifecycleResult {
-  const current = phase(store);
-  return current.note === RETIREMENT_IN_PROGRESS
-    ? { ok: false, code: RETIREMENT_IN_PROGRESS, row: current }
-    : { ok: true, row: current };
 }
 
 /** Pi rollback is phase-independent but must wait for either active mutation marker. */
