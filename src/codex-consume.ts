@@ -637,13 +637,13 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   // KTD7: the one check every refresh request passes; adoption above never sends one.
   const latchCheck = latchRefusal(options);
   if (latchCheck) return { status: 'stop-latched', latchCheck };
+  assertHeld(options);
   try { options.slots.assertHelperUsable?.(); } catch {
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: 'helper-unusable' }, now);
     return { status: 'transient' };
   }
 
   let response: CodexRefreshResponse;
-  assertHeld(options);
   try {
     response = await options.transport(buildRefreshRequest(refreshToken, refreshReasonFor(options.trigger)));
   } catch {
