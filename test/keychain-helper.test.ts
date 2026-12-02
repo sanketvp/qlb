@@ -665,7 +665,8 @@ describe('Swift Keychain helper trust path', () => {
     const runs = {
       'exit 0 after its timeout': [{ status: 0, stdout: '', stderr: fixture, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) }, /codesign timed out after 5 s; retry/],
       'killed by a signal': [{ status: null, signal: 'SIGKILL' as const }, /codesign was stopped by SIGKILL; retry/],
-      'failed to start': [{ status: null, error: Object.assign(new Error('spawnSync ENOENT'), { code: 'ENOENT' }) }, /codesign failed to run \(ENOENT\); retry/],
+      'failed to start': [{ status: null, error: Object.assign(new Error('spawnSync EACCES'), { code: 'EACCES' }) }, /codesign failed to run \(EACCES\); retry/],
+      'not installed': [{ status: null, error: Object.assign(new Error('spawnSync /usr/bin/codesign ENOENT'), { code: 'ENOENT' }) }, /^helper check unavailable: codesign not found$/],
       'spawn threw': ['throw', /codesign failed to run \(Error\); retry/],
     } as const;
     try {
