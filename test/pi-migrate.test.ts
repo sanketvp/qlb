@@ -1489,6 +1489,20 @@ describe('Pi migration S58 credential-first barrier', () => {
     } finally { fs.writeFileSync = realWriteFileSync; h.cleanup(); }
   });
 
+  it('leaves the lock that replaced its own untouched when refresh finds its record gone', () => {
+    const h = setup();
+    try {
+      const lock = `${h.paths.authJsonPath}.lock`;
+      const old = new Date(Date.now() - 60_000);
+      assert.throws(() => withPiAuthLock(h.paths.authJsonPath, (refresh) => {
+        replaceLockWithLiveHolder(h.paths.authJsonPath, 'holder-b');
+        utimesSync(lock, old, old);
+        refresh();
+      }), (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost');
+      assert.ok(Math.abs(statSync(lock).mtimeMs - old.getTime()) < 1, 'the replacing lock keeps its age');
+    } finally { h.cleanup(); }
+  });
+
   it('keeps the lock while a slower stale-lock taker briefly adds its record before backing off', () => {
     const h = setup();
     try {
