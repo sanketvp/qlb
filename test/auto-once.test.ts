@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -1088,8 +1088,15 @@ describe('qlb auto --dry-run with a WAL but no shared-memory file (SAN-257)', ()
     return { root, home, dbPath };
   }
 
-  async function dryRun(home: string): Promise<ProcessResult> {
-    return collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home)));
+  async function dryRun(home: string, env: NodeJS.ProcessEnv = {}): Promise<ProcessResult> {
+    return collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, env)));
+  }
+
+  function linkTo(root: string, dbPath: string): string {
+    const link = join(root, 'linked', 'qlb.db');
+    mkdirSync(join(root, 'linked'));
+    symlinkSync(dbPath, link);
+    return link;
   }
 
   it('refuses, and changes no file, when the WAL holds frames it cannot read', async () => {
@@ -1101,6 +1108,30 @@ describe('qlb auto --dry-run with a WAL but no shared-memory file (SAN-257)', ()
       const result = await dryRun(f.home);
       assert.equal(result.code, 3, result.stdout);
       assert.match(result.stderr, /refused: dry-run-wal-unreadable/);
+      assert.deepEqual(snapshot(f.home), before);
+    } finally { close(f.root); }
+  });
+
+  it('refuses through a symlinked store path, whose sidecars sit beside the real file', async () => {
+    const f = storeWithWal((wal) => wal);
+    try {
+      const before = snapshot(f.root);
+      const result = await dryRun(f.home, { QLB_DB_PATH: linkTo(f.root, f.dbPath) });
+      assert.equal(result.code, 3, result.stdout);
+      assert.match(result.stderr, /refused: dry-run-wal-unreadable/);
+      const after = snapshot(f.root);
+      after.delete(join('linked', 'qlb.db'));
+      assert.deepEqual(after, before);
+    } finally { close(f.root); }
+  });
+
+  it('qlb claude threshold will not show settings from a checkpoint that misses WAL frames', async () => {
+    const f = storeWithWal((wal) => wal);
+    try {
+      const before = snapshot(f.home);
+      const result = await collect(start(['claude', 'threshold'], testEnv(f.home)));
+      assert.notEqual(result.code, 0, result.stdout);
+      assert.match(result.stderr, /qlb\.db-shm/);
       assert.deepEqual(snapshot(f.home), before);
     } finally { close(f.root); }
   });
@@ -1130,6 +1161,24 @@ describe('qlb auto --dry-run with a WAL but no shared-memory file (SAN-257)', ()
       const stored = () => [dbPath, `${dbPath}-wal`].map((path) => readFileSync(path).toString('hex'));
       const before = stored();
       const result = await dryRun(home);
+      assert.equal(result.code, 3, result.stdout);
+      assert.match(result.stderr, /refused: undo-in-progress/);
+      assert.deepEqual(stored(), before);
+    } finally { writer.close(); close(root); }
+  });
+
+  it('reads a live writer\'s WAL through a symlinked store path', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-dry-live-'));
+    const home = join(root, 'home');
+    const { dbPath } = defaultConfig(home);
+    openStore(dbPath).close();
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA wal_autocheckpoint = 0');
+      writer.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('undoing', 1)").run();
+      const stored = () => [dbPath, `${dbPath}-wal`].map((path) => readFileSync(path).toString('hex'));
+      const before = stored();
+      const result = await dryRun(home, { QLB_DB_PATH: linkTo(root, dbPath) });
       assert.equal(result.code, 3, result.stdout);
       assert.match(result.stderr, /refused: undo-in-progress/);
       assert.deepEqual(stored(), before);
