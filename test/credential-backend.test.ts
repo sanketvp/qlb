@@ -384,7 +384,7 @@ describe('Linux encrypted-file backend', () => {
     });
   }
 
-  it('every credential write syncs the directory holding the store directory, so a retry finishes an earlier failed sync', (t) => {
+  it('creating the store directory syncs the directory that holds it', (t) => {
     const parent = mkdtempSync(join(tmpdir(), 'qlb-linux-parent-'));
     const backend = new LinuxEncryptedFileBackend({ dir: join(parent, 'credentials') });
     const fs = require('node:fs') as typeof import('node:fs');
@@ -396,8 +396,20 @@ describe('Linux encrypted-file backend', () => {
       return fsyncSync(fd);
     });
     backend.setSync('qlb-test-parent', 'acct', 'first');
-    backend.setSync('qlb-test-parent', 'acct', 'second');
-    assert.equal(parentSyncs, 2);
+    assert.ok(parentSyncs >= 1);
+  });
+
+  it('a store whose parent directory cannot be listed still takes a refreshed credential, as main did', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'qlb-linux-parent-'));
+    const backend = new LinuxEncryptedFileBackend({ dir: join(parent, 'credentials') });
+    backend.setSync('qlb-test-parent', 'acct', 'old-token');
+    chmodSync(parent, 0o311);
+    try {
+      backend.setSync('qlb-test-parent', 'acct', 'rotated-successor');
+      assert.equal(backend.getSync('qlb-test-parent', 'acct'), 'rotated-successor');
+    } finally {
+      chmodSync(parent, 0o700);
+    }
   });
 
   it('a filesystem that refuses chmod keeps the credential and warns, as main did', (t) => {

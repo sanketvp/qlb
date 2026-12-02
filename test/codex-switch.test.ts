@@ -1837,6 +1837,18 @@ describe('Codex switch journal v2', () => {
     } finally { rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('a first journal write under the owner lock syncs the parent of every directory it creates', async () => {
+    const h = journalHarness();
+    try {
+      const synced: string[] = [];
+      const options = { ...h.options, fsyncDirectory: (dir: string) => { synced.push(dir); } };
+      await withCodexSwitchJournalOwner(options, () => { writeCodexSwitchJournal(journalFixture(h.root), options); });
+      for (const dir of [dirname(h.journalDir), dirname(dirname(h.journalDir)), h.root]) {
+        assert.ok(synced.includes(dir), `${dir} is synced (synced: ${synced.join(', ')})`);
+      }
+    } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('a conditional delete or mark with another attempt id leaves the file', async () => {
     const h = journalHarness();
     try {

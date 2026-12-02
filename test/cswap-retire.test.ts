@@ -35,10 +35,6 @@ function failFsync(t: TestContext, kind: 'file' | 'directory', code: string): vo
   });
 }
 
-function failDirectoryFsync(t: TestContext, code: string): void {
-  failFsync(t, 'directory', code);
-}
-
 function fixture(): {
   root: string;
   store: ReturnType<typeof openStore>;
@@ -842,7 +838,7 @@ describe('qlb retire cswap (AC22 retire)', () => {
   it('a journal directory that cannot be synced stops retirement before any effect (SAN-260)', async (t) => {
     const f = fixture();
     try {
-      failDirectoryFsync(t, 'EINVAL');
+      failFsync(t, 'directory', 'EINVAL');
       const result = await retireCswap(f.store, f.deps).catch((error: unknown) => error);
       assert.notEqual((result as { ok?: boolean }).ok, true);
       assert.deepEqual(f.calls, []);
@@ -915,7 +911,7 @@ describe('qlb retire cswap (AC22 retire)', () => {
         config: { ...defaultConfig(f.root), dbPath: f.store.dbPath }, loadConfig: () => defaultConfig(f.root), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [] };
       const archive = join(f.root, 'cswap-retired.tar.gz');
       writeFileSync(archive, 'archive');
-      failDirectoryFsync(t, 'EINVAL');
+      failFsync(t, 'directory', 'EINVAL');
       assert.throws(() => productionDependencies(f.store, ctx, unavailableCswapAgent, () => []).fsyncArchive!(archive), { code: 'EINVAL' });
     } finally { f.cleanup(); }
   });

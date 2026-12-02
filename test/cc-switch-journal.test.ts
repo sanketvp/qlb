@@ -71,6 +71,16 @@ function cleanup(h: Harness): void { rmSync(h.root, { recursive: true, force: tr
 function rawJournal(h: Harness): string { return readFileSync(claudeSwitchJournalPath(h.options), 'utf8'); }
 
 describe('Claude switch journal (K5-2)', () => {
+  it('creating the journal syncs the directory that holds the journal directory', async () => {
+    const h = harness();
+    try {
+      const synced: string[] = [];
+      const options = { ...h.options, fsyncDirectory: (dir: string) => { synced.push(dir); } };
+      await withClaudeSwitchJournalOwner(options, () => { createClaudeSwitchJournal(h.journal, options); });
+      assert.ok(synced.includes(h.root), `the journal directory's parent is synced (synced: ${synced.join(', ')})`);
+    } finally { cleanup(h); }
+  });
+
   it('a journal round-trips at mode 0600 in a 0700 directory and contains no byte of the fixture credential (access or refresh token)', () => {
     const h = harness();
     try {
