@@ -8,10 +8,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { openStore, openStoreConnection, readOnlySchemaRefusal } from '../src/store';
 
-// Each fixture is a store a past build left behind (scripts/store-schema-fixtures.mjs).
-// golden.json is what origin/main fd9524e made of each one; rewrite it only from
-// a build whose schema behaviour is the intended one:
-//   QLB_TEST_WRITE_STORE_SCHEMA_GOLDEN=1 node --test dist-test/test/store-schema-equivalence.test.js
 const fixtures = join(__dirname, '..', '..', 'test-support', 'fixtures', 'store-schema');
 const goldenPath = join(fixtures, 'golden.json');
 const writeGolden = process.env.QLB_TEST_WRITE_STORE_SCHEMA_GOLDEN === '1';
@@ -75,18 +71,22 @@ function read(dbPath: string, window: [number, number]): { userVersion: number; 
   }
 }
 
+function openOnce(dbPath: string): string | null {
+  try {
+    openStore(dbPath).close();
+    return null;
+  } catch (error) {
+    return (error as Error).message.replaceAll(join(dbPath, '..'), '<dir>');
+  }
+}
+
 function openTwice(dbPath: string): { outcome: Outcome; schema: SchemaEntry[] } {
   const refusalBefore = refusal(dbPath);
   const start = Date.now();
-  let openError: string | null = null;
-  try {
-    openStore(dbPath).close();
-  } catch (error) {
-    openError = (error as Error).message.replaceAll(join(dbPath, '..'), '<dir>');
-  }
+  const openError = openOnce(dbPath);
   const first = read(dbPath, [start, Date.now()]);
   const firstBackups = backupCount(dbPath);
-  try { openStore(dbPath).close(); } catch { /* the first open already recorded any error */ }
+  assert.equal(openOnce(dbPath), openError, 'a second open fails the same way');
   const second = read(dbPath, [start, Date.now()]);
   assert.deepEqual(second, first, 'a second open changes nothing');
   return {
@@ -111,7 +111,6 @@ function storeFrom(sql: string): string {
   return dbPath;
 }
 
-/** A crashed live store: `extra` was committed to the WAL and never checkpointed. */
 function walStoreFrom(sql: string, extra: string): string {
   const source = storeFrom(sql);
   const writer = new DatabaseSync(source);
