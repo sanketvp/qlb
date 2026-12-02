@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -7,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { credentialWithRefresh } from './support/claude-fixtures';
+import { credentialWithRefresh } from '../test-support/claude-fixtures';
 
 import { defaultHeldLocks, isQlbProcessCommand, restoreCswap, runUndoCswapCommand, type TerminalHandBack } from '../src/commands/undo-cswap';
 import { undoIncompleteCheck } from '../src/checks/undo-incomplete';
@@ -19,7 +20,7 @@ import { MockKeychain } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { claudePaths } from '../src/cc-paths';
 import { claudeLockPaths } from '../src/cc-locks';
-import { FileKeychain } from './support/file-keychain';
+import { FileKeychain } from '../test-support/file-keychain';
 import { runPiGate } from '../src/pi-gate';
 import { undoLineageMatchCheck } from '../src/checks/undo-lineage-match';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
@@ -39,7 +40,7 @@ import { recordStash } from '../src/unclaimed-index';
 import { FlockHelperExitedError, productionTryAcquireLock } from '../src/cswap-agent';
 
 const OWNER = { pid: 1, lstart: 'Sat Oct 25 12:00:00 2025' };
-const support = join(__dirname, '..', '..', 'test', 'support');
+const support = join(__dirname, '..', '..', 'test-support');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { buildV4Store } = require(join(support, 'v4-fixture.cjs')) as {
   buildV4Store: (path: string, rows?: Array<Record<string, unknown>>) => string;

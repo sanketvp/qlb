@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
