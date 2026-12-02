@@ -26,11 +26,14 @@ export type CodesignSpawn = (
 };
 
 export class CodesignIncompleteError extends Error {
-  constructor(detail: string) {
-    super(`helper check incomplete: codesign ${detail}; retry`);
+  constructor(message: string) {
+    super(message);
     this.name = 'CodesignIncompleteError';
   }
 }
+
+const retryable = (detail: string): CodesignIncompleteError =>
+  new CodesignIncompleteError(`helper check incomplete: codesign ${detail}; retry`);
 
 function completedCodesign(spawn: CodesignSpawn, args: string[]): ReturnType<CodesignSpawn> {
   let result: ReturnType<CodesignSpawn>;
@@ -38,12 +41,13 @@ function completedCodesign(spawn: CodesignSpawn, args: string[]): ReturnType<Cod
     // SIGKILL: spawnSync waits for the child to exit, so a child that ignores SIGTERM would outlive the bound.
     result = spawn('/usr/bin/codesign', args, { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS, killSignal: 'SIGKILL' });
   } catch (error) {
-    throw new CodesignIncompleteError(`failed to run (${error instanceof Error ? error.name : typeof error})`);
+    throw retryable(`failed to run (${error instanceof Error ? error.name : typeof error})`);
   }
   const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === 'ETIMEDOUT') throw new CodesignIncompleteError(`timed out after ${CODESIGN_TIMEOUT_MS / 1_000} s`);
-  if (result.error) throw new CodesignIncompleteError(`failed to run (${code ?? result.error.name})`);
-  if (result.signal || result.status === null) throw new CodesignIncompleteError(`was stopped by ${result.signal ?? 'an unknown signal'}`);
+  if (code === 'ENOENT') throw new CodesignIncompleteError('helper check unavailable: codesign not found');
+  if (code === 'ETIMEDOUT') throw retryable(`timed out after ${CODESIGN_TIMEOUT_MS / 1_000} s`);
+  if (result.error) throw retryable(`failed to run (${code ?? result.error.name})`);
+  if (result.signal || result.status === null) throw retryable(`was stopped by ${result.signal ?? 'an unknown signal'}`);
   return result;
 }
 
