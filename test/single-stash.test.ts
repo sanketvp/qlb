@@ -1,5 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -300,6 +301,36 @@ describe('single-grant stash store', () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  for (const [shape, text] of [
+    ['complete', JSON.stringify({ credential: oauthCredential('successor', 'successor-refresh', NOW + 60_000), consumedFp: lineage('before-refresh') })],
+    ['partial', '{"credential":{"acc'],
+  ] as const) {
+    it(`leaves a running writer's ${shape} temp alone and refuses adoption until that writer ends`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+      const keychain = new StashFailingKeychain();
+      const current = oauthCredential('before', 'before-refresh');
+      const stashId = 'running-writer';
+      const writer = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+      try {
+        await recordStash(root(home), {
+          provider: 'xai', accountId: 'default', stashId, consumedFp: lineage('before-refresh'), location: 'file', createdAt: NOW,
+        });
+        mkdirSync(join(root(home), 'xai'), { recursive: true, mode: 0o700 });
+        const temporary = join(root(home), 'xai', `${stashId}.json.tmp.${writer.pid}.0123456789abcdef`);
+        writeFileSync(temporary, text, { mode: 0o600 });
+
+        await assert.rejects(adoptStashedSuccessor('xai', current, keychain, { home }), /stash-unreadable/);
+
+        assert.equal(readFileSync(temporary, 'utf8'), text);
+        assert.equal(existsSync(join(root(home), 'xai', `${stashId}.json`)), false);
+        assert.equal((await listStashes(root(home), 'xai', 'default')).length, 1);
+      } finally {
+        writer.kill();
+        await rm(home, { recursive: true, force: true });
+      }
+    });
+  }
 
   it('defers a present but corrupt stash rather than treating it as an orphan', async () => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));

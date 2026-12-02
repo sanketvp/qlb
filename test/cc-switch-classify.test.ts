@@ -32,7 +32,8 @@ async function fixture(options: {
   const paths = claudePaths({ home, env });
   mkdirSync(paths.configHome, { recursive: true });
   const backend = new MockKeychain();
-  const slots = new ClaudeSlots({ backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(root, 'unclaimed'), now: () => NOW });
+  const repository = new InMemoryClaudeSlotRepository();
+  const slots = new ClaudeSlots({ backend, repository, stashDir: join(root, 'unclaimed'), now: () => NOW });
   const [first, second] = twoSlotFixture(credential('a'), credential('b'));
   await slots.createSlot(first);
   await slots.createSlot(second);
@@ -70,7 +71,7 @@ async function fixture(options: {
     stashTimestamp: () => 'k9-unclaimed',
     injectFailStep: options.injectFailStep,
   };
-  return { backend, slots, paths, deps, rows, relogins, commits, active: () => active, input: { to: 'account-b', trigger: 'manual', probeVerdict: options.probeVerdict } };
+  return { backend, slots, repository, paths, deps, rows, relogins, commits, active: () => active, input: { to: 'account-b', trigger: 'manual', probeVerdict: options.probeVerdict } };
 }
 
 async function slotCredentials(subject: Awaited<ReturnType<typeof fixture>>) {
@@ -242,9 +243,9 @@ describe('Claude switch classification routing (K9)', () => {
   it('own-rotated adopts with evidence oracle, own-family with evidence lineage, unresolved with null evidence', async () => {
     const ownFamily = JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access-a-rotated', refreshToken: 'fixture-refresh-a', expiresAt: NOW + 3_600_001 } });
     const cases = [
-      { kind: 'own-rotated', live: credential('own-rotated'), resolveProfile: async () => ({ uuid: 'account-a', email: 'a@example.test', organizationUuid: 'org-a' }), evidence: 'oracle' },
-      { kind: 'own-family', live: ownFamily, resolveProfile: async () => null, evidence: 'lineage' },
-      { kind: 'unresolved', live: credential('unresolved'), resolveProfile: async () => null, evidence: null },
+      { kind: 'own-rotated', live: credential('own-rotated'), resolveProfile: async () => ({ uuid: 'account-a', email: 'a@example.test', organizationUuid: 'org-a' }), evidence: 'oracle', recorded: ['oracle'] },
+      { kind: 'own-family', live: ownFamily, resolveProfile: async () => null, evidence: 'lineage', recorded: [] },
+      { kind: 'unresolved', live: credential('unresolved'), resolveProfile: async () => null, evidence: null, recorded: [null] },
     ] as const;
 
     for (const scenario of cases) {
@@ -260,6 +261,8 @@ describe('Claude switch classification routing (K9)', () => {
 
       assert.equal(result.outgoingKind, scenario.kind);
       assert.deepEqual(writes, [{ evidence: scenario.evidence }], scenario.kind);
+      assert.deepEqual(subject.repository.transitions.filter((row) => row.cause === 'adopt').map((row) => row.evidence),
+        scenario.recorded, `${scenario.kind} records its evidence in the lineage log`);
     }
   });
 

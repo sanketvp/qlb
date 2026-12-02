@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { link, open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -106,6 +106,12 @@ function dbRows(path: string): { slot: Record<string, unknown> | undefined; acco
   } finally {
     db.close();
   }
+}
+
+function deadPid(): number {
+  const child = spawnSync(process.execPath, ['-e', '']);
+  assert.ok(child.pid);
+  return child.pid;
 }
 
 describe('Codex slots and import-active', () => {
@@ -1123,6 +1129,25 @@ describe('Codex stash file fallback durability', () => {
       });
     });
 
+    it(`${writer.name} that cannot be published is found by a later pass once its writer has ended`, async (t) => {
+      await withRefusingKeychain(async ({ root, keychain, slots }) => {
+        await writer.reserve(root);
+        failPublication(t, root);
+        await assert.rejects(writer.write(slots));
+        t.mock.restoreAll();
+        const [temporary] = bodyFiles(root);
+        renameSync(join(root, temporary), join(root, temporary.replace(`.tmp.${process.pid}.`, `.tmp.${deadPid()}.`)));
+
+        const later = new CodexSlots({ keychain, stashDir: root });
+        if (writer.name === 'a reserved stash') {
+          assert.deepEqual(await later.ensureUnclaimedStash(successor, 3), { stashId: 'reserved-stash-unknown', created: false });
+        } else {
+          assert.equal((await later.findStashedSuccessor(accountId, successorFp))?.document.tokens.refresh_token, successor.tokens.refresh_token);
+        }
+        assert.deepEqual(bodyFiles(root).filter((name) => !name.endsWith('.json')), []);
+      });
+    });
+
     it(`${writer.name} never removes a temp file another writer created`, async (t) => {
       await withRefusingKeychain(async ({ root, slots }) => {
         await writer.reserve(root);
@@ -1168,6 +1193,45 @@ describe('Codex stash file fallback durability', () => {
       });
     }
   }
+
+  it('a successor search in the writing process waits out a body still being written', async (t) => {
+    await withRefusingKeychain(async ({ root, keychain, slots }) => {
+      const fsPromises = require('node:fs/promises') as { link: typeof link };
+      const originalLink = fsPromises.link;
+      let searched: Promise<unknown> | undefined;
+      t.mock.method(fsPromises, 'link', async (...args: Parameters<typeof link>) => {
+        if (!searched && dirname(String(args[1])) === root) {
+          searched = new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp).catch((error: Error) => error.message);
+          await searched;
+        }
+        await originalLink(...args);
+      });
+
+      assert.deepEqual(await slots.stashUnclaimedDurably('in-flight', successor, successorFp, accountId), { stashId: 'in-flight', location: 'file' });
+      assert.equal(await searched, 'unclaimed credential unavailable');
+    });
+  });
+
+  it('a stash whose writer is still running keeps its row and temp, and the successor search fails closed', async (t) => {
+    await withRefusingKeychain(async ({ root, keychain, slots }) => {
+      failPublication(t, root);
+      await assert.rejects(slots.stashUnclaimedDurably('running-stash', successor, successorFp, accountId));
+      t.mock.restoreAll();
+      const writer = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+      try {
+        const [left] = bodyFiles(root);
+        const temporary = left.replace(`.tmp.${process.pid}.`, `.tmp.${writer.pid}.`);
+        renameSync(join(root, left), join(root, temporary));
+
+        await assert.rejects(new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp), /unavailable/);
+
+        assert.equal(readFileSync(join(root, temporary), 'utf8'), body);
+        assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.stashId), ['running-stash']);
+      } finally {
+        writer.kill();
+      }
+    });
+  });
 
   for (const writer of fallbackWriters) {
     it(`${writer.name} never overwrites a body that appears first, nor reports it as its own`, async () => {
@@ -1347,6 +1411,21 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
       assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.location), ['file']);
       const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);
       assert.equal(found?.document.tokens.refresh_token, 'successor');
+    });
+  });
+
+  it('a finished writer\'s row-less temp is left unpublished, so Anthropic discovery never reads it as its own', async () => {
+    await withStashRoot(async ({ root, slots }) => {
+      const stashId = '2026-12-02T10-57-08.719Z-123-0123456789abcdef01234567';
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+      const temporary = join(root, `.${stashId}.tmp.${deadPid()}.0123456789abcdef`);
+      writeFileSync(temporary, JSON.stringify({ credential: successor, consumedFp }), { mode: 0o600 });
+
+      assert.equal(await slots.findStashedSuccessor(accountId, consumedFp), null);
+
+      assert.equal(existsSync(join(root, `${stashId}.json`)), false);
+      assert.equal(existsSync(temporary), true);
+      assert.equal(await anthropicReader(root).newestUnusedIdentityStash('account-a'), null);
     });
   });
 

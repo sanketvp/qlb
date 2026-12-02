@@ -1,11 +1,13 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { listStashes, recordStash, removeStash } from '../src/unclaimed-index';
+import * as fsPromises from 'node:fs/promises';
+
+import { listStashes, recordStash, recoverStashTemps, removeStash, writeStashBody } from '../src/unclaimed-index';
 
 describe('unclaimed stash index', () => {
   it('still rejects a colon in a NEW stash id', async () => {
@@ -116,13 +118,50 @@ describe('unclaimed stash index', () => {
       assert.ok(synced.includes(join(root, 'index')), `its parent is synced (synced: ${synced.join(', ')})`);
     });
 
-    it('a retry whose re-sync fails reports the sync failure, never that the row exists', async () => {
+    it('a retry whose re-sync fails still answers that the row exists, and warns', async (t) => {
+      const warnings = t.mock.method(console, 'warn', () => {});
       const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-'));
       await recordStash(root, entry, { directorySync: async () => {} });
       await assert.rejects(
-        recordStash(root, entry, { directorySync: async () => { throw new Error('fixture directory sync failure'); } }),
-        (error: NodeJS.ErrnoException) => error.code !== 'EEXIST' && /fixture directory sync failure/.test(error.message),
+        recordStash(root, { ...entry, location: 'keychain', consumedFp: 'sha256:lineage-b' }, {
+          directorySync: async () => { throw Object.assign(new Error('fixture directory sync failure'), { code: 'EIO' }); },
+        }),
+        { code: 'EEXIST' },
       );
+      assert.deepEqual(await listStashes(root, 'openai-codex'), [entry]);
+      assert.ok(warnings.mock.callCount() >= 1);
     });
+
+    it('a retry whose temp row cannot be removed still answers that the row exists', async (t) => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-'));
+      await recordStash(root, entry, { directorySync: async () => {} });
+      const promises = require('node:fs/promises') as { rm: typeof fsPromises.rm };
+      const { rm } = promises;
+      t.mock.method(promises, 'rm', async (path: string, options: { force?: boolean }) => {
+        if (path.includes('.json.tmp.')) throw Object.assign(new Error('fixture rm failure'), { code: 'EIO' });
+        await rm(path, options);
+      });
+
+      await assert.rejects(recordStash(root, { ...entry, consumedFp: 'sha256:lineage-b' }, { directorySync: async () => {} }), { code: 'EEXIST' });
+      assert.deepEqual(await listStashes(root, 'openai-codex'), [entry]);
+    });
+  });
+  it('a pass in the writing process leaves a temp alone while it is being written, then the write publishes it', async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-')), 'xai');
+    let running: Map<string, number> | undefined;
+    const files = {
+      ...fsPromises,
+      link: async (from: string, to: string) => {
+        running = await recoverStashTemps(dir, { ownerFinished: () => true, isComplete: () => true });
+        assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith('.json')), []);
+        await fsPromises.link(from, to);
+      },
+    };
+
+    await writeStashBody(dir, 'in-flight', '{"body":true}', { files });
+
+    assert.deepEqual(running, new Map([['in-flight', process.pid]]));
+    assert.equal(readFileSync(join(dir, 'in-flight.json'), 'utf8'), '{"body":true}');
+    assert.deepEqual(readdirSync(dir), ['in-flight.json']);
   });
 });
