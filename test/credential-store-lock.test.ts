@@ -1,0 +1,151 @@
+import '../test-support/runtime-guard';
+import assert from 'node:assert/strict';
+import childProcess = require('node:child_process');
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+
+import { LinuxEncryptedFileBackend } from '../src/credential-backends';
+
+const SERVICE = 'qlb-test-credkey';
+const CHILD = join(process.cwd(), 'dist-test', 'test-support', 'credkey-child.js');
+const LOST_KEY = /credential key file .*\.credkey is missing but .*credentials-linux\.json holds saved credentials.*restore/;
+
+const lockLeftovers = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('.credkey.lock') || name.startsWith('.qlb-.credkey.'));
+
+describe('Linux credential store: lost key (SAN-271)', () => {
+  it('a missing key beside saved credentials is refused on read and save, and neither file changes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-lostkey-'));
+    new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'saved', 'saved-credential');
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    const store = readFileSync(backend.filePath);
+    rmSync(backend.keyPath);
+
+    assert.throws(() => backend.getSync(SERVICE, 'saved'), LOST_KEY);
+    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), LOST_KEY);
+
+    assert.equal(existsSync(backend.keyPath), false);
+    assert.deepEqual(readFileSync(backend.filePath), store);
+  });
+
+  it('a missing key beside a credentials file that cannot be parsed is refused, and no key is created', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-lostkey-garbled-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    writeFileSync(backend.filePath, '{"version":1,"algo":"aes-256-gcm","items":{', { mode: 0o600 });
+
+    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), LOST_KEY);
+    assert.throws(() => backend.getSync(SERVICE, 'acct'), LOST_KEY);
+
+    assert.equal(existsSync(backend.keyPath), false);
+    assert.equal(readFileSync(backend.filePath, 'utf8'), '{"version":1,"algo":"aes-256-gcm","items":{');
+  });
+
+  it('a missing key beside a credentials file with no credentials left gets a new key, and the next save decrypts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-lostkey-empty-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'gone', 'old-credential');
+    backend.deleteSync(SERVICE, 'gone');
+    rmSync(backend.keyPath);
+
+    backend.setSync(SERVICE, 'acct', 'credential');
+
+    assert.equal(readFileSync(backend.keyPath).length, 32);
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+  });
+});
+
+describe('Linux credential store: concurrent saves (SAN-271)', () => {
+  const start = (args: string[]) => {
+    const child = childProcess.spawn(process.execPath, [CHILD, ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    const done = new Promise<number | null>((resolveExit) => child.on('close', (code) => resolveExit(code)));
+    return { done, stderr: () => stderr };
+  };
+
+  const runTogether = async (dir: string, jobs: Array<{ account: string; value: string; op: 'set' | 'delete' }>) => {
+    const barrier = join(dir, 'go');
+    const filePath = join(dir, 'credentials-linux.json');
+    const children = jobs.map((job, index) => {
+      const ready = join(dir, `ready-${index}`);
+      return { ready, ...start(['race', dir, filePath, job.value, ready, barrier, job.account, job.op]) };
+    });
+    while (!children.every((child) => existsSync(child.ready))) await new Promise((r) => setTimeout(r, 5));
+    writeFileSync(barrier, '');
+    for (const child of children) assert.equal(await child.done, 0, child.stderr());
+  };
+
+  it('8 processes saving different accounts at once all land, and every one decrypts', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-saves-'));
+      const accounts = Array.from({ length: 8 }, (_, index) => `acct-${index}`);
+      await runTogether(dir, accounts.map((account) => ({ account, value: `credential-${account}`, op: 'set' })));
+
+      const reader = new LinuxEncryptedFileBackend({ dir });
+      for (const account of accounts) assert.equal(reader.getSync(SERVICE, account), `credential-${account}`, `round ${round}`);
+      assert.deepEqual(lockLeftovers(dir), []);
+    }
+  });
+
+  it('4 deletes and 4 saves at once: every delete sticks and every save lands', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-mixed-'));
+      const seed = new LinuxEncryptedFileBackend({ dir });
+      for (let index = 0; index < 4; index += 1) seed.setSync(SERVICE, `old-${index}`, `old-credential-${index}`);
+
+      await runTogether(dir, [
+        ...Array.from({ length: 4 }, (_, index) => ({ account: `old-${index}`, value: '', op: 'delete' as const })),
+        ...Array.from({ length: 4 }, (_, index) => ({ account: `new-${index}`, value: `new-credential-${index}`, op: 'set' as const })),
+      ]);
+
+      const reader = new LinuxEncryptedFileBackend({ dir });
+      for (let index = 0; index < 4; index += 1) {
+        assert.throws(() => reader.getSync(SERVICE, `old-${index}`), /item not found/, `round ${round}`);
+        assert.equal(reader.getSync(SERVICE, `new-${index}`), `new-credential-${index}`, `round ${round}`);
+      }
+    }
+  });
+});
+
+describe('Linux credential store: killed saves (SAN-271)', () => {
+  it('a kill at any step of a save leaves the old store or the new one, and the next save goes ahead with nothing left behind', () => {
+    let completed = false;
+    let killed = 0;
+    for (let step = 1; step <= 300 && !completed; step += 1) {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-kill-'));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      backend.setSync(SERVICE, 'saved', 'saved-credential');
+
+      const child = childProcess.spawnSync(
+        process.execPath,
+        [CHILD, 'crash-at', dir, backend.filePath, 'new-credential', String(step), '22', 'acct'],
+        { encoding: 'utf8' },
+      );
+      completed = child.status === 0;
+      if (!completed) {
+        assert.equal(child.signal, 'SIGKILL', `step ${step}: ${child.stderr}`);
+        killed += 1;
+      }
+
+      const reader = new LinuxEncryptedFileBackend({ dir });
+      assert.equal(reader.getSync(SERVICE, 'saved'), 'saved-credential', `step ${step}`);
+      if (completed) assert.equal(reader.getSync(SERVICE, 'acct'), 'new-credential');
+      else {
+        try {
+          assert.equal(reader.getSync(SERVICE, 'acct'), 'new-credential', `step ${step}`);
+        } catch (err) {
+          assert.match((err as Error).message, /item not found/, `step ${step}`);
+        }
+      }
+
+      const begun = performance.now();
+      backend.setSync(SERVICE, 'next', `after-step-${step}`);
+      assert.ok(performance.now() - begun < 2_000, `step ${step}: the next save waited on a dead holder`);
+      assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'next'), `after-step-${step}`);
+      assert.deepEqual(lockLeftovers(dir), [], `step ${step}`);
+    }
+    assert.equal(completed, true);
+    assert.ok(killed > 5);
+  });
+});

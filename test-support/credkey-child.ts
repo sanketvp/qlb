@@ -5,7 +5,7 @@ import { LinuxEncryptedFileBackend } from '../src/credential-backends';
 
 type Fs = { -readonly [K in keyof typeof fs]: (typeof fs)[K] };
 
-const [mode, dir, filePath, value, ready, barrier] = process.argv.slice(2);
+const [mode, dir, filePath, value, ready, barrier, account = 'acct', op = 'set'] = process.argv.slice(2);
 const mutableFs = fs as Fs;
 const real = { ...fs };
 const pause = new Int32Array(new SharedArrayBuffer(4));
@@ -64,4 +64,6 @@ if (mode === 'crash-at') {
   waitFor(barrier);
 }
 
-new LinuxEncryptedFileBackend({ dir, filePath }).setSync('qlb-test-credkey', 'acct', value);
+const backend = new LinuxEncryptedFileBackend({ dir, filePath });
+if (op === 'delete') backend.deleteSync('qlb-test-credkey', account);
+else backend.setSync('qlb-test-credkey', account, value);
