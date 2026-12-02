@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
 import type { AccountSnapshot, BucketReading, Confidence } from '../src/types';
 import { openStore } from '../src/store';
 import { snapshotsFromStore, resolveFromSnapshots } from '../src/resolve';
@@ -639,5 +639,19 @@ describe('qlb resolve — Codex account ownership', () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe('qlb resolve — fixture clock', () => {
+  before(() => { mock.timers.enable({ apis: ['Date'], now: Date.now() + 6 * 60_000 }); });
+  after(() => { mock.timers.reset(); });
+
+  it('fixture readings stay fresh when the run outlasts the freshness window', () => {
+    const store = openStore(':memory:');
+    seed(store, 'A', { '5h': reading(100), '7d': reading(100) });
+    const decision = resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: snapshotsFromStore(store, 'anthropic'), store });
+    assert.equal(decision.ok, false);
+    if (!decision.ok) assert.equal(decision.error, 'EXHAUSTED');
+    store.close();
   });
 });
