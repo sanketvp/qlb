@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -27,6 +27,15 @@ describe('Linux credential store: lost key (SAN-271)', () => {
 
     assert.equal(existsSync(backend.keyPath), false);
     assert.deepEqual(readFileSync(backend.filePath), store);
+  });
+
+  it('a short key beside saved credentials is refused with the same remedy', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-shortkey-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
+    writeFileSync(backend.keyPath, Buffer.alloc(16), { mode: 0o600 });
+
+    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), /\.credkey is not 32 bytes but .*credentials-linux\.json holds saved credentials.*restore/);
   });
 
   it('a missing key beside a credentials file that cannot be parsed is refused, and no key is created', () => {
@@ -109,6 +118,20 @@ describe('Linux credential store: concurrent saves (SAN-271)', () => {
 });
 
 describe('Linux credential store: killed saves (SAN-271)', () => {
+  it('a lock whose holder pid now belongs to a different running process does not block saves', { skip: process.platform !== 'linux' && 'process start times come from /proc' }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-reused-pid-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync(SERVICE, 'saved', 'saved-credential');
+    mkdirSync(join(dir, '.credkey.lock'));
+    writeFileSync(join(dir, '.credkey.lock', `${process.pid}.${'0'.repeat(16)}`), '1');
+
+    const begun = performance.now();
+    backend.setSync(SERVICE, 'acct', 'credential');
+    assert.ok(performance.now() - begun < 2_000, 'the save waited on a holder whose pid was reused');
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+    assert.deepEqual(lockLeftovers(dir), []);
+  });
+
   it('a kill at any step of a save leaves the old store or the new one, and the next save goes ahead with nothing left behind', () => {
     let completed = false;
     let killed = 0;
