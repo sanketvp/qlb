@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -233,5 +233,39 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
     }
     assert.equal(completed, true);
     assert.ok(killed > 5);
+  });
+});
+
+describe('Linux credential store: modes (SAN-244)', () => {
+  it('a read restores the store directory to 0700', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-dir-mode-'));
+    new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'acct', 'credential');
+    chmodSync(dir, 0o755);
+
+    assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+  });
+
+  it('the lock owner file stays readable by its owner under a umask that removes owner read', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-owner-mode-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    const fs = require('node:fs') as typeof import('node:fs');
+    const { renameSync } = fs;
+    const ownerModes: number[] = [];
+    t.mock.method(fs, 'renameSync', ((from: string, to: string) => {
+      if (to === `${backend.keyPath}.lock`) {
+        for (const name of readdirSync(from)) ownerModes.push(statSync(join(from, name)).mode & 0o777);
+      }
+      return renameSync(from, to);
+    }) as typeof fs.renameSync);
+    const previous = process.umask(0o477);
+    try {
+      backend.setSync(SERVICE, 'acct', 'credential');
+    } finally {
+      process.umask(previous);
+    }
+    assert.ok(ownerModes.length > 0);
+    assert.deepEqual([...new Set(ownerModes)], [0o600]);
   });
 });
