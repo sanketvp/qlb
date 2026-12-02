@@ -373,6 +373,23 @@ describe('fixture cleanup', () => {
     assert.equal(alive, false, 'setup helper must not outlive teardown');
     await assertCaseQuiet(dir, port);
   });
+
+  it('reaps the wrapper\'s descendants when waiting for its exit times out', async () => {
+    const forkHelper = `const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+console.log(helper.pid);
+setInterval(() => {}, 1000);`;
+    const wrapper = spawnTracked(process.execPath, ['-e', forkHelper], {});
+    const out = collect(wrapper);
+    await waitFor(() => out.stdout.includes('\n'), 5_000, 'helper started');
+    const helper = Number(out.stdout.trim());
+    const alive = () => { try { process.kill(helper, 0); return true; } catch { return false; } };
+    try {
+      await assert.rejects(waitExit(wrapper, 100), /timeout waiting for exit/);
+      await waitFor(() => !alive(), 5_000, 'helper reaped');
+    } finally {
+      killPid(helper);
+    }
+  });
 });
 
 describe('wrapper / mutex / proxy lifecycle', () => {
