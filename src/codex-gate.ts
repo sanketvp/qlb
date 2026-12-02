@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import * as http from 'node:http';
-import { config } from './config';
+import { config, resolveCodexAuthPath } from './config';
 import { promisify } from 'node:util';
 
 import type { Store } from './store';
@@ -10,7 +10,6 @@ const execFileAsync = promisify(execFile);
 
 export const CODEX_GATE_CONFIG_KEY = 'codex_gate_result';
 export const CODEX_BACKEND_URL = 'https://chatgpt.com/backend-api/codex/responses';
-const AUTH_PATH = config.codexAuthJsonPath;
 
 export type GateVerdict = 'GO' | 'NO-GO';
 export type GateStepId = 'G0' | 'G1' | 'G2' | 'G3' | 'G4';
@@ -97,7 +96,7 @@ function stringClaim(payload: JsonObject | undefined, name: string): string | un
 }
 
 export async function readCodexAuthFromDisk(
-  path: string = AUTH_PATH,
+  path: string = resolveCodexAuthPath(process.env, config),
 ): Promise<CodexAuth | null> {
   try {
     const auth = JSON.parse(await readFile(path, 'utf8')) as unknown;
@@ -437,9 +436,10 @@ export async function sendCodexRequestDefault(
   body: unknown,
   _label: string,
 ): Promise<CodexGateHttpResponse> {
-  const auth = await readCodexAuthFromDisk();
+  const path = resolveCodexAuthPath(process.env, config);
+  const auth = await readCodexAuthFromDisk(path);
   if (!auth) {
-    throw new Error(`no valid Codex credentials in ${AUTH_PATH} (read-only)`);
+    throw new Error(`no valid Codex credentials in ${path} (read-only)`);
   }
   const res = await fetch(CODEX_BACKEND_URL, {
     method: 'POST',

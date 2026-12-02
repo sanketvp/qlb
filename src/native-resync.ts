@@ -20,7 +20,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 
 import { codexSlotIdFromAccessToken } from './codex-auth';
-import { isPiPlaceholder } from './pi-migrate';
+import { isPiPlaceholder } from './pi-placeholder';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { isCredentialNotFound } from './credential-backends';
 import { decodeJournalEvidence } from './migration-health';

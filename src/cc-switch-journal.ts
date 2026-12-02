@@ -1,15 +1,14 @@
-import { chmodSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, unlinkSync, writeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { type JsonObject } from './anthropic-oauth';
 import { type AutoswitchSwitchDecision } from './autoswitch';
 import { type ClaudeCredentialClassificationKind } from './cc-classify';
 import { type ClaudeSlot, type ClaudeSlotBackend } from './cc-slots';
-import { withProperLockfile, type HeldProperLockfile } from './cc-locks';
 import { isCredentialNotFound } from './credential-backends';
-import { atomicWriteText, errno, fsyncDirSync } from './fsutil';
-import { qlbHomeDir } from './home';
+import { errno } from './fsutil';
 import { QLB_KEYCHAIN_ACCOUNT } from './keychain';
+import { assertNotSymlink, switchJournalStore, type HeldSwitchJournalOwner, type SwitchJournalOptions, type SwitchJournalRead } from './switch-journal';
 
 const JOURNAL_FILE = 'switch-anthropic.json';
 const OWNER_LOCK_STALENESS_MS = 300_000;
@@ -25,7 +24,6 @@ const OUTGOING_KIND_ALLOWLIST: Record<ClaudeCredentialClassificationKind, true> 
 };
 const MAX_ATTEMPT_ID_LENGTH = 4 * 1024;
 const MAX_BINDING_JSON_BYTES = 16 * 1024;
-const journalOwnerHandle = Symbol('claude-switch-journal-owner');
 
 export type ClaudeSwitchDecision = {
   leftHeadroom: number | null;
@@ -68,10 +66,7 @@ export interface ClaudeSwitchJournal {
   owner: { pid: number; lstart: string };
 }
 
-export type ClaudeSwitchJournalRead =
-  | { state: 'absent' }
-  | { state: 'ok'; journal: ClaudeSwitchJournal }
-  | { state: 'malformed' };
+export type ClaudeSwitchJournalRead = SwitchJournalRead<ClaudeSwitchJournal>;
 
 export interface ClaudeSwitchJournalExpected {
   configPath: string;
@@ -89,25 +84,14 @@ export function validateClaudeSwitchJournalIdentity(
   return accountIds.has(journal.from) && accountIds.has(journal.to);
 }
 
-export interface ClaudeSwitchJournalPathOptions {
-  journalDir?: string;
-  home?: string;
-  env?: NodeJS.ProcessEnv;
-}
+export type ClaudeSwitchJournalPathOptions = Pick<SwitchJournalOptions, 'journalDir' | 'home' | 'env'>;
 
-export interface ClaudeSwitchJournalOptions extends ClaudeSwitchJournalPathOptions, ClaudeSwitchJournalExpected {
-  fsyncDirectory?: (path: string) => void;
+export interface ClaudeSwitchJournalOptions extends SwitchJournalOptions, ClaudeSwitchJournalExpected {
   /** Test seam run after the temporary journal is durable but before its exclusive link. */
   beforeCreatePublish?: () => void;
-  onOwnerLockCompromised?: (error: Error) => void;
 }
 
-/** Opaque capability valid only in withClaudeSwitchJournalOwner's callback. */
-export interface HeldClaudeSwitchJournalOwner {
-  readonly [journalOwnerHandle]: true;
-  readonly journalDir: string;
-  assertHeld(): void;
-}
+export type HeldClaudeSwitchJournalOwner = HeldSwitchJournalOwner<'anthropic'>;
 
 export class ClaudeSwitchJournalPresent extends Error {
   constructor() {
@@ -184,60 +168,20 @@ export function parseClaudeSwitchJournal(value: unknown, expected: ClaudeSwitchJ
   };
 }
 
-export function claudeSwitchJournalDir(options: ClaudeSwitchJournalPathOptions = {}): string {
-  return options.journalDir ?? join(options.home ?? qlbHomeDir(options.env), '.qlb', 'journal');
-}
-export function claudeSwitchJournalPath(options: ClaudeSwitchJournalPathOptions = {}): string {
-  return join(claudeSwitchJournalDir(options), JOURNAL_FILE);
-}
-export function claudeSwitchJournalOwnerLockPath(options: ClaudeSwitchJournalPathOptions = {}): string {
-  return `${claudeSwitchJournalPath(options)}.lock`;
-}
+const store = switchJournalStore<'anthropic', ClaudeSwitchJournal, ClaudeSwitchJournalOptions>({
+  provider: 'anthropic', file: JOURNAL_FILE, label: 'Claude switch journal', parse: parseClaudeSwitchJournal,
+  ownerLock: { timeoutMs: OWNER_LOCK_TIMEOUT_MS, stalenessMs: OWNER_LOCK_STALENESS_MS },
+});
 
-function assertNotSymlink(path: string, what: string): void {
-  try {
-    if (lstatSync(path).isSymbolicLink()) throw new Error(`${what} must not be a symlink`);
-  } catch (error) {
-    if (errno(error) !== 'ENOENT') throw error;
-  }
-}
-
-function assertJournalDirNotSymlink(options: ClaudeSwitchJournalPathOptions): string {
-  const dir = claudeSwitchJournalDir(options);
-  assertNotSymlink(dir, 'Claude switch journal directory');
-  try {
-    if (!lstatSync(dir).isDirectory()) throw new Error('Claude switch journal directory is not a directory');
-  } catch (error) {
-    if (errno(error) !== 'ENOENT') throw error;
-  }
-  return dir;
-}
-
-function ensureJournalDir(options: ClaudeSwitchJournalPathOptions): string {
-  const dir = assertJournalDirNotSymlink(options);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  assertNotSymlink(dir, 'Claude switch journal directory');
-  if (!lstatSync(dir).isDirectory()) throw new Error('Claude switch journal directory is not a directory');
-  chmodSync(dir, 0o700);
-  return dir;
-}
-
-/** Persist only parsed fields. All writes reject symlink paths and are followed by a directory fsync. */
-function persistClaudeSwitchJournal(journal: ClaudeSwitchJournal, options: ClaudeSwitchJournalOptions): void {
-  const parsed = parseClaudeSwitchJournal(journal, options);
-  if (parsed === null) throw new Error('Invalid Claude switch journal');
-  const dir = ensureJournalDir(options);
-  const path = claudeSwitchJournalPath({ ...options, journalDir: dir });
-  assertNotSymlink(path, 'Claude switch journal path');
-  atomicWriteText(path, `${JSON.stringify(parsed)}\n`, { mode: 0o600, followSymlinks: false });
-  (options.fsyncDirectory ?? fsyncDirSync)(dirname(path));
-}
+export const claudeSwitchJournalDir = store.dir;
+export const claudeSwitchJournalPath = store.path;
+export const claudeSwitchJournalOwnerLockPath = store.ownerLockPath;
 
 /** Create a new journal without ever replacing an existing entry. */
 export function createClaudeSwitchJournal(journal: ClaudeSwitchJournal, options: ClaudeSwitchJournalOptions): void {
   const parsed = parseClaudeSwitchJournal(journal, options);
   if (parsed === null) throw new Error('Invalid Claude switch journal');
-  const dir = ensureJournalDir(options);
+  const dir = store.ensureDir(options);
   const path = claudeSwitchJournalPath({ ...options, journalDir: dir });
   assertNotSymlink(path, 'Claude switch journal path');
   const temporary = join(dir, `.${JOURNAL_FILE}.${process.pid}.${randomUUID()}.tmp`);
@@ -259,18 +203,11 @@ export function createClaudeSwitchJournal(journal: ClaudeSwitchJournal, options:
     if (fd !== undefined) closeSync(fd);
     try { unlinkSync(temporary); } catch (error) { if (errno(error) !== 'ENOENT') throw error; }
   }
-  (options.fsyncDirectory ?? fsyncDirSync)(dirname(path));
+  store.fsync({ ...options, journalDir: dir });
 }
 
-/** Read a journal without treating corrupt, mismatched, or obsolete records as absent. */
 export function readClaudeSwitchJournal(options: ClaudeSwitchJournalOptions): ClaudeSwitchJournalRead {
-  try {
-    assertJournalDirNotSymlink(options);
-    const journal = parseClaudeSwitchJournal(JSON.parse(readFileSync(claudeSwitchJournalPath(options), 'utf8')), options);
-    return journal === null ? { state: 'malformed' } : { state: 'ok', journal };
-  } catch (error) {
-    return errno(error) === 'ENOENT' ? { state: 'absent' } : { state: 'malformed' };
-  }
+  return store.read(options);
 }
 
 type ClaudeSwitchJournalPatch = Partial<Pick<ClaudeSwitchJournal,
@@ -282,20 +219,13 @@ const PATCH_KEYS = new Set<string>([
   'configText', 'configWrittenHash', 'fromOauthAccount', 'credentialsWrittenHash', 'publishedAt', 'committed', 'closed',
 ]);
 
-function assertJournalOwner(held: HeldClaudeSwitchJournalOwner, options: ClaudeSwitchJournalPathOptions): void {
-  if (!held || held[journalOwnerHandle] !== true || held.journalDir !== claudeSwitchJournalDir(options)) {
-    throw new Error('Claude switch journal owner lock must be held');
-  }
-  held.assertHeld();
-}
-
 /** Read-modify-write only the progress fields while holding the owner capability. */
 export function updateClaudeSwitchJournal(
   held: HeldClaudeSwitchJournalOwner,
   patch: ClaudeSwitchJournalPatch,
   options: ClaudeSwitchJournalOptions,
 ): ClaudeSwitchJournal {
-  assertJournalOwner(held, options);
+  store.assertOwner(held, options);
   if (!isRecord(patch) || Object.keys(patch).some((key) => !PATCH_KEYS.has(key))) {
     throw new Error('Claude switch journal patch contains immutable fields');
   }
@@ -311,53 +241,30 @@ export function updateClaudeSwitchJournal(
     && patch.committed !== current.journal.committed) throw new Error('Claude switch journal committed marker cannot be cleared or changed');
   const next = parseClaudeSwitchJournal({ ...current.journal, ...patch }, options);
   if (next === null) throw new Error('Invalid Claude switch journal update');
-  assertJournalOwner(held, options);
-  persistClaudeSwitchJournal(next, options);
+  store.assertOwner(held, options);
+  store.persist(next, options);
   return next;
 }
 
 /** Delete is safe to retry and requires the same owner capability as an update. */
 export function deleteClaudeSwitchJournal(held: HeldClaudeSwitchJournalOwner, options: ClaudeSwitchJournalOptions): void {
-  assertJournalOwner(held, options);
-  assertJournalDirNotSymlink(options);
-  let deleted = false;
-  try {
-    unlinkSync(claudeSwitchJournalPath(options));
-    deleted = true;
-  } catch (error) {
-    if (errno(error) !== 'ENOENT') throw error;
-  }
-  if (deleted) {
-    try { (options.fsyncDirectory ?? fsyncDirSync)(claudeSwitchJournalDir(options)); } catch { /* best-effort durability */ }
+  store.assertOwner(held, options);
+  if (store.unlink(options)) {
+    try { store.fsync(options); } catch { /* best-effort durability */ }
   }
 }
 
-/** Serialize journal mutations and fail closed if a stale holder was taken over. */
 export async function withClaudeSwitchJournalOwner<T>(
   options: ClaudeSwitchJournalOptions,
   fn: (held: HeldClaudeSwitchJournalOwner) => Promise<T> | T,
 ): Promise<T> {
-  const journalDir = ensureJournalDir(options);
-  return withProperLockfile(claudeSwitchJournalOwnerLockPath({ ...options, journalDir }), {
-    timeoutMs: OWNER_LOCK_TIMEOUT_MS,
-    stalenessMs: OWNER_LOCK_STALENESS_MS,
-    onCompromised: (error) => { options.onOwnerLockCompromised?.(error); },
-  }, async (proper: HeldProperLockfile) => {
-    const held: HeldClaudeSwitchJournalOwner = {
-      [journalOwnerHandle]: true,
-      journalDir,
-      assertHeld: () => proper.assertNotCompromised(),
-    };
-    const result = await fn(held);
-    held.assertHeld();
-    return result;
-  });
+  return store.withOwner(options, fn);
 }
 
 /** Observe an owner lock without acquiring or removing it. */
 export function probeClaudeSwitchJournalOwner(options: ClaudeSwitchJournalPathOptions = {}): 'held' | 'free' {
   try {
-    assertJournalDirNotSymlink(options);
+    store.assertDir(options);
     const stat = lstatSync(claudeSwitchJournalOwnerLockPath(options));
     return stat.isDirectory() && Date.now() - stat.mtimeMs < OWNER_LOCK_STALENESS_MS ? 'held' : 'free';
   } catch {
