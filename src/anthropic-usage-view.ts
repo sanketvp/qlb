@@ -217,6 +217,7 @@ export function anthropicStoreSnapshots(
           ? {
             accountId: slot.accountId, provider: 'anthropic', label, buckets,
             ...(failedProviderAttemptAfterReadings(observed, row) ? { failed: true } : {}),
+            ...(observed['5h'] === undefined ? { noFiveHourLimit: true as const } : {}),
           }
           : { accountId: slot.accountId, provider: 'anthropic', label, buckets: {}, error: 'unavailable' },
         row,

@@ -231,11 +231,15 @@ describe('QLB-owned Anthropic store projection', () => {
       poll('unknown', NOW_S, { '5h': null, '7d': 40 });
       poll('measured', NOW_S, { '5h': 12, '7d': 40 });
       poll('expired', NOW_S - 7200, { '7d': 40 });
-      const ids = ['ultra', 'changed', 'unknown', 'measured', 'expired', 'never'];
+      poll('reset', NOW_S - 60, { '7d': 40 });
+      store.upsertSnapshot('reset', '5h', {
+        usedPct: 90, resetAt: (NOW_S - 1) * 1000, fetchedAt: (NOW_S - 60) * 1000, source: 'provider-poll', confidence: 'authoritative',
+      });
+      const ids = ['ultra', 'changed', 'unknown', 'measured', 'expired', 'reset', 'never'];
       const flags = Object.fromEntries(anthropicStoreSnapshots(ids.map((id) => slot(id)), store, NOW_S).snapshots
         .map((snapshot) => [snapshot.accountId, snapshot.noFiveHourLimit]));
       assert.deepEqual(flags, {
-        ultra: true, changed: true, unknown: undefined, measured: undefined, expired: undefined, never: undefined,
+        ultra: true, changed: true, unknown: undefined, measured: undefined, expired: undefined, reset: undefined, never: undefined,
       });
     } finally {
       store.close();
