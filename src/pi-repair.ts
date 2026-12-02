@@ -3,17 +3,17 @@ import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 
-import { atomicWriteText, isAbsent } from './fsutil';
+import { atomicWriteText, fsyncDirSync, isAbsent } from './fsutil';
 import { qlbHomeDir } from './home';
 import { keepReplacedPiAuth, replacedPiAuthDir } from './pi-auth-backup';
 import { readPiPlaceholder } from './pi-gate';
-import { underAuthLock, withPiAuthLock, type AuthLockTiming } from './pi-migrate';
+import { PI_AUTH_LOCK_STALE_MS, PI_AUTH_SYMLINK_CHAIN, underAuthLock, withPiAuthLocks, type AuthLockTiming } from './pi-migrate';
 import { mayLieInside, piPlaceholder, resolvePiAuthLockPaths, type PiPlaceholderRefusal, type PiPlaceholderVerdict, type RepairablePiFault } from './pi-placeholder';
 
 export const PI_REPAIR_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding'] as const;
 export type PiRepairProvider = (typeof PI_REPAIR_PROVIDERS)[number];
 
-export type PiRepairRefusal = PiPlaceholderRefusal | 'auth-json-changed';
+export type PiRepairRefusal = PiPlaceholderRefusal | 'auth-json-changed' | typeof PI_AUTH_SYMLINK_CHAIN;
 
 export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider): string {
   switch (code) {
@@ -28,6 +28,7 @@ export function piRepairAdvice(code: PiRepairRefusal, provider: PiRepairProvider
     case 'auth-json-number-inexact':
       return `a rewrite would change a number in Pi's auth.json; correct that number, then run qlb pi repair ${provider}`;
     case 'auth-json-changed': return `Pi's auth.json moved or changed during the repair and was not written; run qlb pi repair ${provider} again`;
+    case PI_AUTH_SYMLINK_CHAIN: return `point Pi's auth.json directly at the real file, then run qlb pi repair ${provider}`;
   }
 }
 
@@ -46,17 +47,6 @@ export function piRepairPaths(piAuthJsonPath: string, home = qlbHomeDir()): PiRe
 
 function holdsBytes(path: string, bytes: Buffer): boolean {
   try { return readFileSync(path).equals(bytes); } catch { return false; }
-}
-
-/**
- * Pi before 1.5.1 locks the auth.json path and later versions lock its link
- * target, so a symlinked file needs both. Pi treats its own lock as live for 30 s.
- */
-function withPiAuthLocks<T>(authPath: string, target: string, fn: (refresh: () => void) => T, timing: AuthLockTiming): T {
-  const held = { staleMs: 35_000, ...timing };
-  return withPiAuthLock(authPath, (refreshLink) => target === authPath
-    ? fn(refreshLink)
-    : withPiAuthLock(target, (refreshTarget) => fn(() => { refreshLink(); refreshTarget(); }), held), held);
 }
 
 class AuthJsonChanged extends Error {}
@@ -83,7 +73,7 @@ export function repairPiPlaceholder(
   const { path, target } = lockPaths;
   const unmoved = () => isDeepStrictEqual(resolvePiAuthLockPaths(authPath), lockPaths);
 
-  return underAuthLock((locked, fn) => withPiAuthLocks(locked, target, fn, timing), path, (refresh) => {
+  return underAuthLock((locked, fn) => withPiAuthLocks({ path: locked, target }, fn, { staleMs: PI_AUTH_LOCK_STALE_MS + 5_000, ...timing }), path, (refresh) => {
     if (!unmoved()) return { state: 'refused', code: 'auth-json-changed' };
     const { verdict, key, auth, bytes } = readPiPlaceholder(db, provider, dirname(path), paths.home, target);
     if (verdict.kind !== 'repairable') return withoutRepair(verdict);
@@ -98,7 +88,7 @@ export function repairPiPlaceholder(
       && (verdict.code === 'auth-json-missing' ? isAbsent(target) : holdsBytes(target, bytes));
     try {
       atomicWriteText(target, `${JSON.stringify({ ...auth, [key]: piPlaceholder() }, null, 2)}\n`, {
-        mode: 0o600, followSymlinks: false, reportEveryFailure: true,
+        mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: fsyncDirSync,
         beforeRename: () => {
           refresh();
           if (!unchanged()) throw new AuthJsonChanged('auth-json-changed');
