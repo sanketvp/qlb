@@ -104,7 +104,6 @@ export async function fsyncDirectory(path: string, options: UnclaimedIndexWriteO
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
-/** Persist a row's name in its provider directory and the provider directory's name in `index`. */
 async function syncRowDirectories(dir: string, options: UnclaimedIndexWriteOptions): Promise<void> {
   await fsyncDirectory(dir, options);
   await fsyncDirectory(dirname(dir), options);
@@ -132,8 +131,8 @@ async function writeEntry(path: string, contents: string, options: UnclaimedInde
     await chmod(path, 0o600);
     await syncRowDirectories(dir, options);
   } catch (error) {
-    // The row may be one an earlier attempt linked but could not sync.
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') await syncRowDirectories(dir, options);
+    const foundExistingRow = (error as NodeJS.ErrnoException).code === 'EEXIST';
+    if (foundExistingRow) await syncRowDirectories(dir, options);
     throw error;
   } finally {
     await rm(temporary, { force: true });

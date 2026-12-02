@@ -1305,7 +1305,7 @@ export class Migration {
   private writePoolAnthropicPlaceholder(): void {
     const auth = this.readPoolAuthForPublication();
     auth.anthropic = piPlaceholder();
-    atomicWriteText(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, syncDirectory: this.fsyncDirectory });
+    atomicWriteText(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
   }
 
   /** Whether resume must finish the only permitted v1-to-v2 conversion window. */
@@ -2781,7 +2781,7 @@ export class Migration {
 
   private writeStagingOwnerFile(owner: OwnerFile): void {
     atomicWriteText(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n', {
-      mode: 0o600, followSymlinks: false, syncDirectory: this.fsyncDirectory,
+      mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: this.fsyncDirectory,
     });
   }
 
@@ -3203,11 +3203,7 @@ export class Migration {
       || STATE_RANK[current.state] >= STATE_RANK.QLB_OWNED) return;
     const authKey = this.singleGrantAuthKey();
     const auth = this.readSingleGrantAuth();
-    if (isPiPlaceholder(auth[authKey])) {
-      // An earlier attempt may have published the placeholder and then failed to sync it.
-      this.fsyncDirectory(dirname(publishTarget(this.poolFilePath)));
-      return;
-    }
+    if (isPiPlaceholder(auth[authKey])) return this.resyncPlaceholderLeftByEarlierAttempt();
     const cycle = this.ensureAuthBackupCycle();
     const existing = readPiAuthBackup(this.poolFilePath, authKey);
     if (existing?.cycleId === cycle) {
@@ -3250,7 +3246,11 @@ export class Migration {
   private writeSingleGrantPlaceholder(authKey: string): void {
     const auth = this.readSingleGrantAuth();
     auth[authKey] = piPlaceholder();
-    atomicWriteText(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, syncDirectory: this.fsyncDirectory });
+    atomicWriteText(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
+  }
+
+  private resyncPlaceholderLeftByEarlierAttempt(): void {
+    this.fsyncDirectory(dirname(publishTarget(this.poolFilePath)));
   }
 
   private preCommitRollback(): MigrationStatus {

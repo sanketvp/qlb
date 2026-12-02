@@ -25,7 +25,7 @@ import { describe, it } from 'node:test';
 
 type Fsutil = {
   atomicWriteBytes(path: string, data: Uint8Array, options?: { mode?: number; followSymlinks?: boolean }): number;
-  atomicWriteText(path: string, text: string, options?: { mode?: number; followSymlinks?: boolean; syncDirectory?: (dir: string) => void }): number;
+  atomicWriteText(path: string, text: string, options?: { mode?: number; followSymlinks?: boolean; reportEveryFailure?: boolean; syncDirectory?: (dir: string) => void }): number;
   fsyncDirSync(dir: string, platform?: NodeJS.Platform): void;
   fsyncDirIfSupported(dir: string): void;
   publishTarget(path: string): string;
@@ -226,6 +226,7 @@ describe('fsutil atomic publish primitives', () => {
     symlinkSync(join(real, 'config.json'), join(dir, 'config.json'));
     const synced: Array<[string, string]> = [];
     fsutil.atomicWriteText(join(dir, 'config.json'), 'new', {
+      reportEveryFailure: true,
       syncDirectory: (path) => { synced.push([path, readFileSync(join(real, 'config.json'), 'utf8')]); },
     });
     assert.deepEqual(synced, [[realpathSync.native(real), 'new']]);
@@ -234,6 +235,7 @@ describe('fsutil atomic publish primitives', () => {
   it('a durable write that cannot sync its directory fails with the file published and no temp left', () => withFixture((dir) => {
     const target = join(dir, 'config.json');
     assert.throws(() => fsutil.atomicWriteText(target, 'new', {
+      reportEveryFailure: true,
       syncDirectory: () => { throw Object.assign(new Error('fixture directory sync failure'), { code: 'EIO' }); },
     }), { code: 'EIO' });
     assert.equal(readFileSync(target, 'utf8'), 'new');
@@ -244,7 +246,7 @@ describe('fsutil atomic publish primitives', () => {
     const target = join(dir, 'config.json');
     writeFileSync(target, 'old');
     t.mock.method(mutableFs, 'fsyncSync', () => { throw Object.assign(new Error('unsupported'), { code: 'EINVAL' }); });
-    assert.throws(() => fsutil.atomicWriteText(target, 'new', { syncDirectory: () => {} }), { code: 'EINVAL' });
+    assert.throws(() => fsutil.atomicWriteText(target, 'new', { reportEveryFailure: true, syncDirectory: () => {} }), { code: 'EINVAL' });
     assert.equal(readFileSync(target, 'utf8'), 'old');
   }));
 

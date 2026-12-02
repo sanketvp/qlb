@@ -548,8 +548,8 @@ describe('Codex publish wrapper and post-publish classifier — C6-14', () => {
     try {
       failFsync(t, 'directory', 'EINVAL');
       const result = await publishCodexAuth(join(root, 'auth.json'), document('target-refresh'));
-      assert.equal(result.stage, 'published');
-      assert.equal((result.stage === 'published' ? result.dirFsyncError as NodeJS.ErrnoException : undefined)?.code, 'EINVAL');
+      assert.ok(result.stage === 'published');
+      assert.equal((result.dirFsyncError as NodeJS.ErrnoException | undefined)?.code, 'EINVAL');
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
