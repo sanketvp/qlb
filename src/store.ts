@@ -320,15 +320,6 @@ function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
   return cols.some((c) => c.name === column);
 }
 
-function ensureDecisionColumnsOn(db: DatabaseSync): void {
-  if (!hasColumn(db, 'decisions', 'strategy')) {
-    db.exec('ALTER TABLE decisions ADD COLUMN strategy TEXT');
-  }
-  if (!hasColumn(db, 'decisions', 'provider')) {
-    db.exec('ALTER TABLE decisions ADD COLUMN provider TEXT');
-  }
-}
-
 const DECISION_SELECT = `id, ts, session, harness, requested_model, effort, served_model,
                 account_id, mode, reason, snapshot_json, strategy, provider`;
 
@@ -481,10 +472,19 @@ type BackupVerifier = (source: DatabaseSync, copy: DatabaseSync) => boolean;
 const LIFECYCLE_ONE_OPEN_INDEX_SQL = `CREATE UNIQUE INDEX lifecycle_one_open ON lifecycle ((1))
   WHERE state IN ('cutting-over','cutover','undoing','rolled-back','retired','aborted')`;
 
-// This is the authoritative v5 shape. Both migration DDL and pre-release-v5
-// completeness checks use it, so a newly added v5 column cannot be omitted
-// from the correction path.
-const V5_SCHEMA_DDL = `
+// sqlite_master keeps each statement's text, whitespace included.
+const CORE_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, provider TEXT, label TEXT, status TEXT, created_at INTEGER, grant_generation INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS snapshots (account_id TEXT, bucket TEXT, used_pct REAL, used REAL, limit_val REAL, remaining REAL, reset_at INTEGER, fetched_at INTEGER, source TEXT, confidence TEXT, PRIMARY KEY (account_id, bucket));
+  CREATE TABLE IF NOT EXISTS overrides (kind TEXT, account_id TEXT, session TEXT, until INTEGER);
+  CREATE TABLE IF NOT EXISTS poll_claims (account_id TEXT PRIMARY KEY, holder_id TEXT, claimed_at INTEGER, until INTEGER);
+  CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT);
+  CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, holder_pid INTEGER, holder_id TEXT, until INTEGER, generation INTEGER);
+  CREATE TABLE IF NOT EXISTS migrations (store TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL, detail_json TEXT);
+  CREATE TABLE IF NOT EXISTS policies (harness TEXT, virtual_model TEXT, real_model TEXT, effort TEXT, fallback_json TEXT, session_mode TEXT, created_at INTEGER, PRIMARY KEY (harness, virtual_model));
+`;
+
+const V5_TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, session TEXT, harness TEXT, requested_model TEXT, effort TEXT, served_model TEXT, account_id TEXT, mode TEXT, reason TEXT, snapshot_json TEXT, strategy TEXT, provider TEXT);
   CREATE TABLE IF NOT EXISTS claude_slots (account_id TEXT PRIMARY KEY, slot_num INTEGER UNIQUE, email TEXT, alias TEXT, org_uuid TEXT, config_json TEXT NOT NULL, fingerprint TEXT, prev_fingerprint TEXT, threshold REAL, dead INTEGER NOT NULL DEFAULT 0, dead_reason TEXT, dead_at INTEGER, healed_at INTEGER, added_at INTEGER NOT NULL, last_active_at INTEGER, source TEXT, archived_at INTEGER);
   CREATE TABLE IF NOT EXISTS codex_slots (account_id TEXT PRIMARY KEY, chatgpt_user_id TEXT NOT NULL, chatgpt_account_id TEXT NOT NULL, email TEXT, alias TEXT, fingerprint TEXT, prev_fingerprint TEXT, threshold REAL, last_refresh TEXT, dead INTEGER NOT NULL DEFAULT 0, dead_reason TEXT, dead_at INTEGER, healed_at INTEGER, pending_adopt INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL, last_active_at INTEGER, source TEXT, archived_at INTEGER);
@@ -502,6 +502,58 @@ const V5_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS pi_export_inventory_members (provider TEXT NOT NULL, target TEXT NOT NULL, slot_account_id TEXT, PRIMARY KEY (provider, target));
   CREATE TABLE IF NOT EXISTS codex_live_observations (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, identity TEXT, lineage_fp TEXT, by TEXT NOT NULL);
 `;
+
+const LATER_TABLES_SQL = `
+    CREATE TABLE IF NOT EXISTS usage_discrepancies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      observed_at INTEGER NOT NULL,
+      last_observed_at INTEGER NOT NULL,
+      account_id TEXT NOT NULL,
+      bucket TEXT NOT NULL,
+      source_class TEXT NOT NULL CHECK (source_class IN ('provider-direct','local','import','advisory')),
+      comparison_source_class TEXT CHECK (comparison_source_class IS NULL OR comparison_source_class IN ('provider-direct','local','import','advisory')),
+      provider_observed_at INTEGER,
+      comparison_observed_at INTEGER,
+      provider_value REAL,
+      comparison_value REAL,
+      tolerance REAL NOT NULL,
+      resolution TEXT NOT NULL CHECK (resolution IN ('provider-wins-discrepancy','provider-anomaly-unavailable'))
+    );
+    CREATE TABLE IF NOT EXISTS codex_stage_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      lifecycle_id INTEGER,
+      build_stamp TEXT,
+      flag_enabled INTEGER,
+      stage INTEGER,
+      evidence TEXT,
+      through_id INTEGER,
+      reason TEXT,
+      detail_json TEXT
+    );
+    CREATE TABLE IF NOT EXISTS codex_watch_verdicts (
+      switch_id INTEGER PRIMARY KEY,
+      verdict TEXT NOT NULL,
+      recorded_at INTEGER NOT NULL,
+      detail_json TEXT
+    );
+`;
+
+const LATER_INDEXES_SQL = `
+    CREATE UNIQUE INDEX IF NOT EXISTS usage_discrepancies_dedupe ON usage_discrepancies(
+      account_id, bucket, source_class,
+      COALESCE(comparison_source_class, ''),
+      COALESCE(provider_value, 1e308),
+      COALESCE(comparison_value, 1e308),
+      resolution
+    );
+    CREATE INDEX IF NOT EXISTS usage_discrepancies_last_observed_at ON usage_discrepancies(last_observed_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS codex_stage_events_latch_evidence
+      ON codex_stage_events(evidence) WHERE kind = 'latch-set';
+`;
+
+const STORE_TABLES_SQL = CORE_TABLES_SQL + V5_TABLES_SQL + LATER_TABLES_SQL;
 
 interface V5ColumnShape {
   name: string;
@@ -543,9 +595,9 @@ function splitColumnDefinitions(definitions: string): string[] {
   return parts;
 }
 
-function loadV5TableShapes(): Map<string, V5TableShape> {
+function loadTableShapes(sql: string): Map<string, V5TableShape> {
   const tables = new Map<string, V5TableShape>();
-  for (const match of V5_SCHEMA_DDL.matchAll(/CREATE TABLE IF NOT EXISTS (\w+) \(([\s\S]*?)\);/g)) {
+  for (const match of sql.matchAll(/CREATE TABLE IF NOT EXISTS (\w+) \(([\s\S]*?)\);/g)) {
     const [, name, definitions] = match;
     const parts = splitColumnDefinitions(definitions);
     const tablePrimaryKey = parts.find((definition) => /^PRIMARY KEY\s*\(/i.test(definition));
@@ -573,10 +625,31 @@ function loadV5TableShapes(): Map<string, V5TableShape> {
   return tables;
 }
 
-const v5TableShapes = loadV5TableShapes();
+const v5TableShapes = loadTableShapes(V5_TABLES_SQL);
+const storeTableShapes = loadTableShapes(STORE_TABLES_SQL);
 
-function requiredV5TableShapes(): Map<string, V5TableShape> {
-  return v5TableShapes;
+// An appended column lands last, so this order is part of the stored schema.
+const APPENDED_COLUMNS = ([
+  ['accounts', ['grant_generation']],
+  ['decisions', ['strategy', 'provider']],
+  ['usage_polls', ['poll_interval_s', 'codex_diag_class', 'codex_diag_http_status', 'codex_diag_endpoint', 'codex_diag_fallback_attempted', 'codex_diag_parser_shape', 'codex_diag_entitlement_evidence']],
+  ['claude_slots', ['archived_at']],
+  ['codex_slots', ['pending_adopt', 'archived_at']],
+  ['switch_log', ['injected', 'detail', 'published_at', 'committed_at']],
+  ['relogin_events', ['evidence', 'user_denied_at']],
+  ['lineage_log', ['evidence']],
+  ['lifecycle', ['drill_began_at', 'pre_fence_state']],
+  ['pi_export_targets', ['recorded_by']],
+] as const).flatMap(([table, names]) => names.map((name) => {
+  const column = storeTableShapes.get(table)?.columns.find((declared) => declared.name === name);
+  if (!column) throw new Error(`the store schema declares no ${table}.${name}`);
+  return { table, name, definition: column.definition };
+}));
+
+function appendMissingColumns(db: DatabaseSync): void {
+  for (const { table, name, definition } of APPENDED_COLUMNS) {
+    if (!hasColumn(db, table, name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+  }
 }
 
 function userTableCounts(db: DatabaseSync): Map<string, number> {
@@ -707,7 +780,7 @@ function tableMatchesV5Shape(db: DatabaseSync, table: string, shape: V5TableShap
 }
 
 function schemaNeedsV5Correction(db: DatabaseSync): boolean {
-  for (const [table, shape] of requiredV5TableShapes()) {
+  for (const [table, shape] of v5TableShapes) {
     const found = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     if (!found || !tableMatchesV5Shape(db, table, shape)) return true;
   }
@@ -1022,7 +1095,7 @@ const PROVIDERLESS_USAGE_POLLS_COLUMNS = new Set([
 ]);
 
 const PROVIDERLESS_USAGE_POLLS_SHAPE: V5TableShape = {
-  columns: requiredV5TableShapes().get('usage_polls')!.columns.filter(({ name }) => name !== 'provider'),
+  columns: v5TableShapes.get('usage_polls')!.columns.filter(({ name }) => name !== 'provider'),
   sql: `CREATE TABLE usage_polls (
     account_id TEXT NOT NULL, last_fetch_at INTEGER, last_attempt_at INTEGER, next_due_at INTEGER,
     poll_interval_s REAL, last_status TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
@@ -1114,7 +1187,7 @@ function assertProviderlessUsagePollsCanBeMigrated(db: DatabaseSync, verifiedBac
 /** Refusals detectable without writing must not create another backup on every open. */
 function preflightV5Correction(db: DatabaseSync, verifiedBackupPath: string): void {
   assertProviderlessUsagePollsCanBeMigrated(db, verifiedBackupPath);
-  for (const [table, shape] of requiredV5TableShapes()) {
+  for (const [table, shape] of v5TableShapes) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)
       || tableMatchesV5Shape(db, table, shape)
       // This pre-release shape is handled by the preserving provider migration above.
@@ -1168,7 +1241,7 @@ function preflightV5Correction(db: DatabaseSync, verifiedBackupPath: string): vo
 }
 
 function repairMissingV5Columns(db: DatabaseSync, verifiedBackupPath: string): void {
-  for (const [table, shape] of requiredV5TableShapes()) {
+  for (const [table, shape] of v5TableShapes) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) continue;
     if (tableMatchesV5Shape(db, table, shape)) continue;
     const plan = v5RepairPlan(db, table, shape);
@@ -1178,6 +1251,30 @@ function repairMissingV5Columns(db: DatabaseSync, verifiedBackupPath: string): v
     if (plan.requiresRebuild) rebuildV5Table(db, table, shape, plan.existing, verifiedBackupPath);
     else for (const column of plan.missing) db.exec(`ALTER TABLE ${quoteIdentifier(table)} ADD COLUMN ${column.definition}`);
   }
+}
+
+function convertProviderlessUsagePolls(db: DatabaseSync): void {
+  if (!hasTable(db, 'usage_polls') || hasColumn(db, 'usage_polls', 'provider')) return;
+  const rows = db.prepare('SELECT account_id FROM usage_polls').all() as Array<{ account_id: string }>;
+  const providerFor = db.prepare('SELECT provider FROM accounts WHERE id = ?');
+  const pollIntervalValue = hasColumn(db, 'usage_polls', 'poll_interval_s') ? 'poll_interval_s' : 'NULL';
+  db.exec(`
+        CREATE TABLE usage_polls_v5 (
+          provider TEXT NOT NULL, account_id TEXT NOT NULL,
+          -- Spec §3.2 usage_polls.poll_interval_s (D-B11).
+          last_fetch_at INTEGER, last_attempt_at INTEGER, next_due_at INTEGER, poll_interval_s REAL,
+          last_status TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+          backoff_until INTEGER, last_429_at INTEGER, held_until INTEGER, unpersisted_at INTEGER,
+          PRIMARY KEY (provider, account_id)
+        )
+      `);
+  const copy = db.prepare(`INSERT INTO usage_polls_v5 (provider, account_id, last_fetch_at, last_attempt_at, next_due_at, poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until, unpersisted_at)
+    SELECT ?, account_id, last_fetch_at, last_attempt_at, next_due_at, ${pollIntervalValue}, last_status, consecutive_failures, backoff_until, last_429_at, held_until, NULL FROM usage_polls WHERE account_id = ?`);
+  for (const row of rows) {
+    const provider = (providerFor.get(row.account_id) as { provider: string }).provider;
+    copy.run(provider, row.account_id);
+  }
+  db.exec('DROP TABLE usage_polls; ALTER TABLE usage_polls_v5 RENAME TO usage_polls');
 }
 
 function redactJsonText(value: string): string {
@@ -1200,72 +1297,11 @@ export function hasUsageDiscrepanciesTable(db: DatabaseSync): boolean {
   return hasTable(db, 'usage_discrepancies');
 }
 
-function ensureUsageDiscrepanciesTable(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS usage_discrepancies (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      observed_at INTEGER NOT NULL,
-      last_observed_at INTEGER NOT NULL,
-      account_id TEXT NOT NULL,
-      bucket TEXT NOT NULL,
-      source_class TEXT NOT NULL CHECK (source_class IN ('provider-direct','local','import','advisory')),
-      comparison_source_class TEXT CHECK (comparison_source_class IS NULL OR comparison_source_class IN ('provider-direct','local','import','advisory')),
-      provider_observed_at INTEGER,
-      comparison_observed_at INTEGER,
-      provider_value REAL,
-      comparison_value REAL,
-      tolerance REAL NOT NULL,
-      resolution TEXT NOT NULL CHECK (resolution IN ('provider-wins-discrepancy','provider-anomaly-unavailable'))
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS usage_discrepancies_dedupe ON usage_discrepancies(
-      account_id, bucket, source_class,
-      COALESCE(comparison_source_class, ''),
-      COALESCE(provider_value, 1e308),
-      COALESCE(comparison_value, 1e308),
-      resolution
-    );
-    CREATE INDEX IF NOT EXISTS usage_discrepancies_last_observed_at ON usage_discrepancies(last_observed_at);
-  `);
-}
-
 function hasCodexStageTables(db: DatabaseSync): boolean {
   return hasTable(db, 'codex_stage_events') && hasTable(db, 'codex_watch_verdicts');
 }
 
-/**
- * Additive Codex go-live tables. The event log is append-only; the stop latch
- * is derived from it. Event kinds and verdicts carry no CHECK so a row written
- * by a newer build reads as unreadable (and so latched) instead of failing the
- * whole open. When the event log is created on a store that already has Codex
- * switch history (a restored backup), an initialize-required row makes the
- * latch read unknown until the owner initializes it.
- */
-function ensureCodexStageTables(db: DatabaseSync, now: number): void {
-  const eventsExisted = hasTable(db, 'codex_stage_events');
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS codex_stage_events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      kind TEXT NOT NULL,
-      recorded_at INTEGER NOT NULL,
-      lifecycle_id INTEGER,
-      build_stamp TEXT,
-      flag_enabled INTEGER,
-      stage INTEGER,
-      evidence TEXT,
-      through_id INTEGER,
-      reason TEXT,
-      detail_json TEXT
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS codex_stage_events_latch_evidence
-      ON codex_stage_events(evidence) WHERE kind = 'latch-set';
-    CREATE TABLE IF NOT EXISTS codex_watch_verdicts (
-      switch_id INTEGER PRIMARY KEY,
-      verdict TEXT NOT NULL,
-      recorded_at INTEGER NOT NULL,
-      detail_json TEXT
-    );
-  `);
-  if (eventsExisted) return;
+function requireCodexStageInitialize(db: DatabaseSync, now: number): void {
   const codexHistory = db.prepare("SELECT 1 FROM switch_log WHERE provider = 'openai-codex' LIMIT 1").get();
   if (codexHistory) {
     db.prepare("INSERT INTO codex_stage_events (kind, recorded_at) VALUES ('initialize-required', ?)").run(now);
@@ -1850,62 +1886,7 @@ export class Store {
     this.db = openStoreConnection(dbPath);
     try {
       this.db.exec('PRAGMA synchronous = NORMAL');
-      // migrateIfNeeded takes the write lock and, when needed, backs up before
-      // any constructor schema DDL is allowed to run.
       this.migrateIfNeeded();
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS accounts (
-        id TEXT PRIMARY KEY,
-        provider TEXT,
-        label TEXT,
-        status TEXT,
-        created_at INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS snapshots (
-        account_id TEXT,
-        bucket TEXT,
-        used_pct REAL,
-        used REAL,
-        limit_val REAL,
-        remaining REAL,
-        reset_at INTEGER,
-        fetched_at INTEGER,
-        source TEXT,
-        confidence TEXT,
-        PRIMARY KEY (account_id, bucket)
-      );
-      CREATE TABLE IF NOT EXISTS decisions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER,
-        session TEXT,
-        harness TEXT,
-        requested_model TEXT,
-        effort TEXT,
-        served_model TEXT,
-        account_id TEXT,
-        mode TEXT,
-        reason TEXT,
-        snapshot_json TEXT,
-        strategy TEXT,
-        provider TEXT
-      );
-      CREATE TABLE IF NOT EXISTS overrides (
-        kind TEXT,
-        account_id TEXT,
-        session TEXT,
-        until INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS poll_claims (
-        account_id TEXT PRIMARY KEY,
-        holder_id TEXT,
-        claimed_at INTEGER,
-        until INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS config (
-        key TEXT PRIMARY KEY,
-        value TEXT
-      );
-    `);
 
     if (dbPath !== ':memory:') {
       try {
@@ -2066,24 +2047,13 @@ export class Store {
         // Refuse exactness failures before making a new backup: a permanently
         // uncorrectable store must not accumulate one copy per open attempt.
         preflightV5Correction(this.db, latestExistingBackupPath(this.dbPath));
-        // This is deliberately inside the migration lock. It also lets a
-        // brand-new database migrate without constructor DDL.
         const verifiedBackupPath = this.dbPath !== ':memory:'
           ? backupBeforeMigrateSync(this.dbPath, this.db)
           : ':memory:';
-        this.createCoreSchema();
-        if (version < 2) {
-          if (!hasColumn(this.db, 'accounts', 'grant_generation')) this.db.exec('ALTER TABLE accounts ADD COLUMN grant_generation INTEGER DEFAULT 0');
-          this.db.exec('CREATE TABLE IF NOT EXISTS leases (name TEXT PRIMARY KEY, holder_pid INTEGER, holder_id TEXT, until INTEGER, generation INTEGER)');
-        }
-        if (version < 3) {
-          this.db.exec('CREATE TABLE IF NOT EXISTS migrations (store TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL, detail_json TEXT)');
-        }
-        if (version < 4) {
-          this.db.exec('CREATE TABLE IF NOT EXISTS policies (harness TEXT, virtual_model TEXT, real_model TEXT, effort TEXT, fallback_json TEXT, session_mode TEXT, created_at INTEGER, PRIMARY KEY (harness, virtual_model))');
-        }
-        ensureDecisionColumnsOn(this.db);
-        this.migrateV5Schema(verifiedBackupPath);
+        const hadCodexStageEvents = hasTable(this.db, 'codex_stage_events');
+        convertProviderlessUsagePolls(this.db);
+        this.db.exec(STORE_TABLES_SQL);
+        appendMissingColumns(this.db);
         repairMissingV5Columns(this.db, verifiedBackupPath);
         this.db.prepare(`UPDATE usage_polls SET unpersisted_at = last_attempt_at * 1000
           WHERE provider = 'anthropic' AND last_status = 'consume-consume-gate-unpersisted'
@@ -2092,9 +2062,9 @@ export class Store {
           this.db.exec('DROP INDEX IF EXISTS lifecycle_one_open');
           this.db.exec(`${LIFECYCLE_ONE_OPEN_INDEX_SQL};`);
         }
-        ensureUsageDiscrepanciesTable(this.db);
-        ensureCodexStageTables(this.db, Date.now());
-        this.db.exec('PRAGMA user_version = 6');
+        this.db.exec(LATER_INDEXES_SQL);
+        if (!hadCodexStageEvents) requireCodexStageInitialize(this.db, Date.now());
+        this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
       this.scrubReloginEvents();
       this.db.exec('COMMIT');
@@ -2119,77 +2089,6 @@ export class Store {
       if (detail !== row.detail || evidence !== row.evidence) update.run(detail, evidence, row.id);
     }
     this.db.prepare("INSERT INTO config (key, value) VALUES ('relogin.scrubbedAt', ?)").run(String(Date.now()));
-  }
-
-  private createCoreSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, provider TEXT, label TEXT, status TEXT, created_at INTEGER);
-      CREATE TABLE IF NOT EXISTS snapshots (account_id TEXT, bucket TEXT, used_pct REAL, used REAL, limit_val REAL, remaining REAL, reset_at INTEGER, fetched_at INTEGER, source TEXT, confidence TEXT, PRIMARY KEY (account_id, bucket));
-      CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, session TEXT, harness TEXT, requested_model TEXT, effort TEXT, served_model TEXT, account_id TEXT, mode TEXT, reason TEXT, snapshot_json TEXT, strategy TEXT, provider TEXT);
-      CREATE TABLE IF NOT EXISTS overrides (kind TEXT, account_id TEXT, session TEXT, until INTEGER);
-      CREATE TABLE IF NOT EXISTS poll_claims (account_id TEXT PRIMARY KEY, holder_id TEXT, claimed_at INTEGER, until INTEGER);
-      CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT);
-    `);
-  }
-
-  private migrateV5Schema(verifiedBackupPath: string): void {
-    if (this.tableExists('usage_polls') && !hasColumn(this.db, 'usage_polls', 'provider')) {
-      // Checked before the backup too, so this remains a defensive assertion
-      // for future callers that invoke this migration path directly.
-      assertProviderlessUsagePollsCanBeMigrated(this.db, verifiedBackupPath);
-      const rows = this.db.prepare('SELECT account_id FROM usage_polls').all() as Array<{ account_id: string }>;
-      const providerFor = this.db.prepare('SELECT provider FROM accounts WHERE id = ?');
-      const pollIntervalValue = hasColumn(this.db, 'usage_polls', 'poll_interval_s') ? 'poll_interval_s' : 'NULL';
-      this.db.exec(`
-        CREATE TABLE usage_polls_v5 (
-          provider TEXT NOT NULL, account_id TEXT NOT NULL,
-          -- Spec §3.2 usage_polls.poll_interval_s (D-B11).
-          last_fetch_at INTEGER, last_attempt_at INTEGER, next_due_at INTEGER, poll_interval_s REAL,
-          last_status TEXT, consecutive_failures INTEGER NOT NULL DEFAULT 0,
-          backoff_until INTEGER, last_429_at INTEGER, held_until INTEGER, unpersisted_at INTEGER,
-          PRIMARY KEY (provider, account_id)
-        )
-      `);
-      const copy = this.db.prepare(`INSERT INTO usage_polls_v5 (provider, account_id, last_fetch_at, last_attempt_at, next_due_at, poll_interval_s, last_status, consecutive_failures, backoff_until, last_429_at, held_until, unpersisted_at)
-        SELECT ?, account_id, last_fetch_at, last_attempt_at, next_due_at, ${pollIntervalValue}, last_status, consecutive_failures, backoff_until, last_429_at, held_until, NULL FROM usage_polls WHERE account_id = ?`);
-      for (const row of rows) {
-        const provider = (providerFor.get(row.account_id) as { provider: string }).provider;
-        copy.run(provider, row.account_id);
-      }
-      this.db.exec('DROP TABLE usage_polls; ALTER TABLE usage_polls_v5 RENAME TO usage_polls');
-    }
-    // Tables must exist before repair, but the lifecycle partial index refers to
-    // state and is deliberately created only after every table has been repaired.
-    this.db.exec(V5_SCHEMA_DDL);
-    // Spec §3.2 `usage_polls.poll_interval_s` (D-B11).
-    this.addColumnIfMissing('usage_polls', 'poll_interval_s', 'REAL');
-    this.addColumnIfMissing('usage_polls', 'codex_diag_class', "TEXT CHECK (codex_diag_class IS NULL OR codex_diag_class IN ('preflight-no-bare-account-id','transport-failure','unauthorized','forbidden-or-provider-ineligible','rate-limited','http-other','provider-gauge','success-unrecognized-shape'))");
-    this.addColumnIfMissing('usage_polls', 'codex_diag_http_status', 'INTEGER CHECK (codex_diag_http_status IS NULL OR codex_diag_http_status BETWEEN 100 AND 599)');
-    this.addColumnIfMissing('usage_polls', 'codex_diag_endpoint', "TEXT CHECK (codex_diag_endpoint IS NULL OR codex_diag_endpoint IN ('none','wham','codex-api'))");
-    this.addColumnIfMissing('usage_polls', 'codex_diag_fallback_attempted', 'INTEGER CHECK (codex_diag_fallback_attempted IS NULL OR codex_diag_fallback_attempted IN (0,1))');
-    this.addColumnIfMissing('usage_polls', 'codex_diag_parser_shape', "TEXT CHECK (codex_diag_parser_shape IS NULL OR codex_diag_parser_shape IN ('not-applicable','recognized-primary-or-secondary','unrecognized-success'))");
-    this.addColumnIfMissing('usage_polls', 'codex_diag_entitlement_evidence', "TEXT CHECK (codex_diag_entitlement_evidence IS NULL OR codex_diag_entitlement_evidence IN ('unknown','provider-gauge-recognized','provider-forbidden-or-ineligible'))");
-    this.addColumnIfMissing('claude_slots', 'archived_at', 'INTEGER');
-    this.addColumnIfMissing('codex_slots', 'pending_adopt', 'INTEGER NOT NULL DEFAULT 0');
-    this.addColumnIfMissing('codex_slots', 'archived_at', 'INTEGER');
-    this.addColumnIfMissing('switch_log', 'injected', 'INTEGER NOT NULL DEFAULT 0');
-    this.addColumnIfMissing('switch_log', 'detail', 'TEXT');
-    this.addColumnIfMissing('switch_log', 'published_at', 'INTEGER');
-    this.addColumnIfMissing('switch_log', 'committed_at', 'INTEGER');
-    this.addColumnIfMissing('relogin_events', 'evidence', 'TEXT');
-    this.addColumnIfMissing('relogin_events', 'user_denied_at', 'INTEGER');
-    this.addColumnIfMissing('lineage_log', 'evidence', 'TEXT');
-    this.addColumnIfMissing('lifecycle', 'drill_began_at', 'INTEGER');
-    this.addColumnIfMissing('lifecycle', 'pre_fence_state', 'TEXT');
-    this.addColumnIfMissing('pi_export_targets', 'recorded_by', "TEXT NOT NULL DEFAULT 'pool-inventory'");
-  }
-
-  private tableExists(table: string): boolean {
-    return hasTable(this.db, table);
-  }
-
-  private addColumnIfMissing(table: string, column: string, definition: string): void {
-    if (this.tableExists(table) && !hasColumn(this.db, table, column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 
   close(): void {
