@@ -189,6 +189,11 @@ function isFreshPair(credentials: string | null, now: number): boolean {
   return hasUsablePair(credentials) && !isOAuthTokenExpired(oauthExpiry(credentials), now);
 }
 
+function sameLineageAndAccess(live: string, creds: string): boolean {
+  return hasUsablePair(live) && credentialLineage(live) === credentialLineage(creds)
+    && accessTokenFingerprint(live) === accessTokenFingerprint(creds);
+}
+
 export interface PreLockAttributionInput {
   creds: string;
   slotFp: string | null;
@@ -216,11 +221,6 @@ export interface AdoptRotatedLiveInput {
   now: number;
 }
 
-/**
- * Decide whether a fresh live rotation may be served and whether it has enough
- * provenance to repair the slot. Unknown fresh lineages are served but never
- * written; a known foreign lineage is neither served nor written.
- */
 export function adoptRotatedLive(input: AdoptRotatedLiveInput): AdoptRotatedLiveDecision {
   const { live } = input;
   if (!live || live === input.creds || input.liveSuperseded || !isFreshPair(live, input.now)) return { kind: 'none' };
@@ -623,14 +623,7 @@ export async function refreshActiveLogin(
       const liveSuperseded = (): boolean => liveFp !== null && slotFp !== null
         && isSuccessor(deps.store, 'anthropic', input.accountId, liveFp, slotFp);
       const memo = liveFp ? deps.verdicts.get(input.accountId, input.email, liveFp, input.orgUuid) : undefined;
-      // A forced 401 binds to live only when both its lineage and the rejected
-      // access generation are unchanged. A differing, partial or newly issued
-      // live blob takes the ordinary locked adopt, defer, or foreign-refusal path.
-      const decisionCreds = input.forceRecord !== undefined && live
-        && hasUsablePair(live)
-        && credentialLineage(live) === credentialLineage(input.creds)
-        && accessTokenFingerprint(live) === accessTokenFingerprint(input.creds)
-        ? live : input.creds;
+      const decisionCreds = input.forceRecord !== undefined && live && sameLineageAndAccess(live, input.creds) ? live : input.creds;
       if (input.forceRecord !== undefined && memo?.match === false) {
         return finish({ outcome: 'failed', reason: 'foreign-credential' });
       }

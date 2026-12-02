@@ -2,14 +2,11 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 export interface RedirectingTokenServer {
-  /** The token URL, which answers `status` with a Location pointing at a 200 endpoint. */
   url: string;
-  /** Every request the server received, as `METHOD path`. */
   requests: string[];
   close(): Promise<void>;
 }
 
-/** A loopback token endpoint that redirects; a followed redirect would reach the 200 endpoint. */
 export async function redirectingTokenServer(status: 307 | 308): Promise<RedirectingTokenServer> {
   const requests: string[] = [];
   const server = createServer((request, response) => {
