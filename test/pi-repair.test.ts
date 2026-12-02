@@ -54,6 +54,12 @@ afterEach(() => {
 const journalDir = () => join(home, '.qlb', 'journal');
 const keptDir = () => join(home, '.qlb', 'backups', 'pi-replaced');
 const keptFiles = () => existsSync(keptDir()) ? readdirSync(keptDir()) : [];
+const heldByQlb = (lock: string) => existsSync(lock) && readdirSync(lock).some((name) => /^qlb-lock-owner\.\d+\./.test(name));
+function replaceLockWithAnotherRun(lock: string): void {
+  rmSync(lock, { recursive: true, force: true });
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}');
+}
 
 function context(out: string[], err: string[]): CommandContext {
   return {
@@ -696,11 +702,10 @@ describe('qlb pi repair', () => {
         writeFileSync(fx.authJsonPath, '{}');
         own('xai', LOGIN);
         const lock = arrange();
-        const owner = join(lock, 'qlb-lock-owner.json');
         const before = readFileSync(fx.authJsonPath, 'utf8');
         let held = 0;
         const now = () => {
-          if (existsSync(owner) && (held += 1) === lostAt) writeFileSync(owner, '{"pid":1,"nonce":"another-run"}');
+          if (heldByQlb(lock) && (held += 1) === lostAt) replaceLockWithAnotherRun(lock);
           return Date.now();
         };
         const db = openStoreConnection(fx.dbPath, true);
@@ -801,7 +806,7 @@ describe('qlb pi repair', () => {
     }
 
     function assertUnlocked(): void {
-      const left = Object.keys(snapshot()).filter((name) => name.endsWith('qlb-lock-owner.json') || name.endsWith('.tmp'));
+      const left = Object.keys(snapshot()).filter((name) => name.includes('qlb-lock-owner.') || name.endsWith('.tmp'));
       assert.deepEqual(left, []);
     }
 
@@ -1120,7 +1125,7 @@ describe('qlb pi repair', () => {
   it('names the copy it kept when it fails after keeping one', async (t) => {
     own('xai', LOGIN);
     const before = readFileSync(fx.authJsonPath, 'utf8');
-    onAuthTempOpened(t, () => writeFileSync(join(`${fx.authJsonPath}.lock`, 'qlb-lock-owner.json'), '{"pid":1,"nonce":"another-run"}'));
+    onAuthTempOpened(t, () => replaceLockWithAnotherRun(`${fx.authJsonPath}.lock`));
     const failed = await qlb('pi', 'repair', 'xai');
     assert.equal(failed.code, 1);
     assert.match(failed.err, /pi-auth-lock-lost/);

@@ -2,7 +2,7 @@
 // Credential bytes live only in the Keychain and the 0600 baseline file.
 
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -207,78 +207,108 @@ export function underAuthLock<T>(lock: NonNullable<PiMigrateDeps['withAuthLock']
   }
 }
 interface AuthLockOwner { pid: number; nonce: string; }
-function lockOwnerPath(lock: string): string { return join(lock, 'qlb-lock-owner.json'); }
-function readLockOwner(lock: string): AuthLockOwner | null {
+const LEGACY_LOCK_OWNER = 'qlb-lock-owner.json';
+function ownerRecordName(owner: AuthLockOwner): string { return `qlb-lock-owner.${owner.pid}.${owner.nonce}`; }
+function lockRecords(lock: string): string[] | null {
+  try { return readdirSync(lock).filter((name) => name.startsWith('qlb-lock-owner.')); } catch { return null; }
+}
+function recordOwner(lock: string, name: string): AuthLockOwner | null {
+  const named = /^qlb-lock-owner\.(\d+)\.(.+)$/.exec(name);
+  if (named) return Number(named[1]) > 0 ? { pid: Number(named[1]), nonce: named[2] } : null;
+  if (name !== LEGACY_LOCK_OWNER) return null;
   try {
-    const parsed = JSON.parse(readFileSync(lockOwnerPath(lock), 'utf8')) as unknown;
+    const parsed = JSON.parse(readFileSync(join(lock, name), 'utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const { pid, nonce } = parsed as { pid?: unknown; nonce?: unknown };
     return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && typeof nonce === 'string' && nonce.length > 0 ? { pid, nonce } : null;
   } catch { return null; }
 }
-function ownerMatches(lock: string, owner: AuthLockOwner): boolean {
-  const actual = readLockOwner(lock);
-  return actual?.pid === owner.pid && actual.nonce === owner.nonce;
+function ownsSoleRecord(lock: string, owner: AuthLockOwner): boolean {
+  const records = lockRecords(lock);
+  return records?.length === 1 && records[0] === ownerRecordName(owner);
 }
 function ownerIsDead(owner: AuthLockOwner): boolean {
   try { process.kill(owner.pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
-function staleLockOwner(lock: string, staleMs: number, now: () => number): AuthLockOwner | null | undefined {
+type LockDirectory = Pick<Stats, 'dev' | 'ino' | 'birthtimeMs'>;
+function lockDirectory(lock: string): Stats | null {
+  try { return statSync(lock); } catch { return null; }
+}
+function sameLockDirectory(left: LockDirectory, right: LockDirectory | null): boolean {
+  return right !== null && left.dev === right.dev && left.ino === right.ino && left.birthtimeMs === right.birthtimeMs;
+}
+function claimableLock(lock: string, staleMs: number, now: () => number): { records: string[]; directory: LockDirectory } | undefined {
+  const records = lockRecords(lock);
+  if (records === null) return undefined;
+  const directory = lockDirectory(lock);
+  if (directory === null || now() - directory.mtimeMs <= staleMs) return undefined;
+  const liveOwner = records.some((name) => {
+    const owner = recordOwner(lock, name);
+    return owner !== null && !ownerIsDead(owner);
+  });
+  return liveOwner ? undefined : { records, directory };
+}
+function dropRecord(lock: string, owner: AuthLockOwner): boolean {
+  try { unlinkSync(join(lock, ownerRecordName(owner))); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+function releaseLock(lock: string, owner: AuthLockOwner): void {
+  if (!dropRecord(lock, owner)) return;
+  try { rmdirSync(lock); } catch (error) {
+    if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+}
+function claimLockDirectory(lock: string, staleMs: number, now: () => number): LockDirectory | null {
   try {
-    if (now() - statSync(lock).mtimeMs <= staleMs) return undefined;
-    const owner = readLockOwner(lock);
-    return owner === null || ownerIsDead(owner) ? owner : undefined;
-  } catch { return undefined; }
-}
-function sameOwner(left: AuthLockOwner | null, right: AuthLockOwner | null): boolean {
-  return left === null ? right === null : right?.pid === left.pid && right.nonce === left.nonce;
-}
-/** Atomically move a stale lock aside; only the rename winner may remove it. */
-function takeOverStaleLock(lock: string, staleMs: number, nonce: string, now: () => number): boolean {
-  const expected = staleLockOwner(lock, staleMs, now);
-  if (expected === undefined) return false;
-  const stalePath = `${lock}.stale-${nonce}`;
-  try { renameSync(lock, stalePath); } catch { return false; }
-  const confirmed = staleLockOwner(stalePath, staleMs, now);
-  if (confirmed !== undefined && sameOwner(expected, confirmed)) {
-    rmSync(stalePath, { recursive: true, force: true });
-    return true;
+    mkdirSync(lock, { recursive: false, mode: 0o700 });
+    return lockDirectory(lock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
-  // A live owner raced in after our initial check. Restore its lock only if
-  // nobody acquired the canonical path while it was moved aside.
-  if (!existsSync(lock)) {
-    try { renameSync(stalePath, lock); } catch { /* another taker acquired it */ }
+  const claimable = claimableLock(lock, staleMs, now);
+  if (claimable === undefined) return null;
+  for (const name of claimable.records) {
+    try { unlinkSync(join(lock, name)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
   }
+  return claimable.directory;
+}
+function tryAcquireLock(lock: string, owner: AuthLockOwner, staleMs: number, now: () => number): boolean {
+  const claimed = claimLockDirectory(lock, staleMs, now);
+  if (claimed === null) return false;
+  try { writeFileSync(join(lock, ownerRecordName(owner)), '', { flag: 'wx', mode: 0o600 }); } catch (error) {
+    if (['ENOENT', 'EINVAL'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
+  }
+  if (!sameLockDirectory(claimed, lockDirectory(lock))) {
+    dropRecord(lock, owner);
+    return false;
+  }
+  if (ownsSoleRecord(lock, owner)) return true;
+  releaseLock(lock, owner);
   return false;
 }
 export function withPiAuthLock<T>(authPath: string, fn: (refresh: () => void) => T, timing: AuthLockTiming = {}): T {
   const lock = `${authPath}.lock`; const staleMs = timing.staleMs ?? 10_000; const retries = timing.retries ?? 20; const retryMs = timing.retryMs ?? 250; const now = timing.now ?? Date.now;
   const owner: AuthLockOwner = { pid: process.pid, nonce: randomUUID() };
-  let acquired = false;
-  for (let attempt = 0; attempt <= retries; attempt += 1) {
-    try {
-      mkdirSync(lock, { recursive: false, mode: 0o700 });
-      writeFileSync(lockOwnerPath(lock), `${JSON.stringify(owner)}\n`, { mode: 0o600 });
-      acquired = true;
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (takeOverStaleLock(lock, staleMs, owner.nonce, now)) { attempt -= 1; continue; }
-      if (attempt === retries) throw lockedError();
-      sleepSync(retryMs);
-    }
+  for (let attempt = 0; !tryAcquireLock(lock, owner, staleMs, now); attempt += 1) {
+    if (attempt >= retries) throw lockedError();
+    sleepSync(retryMs);
   }
-  if (!acquired) throw lockedError();
+  const record = join(lock, ownerRecordName(owner));
   const refresh = () => {
-    if (!ownerMatches(lock, owner)) throw lockLostError();
-    // A taker may move the lock aside, or replace it, between the owner check and the touch.
+    if (!existsSync(record)) throw lockLostError();
     try { utimesSync(lock, new Date(now()), new Date(now())); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw lockLostError();
       throw error;
     }
-    if (!ownerMatches(lock, owner)) throw lockLostError();
+    if (!existsSync(record)) throw lockLostError();
   };
-  try { refresh(); return fn(refresh); } finally { if (ownerMatches(lock, owner)) rmSync(lock, { recursive: true, force: true }); }
+  try { refresh(); return fn(refresh); } finally { releaseLock(lock, owner); }
 }
 
 /** Resolve symlinks even for a not-yet-created leaf, then probe its real parent. */
