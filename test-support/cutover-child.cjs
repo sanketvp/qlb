@@ -1,8 +1,8 @@
 // argv[2]: { root, args, behaviors: { <agent step>: 'die' | 'hang' | { ok, code } }, boot?: string | null }
 const { join } = require('node:path');
-const { runExecutingCommand } = require('../../dist-test/src/app.js');
-const { createCutoverCommand } = require('../../dist-test/src/commands/cutover.js');
-const { defaultConfig } = require('../../dist-test/src/config.js');
+const { runExecutingCommand } = require('../dist-test/src/app.js');
+const { createCutoverCommand } = require('../dist-test/src/commands/cutover.js');
+const { defaultConfig } = require('../dist-test/src/config.js');
 
 const { root, args, behaviors, boot } = JSON.parse(process.argv[2]);
 const step = (name) => async () => {

@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,8 +10,8 @@ import { appendEvidenceGap, GateFailure, GateRefused, runPiGate } from '../src/p
 import { piEvidenceGapCheck } from '../src/checks/pi-evidence-gap';
 import { defaultPiMigratePaths, migratePiSingleProvider } from '../src/pi-migrate';
 import { createSingleGrantMigration, createStaticKeyMigration, Migration } from '../src/migration';
-import { seedActiveSlots } from './support/adoption-slots';
-import { uuidPoolTransport } from './support/anthropic-pool-rehearse';
+import { seedActiveSlots } from '../test-support/adoption-slots';
+import { uuidPoolTransport } from '../test-support/anthropic-pool-rehearse';
 import { MockKeychain, platformKeychain } from '../src/keychain';
 import { redactSecrets } from '../src/redact';
 import { beginCutover } from '../src/lifecycle';

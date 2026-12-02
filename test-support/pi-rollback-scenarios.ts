@@ -7,19 +7,19 @@ import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { beginCutover } from '../../src/lifecycle';
+import { beginCutover } from '../src/lifecycle';
 import {
   createSingleGrantMigration,
   createStaticKeyMigration,
   type Migration,
   type MigrationConfig,
   type MigrationStatus,
-} from '../../src/migration';
-import { piAuthBackupPath } from '../../src/pi-auth-backup';
-import { runPiGate } from '../../src/pi-gate';
-import { openStore, setStoreForTests, type Store } from '../../src/store';
-import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../../src/keychain';
-import { XAI_REFRESH_URL } from '../../src/oauth/xai-refresh';
+} from '../src/migration';
+import { piAuthBackupPath } from '../src/pi-auth-backup';
+import { runPiGate } from '../src/pi-gate';
+import { openStore, setStoreForTests, type Store } from '../src/store';
+import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { XAI_REFRESH_URL } from '../src/oauth/xai-refresh';
 
 export type DrillProvider = 'xai' | 'kimi-coding' | 'openrouter';
 export type OAuthProvider = 'xai' | 'kimi-coding';
