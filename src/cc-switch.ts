@@ -615,7 +615,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
               return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
             }
             if (adoption === 'unattributed') {
-              warn(deps, `Claude slot ${from}: QLB could not confirm that the live Claude login belongs to this account, so neither was changed. Use Claude Code once so it renews its login, logging in again as this account if it asks, then switch again`);
+              warn(deps, `Claude slot ${from}: QLB could not confirm that the live Claude login belongs to this account, so neither was changed. Wait until the Claude profile lookup works, then switch again, or log in to Claude Code as this account and run \`qlb claude add --replace ${from}\``);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-identity-unknown');
             }
             if (adoption === 'adopt') {

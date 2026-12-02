@@ -111,7 +111,7 @@ describe('qlb switch never adopts a live Claude login it cannot attribute to the
       assert.deepEqual(run.stashes, []);
       assert.equal(run.tokenPosts, 0);
       const warning = run.warnings.find((line) => line.includes(OUTGOING)) ?? '';
-      assert.match(warning, /wait until the Claude profile lookup works, then switch again/);
+      assert.match(warning, /Wait until the Claude profile lookup works, then switch again/);
       assert.ok(warning.endsWith(`run \`qlb claude add --replace ${OUTGOING}\``), warning);
       assert.doesNotMatch(warning, /renews its login/);
     });
