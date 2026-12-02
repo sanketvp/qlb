@@ -72,12 +72,12 @@ describe('provider routing authority', () => {
       assert.equal(decision.ok, true, JSON.stringify(buckets));
       assert.equal(explainWhy({ model: 'claude-sonnet-5', snapshots: [snapshot] }).accountId, 'known');
     }
-    for (const [name, snapshot] of [
-      ['no known window', anthropic('none', { ...direct(), usedPct: null })],
-      ['a malformed companion window', { ...anthropic('nan', direct(40)), buckets: { '5h': { ...direct(), usedPct: Number.NaN }, '7d': direct(40) } }],
+    for (const [snapshot, detail] of [
+      [anthropic('none', { ...direct(), usedPct: null }), 'non-actionable: provider quota buckets unavailable'],
+      [{ ...anthropic('nan', direct(40)), buckets: { '5h': { ...direct(), usedPct: Number.NaN }, '7d': direct(40) } }, 'non-actionable: non-actionable 5h reading'],
     ] as const) {
-      const decision = resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: [snapshot] });
-      assert.equal(decision.ok, false, name);
+      assert.equal(resolveFromSnapshots({ model: 'claude-sonnet-5', snapshots: [snapshot] }).ok, false, detail);
+      assert.equal(explainWhy({ model: 'claude-sonnet-5', snapshots: [snapshot] }).losers[0]?.detail, detail);
     }
   });
 

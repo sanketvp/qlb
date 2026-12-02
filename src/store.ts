@@ -2423,6 +2423,10 @@ export class Store {
             last_status = excluded.last_status`)
           .run(provider, accountId, result.attemptedAt, status);
       } else if (result.readings) {
+        // An Anthropic poll reports every window the account has, so it replaces the earlier ones.
+        if (provider === 'anthropic') {
+          this.db.prepare("DELETE FROM snapshots WHERE account_id = ? AND source = 'provider-poll'").run(accountId);
+        }
         for (const [bucket, reading] of Object.entries(result.readings)) {
           persistUsageObservation(this.db, accountId, bucket, reading);
         }

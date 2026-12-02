@@ -16,7 +16,8 @@ export interface RoutingAuthority {
 }
 
 /**
- * Routing may only use a fresh direct provider measurement for each available relevant bucket.
+ * Routing may only use a fresh direct provider measurement for each relevant bucket that has a
+ * percentage; a bucket with unknown usage counts as missing.
  * This leaves cached rows intact for status, export, and cross-check display.
  */
 export function routingAuthority(
@@ -32,7 +33,7 @@ export function routingAuthority(
   let found = false;
   for (const bucket of buckets) {
     const reading = snapshot.buckets[bucket];
-    if (!reading) continue;
+    if (reading?.usedPct == null) continue;
     found = true;
     if (!isProviderAuthoritativeReading(reading, now)) {
       return { eligible: false, reason: `non-actionable ${bucket} reading` };

@@ -374,14 +374,8 @@ function addUsageBucket(
     throw new TypeError(`${key} usage window lacks utilization`);
   }
   const resetsAt = validatedResetAt(value.resets_at);
-  const reset = resetsAt === undefined ? {} : { resetsAt };
-  if (value.utilization === null) {
-    buckets[key] = { usedPct: null, ...reset };
-    return;
-  }
-  const usedPct = usableUsagePct(value.utilization);
-  if (usedPct === undefined) return;
-  buckets[key] = { usedPct, ...reset };
+  const usedPct = usableUsagePct(value.utilization) ?? null;
+  buckets[key] = resetsAt === undefined ? { usedPct } : { usedPct, resetsAt };
 }
 
 /**
@@ -394,7 +388,11 @@ export function parseUsageResponse(data: unknown): ParsedUsageResponse {
   if (!isObject(data)) throw new TypeError('usage response must be an object');
   const buckets: Record<string, UsageBucket> = {};
 
-  addUsageBucket(buckets, FIVE_HOUR_LABEL, data.five_hour);
+  // Only an explicit `five_hour: null` (no 5-hour limit) leaves no 5h bucket.
+  if (data.five_hour !== null) {
+    buckets[FIVE_HOUR_LABEL] = { usedPct: null };
+    addUsageBucket(buckets, FIVE_HOUR_LABEL, data.five_hour);
+  }
   addUsageBucket(buckets, '7d', data.seven_day);
 
   if (Array.isArray(data.limits)) {

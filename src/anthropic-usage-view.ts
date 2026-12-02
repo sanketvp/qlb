@@ -172,6 +172,12 @@ function statusSnapshot(
   };
 }
 
+function freshSuccessfulPoll(row: AnthropicUsagePollRow | undefined, nowS: number): boolean {
+  if (row?.lastStatus !== 'ok' || row.lastFetchAt == null) return false;
+  const ageS = nowS - row.lastFetchAt;
+  return ageS >= 0 && ageS <= STALE_OK_S;
+}
+
 function hasPollsForLiveSlots(
   slots: readonly AnthropicUsageSlot[],
   polls: Record<string, AnthropicUsagePollRow>,
@@ -209,15 +215,17 @@ export function anthropicStoreSnapshots(
           nowS,
         );
       }
-      const observed = currentProviderObservation(store.getAllSnapshots(slot.accountId));
+      const stored = store.getAllSnapshots(slot.accountId);
+      const observed = currentProviderObservation(stored);
       const buckets = projectAnthropicUsageReadings(observed, row, nowS);
+      const noFiveHourLimit = stored['5h'] === undefined && freshSuccessfulPoll(row, nowS);
       return statusSnapshot(
         slot,
-        Object.keys(buckets).length > 0
+        Object.keys(buckets).length > 0 || noFiveHourLimit
           ? {
             accountId: slot.accountId, provider: 'anthropic', label, buckets,
             ...(failedProviderAttemptAfterReadings(observed, row) ? { failed: true } : {}),
-            ...(observed['5h'] === undefined ? { noFiveHourLimit: true as const } : {}),
+            ...(noFiveHourLimit ? { noFiveHourLimit: true as const } : {}),
           }
           : { accountId: slot.accountId, provider: 'anthropic', label, buckets: {}, error: 'unavailable' },
         row,
@@ -276,7 +284,7 @@ function readOnlyStoreData(dbPath: string): {
       FROM claude_slots`).all() as Array<Record<string, unknown>>;
     const snapshots = new Map<string, Record<string, BucketReading>>();
     const snapshotRows = db.prepare(`SELECT account_id, bucket, used_pct, used, limit_val, remaining,
-      reset_at, fetched_at, source, confidence FROM snapshots WHERE source IN ('poll', 'provider-poll')`).all() as Array<Record<string, unknown>>;
+      reset_at, fetched_at, source, confidence FROM snapshots`).all() as Array<Record<string, unknown>>;
     for (const row of snapshotRows) {
       const accountId = String(row.account_id);
       const reading: BucketReading = {
