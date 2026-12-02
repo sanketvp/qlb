@@ -475,16 +475,17 @@ function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
   const settings = deps.store.getAutoswitchSettings();
   const activeAccountId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
   const include = autoBucketIncludes(deps.models ?? []);
-  const polls = pollingState(deps.slots.listSlots(), deps.store.listUsagePolls(PROVIDER));
+  const slots = deps.slots.listSlots();
+  const polls = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
+  const activeSlot = slots.find((slot) => slot.accountId === activeAccountId);
+  const activeHeld = activeSlot !== undefined && spendHeld(deps.store, activeSlot);
   const healthTickAt = configNumber(deps.store, `${AUTO_PREFIX}healthTickAt`);
   const healthIsFresh = activeAccountId !== null
     && configString(deps.store, `${AUTO_PREFIX}healthAccount`) === activeAccountId
     && healthTickAt !== undefined
     && nowMs - healthTickAt >= 0
     && nowMs - healthTickAt <= 60 * 60_000;
-  const accounts = deps.accounts ?? freshAnthropicAccounts(
-    deps.slots.listSlots(), deps.store, polls, nowS, deps.models ?? [],
-  );
+  const accounts = deps.accounts ?? freshAnthropicAccounts(slots, deps.store, polls, nowS, deps.models ?? []);
   // The switch journal's committed row is authoritative. The config value is
   // retained only for legacy/test rows that predate this reader.
   const lastSwitchAtMs = deps.store.latestCommittedAnthropicAutoswitchAt()
@@ -495,9 +496,9 @@ function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
     nowMs,
     settings,
     lastSwitchAtMs,
-    activeCredentialExpired: polls[activeAccountId ?? '']?.lastStatus === 'token-expired',
+    activeCredentialExpired: !activeHeld && polls[activeAccountId ?? '']?.lastStatus === 'token-expired',
     activeUsageUnknown: deps.activeUsageUnknown === true,
-    activeMeasurementGap: activeAccountId !== null && (
+    activeMeasurementGap: activeAccountId !== null && !activeHeld && (
       isTransientUsageFailure(polls[activeAccountId]?.lastStatus)
       || activeAuthorityLapsed(deps.store.getAllSnapshots(activeAccountId), polls[activeAccountId], nowS, include)
     ),
