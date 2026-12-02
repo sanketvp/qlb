@@ -257,12 +257,13 @@ export function sameAccountCredential(left: string | null, right: string | null)
 
 function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCopy: string | null, live: string): 'adopt' | 'keep' | 'unordered' {
   const liveFp = credentialFingerprint(live);
+  const keychainFp = keychainCopy === null ? null : credentialFingerprint(keychainCopy);
   const recordedFp = slot.fingerprint;
   const isAncestor = (ancestor: string | null, descendant: string | null) => ancestor !== null && descendant !== null && isSuccessor(store, 'anthropic', slot.accountId, ancestor, descendant);
-  if (keychainCopy !== null && credentialFingerprint(keychainCopy) === liveFp) return sameTokenCopyIsNewer(live, keychainCopy) ? 'adopt' : 'keep';
-  const keychainAheadOfRecord = keychainCopy !== null && liveFp === recordedFp;
+  if (keychainCopy !== null && keychainFp === liveFp) return sameTokenCopyIsNewer(live, keychainCopy) ? 'adopt' : 'keep';
+  const keychainRefreshToken = keychainCopy === null ? undefined : parseCredentialBlob(keychainCopy)?.oauth?.refreshToken;
+  const keychainAheadOfRecord = typeof keychainRefreshToken === 'string' && keychainRefreshToken !== '' && liveFp === recordedFp;
   if (keychainAheadOfRecord) {
-    const keychainFp = credentialFingerprint(keychainCopy);
     const keychainNewer = isAncestor(liveFp, keychainFp);
     if (keychainNewer === isAncestor(keychainFp, liveFp)) return 'unordered';
     return keychainNewer ? 'keep' : 'adopt';
