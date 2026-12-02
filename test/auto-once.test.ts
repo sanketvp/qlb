@@ -1059,7 +1059,7 @@ describe('qlb auto --dry-run with no store (TC-4, H2)', () => {
         try {
           const st = fstatSync(fd);
           if (st.dev === dev && st.ino === ino) open.push(fd);
-        } catch { /* not an open descriptor */ }
+        } catch {}
       }
       assert.deepEqual(open, []);
     } finally {

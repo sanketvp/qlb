@@ -7,7 +7,6 @@ export default check('claude:outgoing-lineage');
 
 const APPLICABLE_PHASES = new Set(['cutting-over', 'cutover', 'retired']);
 
-/** Live accounts still held by a refused switch away for `reason`: nothing since has recorded lineage, healed the slot or switched away. */
 export function outgoingRefusalCheck(
   name: string,
   phase: string,
