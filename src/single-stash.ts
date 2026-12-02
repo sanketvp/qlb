@@ -15,6 +15,7 @@ import {
   recordStash,
   recoverStashTemps,
   removeStash,
+  stashWriterFinished,
   updateStash,
   UnsyncedIndexRowError,
   writeStashBody,
@@ -218,7 +219,10 @@ async function cleanupReadBody(
 
 async function recoverStashFiles(root: string, provider: SingleStashProvider): Promise<void> {
   const directory = stashFileDirectory(root, provider);
-  await recoverStashTemps(directory, { ownerFinished: () => true, isComplete: (text) => parseStash(text) !== null });
+  const running = await recoverStashTemps(directory, {
+    ownerFinished: stashWriterFinished, isComplete: (text) => parseStash(text) !== null,
+  });
+  if (running.size > 0) throw new SingleStashFailure('stash-unreadable');
   let names: string[];
   try {
     names = await readdir(directory);

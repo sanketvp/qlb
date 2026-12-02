@@ -215,6 +215,26 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     assert.deepEqual(warnings, ['unclaimed stash reservation cleanup failed for anthropic cleanup-failure']);
   });
 
+  it('refuses a reused stash id whose existing row cannot be re-synced, leaving the first stash the only copy', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    let failIndexSync = false;
+    const { slots, backend, stashDir } = fixture({
+      directorySync: async (path) => {
+        if (failIndexSync && basename(path) === 'anthropic') throw Object.assign(new Error('fixture index sync failed'), { code: 'EIO' });
+      },
+    });
+    const first = credential('first');
+    assert.deepEqual(await slots.stashUnclaimed('repeated-id', first, 'sha256:first', 'account-a'), { location: 'keychain' });
+
+    failIndexSync = true;
+    await assert.rejects(slots.stashUnclaimed('repeated-id', credential('second'), 'sha256:second', 'account-a'), /already exists/);
+
+    assert.equal(JSON.parse(await backend.get('qlb:anthropic:unclaimed:repeated-id', 'qlb')).credential, first);
+    assert.equal(existsSync(join(stashDir, 'repeated-id.json')), false);
+    assert.deepEqual((await listStashes(stashDir, 'anthropic')).map(({ location, consumedFp }) => ({ location, consumedFp })),
+      [{ location: 'keychain', consumedFp: 'sha256:first' }]);
+  });
+
   it('refuses to replace an existing fallback file for a reused stash id', async () => {
     const { slots, backend, stashDir } = fixture();
     mkdirSync(stashDir, { recursive: true, mode: 0o700 });

@@ -21,7 +21,7 @@ import { isCredentialNotFound } from './credential-backends';
 import { errno } from './fsutil';
 import { KeychainReadBackoff, platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from './keychain';
 import {
-  isCodexEmergencyStashId, listStashes, recordStash, recoverStashTemps, removeStash, updateStash, writeStashBody,
+  isCodexEmergencyStashId, listStashes, recordStash, recoverStashTemps, removeStash, stashWriterFinished, updateStash, writeStashBody,
   type LiveStashWriters, type StashFileOps, type StashFileOptions, type UnclaimedIndexEntry, type UnclaimedIndexWriteOptions,
 } from './unclaimed-index';
 
@@ -1134,7 +1134,7 @@ export class ClaudeSlots {
     // crash-window successor must never become a self-edge on retry.
     const lineage = slot.fingerprint === nextFingerprint ? null : {
       ts: this.now(), provider: ANTHROPIC_PROVIDER, accountId, fromFp: slot.fingerprint,
-      toFp: nextFingerprint, cause: transition.cause, by: transition.by ?? 'qlb-cli', evidence: transition.evidence ?? 'lineage',
+      toFp: nextFingerprint, cause: transition.cause, by: transition.by ?? 'qlb-cli', evidence: transition.evidence === undefined ? 'lineage' : transition.evidence,
     } satisfies LineageAppend;
     const prevFingerprint = lineage || saveExistingAsPrevious ? slot.fingerprint : slot.prevFingerprint;
     this.invalidateCache();
@@ -1540,15 +1540,8 @@ export class ClaudeSlots {
   }
 
   private pendingWriterMayBeAlive(pid: number): boolean {
-    // Invalid pids and errors other than ESRCH cannot prove abandonment.
     if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-    try {
-      if (this.options.isPendingWriterAlive) return this.options.isPendingWriterAlive(pid);
-      process.kill(pid, 0);
-      return true;
-    } catch (error: unknown) {
-      return !(error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ESRCH');
-    }
+    return this.options.isPendingWriterAlive?.(pid) ?? !stashWriterFinished(pid);
   }
 
   private async discardReservation(index: UnclaimedIndexEntry): Promise<void> {
