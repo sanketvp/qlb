@@ -255,17 +255,19 @@ export function sameAccountCredential(left: string | null, right: string | null)
     && JSON.stringify(canonicalAccountCredential(leftCredential, true)) === JSON.stringify(canonicalAccountCredential(rightCredential, true));
 }
 
-function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): 'adopt' | 'keep' | 'unordered' {
+function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCopy: string | null, live: string): 'adopt' | 'keep' | 'unordered' {
   const liveFp = credentialFingerprint(live);
-  const descends = (ancestor: string | null, descendant: string | null) => ancestor !== null && descendant !== null && isSuccessor(store, 'anthropic', slot.accountId, ancestor, descendant);
-  if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return sameTokenCopyIsNewer(live, slotCredential) ? 'adopt' : 'keep';
-  if (slotCredential !== null && liveFp === slot.fingerprint) {
-    const slotFp = credentialFingerprint(slotCredential);
-    const slotNewer = descends(liveFp, slotFp);
-    if (slotNewer === descends(slotFp, liveFp)) return 'unordered';
-    return slotNewer ? 'keep' : 'adopt';
+  const recordedFp = slot.fingerprint;
+  const isAncestor = (ancestor: string | null, descendant: string | null) => ancestor !== null && descendant !== null && isSuccessor(store, 'anthropic', slot.accountId, ancestor, descendant);
+  if (keychainCopy !== null && credentialFingerprint(keychainCopy) === liveFp) return sameTokenCopyIsNewer(live, keychainCopy) ? 'adopt' : 'keep';
+  const keychainAheadOfRecord = keychainCopy !== null && liveFp === recordedFp;
+  if (keychainAheadOfRecord) {
+    const keychainFp = credentialFingerprint(keychainCopy);
+    const keychainNewer = isAncestor(liveFp, keychainFp);
+    if (keychainNewer === isAncestor(keychainFp, liveFp)) return 'unordered';
+    return keychainNewer ? 'keep' : 'adopt';
   }
-  return descends(liveFp, slot.fingerprint) ? 'keep' : 'adopt';
+  return isAncestor(liveFp, recordedFp) ? 'keep' : 'adopt';
 }
 
 export function targetOauthAccount(configJson: string | null | undefined, accountId: string): JsonObject | null {
