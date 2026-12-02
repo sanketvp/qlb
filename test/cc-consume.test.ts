@@ -483,6 +483,7 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     { name: 'a 200 whose access token expires at once', answer: async () => ({ status: 200, body: '{"access_token":"access-next","expires_in":0}' }) },
     { name: 'a 200 with an empty refresh token', answer: async () => ({ status: 200, body: '{"access_token":"access-next","refresh_token":"","expires_in":3600}' }) },
     { name: 'a 200 with a blank refresh token', answer: async () => ({ status: 200, body: '{"access_token":"access-next","refresh_token":"  ","expires_in":3600}' }) },
+    { name: 'a 200 that echoes the token with an empty access token', answer: async () => ({ status: 200, body: '{"access_token":"","refresh_token":"refresh-rt1","expires_in":3600}' }) },
     { name: 'a 401 without an OAuth error', answer: async () => ({ status: 401, body: '{}' }) },
     { name: 'invalid_client', answer: async () => ({ status: 401, body: '{"error":"invalid_client"}' }) },
   ]) {

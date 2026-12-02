@@ -123,6 +123,16 @@ const CASES: ParityCase[] = [
     expected: failover,
   },
   {
+    name: 'fails over from a held active account whose access token expired, without waiting for Claude Code to renew it',
+    seed: (store, dbPath) => {
+      store.setConfig('autoswitch.unhealthyTicks', '1');
+      execute(dbPath, `INSERT INTO usage_polls (provider, account_id, last_attempt_at, last_status, consecutive_failures)
+        VALUES ('anthropic', 'active', ${NOW / 1000}, 'token-expired', 1)`);
+      spend(dbPath, 'active', 'lineage-active', 'lineage-active');
+    },
+    expected: failover,
+  },
+  {
     name: 'treats a failed active poll as a measurement gap',
     seed: (_store, dbPath) => {
       execute(dbPath, `INSERT INTO usage_polls (provider, account_id, last_attempt_at, last_status, consecutive_failures)

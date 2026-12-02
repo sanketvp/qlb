@@ -996,6 +996,7 @@ describe('Claude active refresh never sends a refresh token twice after an unkno
     { name: 'a 200 whose access token expires at once', answer: async () => ({ status: 200, body: '{"access_token":"access-next","expires_in":0}' }), first: 'refresh-failed' },
     { name: 'a 200 with an empty refresh token', answer: async () => ({ status: 200, body: '{"access_token":"access-next","refresh_token":"","expires_in":3600}' }), first: 'refresh-failed' },
     { name: 'a 200 with a blank refresh token', answer: async () => ({ status: 200, body: '{"access_token":"access-next","refresh_token":"  ","expires_in":3600}' }), first: 'refresh-failed' },
+    { name: 'a 200 that echoes the token with an empty access token', answer: async () => ({ status: 200, body: '{"access_token":"","refresh_token":"refresh-slot","expires_in":3600}' }), first: 'refresh-failed' },
     { name: 'a 401 without an OAuth error', answer: async () => ({ status: 401, body: '{}' }), first: 'refresh-failed' },
     { name: 'invalid_client', answer: async () => ({ status: 401, body: '{"error":"invalid_client"}' }), first: 'invalid_client' },
   ]) {
