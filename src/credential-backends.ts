@@ -18,12 +18,17 @@ import {
 } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
+  linkSync,
+  openSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteText, fsyncDirOrWarn, mkdirDurable } from './fsutil';
+import { atomicWriteText, errno, fsyncDirOrWarn, mkdirDurable } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -682,6 +687,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   setSync(service: string, account: string, jsonValue: string): void {
     try {
       const key = this.loadOrCreateKey();
+      fsyncDirOrWarn(dirname(this.keyPath));
       const store = this.readStore();
       store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
       this.writeStore(store);
@@ -724,17 +730,12 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   private loadOrCreateKey(): Buffer {
     ensurePrivateDir(this.dir);
-    if (existsSync(this.keyPath)) {
-      const key = readFileSync(this.keyPath);
-      if (key.length !== 32) {
-        throw new Error(`credential key file ${this.keyPath} is not 32 bytes`);
-      }
-      return key;
+    try {
+      return readCredentialKey(this.keyPath);
+    } catch (err) {
+      if (errno(err) !== 'ENOENT') throw err;
     }
-    const key = randomBytes(32);
-    writeFileSync(this.keyPath, key, { mode: 0o600 });
-    chmodPrivate(this.keyPath, 0o600);
-    return key;
+    return createCredentialKeyOnce(this.keyPath);
   }
 
   private readStore(): LinuxFileStore {
@@ -754,6 +755,47 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   private writeStore(store: LinuxFileStore): void {
     atomicWritePrivate(this.filePath, `${JSON.stringify(store, null, 2)}\n`);
+  }
+}
+
+function readCredentialKey(keyPath: string): Buffer {
+  const key = readFileSync(keyPath);
+  if (key.length !== 32) {
+    throw new Error(`credential key file ${keyPath} is not 32 bytes`);
+  }
+  return key;
+}
+
+const HARD_LINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+
+function createCredentialKeyOnce(keyPath: string): Buffer {
+  const key = randomBytes(32);
+  const temp = join(dirname(keyPath), `.qlb-${basename(keyPath)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  try {
+    writeNewFileSynced(temp, key);
+    try {
+      linkSync(temp, keyPath);
+    } catch (err) {
+      if (!HARD_LINK_UNSUPPORTED.has(errno(err) ?? '')) throw err;
+      writeNewFileSynced(keyPath, key);
+    }
+    return key;
+  } catch (err) {
+    if (errno(err) !== 'EEXIST') throw err;
+    return readCredentialKey(keyPath);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+function writeNewFileSynced(path: string, data: Buffer): void {
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    chmodPrivate(path, 0o600);
+    writeFileSync(fd, data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
   }
 }
 
