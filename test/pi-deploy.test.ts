@@ -383,7 +383,7 @@ describe('qlb pi deploy (P12)', () => {
         return statSync(path).dev;
       },
     });
-    assert.match(String(overlapping), /another qlb pi deploy is running/);
+    assert.match(String(overlapping), /another qlb pi deploy holds .*pi-deploy\.lock/);
     const store = openStore(f.dbPath);
     assert.equal(store.getConfig('pi.extensionHash'), outer.hash);
     store.close();

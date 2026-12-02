@@ -31,9 +31,10 @@ function listProcesses(): string {
 }
 
 function isPiCommand(command: string): boolean {
-  const [argv0, ...args] = command.trim().split(/\s+/).map((arg) => arg.split(/[\\/]/).pop());
-  const isPi = (name: string | undefined) => name === 'pi' || name === 'pi-rpc';
-  return isPi(argv0) || (argv0 === 'node' && args.some(isPi))
+  // ps joins argv with spaces, so a path that contains a space spans several words.
+  const words = command.trim().split(/\s+/);
+  const argv0 = words[0]?.split(/[\\/]/).pop();
+  return argv0 === 'pi' || argv0 === 'pi-rpc' || words.some((word) => /[\\/]pi(?:-rpc)?$/.test(word))
     || /(?:^|[\\/])node_modules[\\/]@earendil-works[\\/]pi-coding-agent(?:[\\/]|$)|(?:^|[\\/\s])@earendil-works[\\/]pi-coding-agent(?:[\\/\s]|$)/.test(command);
 }
 

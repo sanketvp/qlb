@@ -200,12 +200,14 @@ export function deployPiExtension(options: PiDeployOptions): PiDeployResult {
   const plan = piDeployPlan(options);
   if (options.dryRun) return { ...plan, dryRun: true };
 
-  const locks = join(dirname(options.dbPath), 'locks');
-  mkdirSync(locks, { recursive: true, mode: 0o700 });
+  const lock = join(dirname(options.dbPath), 'locks', 'pi-deploy');
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
   try {
-    return withPiAuthLock(join(locks, 'pi-deploy'), () => publishAndRecord(options, plan));
+    return withPiAuthLock(lock, () => publishAndRecord(options, plan), { staleMs: 1_000 });
   } catch (error) {
-    if ((error as { code?: unknown }).code === 'pi-auth-locked') throw new Error('another qlb pi deploy is running; try again when it finishes');
+    if ((error as { code?: unknown }).code === 'pi-auth-locked') {
+      throw new Error(`another qlb pi deploy holds ${lock}.lock; if none is running, remove that directory and deploy again`);
+    }
     throw error;
   }
 }

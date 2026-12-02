@@ -197,6 +197,8 @@ for (const route of [['--pi-deferred'], []]) {
       { name: 'unreadable ps output', list: () => 'not a ps record', code: 'pi-stale-sessions-unknown' },
       { name: 'ps failure', list: () => { throw new Error('ps failed'); }, code: 'pi-stale-sessions-unknown' },
       { name: 'no deployment time', list: () => PI_STARTED_AFTER_DEPLOY, code: 'pi-stale-sessions-unknown', config: {} },
+      { name: 'unrecorded deploy', list: () => PI_STARTED_AFTER_DEPLOY, code: 'pi-stale-sessions-unknown',
+        config: { ...DEPLOYED, 'pi.deployPending': 'fixture-hash' } },
     ];
     for (const item of cases) {
       const f = fixture();
