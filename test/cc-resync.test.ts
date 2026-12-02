@@ -819,6 +819,17 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     });
   }
 
+  it('keeps a newer login written while it waited for Claude Code\'s config lock', async () => {
+    const fixture = await refreshFixture();
+    const login = credential('newer-login', NOW + 60 * 60_000);
+    const result = await refresh(fixture, {
+      postRefresh: async () => issued,
+      withConfigLock: async (fn) => { await takeOverAndLogIn(fixture, login); return fn(); },
+    });
+    assert.equal(result.outcome, 'posted-live-unwritten');
+    assert.equal(await readLive(fixture), login);
+  });
+
   it('keeps a slot written by another process during the POST, and stashes the successor', async () => {
     const fixture = await refreshFixture();
     const relogin = credential('relogin', NOW + 60 * 60_000);
@@ -865,11 +876,16 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     assert.equal((await fixture.slots.readSlot('account-a')).credential, credential('slot'));
   });
 
-  it('the slot later adopts the stashed successor without a second POST', async () => {
+  it('leaves the stashed successor alone while the newer login is live, and a later consume adopts it without a POST', async () => {
     const fixture = await refreshFixture();
-    const first = await refresh(fixture, { postRefresh: async () => { await takeOverAndLogIn(fixture, credential('newer-login', NOW + 60 * 60_000)); return issued; } });
+    const login = credential('newer-login', NOW + 60 * 60_000);
+    const first = await refresh(fixture, { postRefresh: async () => { await takeOverAndLogIn(fixture, login); return issued; } });
     assert.equal(first.outcome, 'stashed');
     let posts = 0;
+    const next = await refresh(fixture, { postRefresh: async () => { posts += 1; return issued; } }, { creds: login });
+    assert.equal(next.outcome, 'deferred');
+    assert.equal(await readLive(fixture), login);
+    assert.equal((await stashes(fixture)).length, 1);
     const consumed = await consumeClaudeSlot({
       slots: fixture.slots, now: () => NOW,
       withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(),
