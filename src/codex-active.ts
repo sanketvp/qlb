@@ -4,8 +4,7 @@ import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint,
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised } from './cc-locks';
 import { consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
 import { codexIdentityParts, holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
-import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
-import { CodexStashUnverifiable } from './codex-slots';
+import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, refuseUnclaimedLogin, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
 
 const NEAR_EXPIRY_MS = 5 * 60_000;
 
@@ -486,16 +485,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
           throw error;
         }
         if (externalAction === 'unclaimed') {
-          assertHeld();
-          try {
-            await deps.slots.ensureUnclaimedStash!(postPublish.doc, deps.now());
-          } catch (error) {
-            if (error instanceof CodexStashUnverifiable) return { status: 'refused', reason: 'stash-unverifiable' };
-            throw error;
-          }
-          assertHeld();
-          deps.store.setActiveLogin('openai-codex', null, 'adopt');
-          return { status: 'refused', reason: 'unknown-live-identity' };
+          return { status: 'refused', reason: await refuseUnclaimedLogin(deps, assertHeld, postPublish.doc) };
         }
       }
       const activeAfterObserve = deps.store.getCodexActiveLogin();
@@ -633,16 +623,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
           const action = await attributeCodexWon(deps, assertHeld, active, live.doc);
           if (action === 'drift') return finish({ status: 'drift', accountId: deps.store.getCodexActiveLogin() });
           if (action === 'unclaimed') {
-            assertHeld();
-            try {
-              await deps.slots.ensureUnclaimedStash!(live.doc, deps.now());
-            } catch (error) {
-              if (error instanceof CodexStashUnverifiable) return finish({ status: 'refused', reason: 'stash-unverifiable' });
-              throw error;
-            }
-            assertHeld();
-            deps.store.setActiveLogin('openai-codex', null, 'adopt');
-            return finish({ status: 'refused', reason: 'unknown-live-identity' });
+            return finish({ status: 'refused', reason: await refuseUnclaimedLogin(deps, assertHeld, live.doc) });
           }
           if (action === 'wiped') return finish({ status: 'refused', reason: 'wiped' });
           if (action === 'slot-split') return finish({ status: 'refused', reason: 'slot-split' });
