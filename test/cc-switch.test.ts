@@ -305,14 +305,17 @@ describe('Claude switch Phase A (K5-4)', () => {
     if ('active' in result) assert.equal(result.prefetch.resolved, null);
   });
 
-  it('omits a broken non-target slot with a warning and uses null for an unreadable outgoing slot', async () => {
-    const skipped = await fixture();
-    const originalRead = skipped.slots.readSlot.bind(skipped.slots);
-    skipped.slots.readSlot = async (id, options) => id === 'account-c' ? Promise.reject(new Error('read failed')) : originalRead(id, options);
-    const skippedResult = await prepareClaudeSwitch(skipped.deps, manual);
-    assert.equal('active' in skippedResult, true);
-    if ('active' in skippedResult) assert.deepEqual(skippedResult.slots.map((slot) => slot.accountId).sort(), ['account-a', 'account-b']);
-    assert.equal(skipped.warnings.length, 1);
+  it('keeps an unreadable non-target or outgoing slot with a null credential, warning for the non-target slot', async () => {
+    const unreadable = await fixture();
+    const originalRead = unreadable.slots.readSlot.bind(unreadable.slots);
+    unreadable.slots.readSlot = async (id, options) => id === 'account-c' ? Promise.reject(new Error('read failed')) : originalRead(id, options);
+    const unreadableResult = await prepareClaudeSwitch(unreadable.deps, manual);
+    assert.equal('active' in unreadableResult, true);
+    if ('active' in unreadableResult) {
+      assert.deepEqual(unreadableResult.slots.map((slot) => slot.accountId).sort(), ['account-a', 'account-b', 'account-c']);
+      assert.equal(unreadableResult.slots.find((slot) => slot.accountId === 'account-c')?.credential, null);
+    }
+    assert.equal(unreadable.warnings.length, 1);
 
     const outgoing = await fixture();
     const outgoingRead = outgoing.slots.readSlot.bind(outgoing.slots);

@@ -53,7 +53,7 @@ import { isCredentialNotFound, isSecurityTimeout } from './credential-backends';
 import type { CswapProcess } from './cswap-processes';
 import { atomicWriteText } from './fsutil';
 import { injectionDetail } from './fault-injection';
-import { isSuccessor } from './lineage-log';
+import { isSuccessor, lineageOrder } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
 import type { Store } from './store';
@@ -204,9 +204,9 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   const classifiedSlots: ClassifyClaudeSlot[] = [{ accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: outgoingRead.readable ? outgoingRead.credential : null }];
   for (const slot of deps.slots.listSlots()) {
     if (slot.accountId === active) continue;
-    let credential: string;
+    let credential: string | null;
     if (slot.accountId === input.to) credential = targetCredential;
-    else try { credential = (await deps.slots.readSlot(slot.accountId, { fresh: true })).credential; } catch { warn(deps, `Claude slot ${slot.accountId} could not be read during switch preparation`); continue; }
+    else try { credential = (await deps.slots.readSlot(slot.accountId, { fresh: true })).credential; } catch { warn(deps, `Claude slot ${slot.accountId} could not be read during switch preparation`); credential = null; }
     classifiedSlots.push({ accountId: slot.accountId, email: slot.email ?? null, orgUuid: slot.orgUuid ?? null, credential });
   }
   const prefetch = await prefetchLiveIdentity({ outgoing: classifiedSlots[0], readLive: async () => { try { return await readLiveClaudeCredentials(live); } catch { return null; } }, resolveProfile: deps.resolveProfile });
@@ -264,9 +264,9 @@ function outgoingAdoption(store: ClaudeSwitchStore, slot: ClaudeSlot, keychainCo
   const keychainRefreshToken = keychainCopy === null ? undefined : parseCredentialBlob(keychainCopy)?.oauth?.refreshToken;
   const keychainAheadOfRecord = typeof keychainRefreshToken === 'string' && keychainRefreshToken !== '' && liveFp === recordedFp;
   if (keychainAheadOfRecord) {
-    const keychainNewer = isAncestor(liveFp, keychainFp);
-    if (keychainNewer === isAncestor(keychainFp, liveFp)) return 'unordered';
-    return keychainNewer ? 'keep' : 'adopt';
+    const order = lineageOrder(store, 'anthropic', slot.accountId, liveFp, keychainFp);
+    if (order === 'unordered') return 'unordered';
+    return order === 'forward' ? 'keep' : 'adopt';
   }
   return isAncestor(liveFp, recordedFp) ? 'keep' : 'adopt';
 }
@@ -610,7 +610,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
             const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive);
             if (adoption === 'unordered') {
-              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Run \`qlb claude add --replace ${from}\` while Claude Code holds a working login for it, or switch again after the next refresh records an order`);
+              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Use Claude Code once so it renews its login, logging in again if it asks, then switch again or run \`qlb claude add --replace ${from}\``);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
             }
             if (adoption === 'adopt') {

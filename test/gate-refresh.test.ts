@@ -80,6 +80,10 @@ async function run(
   return { code, stdout, stderr, trace, events };
 }
 
+function recordSuccessorOfSlot(f: Fixture, successor: string): void {
+  f.store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: 'account-a', fromFp: f.slots.getSlot('account-a')!.fingerprint, toFp: credentialLineage(successor)!, cause: 'post', by: 'qlb-cli', evidence: 'post' });
+}
+
 function rotateLiveDuringLockedRead(f: Fixture, replacement: string): void {
   const originalGet = f.backend.get.bind(f.backend);
   let liveReads = 0;
@@ -158,9 +162,11 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
     }
   });
 
-  it('a rotated live credential under the locks is served with source adopted and 0 POSTs', async () => {
+  it('a rotated live credential under the locks that lineage records after the slot is served with source adopted and 0 POSTs', async () => {
     const f = await fixture(NOW - 1);
-    rotateLiveDuringLockedRead(f, credential('rotated', { expiresAt: NOW + 60 * 60_000 }));
+    const rotated = credential('rotated', { expiresAt: NOW + 60 * 60_000 });
+    recordSuccessorOfSlot(f, rotated);
+    rotateLiveDuringLockedRead(f, rotated);
     let posts = 0;
     const result = await run(f, undefined, {
       postRefresh: async () => { posts += 1; return { status: 500, body: '' }; },
@@ -168,6 +174,19 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
     assert.equal(result.code, 0);
     assert.equal(posts, 0);
     assert.equal(JSON.parse(result.stdout[0]!).source, 'adopted');
+    f.store.close();
+  });
+
+  it('a rotated live credential under the locks that no lineage orders after the slot is neither served nor POSTed', async () => {
+    const f = await fixture(NOW - 1);
+    rotateLiveDuringLockedRead(f, credential('rotated', { expiresAt: NOW + 60 * 60_000 }));
+    let posts = 0;
+    const result = await run(f, undefined, {
+      postRefresh: async () => { posts += 1; return { status: 500, body: '' }; },
+    });
+    assert.equal(posts, 0);
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.stdout, []);
     f.store.close();
   });
 
@@ -191,7 +210,9 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
 
   it('a stranded live store is restored from the slot with 0 POSTs and source restored', async () => {
     const f = await fixture(NOW + 60 * 60_000);
-    await f.backend.set(f.live.paths.keychainService, f.live.account, credential('stranded', { expiresAt: NOW - 1 }));
+    const stranded = credential('stranded', { expiresAt: NOW - 1 });
+    await f.backend.set(f.live.paths.keychainService, f.live.account, stranded);
+    f.store.recordLineage({ ts: NOW, provider: 'anthropic', accountId: 'account-a', fromFp: credentialLineage(stranded), toFp: credentialLineage(credential('slot'))!, cause: 'post', by: 'qlb-cli', evidence: 'post' });
     let posts = 0;
     const result = await run(f, undefined, { postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } });
     assert.equal(posts, 0);
@@ -212,7 +233,9 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
     served.store.close();
 
     const adopted = await fixture(NOW - 1);
-    rotateLiveDuringLockedRead(adopted, credential('rotated', { expiresAt: NOW + 60 * 60_000 }));
+    const rotated = credential('rotated', { expiresAt: NOW + 60 * 60_000 });
+    recordSuccessorOfSlot(adopted, rotated);
+    rotateLiveDuringLockedRead(adopted, rotated);
     assert.equal((await run(adopted, undefined, { postRefresh })).code, 0);
     adopted.store.close();
 
