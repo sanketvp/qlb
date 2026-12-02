@@ -4,6 +4,8 @@ import { existsSync } from 'node:fs';
 // Leaf module: imports nothing from QLB, so credential-backends can use it
 // without a load-order cycle through diagnostics.
 
+const CODESIGN_TIMEOUT_MS = 5_000;
+
 export interface HelperSigningState {
   authority: string;
   binaryHash: string;
@@ -14,7 +16,7 @@ export interface HelperSigningState {
 export type CodesignSpawn = (
   command: string,
   args: string[],
-  options: { encoding: 'utf8' },
+  options: { encoding: 'utf8'; timeout: number },
 ) => { status: number | null; stdout?: string | Buffer; stderr?: string | Buffer };
 
 /** Validates the code signature and reads its metadata; no Keychain values are read. */
@@ -23,10 +25,10 @@ export function inspectHelperSigning(
   spawn: CodesignSpawn = spawnSync,
 ): HelperSigningState | null {
   if (!existsSync(path)) return null;
-  const verification = spawn('/usr/bin/codesign', ['--verify', '--strict', path], { encoding: 'utf8' });
+  const verification = spawn('/usr/bin/codesign', ['--verify', '--strict', path], { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS });
   if (verification.status !== 0) return null;
   // Authority needs -vv and CDHash needs -vvv on current macOS codesign output.
-  const result = spawn('/usr/bin/codesign', ['-d', '-vvv', '-r-', path], { encoding: 'utf8' });
+  const result = spawn('/usr/bin/codesign', ['-d', '-vvv', '-r-', path], { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS });
   if (result.status !== 0) return null;
   const details = `${result.stdout?.toString() ?? ''}\n${result.stderr?.toString() ?? ''}`;
   const authority = /^Authority=(.+)$/m.exec(details)?.[1]?.trim();
@@ -52,7 +54,7 @@ export function verifyHelperIdentity(
   try {
     const verification = spawn('/usr/bin/codesign', [
       '--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, path,
-    ], { encoding: 'utf8' });
+    ], { encoding: 'utf8', timeout: CODESIGN_TIMEOUT_MS });
     return verification.status === 0
       ? { trusted: true }
       : { trusted: false, reason: 'pinned leaf certificate did not verify' };
