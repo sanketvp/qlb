@@ -79,7 +79,7 @@ async function autoCli(home: string, args: string[]): Promise<{ code: number | n
     child.stdout.on('data', (chunk: string) => { stdout += chunk; });
     child.stderr.on('data', (chunk: string) => { stderr += chunk; });
     child.on('error', reject);
-    child.on('exit', (code) => resolve({ code, stdout, stderr }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
   });
 }
 
@@ -444,7 +444,7 @@ describe('auto once failover (G11)', () => {
         }
       });
       child.on('error', reject);
-      child.on('exit', (code, signal) => {
+      child.on('close', (code, signal) => {
         if (signal || code !== 0) reject(new Error(`child exit=${code} signal=${signal} output=${stdout}`));
         else resolve(stdout);
       });

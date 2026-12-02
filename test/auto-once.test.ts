@@ -45,7 +45,7 @@ function collect(child: ChildProcess): Promise<ProcessResult> {
     child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
     child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
     child.on('error', reject);
-    child.on('exit', (code, signal) => resolve({ code, signal, stdout, stderr }));
+    child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
 }
 
@@ -85,7 +85,7 @@ function waitForOutput(child: ChildProcess, marker: string): Promise<void> {
     };
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', onData);
-    child.once('exit', (code, signal) => reject(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
+    child.once('close', (code, signal) => reject(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
   });
 }
 

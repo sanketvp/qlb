@@ -48,7 +48,7 @@ function spawnNode(script: string, opts: Record<string, unknown>): RunningChild 
   child.stderr?.on('data', (chunk) => { stderr += String(chunk); });
   child.on('error', (err) => { childError = err; });
   const result = new Promise<ChildResult>((resolve) => {
-    child.once('exit', (code, signal) => resolve({ code, signal, stdout, stderr, error: childError }));
+    child.once('close', (code, signal) => resolve({ code, signal, stdout, stderr, error: childError }));
   });
   return { child, result };
 }
