@@ -25,16 +25,16 @@ export function routingAuthority(
     return { eligible: false, reason: 'cached after failed provider probe' };
   }
   const buckets = relevantBuckets(snapshot, model);
-  let anyMeasured = false;
+  let judged = false;
   for (const bucket of buckets) {
     const reading = snapshot.buckets[bucket];
-    if (reading?.usedPct == null) continue;
-    anyMeasured = true;
+    if (!reading || (snapshot.provider === 'anthropic' && reading.usedPct == null)) continue;
+    judged = true;
     if (!isProviderAuthoritativeReading(reading, now)) {
       return { eligible: false, reason: `non-actionable ${bucket} reading` };
     }
   }
-  return anyMeasured
+  return judged
     ? { eligible: true, reason: 'fresh direct provider reading' }
     : { eligible: false, reason: 'provider quota buckets unavailable' };
 }

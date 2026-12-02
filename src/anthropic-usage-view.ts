@@ -172,8 +172,12 @@ function statusSnapshot(
   };
 }
 
-function freshSuccessfulPoll(row: AnthropicUsagePollRow | undefined, nowS: number): boolean {
-  if (row?.lastStatus !== 'ok' || row.lastFetchAt == null) return false;
+function freshNoFiveHourLimit(
+  stored: Record<string, BucketReading>,
+  row: AnthropicUsagePollRow | undefined,
+  nowS: number,
+): boolean {
+  if (stored['5h'] !== undefined || row?.lastStatus !== 'ok' || row.lastFetchAt == null) return false;
   const ageS = nowS - row.lastFetchAt;
   return ageS >= 0 && ageS <= STALE_OK_S;
 }
@@ -218,7 +222,7 @@ export function anthropicStoreSnapshots(
       const stored = store.getAllSnapshots(slot.accountId);
       const observed = currentProviderObservation(stored);
       const buckets = projectAnthropicUsageReadings(observed, row, nowS);
-      const noFiveHourLimit = stored['5h'] === undefined && freshSuccessfulPoll(row, nowS);
+      const noFiveHourLimit = freshNoFiveHourLimit(stored, row, nowS);
       return statusSnapshot(
         slot,
         Object.keys(buckets).length > 0 || noFiveHourLimit
@@ -246,6 +250,7 @@ function hasFreshAnthropicUsagePoll(
     const row = polls[slot.accountId];
     if (row === undefined) return false;
     const snapshot = store.getAllSnapshots(slot.accountId);
+    if (freshNoFiveHourLimit(snapshot, row, nowS)) return true;
     const newest = newestFetchedAt(snapshot, () => true);
     const snapshotResetAt = earliestResetAt(snapshot, () => true, newest);
     return Object.values(projectAnthropicUsageReadings(snapshot, row, nowS))
