@@ -327,7 +327,9 @@ export async function adoptStashedSuccessor(
       warn(deps, 'stash-unreadable');
       continue;
     }
-    if (notNewer(record.credential, installed)) {
+    // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
+    const rotatedSuccessor = matching && credentialLineage(record.credential) !== currentFp;
+    if (!rotatedSuccessor && notNewer(record.credential, installed)) {
       try {
         await cleanupReadBody(provider, entry, body.readFrom, keychain, root);
         warn(deps, `stash-obsolete ${entry.stashId} not-newer-than-primary`);
