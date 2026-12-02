@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -7,8 +7,8 @@ import { describe, it } from 'node:test';
 import { createCodexAdapter } from '../src/adapters/codex';
 import { readCodexAuthFromDisk } from '../src/codex-gate';
 import { runCodexAddCommand } from '../src/commands/codex-add';
-import { resolveCodexAuthPath, type QlbConfig } from '../src/config';
-import { inspectProviders } from '../src/diagnostics';
+import { defaultConfig, resolveCodexAuthPath, type QlbConfig } from '../src/config';
+import { initializeQlb, inspectProviders } from '../src/diagnostics';
 import { beginCutover } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { defaultNativePathForHarness } from '../src/retire';
@@ -45,7 +45,7 @@ async function withCodexHome<T>(fn: (codexHome: string, root: string) => Promise
 }
 
 describe('Codex auth.json path resolution', () => {
-  it('CODEX_HOME wins over the configured path, which wins over nothing else', () => {
+  it('CODEX_HOME wins over the configured path; an empty CODEX_HOME does not', () => {
     const configured = { codexAuthJsonPath: '/configured/auth.json' };
     assert.equal(resolveCodexAuthPath({ CODEX_HOME: '/codex-home' }, configured), '/codex-home/auth.json');
     assert.equal(resolveCodexAuthPath({}, configured), '/configured/auth.json');
@@ -102,6 +102,27 @@ describe('Codex auth.json path resolution', () => {
       const codex = inspectProviders(config, () => '').find((provider) => provider.provider === 'openai-codex');
       assert.equal(codex?.level, 'PASS');
       assert.equal(codex?.source, join(codexHome, 'auth.json'));
+    });
+  });
+
+  it('doctor names CODEX_HOME, not the overridden setting, when the login under CODEX_HOME is missing', async () => {
+    await withCodexHome((codexHome, root) => {
+      rmSync(join(codexHome, 'auth.json'));
+      const configured = join(root, 'configured-auth.json');
+      writeFileSync(configured, AUTH);
+      const config = { dbPath: join(root, 'qlb.db'), codexAuthJsonPath: configured } as QlbConfig;
+      const codex = inspectProviders(config, () => '').find((provider) => provider.provider === 'openai-codex');
+      assert.equal(codex?.level, 'WARN');
+      assert.equal(codex?.envVar, 'CODEX_HOME');
+    });
+  });
+
+  it('qlb init does not save a configured Codex path that CODEX_HOME overrode', async () => {
+    await withCodexHome((_codexHome, root) => {
+      const config = { ...defaultConfig(root), codexAuthJsonPath: join(root, 'never-existed', 'auth.json'), configPath: join(root, 'qlb', 'config.json') };
+      initializeQlb(config, () => '');
+      assert.equal(existsSync(config.configPath), true);
+      assert.equal('codexAuthJsonPath' in JSON.parse(readFileSync(config.configPath, 'utf8')), false);
     });
   });
 });
