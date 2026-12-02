@@ -1254,6 +1254,17 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
     });
   }
 
+  it('leaves no refresh hold when the helper probe stops the POST (SAN-255)', async () => {
+    const fixture = await refreshFixture();
+    Object.assign(fixture.backend, { assertHelperUsable: refusals['the helper refuses'] });
+    let posts = 0;
+    const post = async () => { posts += 1; return issued; };
+    assert.deepEqual(await refresh(fixture, { postRefresh: post }), { outcome: 'failed', reason: 'refresh-failed' });
+    Object.assign(fixture.backend, { assertHelperUsable: () => {} });
+    assert.equal((await refresh(fixture, { postRefresh: post })).outcome, 'posted');
+    assert.equal(posts, 1);
+  });
+
   it('probes the helper before the POST and refreshes when it is usable', async () => {
     const fixture = await refreshFixture();
     const calls: string[] = [];

@@ -424,6 +424,16 @@ describe('Keychain helper probe before a Claude refresh POST (SAN-252)', () => {
     });
   }
 
+  it('leaves no refresh hold when the helper probe stops the POST (SAN-255)', async () => {
+    const { slots, backend, deps, posts } = fixture();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
+    Object.assign(backend, { assertHelperUsable: refusals['the helper refuses'] });
+    assert.equal((await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') })).kind, 'transient');
+    Object.assign(backend, { assertHelperUsable: () => {} });
+    assert.equal((await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') })).kind, 'refreshed');
+    assert.equal(posts(), 1);
+  });
+
   it('serves a changed, fresh slot without probing the helper', async () => {
     const { slots, backend, deps, posts } = fixture();
     await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
