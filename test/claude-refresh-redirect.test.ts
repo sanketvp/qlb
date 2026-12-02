@@ -53,13 +53,13 @@ async function switchTransport(): Promise<{ send: (request: HttpRequestDescripti
 const PROFILE = { account: { uuid: 'account-uuid' }, organization: { uuid: 'org-uuid' } };
 const USAGE = { five_hour: { utilization: 12 }, seven_day: { utilization: 34 } };
 
-async function redirectingGetServer(status: number, body: unknown) {
+async function redirectingGetServer(status: number, body: unknown, location = '/target') {
   const requests: string[] = [];
   const server = createServer((request, response) => {
     requests.push(`${request.method} ${request.url}`);
     request.resume();
     if (request.url === '/redirect') {
-      response.writeHead(status, { Location: '/target' }).end();
+      response.writeHead(status, { Location: location }).end();
       return;
     }
     response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
@@ -144,6 +144,46 @@ describe('Claude usage and profile GETs follow a redirect (SAN-268)', () => {
       assert.deepEqual(server.requests, ['GET /target']);
       assert.equal(response.status, 200);
       assert.deepEqual(parseUsageResponse(JSON.parse(response.body)), parseUsageResponse(USAGE));
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('the auto poll does not follow a usage GET redirect to another origin', async () => {
+    const elsewhere = await redirectingGetServer(302, USAGE);
+    const server = await redirectingGetServer(307, USAGE, `${elsewhere.origin}/target`);
+    try {
+      const response = await productionRequest({ ...buildUsageRequest('access-token'), url: `${server.origin}/redirect` });
+      assert.equal(response.status, 307);
+      assert.deepEqual(server.requests, ['GET /redirect']);
+      assert.deepEqual(elsewhere.requests, []);
+    } finally {
+      await server.close();
+      await elsewhere.close();
+    }
+  });
+
+  it('qlb switch does not follow a profile GET redirect to another origin', async () => {
+    const elsewhere = await redirectingGetServer(302, PROFILE);
+    const server = await redirectingGetServer(307, PROFILE, `${elsewhere.origin}/target`);
+    const { deps, close } = await switchDeps((_input, init) => fetch(`${server.origin}/redirect`, init));
+    try {
+      assert.equal(await deps.resolveProfile('access-token'), null);
+      assert.deepEqual(server.requests, ['GET /redirect']);
+      assert.deepEqual(elsewhere.requests, []);
+    } finally {
+      close();
+      await server.close();
+      await elsewhere.close();
+    }
+  });
+
+  it('the auto poll stops a usage GET redirect loop after 20 hops', async () => {
+    const server = await redirectingGetServer(302, USAGE, '/redirect');
+    try {
+      const response = await productionRequest({ ...buildUsageRequest('access-token'), url: `${server.origin}/redirect` });
+      assert.equal(response.status, 302);
+      assert.equal(server.requests.length, 21);
     } finally {
       await server.close();
     }
