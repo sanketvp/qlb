@@ -193,10 +193,18 @@ export function bindingPct(account: AutoswitchAccount): number | null {
   return binding;
 }
 
-function bindingFor(account: AutoswitchAccount, settings: AutoswitchSettings): BindingWindow | undefined {
-  const threshold = clamp(account.threshold, settings.threshold, 50, 99.9);
+/** The switch lines one account is held to: `fiveHour` for the 5h window, `weekly` for every other window. */
+export function autoswitchLines(
+  account: Pick<AutoswitchAccount, 'threshold' | 'weeklyThreshold'>,
+  settings: Pick<AutoswitchSettings, 'threshold' | 'weeklyThreshold'>,
+): { fiveHour: number; weekly: number } {
+  const fiveHour = clamp(account.threshold, settings.threshold, 50, 99.9);
   const weeklyRaw = account.weeklyThreshold === undefined ? settings.weeklyThreshold : account.weeklyThreshold;
-  const weekly = weeklyRaw == null || !finite(weeklyRaw) ? undefined : clamp(weeklyRaw, threshold, 50, 99.9);
+  return { fiveHour, weekly: weeklyRaw == null || !finite(weeklyRaw) ? fiveHour : clamp(weeklyRaw, fiveHour, 50, 99.9) };
+}
+
+function bindingFor(account: AutoswitchAccount, settings: AutoswitchSettings): BindingWindow | undefined {
+  const { fiveHour, weekly } = autoswitchLines(account, settings);
   const windows: Array<readonly [string, number, string | null | undefined]> = [];
   for (const [label, bucket] of Object.entries(account.buckets)) {
     if (!finite(bucket.usedPct)) continue;
@@ -205,7 +213,7 @@ function bindingFor(account: AutoswitchAccount, settings: AutoswitchSettings): B
   }
   // lines.ts consumes strings because provider adapters parse ISO dates; retain
   // the numeric reset independently below so this pure engine needs no clock I/O.
-  return bindingWindow(windows, threshold, weekly, { scale: settings.threshold });
+  return bindingWindow(windows, fiveHour, weekly, { scale: settings.threshold });
 }
 
 function bindingRecovery(account: AutoswitchAccount, binding: BindingWindow | undefined, nowMs: number): number | undefined {
