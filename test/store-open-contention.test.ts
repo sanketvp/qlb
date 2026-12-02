@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
 import { openStore, openStoreConnection } from '../src/store';
+import { startCollecting, type ChildCollector, type ChildOutcome } from '../test-support/child-output';
 
 const support = join(__dirname, '..', '..', 'test-support');
 const holderPath = join(support, 'hold-exclusive.cjs');
@@ -21,36 +22,13 @@ const observerPath = join(support, 'store-init-observe.cjs');
 const compiledStorePath = join(__dirname, '..', 'src', 'store.js');
 const waitArray = new Int32Array(new SharedArrayBuffer(4));
 
-type ChildResult = {
-  code: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-  error?: Error;
-};
-
-type RunningChild = {
-  child: ChildProcess;
-  result: Promise<ChildResult>;
-};
-
-function spawnNode(script: string, opts: Record<string, unknown>): RunningChild {
+function spawnNode(script: string, opts: Record<string, unknown>): ChildCollector {
   // Node 22 prints an SQLite ExperimentalWarning to stderr; suppress only that
   // class so assertCleanExit's stderr === '' stays strict for anything else.
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', script, JSON.stringify(opts)], {
+  return startCollecting(spawn(process.execPath, ['--disable-warning=ExperimentalWarning', script, JSON.stringify(opts)], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: process.env,
-  });
-  let stdout = '';
-  let stderr = '';
-  let childError: Error | undefined;
-  child.stdout?.on('data', (chunk) => { stdout += String(chunk); });
-  child.stderr?.on('data', (chunk) => { stderr += String(chunk); });
-  child.on('error', (err) => { childError = err; });
-  const result = new Promise<ChildResult>((resolve) => {
-    child.once('exit', (code, signal) => resolve({ code, signal, stdout, stderr, error: childError }));
-  });
-  return { child, result };
+  }));
 }
 
 async function waitForFile(file: string, timeoutMs: number): Promise<void> {
@@ -76,25 +54,7 @@ function writeMarker(dir: string, name: string): void {
   renameSync(temp, file);
 }
 
-async function boundedExit(running: RunningChild, timeoutMs: number): Promise<ChildResult> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      running.result,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          running.child.kill('SIGKILL');
-          reject(new Error(`child exit timeout pid=${running.child.pid}`));
-        }, timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-function assertCleanExit(result: ChildResult, label: string): void {
-  assert.equal(result.error, undefined, `${label} child error`);
+function assertCleanExit(result: ChildOutcome, label: string): void {
   assert.equal(result.code, 0, `${label} exit ${result.code}/${result.signal}: ${result.stderr}`);
   assert.equal(result.signal, null, `${label} signal`);
   assert.equal(result.stderr, '', `${label} stderr`);
@@ -116,22 +76,13 @@ function rawError(fn: () => unknown): Error & { code?: string; errcode?: number 
   return caught as Error & { code?: string; errcode?: number };
 }
 
-async function abortAndDrain(dir: string, children: RunningChild[]): Promise<void> {
+async function abortAndDrain(dir: string, children: ChildCollector[]): Promise<void> {
   try {
     writeMarker(dir, 'abort');
   } catch {
     // Directory may already have been removed after every child exited.
   }
-  await Promise.all(children.map(async (child) => {
-    if (child.child.exitCode === null && child.child.signalCode === null) {
-      try {
-        await boundedExit(child, 3000);
-      } catch {
-        child.child.kill('SIGKILL');
-        await child.result;
-      }
-    }
-  }));
+  await Promise.allSettled(children.map((child) => child.result({ deadlineMs: 3000 })));
 }
 
 function holderOptions(dir: string, dbPath: string, mode: 'finite' | 'hold-until-outcome') {
@@ -162,7 +113,7 @@ describe('Store constructor contention and cleanup', () => {
   it('T1 installs busy_timeout before WAL and succeeds under an observed exclusive hold', { timeout: 20_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-t1-'));
     const dbPath = join(dir, 'qlb.db');
-    const children: RunningChild[] = [];
+    const children: ChildCollector[] = [];
     initializeDb(dbPath);
     try {
       const holder = spawnNode(holderPath, holderOptions(dir, dbPath, 'finite'));
@@ -206,8 +157,8 @@ describe('Store constructor contention and cleanup', () => {
       assert.equal(observation.phases.failsafe, false);
       assert.equal(observation.phases.lostWindow, false);
       await waitForFile(join(dir, 'releaseComplete.json'), 5000);
-      assertCleanExit(await boundedExit(holder, 5000), 'holder');
-      assertCleanExit(await boundedExit(observer, 5000), 'observer');
+      assertCleanExit(await holder.result({ deadlineMs: 5000 }), 'holder');
+      assertCleanExit(await observer.result({ deadlineMs: 5000 }), 'observer');
     } finally {
       await abortAndDrain(dir, children);
       rmSync(dir, { recursive: true, force: true });
@@ -217,7 +168,7 @@ describe('Store constructor contention and cleanup', () => {
   it('T1 mechanism control: raw 300ms timeout expires while the acknowledged hold remains active', { timeout: 10_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-t1-raw-'));
     const dbPath = join(dir, 'qlb.db');
-    const children: RunningChild[] = [];
+    const children: ChildCollector[] = [];
     initializeDb(dbPath);
     try {
       const holder = spawnNode(holderPath, holderOptions(dir, dbPath, 'finite'));
@@ -242,7 +193,7 @@ describe('Store constructor contention and cleanup', () => {
       }
       writeMarker(dir, 'abort');
       await waitForFile(join(dir, 'releaseComplete.json'), 5000);
-      assertCleanExit(await boundedExit(holder, 5000), 'raw-control holder');
+      assertCleanExit(await holder.result({ deadlineMs: 5000 }), 'raw-control holder');
     } finally {
       await abortAndDrain(dir, children);
       rmSync(dir, { recursive: true, force: true });
@@ -252,7 +203,7 @@ describe('Store constructor contention and cleanup', () => {
   it('T2 actual Store holds through timeout, preserves WAL error identity, and closes once', { timeout: 20_000 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-store-open-t2-'));
     const dbPath = join(dir, 'qlb.db');
-    const children: RunningChild[] = [];
+    const children: ChildCollector[] = [];
     initializeDb(dbPath);
     try {
       const holder = spawnNode(holderPath, holderOptions(dir, dbPath, 'hold-until-outcome'));
@@ -289,8 +240,8 @@ describe('Store constructor contention and cleanup', () => {
       assert.equal(observation.phases.failsafe, false);
       assert.equal(observation.phases.lostWindow, false);
       await waitForFile(join(dir, 'releaseComplete.json'), 5000);
-      assertCleanExit(await boundedExit(holder, 5000), 'timeout holder');
-      assertCleanExit(await boundedExit(observer, 5000), 'timeout observer');
+      assertCleanExit(await holder.result({ deadlineMs: 5000 }), 'timeout holder');
+      assertCleanExit(await observer.result({ deadlineMs: 5000 }), 'timeout observer');
       const fresh = openStore(dbPath);
       fresh.close();
     } finally {
@@ -390,7 +341,7 @@ describe('Store constructor contention and cleanup', () => {
         injectCloseFailure: fixture.injectCloseFailure === true,
       }));
       try {
-        const result = await boundedExit(observer, 5000);
+        const result = await observer.result({ deadlineMs: 5000 });
         assertCleanExit(result, fixture.name);
         const report = JSON.parse(result.stdout.trim());
         assert.equal(report.storeConstructed, false);
@@ -418,10 +369,8 @@ describe('Store constructor contention and cleanup', () => {
         fresh.exec('COMMIT');
         fresh.close();
       } finally {
-        if (observer.child.exitCode === null && observer.child.signalCode === null) {
-          observer.child.kill('SIGKILL');
-          await observer.result;
-        }
+        observer.child.kill('SIGKILL');
+        await observer.result({ deadlineMs: 3000 });
         rmSync(dir, { recursive: true, force: true });
       }
     });

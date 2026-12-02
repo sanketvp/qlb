@@ -23,6 +23,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -686,11 +687,13 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   setSync(service: string, account: string, jsonValue: string): void {
     try {
-      const key = this.loadOrCreateKey();
-      syncKeyDirectory(this.keyPath);
-      const store = this.readStore();
-      store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
-      this.writeStore(store);
+      this.locked(() => {
+        const key = loadKeyUnderLock(this.keyPath, this.filePath);
+        syncKeyDirectory(this.keyPath);
+        const store = readLinuxStore(this.filePath);
+        store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
+        this.writeStore(store);
+      });
     } catch (err) {
       throw wrapCredentialError('set', service, account, err);
     }
@@ -699,7 +702,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   getSync(service: string, account: string): string {
     try {
       const key = this.loadOrCreateKey();
-      const store = this.readStore();
+      const store = readLinuxStore(this.filePath);
       const item = store.items[credentialItemKey(service, account)];
       if (!item) {
         throw new Error(
@@ -714,40 +717,31 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   deleteSync(service: string, account: string): void {
     try {
-      const store = this.readStore();
-      const k = credentialItemKey(service, account);
-      if (!Object.prototype.hasOwnProperty.call(store.items, k)) {
-        throw new Error(
-          `keychain delete failed for service=${service} account=${account}: item not found`,
-        );
-      }
-      delete store.items[k];
-      this.writeStore(store);
+      this.locked(() => {
+        const store = readLinuxStore(this.filePath);
+        const k = credentialItemKey(service, account);
+        if (!Object.prototype.hasOwnProperty.call(store.items, k)) {
+          throw new Error(
+            `keychain delete failed for service=${service} account=${account}: item not found`,
+          );
+        }
+        delete store.items[k];
+        this.writeStore(store);
+      });
     } catch (err) {
       throw wrapCredentialError('delete', service, account, err);
     }
   }
 
   private loadOrCreateKey(): Buffer {
-    ensurePrivateDir(this.dir);
     const key = readKeyFile(this.keyPath);
     if (key?.length === KEY_BYTES) return key;
-    return withKeyLock(this.keyPath, () => createKeyUnderLock(this.keyPath, this.filePath));
+    return this.locked(() => loadKeyUnderLock(this.keyPath, this.filePath));
   }
 
-  private readStore(): LinuxFileStore {
-    if (!existsSync(this.filePath)) {
-      return { version: 1, algo: 'aes-256-gcm', items: {} };
-    }
-    const parsed: unknown = JSON.parse(readFileSync(this.filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`credential file ${this.filePath} is not a JSON object`);
-    }
-    const obj = parsed as Partial<LinuxFileStore>;
-    if (obj.version !== 1 || obj.algo !== 'aes-256-gcm' || !obj.items || typeof obj.items !== 'object') {
-      throw new Error(`credential file ${this.filePath} has an unsupported format`);
-    }
-    return { version: 1, algo: 'aes-256-gcm', items: obj.items };
+  private locked<T>(fn: () => T): T {
+    ensurePrivateDir(this.dir);
+    return withCredentialLock(this.keyPath, fn);
   }
 
   private writeStore(store: LinuxFileStore): void {
@@ -786,12 +780,38 @@ function syncKeyDirectory(keyPath: string): void {
   );
 }
 
-function createKeyUnderLock(keyPath: string, storePath: string): Buffer {
+function readLinuxStore(path: string): LinuxFileStore {
+  if (!existsSync(path)) {
+    return { version: 1, algo: 'aes-256-gcm', items: {} };
+  }
+  const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`credential file ${path} is not a JSON object`);
+  }
+  const obj = parsed as Partial<LinuxFileStore>;
+  if (obj.version !== 1 || obj.algo !== 'aes-256-gcm' || !obj.items || typeof obj.items !== 'object') {
+    throw new Error(`credential file ${path} has an unsupported format`);
+  }
+  return { version: 1, algo: 'aes-256-gcm', items: obj.items };
+}
+
+function storeIsProvenEmpty(storePath: string): boolean {
+  try {
+    return Object.keys(readLinuxStore(storePath).items).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function loadKeyUnderLock(keyPath: string, storePath: string): Buffer {
   removeDeadKeyLeftovers(keyPath);
   const existing = readKeyFile(keyPath);
   if (existing?.length === KEY_BYTES) return existing;
-  if (existing && existsSync(storePath)) {
-    throw new Error(`credential key file ${keyPath} is not ${KEY_BYTES} bytes`);
+  if (!storeIsProvenEmpty(storePath)) {
+    throw new Error(
+      `credential key file ${keyPath} ${existing ? `is not ${KEY_BYTES} bytes` : 'is missing'} but ${storePath} holds saved credentials or cannot be read; `
+      + `restore ${keyPath} from a backup, or move ${storePath} aside to start over without those credentials`,
+    );
   }
   const key = randomBytes(KEY_BYTES);
   atomicWriteBytes(keyPath, key, {
@@ -805,27 +825,77 @@ function ownerIsAlive(ownedName: string): boolean {
   return match === null || processIsAlive(Number(match[1]));
 }
 
+function readOrEmpty(read: () => string): string {
+  try {
+    return read();
+  } catch {
+    return '';
+  }
+}
+
+function ownScope(): string {
+  return [
+    readOrEmpty(() => readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()),
+    readOrEmpty(() => readlinkSync('/proc/self/ns/pid')),
+    readOrEmpty(() => readlinkSync('/proc/self/ns/time')),
+  ].join(' ');
+}
+
+function processStartTime(pid: number): string {
+  return readOrEmpty(() => {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+  });
+}
+
+function ownIdentity(): string {
+  const started = processStartTime(process.pid);
+  return started === '' ? '' : `${ownScope()} ${started}`;
+}
+
+function holderIsLive(holderPath: string): boolean {
+  const name = basename(holderPath);
+  let identity = '';
+  try {
+    identity = readFileSync(holderPath, 'utf8');
+  } catch (err) {
+    if (errno(err) === 'ENOENT') return false;
+  }
+  const fields = identity.split(' ');
+  if (fields.length !== 4) return ownerIsAlive(name);
+  if (fields.slice(0, 3).join(' ') !== ownScope()) return true;
+  if (!ownerIsAlive(name)) return false;
+  const current = processStartTime(Number(OWNED_NAME.exec(name)?.[1]));
+  return current === '' || current === fields[3];
+}
+
 function removeDeadKeyLeftovers(keyPath: string): void {
   const dir = dirname(keyPath);
   const prefixes = [`.qlb-${basename(keyPath)}.`, `${basename(keyPath)}.lock.`];
   for (const name of readdirSync(dir)) {
     const prefix = prefixes.find((candidate) => name.startsWith(candidate));
-    if (prefix !== undefined && !ownerIsAlive(name.slice(prefix.length))) {
+    if (prefix === undefined) continue;
+    const owned = name.slice(prefix.length);
+    if (!ownerIsAlive(owned) && !(prefix === prefixes[1] && holderIsLive(join(dir, name, owned)))) {
       const path = join(dir, name);
-      if (lstatSync(path).isDirectory()) chmodPrivate(path, 0o700);
+      try {
+        if (lstatSync(path).isDirectory()) chmodPrivate(path, 0o700);
+      } catch (err) {
+        if (errno(err) !== 'ENOENT') throw err;
+      }
       rmSync(path, { recursive: true, force: true });
     }
   }
 }
 
-function withKeyLock<T>(keyPath: string, fn: () => T): T {
+function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   const lock = `${keyPath}.lock`;
   const owner = `${process.pid}.${randomBytes(8).toString('hex')}`;
   const staged = `${lock}.${owner}`;
   mkdirSync(staged, { mode: 0o700 });
   try {
     chmodPrivate(staged, 0o700);
-    writeFileSync(join(staged, owner), '', { mode: 0o600 });
+    writeFileSync(join(staged, owner), ownIdentity(), { mode: 0o600 });
     acquireKeyLock(staged, lock);
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });
@@ -856,12 +926,12 @@ function acquireKeyLock(staged: string, lock: string): void {
       if (errno(err) === 'ENOENT') continue;
       throw err;
     }
-    if (!holders.some(ownerIsAlive)) {
+    if (!holders.some((holder) => holderIsLive(join(lock, holder)))) {
       for (const holder of holders) rmSync(join(lock, holder), { force: true });
       continue;
     }
     if (performance.now() > deadline) {
-      throw new Error(`credential key lock ${lock} is still held by ${holders.join(', ')}`);
+      throw new Error(`credential key lock ${lock} is still held by ${holders.join(', ')}; if no QLB process is using ${dirname(lock)}, remove ${lock}`);
     }
     Atomics.wait(pause, 0, 0, KEY_LOCK_RETRY_MS);
   }

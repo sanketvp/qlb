@@ -1334,10 +1334,10 @@ describe('Codex locked observe step — C6-16', () => {
     const originalError = console.error;
     const originalStdoutWrite = process.stdout.write;
     const originalStderrWrite = process.stderr.write;
-    const a1 = observedDocument('a', 'a1');
-    const b0 = observedDocument('b', 'b0');
-    const b1 = observedDocument('b', 'b1');
-    const failedPublish = observedDocument('a', 'failed-publish');
+    const a1 = observedDocument('a', 'leak-marker-republished-refresh-a1');
+    const b0 = observedDocument('b', 'leak-marker-outgoing-refresh-b0');
+    const b1 = observedDocument('b', 'leak-marker-drifted-refresh-b1');
+    const failedPublish = observedDocument('a', 'leak-marker-failed-publish-refresh');
     try {
       console.log = (...values: unknown[]) => { output.log.push(values.map(String).join(' ')); };
       console.error = (...values: unknown[]) => { output.error.push(values.map(String).join(' ')); };

@@ -17,7 +17,8 @@ import { CodexAdmissionRefused, codexAdmission, ensureCodexSlotAccount, rekeyCod
 import { defaultCodexStashId } from './codex-consume';
 import { recordRestoreBaseline } from './codex-restore-baseline';
 import {
-  durablePrivateDirectory, fsyncDirectory, listStashes, recordStash, removeStash, UnsyncedIndexRowError, type UnclaimedIndexEntry,
+  durablePrivateDirectory, fsyncDirectory, listStashes, recordStash, recoverStashTemps, removeStash, stashWriterFinished,
+  UnsyncedIndexRowError, withStashTemp, type LiveStashWriters, type UnclaimedIndexEntry,
 } from './unclaimed-index';
 
 const PROVIDER = 'openai-codex';
@@ -233,6 +234,7 @@ export class CodexSlots {
     const identity = codexIdentity(document);
     let entry: UnclaimedIndexEntry | null;
     try {
+      await this.recoverBodyTemps();
       entry = await this.findUnclaimedByFingerprint(fingerprint);
     } catch (error) {
       if (error instanceof CodexStashUnavailable) throw new CodexStashUnverifiable();
@@ -306,6 +308,7 @@ export class CodexSlots {
     accountId: string,
     consumedFp: string,
   ): Promise<{ stashId: string; document: CodexAuthDocument; consumedFp: string } | null> {
+    if ((await this.recoverBodyTemps()).size > 0) throw new CodexStashUnavailable();
     await this.adoptEmergencyOrphans(accountId, consumedFp);
     let entries: UnclaimedIndexEntry[];
     try { entries = await listStashes(this.stashRoot(), PROVIDER, accountId); } catch {
@@ -440,29 +443,49 @@ export class CodexSlots {
     const root = this.stashRoot();
     await durablePrivateDirectory(root);
     const path = this.unclaimedFile(stashId);
-    // Keep temps outside the final *.json orphan-discovery pattern.
-    const temporary = join(root, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
-    const handle = await open(temporary, 'wx', 0o600);
-    let bodyWritten = false;
-    let bodyFailure: { error: unknown } | undefined;
-    try {
+    const bodyFailure = await withStashTemp('hidden', stashId, async (name) => {
+      const temporary = join(root, name);
+      const handle = await open(temporary, 'wx', 0o600);
+      let bodyWritten = false;
+      let failure: { error: unknown } | undefined;
       try {
-        await handle.writeFile(contents, 'utf8');
-        bodyWritten = true;
-        await handle.sync();
-      } finally {
-        await handle.close();
+        try {
+          await handle.writeFile(contents, 'utf8');
+          bodyWritten = true;
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      } catch (error: unknown) {
+        if (!bodyWritten) throw error;
+        failure = { error };
       }
-    } catch (error: unknown) {
-      if (!bodyWritten) throw error;
-      bodyFailure = { error };
-    }
-    // Node's rename replaces an existing destination on POSIX. link(2) is
-    // the no-replace publication primitive that preserves wx semantics.
-    await link(temporary, path);
-    await rm(temporary, { force: true });
+      // Node's rename replaces an existing destination on POSIX. link(2) is
+      // the no-replace publication primitive that preserves wx semantics.
+      await link(temporary, path);
+      await rm(temporary, { force: true });
+      return failure;
+    });
     if (bodyFailure) throw bodyFailure.error;
     await this.syncStashDirectoryAndParent();
+  }
+
+  private async recoverBodyTemps(): Promise<LiveStashWriters> {
+    try {
+      const filed = new Set((await listStashes(this.stashRoot(), PROVIDER))
+        .filter((entry) => entry.location === 'file')
+        .map((entry) => entry.stashId));
+      return await recoverStashTemps(this.stashRoot(), {
+        tempShape: 'hidden',
+        ownerFinished: stashWriterFinished,
+        isComplete: (text) => {
+          try { parseUnclaimed(text); return true; } catch { return false; }
+        },
+        mayPublish: (stashId) => filed.has(stashId) || isEmergencyStashId(stashId),
+      });
+    } catch {
+      throw new CodexStashUnavailable();
+    }
   }
 
   private async resyncPublishedBody(stashId: string): Promise<void> {
