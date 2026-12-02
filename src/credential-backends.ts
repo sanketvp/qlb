@@ -807,9 +807,8 @@ function loadKeyUnderLock(keyPath: string, storePath: string): Buffer {
   const existing = readKeyFile(keyPath);
   if (existing?.length === KEY_BYTES) return existing;
   if (!storeIsProvenEmpty(storePath)) {
-    if (existing) throw new Error(`credential key file ${keyPath} is not ${KEY_BYTES} bytes`);
     throw new Error(
-      `credential key file ${keyPath} is missing but ${storePath} holds saved credentials or cannot be read; `
+      `credential key file ${keyPath} ${existing ? `is not ${KEY_BYTES} bytes` : 'is missing'} but ${storePath} holds saved credentials or cannot be read; `
       + `restore ${keyPath} from a backup, or move ${storePath} aside to start over without those credentials`,
     );
   }
@@ -823,6 +822,29 @@ function loadKeyUnderLock(keyPath: string, storePath: string): Buffer {
 function ownerIsAlive(ownedName: string): boolean {
   const match = OWNED_NAME.exec(ownedName);
   return match === null || processIsAlive(Number(match[1]));
+}
+
+function processStartTime(pid: number): string {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function holderIsLive(holderPath: string): boolean {
+  const name = basename(holderPath);
+  if (!ownerIsAlive(name)) return false;
+  let started: string;
+  try {
+    started = readFileSync(holderPath, 'utf8');
+  } catch (err) {
+    if (errno(err) === 'ENOENT') return false;
+    throw err;
+  }
+  const current = started === '' ? '' : processStartTime(Number(OWNED_NAME.exec(name)?.[1]));
+  return current === '' || current === started;
 }
 
 function removeDeadKeyLeftovers(keyPath: string): void {
@@ -845,7 +867,7 @@ function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   mkdirSync(staged, { mode: 0o700 });
   try {
     chmodPrivate(staged, 0o700);
-    writeFileSync(join(staged, owner), '', { mode: 0o600 });
+    writeFileSync(join(staged, owner), processStartTime(process.pid), { mode: 0o600 });
     acquireKeyLock(staged, lock);
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });
@@ -876,7 +898,7 @@ function acquireKeyLock(staged: string, lock: string): void {
       if (errno(err) === 'ENOENT') continue;
       throw err;
     }
-    if (!holders.some(ownerIsAlive)) {
+    if (!holders.some((holder) => holderIsLive(join(lock, holder)))) {
       for (const holder of holders) rmSync(join(lock, holder), { force: true });
       continue;
     }
