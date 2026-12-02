@@ -76,6 +76,7 @@ import { claudeSwitchJournalCheck } from './checks/claude-switch-journal';
 import { journalInProgressCheck } from './checks/journal-in-progress';
 import { journalOrphanedCheck } from './checks/journal-orphaned';
 import { claudeUnclaimedCheck } from './checks/claude-unclaimed';
+import { claudeRefreshHoldCheck } from './checks/claude-refresh-hold';
 import { claudeUnpersistedTokenCheck } from './checks/claude-unpersisted-token';
 import { claudeVersionDriftCheck } from './checks/version-drift';
 import type { ClaudeVersionRunner } from './claude-version';
@@ -917,6 +918,7 @@ export async function doctorQlb(
     new Map(deadSlots.map((slot) => [slot.accountId, slot.fingerprint])),
   ));
   checks.push(claudeUnpersistedTokenCheck(config.dbPath, phase));
+  checks.push(claudeRefreshHoldCheck(config.dbPath, phase));
   checks.push(claudeVersionDriftCheck(
     recordedConfig.get('sentinel.claudeCodeVersion') ?? null,
     options.claudeVersionRunner,

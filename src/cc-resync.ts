@@ -110,7 +110,7 @@ export type RefreshOutcome = (
   | { outcome: 'failed'; reason: 'refresh-failed' | 'invalid_client' | 'foreign-credential' }
   | { outcome: 'dead'; reason: 'invalid_grant' | 'no_refresh_token'; struckFp: string | null }
   | { outcome: 'deferred'; deferReason: 'degraded-read' | 'unattributable' | 'live-read-error' | 'identity-mismatch' | 'live-unattributed-newer' | 'live-moved' | 'locks-held' | 'budget-exhausted' | 'slot-write-failed' | 'unexpected' }
-  | { outcome: 'refused'; reason: 'cswap-process-alive' | 'cswap-process-check-failed' | 'store-unmirrored' }
+  | { outcome: 'refused'; reason: 'cswap-process-alive' | 'cswap-process-check-failed' | 'store-unmirrored' | 'refresh-held' }
 ) & { forceRecord?: ActiveFetchRecord };
 
 export interface ProbeVerdict {
@@ -702,39 +702,47 @@ export async function refreshActiveLogin(
       }
 
       return (deps.deferSignals ?? defaultDeferSignals)(async () => {
+        const postedFp = credentialLineage(choice.input);
+        if (!postedFp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
+        const spend = await deps.slots.beginSpend(input.accountId, postedFp, deps.now());
+        if (spend.kind === 'held') {
+          warn(deps, `Claude refresh held for account ${input.accountId}: its refresh token was sent at ${new Date(spend.at).toISOString()} with no known answer, so it is not sent again`);
+          return finish({ outcome: 'refused', reason: 'refresh-held' });
+        }
         let response: RefreshHttpResponse;
         try { response = await deps.postRefresh(request.request); } catch { return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
         const classified = classifyRefreshResponse(response.status, response.body);
         if (classified.kind === 'dead') {
           // Re-read the source of the POSTed credential before a permanent
           // strike. Live and slot blobs can differ while sharing a lineage.
-          const fp = credentialLineage(choice.input);
           let sourceNow: string | null = null;
           try {
             sourceNow = choice.source === 'live'
               ? await readLiveClaudeCredentials(liveOptions)
               : (await deps.slots.readSlot(input.accountId, { fresh: true })).credential;
           } catch { /* an unreadable source does not falsely demote the strike */ }
-          if (sourceNow && credentialLineage(sourceNow) !== fp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
-          if (!fp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
+          if (sourceNow && credentialLineage(sourceNow) !== postedFp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
           try {
-            const strike = await deps.slots.strikeDead(input.accountId, { reason: 'invalid_grant', struckFp: fp, ts: deps.now() });
-            return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-failed' }) : finish({ outcome: 'dead', reason: 'invalid_grant', struckFp: fp });
+            const strike = await deps.slots.strikeDead(input.accountId, { reason: 'invalid_grant', struckFp: postedFp, ts: deps.now() });
+            return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-failed' }) : finish({ outcome: 'dead', reason: 'invalid_grant', struckFp: postedFp });
           } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
         }
         if (classified.kind === 'invalid_client') return finish({ outcome: 'failed', reason: 'invalid_client' });
         if (classified.kind !== 'success') return finish({ outcome: 'failed', reason: 'refresh-failed' });
         const working = refreshedCredential(choice.input, classified, deps.now());
         if (!working) return finish({ outcome: 'failed', reason: 'refresh-failed' });
-        const postedFp = credentialLineage(choice.input);
         const workingFp = credentialLineage(working);
+        if (workingFp === postedFp) {
+          try { await deps.slots.clearSpend(input.accountId, postedFp); }
+          catch { warn(deps, `Claude refresh spend record for account ${input.accountId} could not be cleared after the server kept its refresh token`); }
+        }
         if (workingFp) deps.verdicts.set(input.accountId, input.email, workingFp, input.orgUuid, { match: true, source: 'post' });
 
         const stashSuccessor = async (): Promise<RefreshOutcome> => {
           for (let attempt = 0; attempt < 3; attempt += 1) {
             try {
               const stashId = deps.stashTimestamp?.() ?? defaultStashTimestamp(deps.now());
-              await deps.slots.stashUnclaimed(stashId, working, postedFp ?? undefined, input.accountId);
+              await deps.slots.stashUnclaimed(stashId, working, postedFp, input.accountId);
               return finish({ outcome: 'stashed', working });
             } catch (error) {
               if (!deps.stashTimestamp && error instanceof Error && /already exists/.test(error.message) && attempt < 2) continue;
@@ -759,7 +767,7 @@ export async function refreshActiveLogin(
               slotWritten = true;
             } catch {
               warn(deps, 'Claude refresh successor slot write failed');
-              if (postedFp && workingFp) {
+              if (workingFp) {
                 try { recordTransition(deps.store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
                 catch { warn(deps, 'Claude refresh successor lineage write failed'); }
               }

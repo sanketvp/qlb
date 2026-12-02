@@ -31,6 +31,7 @@ export type ConsumeGateKind =
   | 'refreshed'
   | 'current'
   | 'busy'
+  | 'held'
   | 'transient'
   | 'stash-unreadable'
   | 'slot-removed'
@@ -153,6 +154,11 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
         warn(`Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
         return { kind: 'transient', consumedFp };
       }
+      const spend = await deps.slots.beginSpend(input.accountId, consumedFp, now());
+      if (spend.kind === 'held') {
+        warn(`Claude refresh held for account ${input.accountId}: its refresh token was sent at ${new Date(spend.at).toISOString()} with no known answer, so it is not sent again`);
+        return { kind: 'held', consumedFp };
+      }
 
       let response: RefreshHttpResponse;
       // Keep a pre-POST clock fallback so a faulty injected clock cannot
@@ -163,12 +169,20 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
         response = await deps.postRefresh(request.request);
       } catch { return { kind: 'transient', consumedFp }; }
       try { issuedAt = now(); } catch { /* Preserve the safe pre-POST fallback. */ }
+      const settle = async (): Promise<void> => {
+        try { await deps.slots.clearSpend(input.accountId, consumedFp); }
+        catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after a definite answer`); }
+      };
       const classified = classifyRefreshResponse(response.status, response.body);
-      if (classified.kind === 'dead') return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
+      if (classified.kind === 'dead') {
+        await settle();
+        return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
+      }
       if (classified.kind === 'invalid_client') return { kind: 'systemic', consumedFp };
       if (classified.kind !== 'success') return { kind: 'transient', consumedFp };
       const issued = refreshedCredential(reread.credential, classified, issuedAt);
       if (!issued) return { kind: 'transient', consumedFp };
+      if (credentialFingerprint(issued) === consumedFp) await settle();
       issuedSuccessor = issued;
       issuedConsumedFp = consumedFp;
 

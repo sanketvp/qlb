@@ -123,6 +123,7 @@ function isTransientUsageFailure(status: string | null | undefined): boolean {
 function isHardUsageFailure(status: string | null | undefined): boolean {
   return status === 'foreign-credential' || status === 'live-unattributed' || status === 'no-credentials'
     || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'relogin-needed'
+    || status === 'consume-held' || status === 'refresh-held'
     || status === 'http-401' || status === 'http-403';
 }
 

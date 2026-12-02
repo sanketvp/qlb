@@ -249,6 +249,7 @@ function mapRefreshOutcome(
     case 'refused':
       switch (outcome.reason) {
         case 'store-unmirrored': throw new GateFailure('store-unmirrored');
+        case 'refresh-held': throw new GateFailure('refresh-held');
         case 'cswap-process-alive': throw new GateRefused('cswap-process-alive');
         case 'cswap-process-check-failed': throw new GateRefused('cswap-process-check-failed');
         default: {

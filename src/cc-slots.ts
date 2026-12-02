@@ -132,8 +132,33 @@ export interface ClaudeSlotStrike {
   ts: number;
 }
 
+export interface ClaudeSpendRecord {
+  fp: string;
+  at: number;
+}
+
+export type ClaudeSpendStart = { kind: 'recorded' } | { kind: 'held'; at: number };
+
+export function claudeSpendKey(accountId: string): string {
+  return `claude.spend.${accountId}`;
+}
+
+export function parseClaudeSpendRecord(value: unknown): ClaudeSpendRecord | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const { fp, at } = parsed as Record<string, unknown>;
+    return typeof fp === 'string' && typeof at === 'number' && Number.isFinite(at) ? { fp, at } : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
+  beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
+  clearSpend(accountId: string, fp: string): boolean;
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
   strikeDead(accountId: string, strike: ClaudeSlotStrike): 'struck' | 'already-dead' | 'lineage-moved';
   listSlots(): ClaudeSlot[];
@@ -176,10 +201,22 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   private readonly replacedAt = new Map<string, number>();
   activeLogin: { provider: string; accountId: string; setBy: string } | null = null;
   generation = 0;
+  private readonly spends = new Map<string, ClaudeSpendRecord>();
 
   getSlot(accountId: string): ClaudeSlot | null {
     const slot = this.slots.get(accountId);
     return slot ? cloneSlot(slot) : null;
+  }
+
+  beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
+    const sent = this.spends.get(accountId);
+    if (sent?.fp === record.fp) return { kind: 'held', at: sent.at };
+    this.spends.set(accountId, { ...record });
+    return { kind: 'recorded' };
+  }
+
+  clearSpend(accountId: string, fp: string): boolean {
+    return this.spends.get(accountId)?.fp === fp && this.spends.delete(accountId);
   }
 
   listSlots(): ClaudeSlot[] {
@@ -428,6 +465,32 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       fingerprint, prev_fingerprint, threshold, dead, dead_reason, dead_at, healed_at,
       added_at, last_active_at, source, archived_at FROM claude_slots WHERE account_id = ?`).get(accountId) as Record<string, unknown> | undefined;
     return row ? toSlot(row) : null;
+  }
+
+  beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
+    let start: ClaudeSpendStart = { kind: 'recorded' };
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as { value?: unknown } | undefined;
+      const current = parseClaudeSpendRecord(row?.value);
+      if (current?.fp === record.fp) {
+        start = { kind: 'held', at: current.at };
+        return;
+      }
+      this.db.prepare(`INSERT INTO config (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(claudeSpendKey(accountId), JSON.stringify(record));
+    });
+    return start;
+  }
+
+  clearSpend(accountId: string, fp: string): boolean {
+    let cleared = false;
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as { value?: unknown } | undefined;
+      if (parseClaudeSpendRecord(row?.value)?.fp !== fp) return;
+      this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
+      cleared = true;
+    });
+    return cleared;
   }
 
   lineageUsed(accountId: string, fingerprint: string): boolean {
@@ -916,6 +979,20 @@ export class ClaudeSlots {
       try { this.options.onDeadStrike?.(accountId, strike.reason); } catch { /* the strike is already durable */ }
     }
     return outcome;
+  }
+
+  async beginSpend(accountId: string, fp: string, at: number): Promise<ClaudeSpendStart> {
+    assertSlotId(accountId);
+    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+      this.options.repository.beginSpend(accountId, { fp, at }),
+    ));
+  }
+
+  async clearSpend(accountId: string, fp: string): Promise<boolean> {
+    assertSlotId(accountId);
+    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+      this.options.repository.clearSpend(accountId, fp),
+    ));
   }
 
   async createSlot(input: CreateClaudeSlotInput): Promise<ClaudeSlot> {
