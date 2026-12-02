@@ -350,6 +350,10 @@ function warn(deps: RefreshActiveLoginDeps, message: string): void {
   try { deps.warn?.(message); } catch { /* diagnostics never affect a credential safety path */ }
 }
 
+function autoLog(deps: RefreshActiveLoginDeps, line: string): void {
+  try { (deps.autoLog ?? ((entry) => defaultAutoLog(deps.store, entry)))(line); } catch { /* diagnostics never affect a credential safety path */ }
+}
+
 function refreshedCredential(current: string, response: Extract<ReturnType<typeof classifyRefreshResponse>, { kind: 'success' }>, now: number): string | null {
   const blob = parseCredentialBlob(current);
   if (!blob?.oauth) return null;
@@ -707,6 +711,7 @@ export async function refreshActiveLogin(
         const spend = await deps.slots.beginSpend(input.accountId, postedFp, deps.now());
         if (spend.kind === 'held') {
           warn(deps, `Claude refresh held for account ${input.accountId}: its refresh token was sent at ${new Date(spend.at).toISOString()} with no known answer, so it is not sent again`);
+          autoLog(deps, `claude:refresh-held provider=anthropic account=${input.accountId} at=${deps.now()}`);
           return finish({ outcome: 'refused', reason: 'refresh-held' });
         }
         let response: RefreshHttpResponse;
@@ -750,7 +755,7 @@ export async function refreshActiveLogin(
             }
           }
           const successorFailure = 'unable to persist refresh successor';
-          try { (deps.autoLog ?? ((line) => defaultAutoLog(deps.store, line)))(`claude:unpersisted-token provider=anthropic account=${input.accountId} at=${deps.now()}`); } catch { /* still return the explicit unsafe outcome */ }
+          autoLog(deps, `claude:unpersisted-token provider=anthropic account=${input.accountId} at=${deps.now()}`);
           return finish({ outcome: 'unpersisted', working, successorFailure });
         };
 

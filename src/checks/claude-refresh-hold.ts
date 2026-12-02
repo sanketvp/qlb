@@ -7,7 +7,7 @@ import { isLifecycleState } from './lifecycle-phase';
 export default check('claude:refresh-hold');
 
 const NAME = 'claude:refresh-hold';
-const APPLICABLE_PHASES = new Set(['cutover', 'retired']);
+const APPLICABLE_PHASES = new Set(['cutting-over', 'cutover', 'retired']);
 
 export function claudeRefreshHoldCheck(dbPath: string, phase: string): HealthCheck {
   if (phase === 'unknown') {
