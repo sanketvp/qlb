@@ -157,6 +157,7 @@ export function parseClaudeSpendRecord(value: unknown): ClaudeSpendRecord | null
 
 export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
+  spendRecord(accountId: string): ClaudeSpendRecord | null;
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
   clearSpend(accountId: string, fp: string): boolean;
   /** Atomically bind a dead mark to the lineage rejected by the OAuth server. */
@@ -206,6 +207,11 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null {
     const slot = this.slots.get(accountId);
     return slot ? cloneSlot(slot) : null;
+  }
+
+  spendRecord(accountId: string): ClaudeSpendRecord | null {
+    const sent = this.spends.get(accountId);
+    return sent ? { ...sent } : null;
   }
 
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
@@ -467,11 +473,15 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     return row ? toSlot(row) : null;
   }
 
+  spendRecord(accountId: string): ClaudeSpendRecord | null {
+    const row = this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as { value?: unknown } | undefined;
+    return parseClaudeSpendRecord(row?.value);
+  }
+
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
     let start: ClaudeSpendStart = { kind: 'recorded' };
     this.transaction(() => {
-      const row = this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as { value?: unknown } | undefined;
-      const current = parseClaudeSpendRecord(row?.value);
+      const current = this.spendRecord(accountId);
       if (current?.fp === record.fp) {
         start = { kind: 'held', at: current.at };
         return;
@@ -485,8 +495,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
   clearSpend(accountId: string, fp: string): boolean {
     let cleared = false;
     this.transaction(() => {
-      const row = this.db.prepare('SELECT value FROM config WHERE key = ?').get(claudeSpendKey(accountId)) as { value?: unknown } | undefined;
-      if (parseClaudeSpendRecord(row?.value)?.fp !== fp) return;
+      if (this.spendRecord(accountId)?.fp !== fp) return;
       this.db.prepare('DELETE FROM config WHERE key = ?').run(claudeSpendKey(accountId));
       cleared = true;
     });
@@ -986,6 +995,10 @@ export class ClaudeSlots {
     return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
       this.options.repository.beginSpend(accountId, { fp, at }),
     ));
+  }
+
+  spendHeld(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>): boolean {
+    return slot.fingerprint !== null && this.options.repository.spendRecord(slot.accountId)?.fp === slot.fingerprint;
   }
 
   async clearSpend(accountId: string, fp: string): Promise<boolean> {
