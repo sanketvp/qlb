@@ -15,7 +15,7 @@ import { MockKeychain } from '../src/keychain';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
 import type { CommandContext } from '../src/registry';
-import { commitAndCheckpointWithoutShm, commitToWalOnly, SIDECAR, storeContents, type StoreContents } from './support/wal-store';
+import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from './support/wal-store';
 
 const NOW = 1_700_000_000_000;
 
@@ -311,7 +311,7 @@ describe('qlb claude threshold reads committed WAL changes and leaves the store 
 
   it('(b) reads committed WAL frames that have no -shm beside them', async () => {
     seed({ activeWeekly: 10 });
-    commitToWalOnly(dbPath, SET_80);
+    commitToWalWithoutShm(dbPath, SET_80);
     assert.equal(existsSync(`${dbPath}-shm`), false);
     const before = storeContents(dbPath);
     assert.match(await shown(), /default\s+80\b/);

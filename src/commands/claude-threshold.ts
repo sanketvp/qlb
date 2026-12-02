@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { autoswitchLines, DEFAULT_AUTOSWITCH_SETTINGS, type AutoswitchSettings } from '../autoswitch';
 import { assertAdmittedInConnection } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
-import { openStoreConnection, openStoreSnapshot, readAutoswitchSettings, readOnlySchemaRefusal } from '../store';
+import { openStoreConnection, readAutoswitchSettings, readOnlySchemaRefusal } from '../store';
 
 const USAGE = 'usage: qlb claude threshold [--default|--weekly|<account-id|slot> <pct|--clear>]';
 const PCT = /^\d+(\.\d+)?$/;
@@ -73,7 +73,7 @@ function stored(db: DatabaseSync): string[] {
 
 function show(dbPath: string): string[] {
   if (!existsSync(dbPath)) return render(DEFAULT_AUTOSWITCH_SETTINGS, []);
-  const db = openStoreSnapshot(dbPath);
+  const db = openStoreConnection(dbPath, true);
   try {
     return stored(db);
   } finally {
@@ -91,9 +91,9 @@ function admit(db: DatabaseSync, target: Target): Admission {
   return { configKey: CONFIG_KEY[target.kind] };
 }
 
-function refusalOnSnapshot(dbPath: string, target: Target): string | null {
+function refusalOnReadOnly(dbPath: string, target: Target): string | null {
   if (!existsSync(dbPath)) return 'no-store';
-  const db = openStoreSnapshot(dbPath);
+  const db = openStoreConnection(dbPath, true);
   try {
     const schema = readOnlySchemaRefusal(db);
     if (schema !== null) return schema;
@@ -146,7 +146,7 @@ export async function runClaudeThresholdCommand(args: string[], ctx: CommandCont
     for (const line of show(ctx.config.dbPath)) ctx.stdout(line);
     return 0;
   }
-  const refused = refusalOnSnapshot(ctx.config.dbPath, request.target);
+  const refused = refusalOnReadOnly(ctx.config.dbPath, request.target);
   const result = refused === null ? readmitAndWrite(ctx.config.dbPath, request.target, request.value) : { refused };
   if ('refused' in result) {
     ctx.stderr(`qlb claude threshold: refused: ${result.refused}`);

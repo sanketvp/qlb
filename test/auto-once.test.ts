@@ -21,7 +21,7 @@ import { runExecutingCommand } from '../src/app';
 import type { CommandContext } from '../src/registry';
 import { beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
-import { commitAndCheckpointWithoutShm, commitToWalOnly, SIDECAR, storeContents, type StoreContents } from './support/wal-store';
+import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from './support/wal-store';
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 
@@ -1125,7 +1125,7 @@ describe('qlb auto --dry-run reads committed WAL changes and leaves the store un
   it('(b) reads committed WAL frames that have no -shm beside them', async () => {
     const f = seeded();
     try {
-      commitToWalOnly(f.dbPath, RAISE_ACTIVE);
+      commitToWalWithoutShm(f.dbPath, RAISE_ACTIVE);
       assert.equal(existsSync(`${f.dbPath}-shm`), false);
       const before = storeContents(f.dbPath);
       assertSwitchesToNext(await predict(f.home));
@@ -1136,7 +1136,7 @@ describe('qlb auto --dry-run reads committed WAL changes and leaves the store un
   it('(b) reads them through a symlinked store path', async () => {
     const f = seeded();
     try {
-      commitToWalOnly(f.dbPath, RAISE_ACTIVE);
+      commitToWalWithoutShm(f.dbPath, RAISE_ACTIVE);
       const link = join(f.root, 'linked', 'qlb.db');
       mkdirSync(join(f.root, 'linked'));
       symlinkSync(f.dbPath, link);

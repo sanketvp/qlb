@@ -24,7 +24,6 @@ function withCopy<T>(dbPath: string, read: (copy: string) => T): T {
   }
 }
 
-/** What any reader of the store sees, committed WAL frames included, read from a copy so the store itself is not opened. */
 export function storeContents(dbPath: string): StoreContents {
   return withCopy(dbPath, (copy) => {
     const db = new DatabaseSync(copy, { readOnly: true });
@@ -45,8 +44,7 @@ export function storeContents(dbPath: string): StoreContents {
   });
 }
 
-/** Leaves `sql` committed only in `<dbPath>-wal`, with no `-shm`, as after a crash or a copy. */
-export function commitToWalOnly(dbPath: string, sql: string): void {
+export function commitToWalWithoutShm(dbPath: string, sql: string): void {
   withCopy(dbPath, (copy) => {
     const writer = new DatabaseSync(copy);
     try {
@@ -59,7 +57,6 @@ export function commitToWalOnly(dbPath: string, sql: string): void {
   });
 }
 
-/** Commits `sql`, checkpoints it into the database, and leaves the checkpointed WAL with no `-shm`. */
 export function commitAndCheckpointWithoutShm(dbPath: string, sql: string): void {
   const writer = new DatabaseSync(dbPath);
   let wal: Buffer;
