@@ -153,7 +153,7 @@ test('commit records release_sha', async () => {
   }
 });
 
-const DEPLOYED = { 'pi.deployedAt': String(Date.parse('Sat Oct 25 12:00:00 2025') / 1_000) };
+const DEPLOYED = { 'pi.deployedAt': String(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000) };
 const PI_STARTED_BEFORE_DEPLOY = '  101 Sat Oct 25 11:59:59 2025 pi\n';
 const PI_STARTED_IN_DEPLOY_SECOND = '  103 Sat Oct 25 12:00:00 2025 pi\n';
 const PI_STARTED_AFTER_DEPLOY = '  102 Sat Oct 25 12:00:01 2025 pi\n';

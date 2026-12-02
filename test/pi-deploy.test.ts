@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 
 import { runPiDeployCommand } from '../src/commands/pi-deploy';
 import { piExtensionDriftCheck } from '../src/checks/pi-extension-drift';
@@ -111,6 +112,7 @@ describe('qlb pi deploy (P12)', () => {
     assert.deepEqual(readFileSync(redact), previousRedact);
     assert.deepEqual(readFileSync(ownerDocument), previousOwnerDocument);
     assert.deepEqual(readdirSync(stagingRoot).filter((entry) => entry.startsWith('.qlb-pi-')), []);
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '  1 Mon Oct 20 12:00:00 2025 /usr/bin/true\n' }).level, 'PASS');
   });
 
   it('returns FAIL instead of throwing when the extensions path cannot be resolved', () => {
@@ -250,7 +252,7 @@ describe('qlb pi deploy (P12)', () => {
 
     assert.equal(existsSync(target), false);
     assert.equal(existsSync(redact), false);
-    assert.equal(existsSync(f.dbPath), false);
+    assert.match(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '' }).message, /did not record/);
   });
 
   it('sweeps legacy extension and redactor staging siblings before deploying', () => {
@@ -273,7 +275,7 @@ describe('qlb pi deploy (P12)', () => {
   it('lists a Pi session started in the second the deployment was recorded', () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-pi-stale-second-'));
     const f = fixture(root);
-    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025') + 900 });
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025 UTC') + 900 });
 
     const check = piStaleSessionsCheck({
       dbPath: f.dbPath,
@@ -290,8 +292,8 @@ describe('qlb pi deploy (P12)', () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-pi-stale-'));
     const f = fixture(root);
     const store = openStore(f.dbPath);
-    store.setConfig('pi.deployedAt', String(Math.floor(Date.parse('Sat Oct 25 12:00:00 2025') / 1_000)));
-    store.setConfig('pi.anthropic.migratedAt', String(Math.floor(Date.parse('Sat Oct 25 11:58:00 2025') / 1_000)));
+    store.setConfig('pi.deployedAt', String(Math.floor(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000)));
+    store.setConfig('pi.anthropic.migratedAt', String(Math.floor(Date.parse('Sat Oct 25 11:58:00 2025 UTC') / 1_000)));
     store.close();
 
     const check = piStaleSessionsCheck({
@@ -313,7 +315,7 @@ describe('qlb pi deploy (P12)', () => {
     assert.doesNotMatch(check.message, /cli\.js|ordinary-app/);
 
     const msStore = openStore(f.dbPath);
-    msStore.setConfig('pi.anthropic.migratedAt', String(Date.parse('Sat Oct 25 12:00:00 2025')));
+    msStore.setConfig('pi.anthropic.migratedAt', String(Date.parse('Sat Oct 25 12:00:00 2025 UTC')));
     msStore.close();
     const msCheck = piStaleSessionsCheck({
       dbPath: f.dbPath,
@@ -328,5 +330,123 @@ describe('qlb pi deploy (P12)', () => {
     const malformed = piStaleSessionsCheck({ dbPath: f.dbPath, list: () => 'not a ps record' });
     assert.equal(malformed.level, 'WARN');
     assert.match(malformed.message, /unknown/);
+  });
+  it('refuses the stale-session gate after a deploy that published but could not record, until a deploy records', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-unrecorded-'));
+    const f = fixture(root);
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025 UTC') });
+    const piBeforeSecondDeploy = () => '  301 Sun Oct 26 12:00:00 2025 pi\n';
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: piBeforeSecondDeploy }).level, 'PASS');
+
+    writeFileSync(join(f.extension, 'index.ts'), 'export const version = 2;\n');
+    const holder = new DatabaseSync(f.dbPath);
+    let locked = false;
+    try {
+      assert.throws(() => deployPiExtension({
+        home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Mon Oct 27 12:00:00 2025 UTC'),
+        rename: (from, to) => {
+          if (!locked) { holder.exec('BEGIN IMMEDIATE'); locked = true; }
+          renameSync(from, to);
+        },
+      }), /locked|busy/i);
+    } finally {
+      if (locked) holder.exec('ROLLBACK');
+      holder.close();
+    }
+    const refused = piStaleSessionsCheck({ dbPath: f.dbPath, list: piBeforeSecondDeploy });
+    assert.equal(refused.level, 'WARN');
+    assert.equal(refused.detail, undefined);
+    assert.match(refused.message, /^unknown: /);
+
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Tue Oct 28 12:00:00 2025 UTC') });
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '  302 Wed Oct 29 12:00:00 2025 pi\n' }).level, 'PASS');
+  });
+
+  it('refuses a deploy that overlaps another, so the record always describes the installed files', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-overlap-'));
+    const f = fixture(root);
+    const target = join(f.home, '.pi', 'agent', 'extensions', 'qlb-pi');
+    let overlapping: unknown = null;
+    const outer = deployPiExtension({
+      home: f.home, appDir: f.appDir, dbPath: f.dbPath,
+      deviceOf: (path) => {
+        if (overlapping === null) {
+          overlapping = 'started';
+          try {
+            deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath });
+            overlapping = 'completed';
+          } catch (error) {
+            overlapping = error;
+          }
+        }
+        return statSync(path).dev;
+      },
+    });
+    assert.match(String(overlapping), /another qlb pi deploy is running/);
+    const store = openStore(f.dbPath);
+    assert.equal(store.getConfig('pi.extensionHash'), outer.hash);
+    store.close();
+    assert.equal(readFileSync(join(target, 'index.ts'), 'utf8'), 'export const version = 1;\n');
+  });
+
+  it('leaves the installed extension untouched when the deployment record cannot be written', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-locked-'));
+    const f = fixture(root);
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath });
+    writeFileSync(join(f.extension, 'index.ts'), 'export const version = 2;\n');
+    const holder = new DatabaseSync(f.dbPath);
+    holder.exec('BEGIN IMMEDIATE');
+    try {
+      assert.throws(() => deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath }), /locked|busy/i);
+    } finally {
+      holder.exec('ROLLBACK');
+      holder.close();
+    }
+    const installed = join(f.home, '.pi', 'agent', 'extensions', 'qlb-pi', 'index.ts');
+    assert.equal(readFileSync(installed, 'utf8'), 'export const version = 1;\n');
+  });
+
+  it('reads Pi start times as UTC whatever the local time zone', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-stale-tz-'));
+    const f = fixture(root);
+    const store = openStore(f.dbPath);
+    store.setConfig('pi.deployedAt', String(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000));
+    store.close();
+    const previous = process.env.TZ;
+    try {
+      for (const zone of ['IST-5:30', 'Asia/Kolkata', 'America/New_York']) {
+        process.env.TZ = zone;
+        const check = piStaleSessionsCheck({
+          dbPath: f.dbPath,
+          list: () => '  101 Sat Oct 25 11:59:59 2025 pi\n  102 Sat Oct 25 12:00:01 2025 pi\n',
+        });
+        assert.deepEqual(check.detail, [{ pid: 101, startedAt: 'Sat Oct 25 11:59:59 2025' }], zone);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.TZ;
+      else process.env.TZ = previous;
+    }
+  });
+
+  it('counts a Pi launched through node as a Pi session', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-stale-node-'));
+    const f = fixture(root);
+    const store = openStore(f.dbPath);
+    store.setConfig('pi.deployedAt', String(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000));
+    store.close();
+    const check = piStaleSessionsCheck({
+      dbPath: f.dbPath,
+      list: () => [
+        '  401 Mon Oct 20 12:00:00 2025 node /opt/fixture/agent/bin/pi',
+        '  402 Mon Oct 20 12:00:00 2025 node --no-warnings /opt/fixture/bin/pi-rpc --mode rpc',
+        '  403 Mon Oct 20 12:00:00 2025 /usr/local/bin/node /opt/fixture/bin/pi',
+        '  407 Mon Oct 20 12:00:00 2025 node -r /opt/fixture/hook.cjs /opt/fixture/bin/pi',
+        '  408 Mon Oct 20 12:00:00 2025 node --import tsx /opt/fixture/bin/pi',
+        '  404 Mon Oct 20 12:00:00 2025 node ordinary-app.js',
+        '  405 Mon Oct 20 12:00:00 2025 node /opt/fixture/bin/pip install',
+        '  406 Mon Oct 20 12:00:00 2025 node',
+      ].join('\n'),
+    });
+    assert.deepEqual((check.detail as Array<{ pid: number }>).map((entry) => entry.pid), [401, 402, 403, 407, 408]);
   });
 });
