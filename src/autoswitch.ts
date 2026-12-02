@@ -193,7 +193,6 @@ export function bindingPct(account: AutoswitchAccount): number | null {
   return binding;
 }
 
-/** The switch lines one account is held to: `fiveHour` for the 5h window, `weekly` for every other window. */
 export function autoswitchLines(
   account: Pick<AutoswitchAccount, 'threshold' | 'weeklyThreshold'>,
   settings: Pick<AutoswitchSettings, 'threshold' | 'weeklyThreshold'>,

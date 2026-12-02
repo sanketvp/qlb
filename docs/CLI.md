@@ -893,6 +893,8 @@ slot 2  <account-id>  5h 75  weekly 75  override
 
 `qlb import cswap` copies claude-swap's `weeklyThreshold` into `--weekly`. When it is set, `--default` and a per-account line move only the 5h line. The `weekly` row of the output shows this. The `--default` and `--weekly` values are shared with the Codex auto tick, which `qlb auto` does not run yet.
 
+Reaching the line does not by itself switch. `qlb auto` also needs another account with enough headroom: by default its headroom under its own line must exceed the active account's by at least 10 points (`autoswitch.hysteresisPct`). With a line of 80 and the active account at 81%, a peer at 75% does not qualify yet. Leave room for that margin when you choose the line.
+
 `<pct>` is a plain decimal from 50 to 99.9, for example `80` or `82.5`. The account lines print as `override` when the account has its own value and `default` otherwise.
 
 The bare form opens the database read-only, is admitted in every phase, and prints the defaults when no database exists. A write uses the admission operation `claude-threshold`, admitted in the `cutting-over`, `cutover` and `retired` phases, and is checked in the same transaction as the write. A successful write prints the new lines.
@@ -901,7 +903,7 @@ Exit codes:
 
 - `0`: shown, or written.
 - `2`: bad usage, or a `<pct>` that is not a number from 50 to 99.9. Nothing is written.
-- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`) or `unknown Claude account <id>` for an account that is missing or archived. Nothing is written.
+- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is `no-store` when the database does not exist, a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`), or `unknown Claude account <id>` for an account that is missing or archived. Nothing is written.
 
 ## `qlb claude journal resolve`
 

@@ -96,7 +96,6 @@ function write(db: DatabaseSync, target: Target, value: number | null): string |
   return null;
 }
 
-/** `qlb claude threshold`: show or set the Claude auto-switch lines (SAN-261). */
 export async function runClaudeThresholdCommand(args: string[], ctx: CommandContext): Promise<number> {
   const request = parse(args);
   if (request.kind === 'error') {
@@ -108,6 +107,10 @@ export async function runClaudeThresholdCommand(args: string[], ctx: CommandCont
     return 0;
   }
 
+  if (!existsSync(ctx.config.dbPath)) {
+    ctx.stderr('qlb claude threshold: refused: no-store');
+    return 3;
+  }
   openStore(ctx.config.dbPath).close();
   const db = openStoreConnection(ctx.config.dbPath);
   try {
