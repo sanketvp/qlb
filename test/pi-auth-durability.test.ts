@@ -394,3 +394,112 @@ describe('a Pi auth.json write is durable before the step that relies on it', ()
     });
   }
 });
+
+describe('QLB deletes or records only once Pi, reading auth.json through its links, sees what QLB wrote', () => {
+  type Race = (h: Harness, t: TestContext) => Partial<PiMigrateDeps>;
+
+  function beforeAuthWrite(entry: Entry): string {
+    if (entry.startsWith('rollback')) return 'owner-entry';
+    return entry === 'migrate xai' ? 'credential-saved' : 'publishing';
+  }
+
+  function copyOf(h: Harness, name: string): string {
+    const path = join(mkdtempSync(join(tmpdir(), 'qlb-pi-durable-race-')), name);
+    writeFileSync(path, readFileSync(h.target, 'utf8'), { mode: 0o600 });
+    return path;
+  }
+
+  function relink(link: string, to: string): void {
+    rmSync(link);
+    symlinkSync(to, link);
+  }
+
+  const middleReplacedBetweenReads: Race = (h, t) => {
+    const middle = join(mkdtempSync(join(tmpdir(), 'qlb-pi-durable-hop-')), 'middle.json');
+    symlinkSync(h.target, middle);
+    relink(h.link, middle);
+    const { native } = fs.realpathSync;
+    let raced = false;
+    t.mock.method(fs.realpathSync, 'native', ((path: string, ...rest: unknown[]) => {
+      const resolved = (native as (...args: unknown[]) => string)(path, ...rest);
+      if (!raced && path === h.link) {
+        raced = true;
+        atomicWriteText(middle, readFileSync(h.target, 'utf8'), { mode: 0o600, followSymlinks: false });
+      }
+      return resolved;
+    }) as typeof native);
+    return {};
+  };
+
+  const afterCheckBecomesTwo = (entry: Entry): Race => (h) => {
+    let raced = false;
+    return {
+      afterWrite: (point: string) => {
+        if (raced || point !== beforeAuthWrite(entry)) return;
+        raced = true;
+        const middle = join(mkdtempSync(join(tmpdir(), 'qlb-pi-durable-hop-')), 'middle.json');
+        symlinkSync(copyOf(h, 'other.json'), middle);
+        relink(h.link, middle);
+      },
+    };
+  };
+
+  const directoryHopRepointedUnderBothLocks = (entry: Entry): Race => (h) => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-durable-dir-'));
+    const current = join(root, 'current');
+    symlinkSync(dirname(h.target), current);
+    relink(h.link, join(current, 'auth.json'));
+    const other = dirname(copyOf(h, 'auth.json'));
+    let raced = false;
+    return {
+      afterWrite: (point: string) => {
+        if (raced || point !== beforeAuthWrite(entry)) return;
+        raced = true;
+        relink(current, other);
+      },
+    };
+  };
+
+  function snapshot(h: Harness, key: string): { config: unknown[]; managed: string | null } {
+    let managed: string | null = null;
+    try { managed = h.keychain.getSync(qlbKeychainService(key, 'default'), QLB_KEYCHAIN_ACCOUNT); } catch {}
+    return { config: [h.store.getConfig(`pi.${key}.state`), h.store.getConfig(`pi.${key}.migratedAt`)], managed };
+  }
+
+  const races: ReadonlyArray<readonly [string, (entry: Entry) => Race]> = [
+    ['the middle link is replaced between the chain check\'s two reads', () => middleReplacedBetweenReads],
+    ['a one-link auth.json becomes two links after the check', afterCheckBecomesTwo],
+    ['a directory link on the way is repointed under both locks', directoryHopRepointedUnderBothLocks],
+  ];
+
+  for (const [how, race] of races) {
+    for (const entry of ENTRIES) {
+      it(`${entry} refuses when ${how}, and keeps the managed item and migration state`, (t) => {
+        const h = ready(entry);
+        const key = provider(entry);
+        try {
+          const before = snapshot(h, key);
+          const extra = race(entry)(h, t);
+          assert.throws(() => run(entry, h, extra), (error: unknown) => {
+            const { code, exitCode, message } = error as { code?: unknown; exitCode?: unknown; message: string };
+            return code === 'auth-json-changed' && exitCode === 3 && new RegExp(`qlb pi rollback ${key}`).test(message);
+          });
+          const after = snapshot(h, key);
+          if (entry.startsWith('rollback')) assert.deepEqual(after, before);
+          else {
+            assert.deepEqual(after.config, before.config);
+            assert.notEqual(h.store.getConfig(`pi.${key}.state`), 'migrated');
+            assert.equal(isPiPlaceholder(JSON.parse(readFileSync(join(h.paths.baselineDir, `${key}.json`), 'utf8'))), false);
+          }
+          relink(h.link, realpathSync.native(h.link));
+          rollbackPiSingleProvider(key, h.paths, deps(h));
+          const piReads = (JSON.parse(readFileSync(h.link, 'utf8')) as Record<string, unknown>)[key];
+          assert.ok(piReads !== undefined && !isPiPlaceholder(piReads));
+          assert.equal(h.store.getConfig(`pi.${key}.state`), '');
+        } finally {
+          h.close();
+        }
+      });
+    }
+  }
+});
