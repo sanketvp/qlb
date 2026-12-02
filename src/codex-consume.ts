@@ -142,7 +142,6 @@ export interface CodexRefreshResponse {
   body: string;
 }
 
-/** The one network transport for Codex refresh POSTs. */
 export async function sendCodexRefresh(request: RequestDescription): Promise<CodexRefreshResponse> {
   const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual' });
   return { status: response.status, body: await response.text() };
