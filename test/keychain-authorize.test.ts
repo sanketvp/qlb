@@ -15,6 +15,7 @@ import { keychainRequestFromArgv, runKeychainClientSync } from '../src/keychain-
 import { portableLockf } from '../test-support/portable-lockf';
 
 import { defaultConfig } from '../src/config';
+import { inspectHelperSigning } from '../src/helper-signing';
 import { beginCutover } from '../src/lifecycle';
 import { runKeychainCommand } from '../src/commands/keychain';
 import { openStore } from '../src/store';
@@ -267,6 +268,39 @@ describe('keychain authorize S3 error messages', () => {
       } finally { f.cleanup(); }
     });
   }
+
+  it('never reports a codesign check that did not finish as a changed authorization', async () => {
+    const timedOut = () => ({ status: 0, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) });
+    const signed = { authority: 'QLB Keychain Helper', binaryHash: 'a'.repeat(40), identityHash: 'b'.repeat(40) };
+    for (const subcommand of [['authorize'], ['authorize', 'cswap']]) {
+      const f = fixture();
+      const errors: string[] = [];
+      f.context.stderr = (line) => errors.push(line);
+      const helper = join(f.home, 'qlb-keychain-helper');
+      writeFileSync(helper, 'fixture helper');
+      writeFileSync(f.context.config.cswapSequencePath, JSON.stringify({
+        sequence: [1, 2],
+        accounts: { '1': { email: 'one@example.test' }, '2': { email: 'two@example.test' } },
+      }));
+      const store = openStore(f.context.config.dbPath);
+      beginCutover(store);
+      store.close();
+      let inspections = 0;
+      try {
+        const exit = await runKeychainCommand(subcommand, f.context, {
+          helperPath: () => helper,
+          helperRunner: () => {},
+          readCswapItem: () => Buffer.from('R0'),
+          listCswapProcesses: () => [],
+          helperSigning: (path) => (inspections += 1) === 1 && subcommand.length === 2
+            ? signed
+            : inspectHelperSigning(path, timedOut),
+        });
+        assert.equal(exit, 1, subcommand.join(' '));
+        assert.deepEqual(errors, ['qlb keychain: authorization failed'], subcommand.join(' '));
+      } finally { f.cleanup(); }
+    }
+  });
 });
 
 function s4State(): { dir: string; lockfPath: string; cleanup(): void } {

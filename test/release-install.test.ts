@@ -31,6 +31,7 @@ import {
   ReleaseIntegrityError,
 } from '../src/release';
 import { runReleaseCommand } from '../src/commands/release';
+import { inspectHelperSigning, verifyHelperIdentity } from '../src/helper-signing';
 import { releaseCurrentCheck } from '../src/checks/release-current';
 import type { CommandContext } from '../src/registry';
 import { backupBeforeMigrate, openStore, verifyBackup } from '../src/store';
@@ -507,13 +508,62 @@ describe('release install (AC45)', () => {
     mkdirSync(dirname(helper), { recursive: true });
     writeFileSync(helper, 'unsigned fake helper bytes\n');
     const appDir = join(root, 'app');
+    const unsigned = () => ({ status: 1, stdout: '', stderr: `${helper}: code object is not signed at all\n` });
 
     await assert.rejects(
-      installRelease({ sourceDir, appDir, sha: 'unsigned-helper-sha', dbPath: join(root, 'db') }),
+      installRelease({
+        sourceDir, appDir, sha: 'unsigned-helper-sha', dbPath: join(root, 'db'),
+        verifyHelperSigning: (path) => inspectHelperSigning(path, unsigned),
+      }),
       /helper not signed; run npm run build:helper/,
     );
     assert.equal(existsSync(join(appDir, 'unsigned-helper-sha')), false);
   });
+
+  const codesignWithoutVerdict = {
+    'times out': [
+      () => ({ status: 0, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) }),
+      'qlb release: helper check incomplete: codesign timed out after 5 s; retry',
+    ],
+    'is not installed': [
+      () => ({ status: null, error: Object.assign(new Error('spawnSync /usr/bin/codesign ENOENT'), { code: 'ENOENT' }) }),
+      'qlb release: helper check unavailable: codesign not found',
+    ],
+  } as const;
+  for (const [name, [run, refusal]] of Object.entries(codesignWithoutVerdict)) {
+    it(`refuses without a rebuild hint when codesign ${name} during a release install`, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-release-helper-no-verdict-'));
+      const sourceDir = sourceBuild(root, 'no-verdict-helper-sha');
+      const helper = join(sourceDir, 'native', 'keychain-helper', 'build', 'qlb-keychain-helper');
+      mkdirSync(dirname(helper), { recursive: true });
+      writeFileSync(helper, 'fake helper bytes\n');
+      const appDir = join(root, 'app');
+
+      for (const checks of [
+        { verifyHelperSigning: (path: string) => inspectHelperSigning(path, run) },
+        {
+          ...validHelperVerifier,
+          helperConfigReader: () => QLB_HELPER_SIGNING.identityHash,
+          verifyHelperIdentity: (path: string, pin: string) => verifyHelperIdentity(path, pin, run),
+        },
+      ]) {
+        const errors: string[] = [];
+        const ctx: CommandContext = {
+          stdout: () => {}, stderr: (line) => errors.push(line), env: { QLB_TEST_MODE: '1', QLB_HOME: root },
+          config: { dbPath: join(root, 'db') } as CommandContext['config'], loadConfig: () => { throw new Error('not used'); }, home: root,
+          registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+        };
+        const code = await runReleaseCommand(['install', '--sha', 'no-verdict-helper-sha'], ctx, {
+          sourceDir,
+          install: (options) => installRelease({ ...options, appDir, ...checks }),
+          shaForSource: () => 'no-verdict-helper-sha',
+        });
+        assert.equal(code, 3);
+        assert.deepEqual(errors, [refusal]);
+      }
+      assert.equal(existsSync(join(appDir, 'no-verdict-helper-sha')), false);
+    });
+  }
 
   it('refuses a present helper signed by another authority before publishing a release', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-release-helper-authority-'));
