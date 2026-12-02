@@ -1,4 +1,5 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) — tests/test_backup_read_pacing.py
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,7 @@ import { listReloginEvents } from '../src/relogin';
 import { reloginDetailFingerprint } from '../src/relogin-fields';
 import { beginCutover } from '../src/lifecycle';
 import { openStore } from '../src/store';
-import { credential } from './support/claude-fixtures';
+import { credential } from '../test-support/claude-fixtures';
 
 function failNextCommit(repository: SqliteClaudeSlotRepository): void {
   const db = (repository as unknown as { db: { exec(sql: string): void } }).db;

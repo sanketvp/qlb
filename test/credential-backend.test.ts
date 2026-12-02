@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import childProcess = require('node:child_process');
@@ -38,7 +39,7 @@ import {
   keychainRequestFromArgv,
   runKeychainClientSync,
 } from '../src/keychain-client';
-import { portableLockf } from './support/portable-lockf';
+import { portableLockf } from '../test-support/portable-lockf';
 
 describe('isCredentialNotFound', () => {
   it('accepts only definitive absent-item errors, including wrapped causes', () => {

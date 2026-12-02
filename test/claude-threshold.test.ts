@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
@@ -15,7 +16,7 @@ import { MockKeychain } from '../src/keychain';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
 import type { CommandContext } from '../src/registry';
-import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from './support/wal-store';
+import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from '../test-support/wal-store';
 
 const NOW = 1_700_000_000_000;
 

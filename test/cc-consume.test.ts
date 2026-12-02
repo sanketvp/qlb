@@ -1,4 +1,5 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:9826-10386.
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,8 +11,8 @@ import { productionRequest } from '../src/auto';
 import { consumeClaudeSlot, consumeClaudeSlotOrStash, defaultStashTimestamp, type ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
 import { MockKeychain } from '../src/keychain';
-import { credential as buildCredential } from './support/claude-fixtures';
-import { redirectingTokenServer } from './support/redirecting-token-server';
+import { credential as buildCredential } from '../test-support/claude-fixtures';
+import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
 const NOW = 1_000_000;
 

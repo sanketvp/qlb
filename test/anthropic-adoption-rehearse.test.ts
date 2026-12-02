@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,8 +12,8 @@ import { doctorQlb } from '../src/diagnostics';
 import { MockKeychain } from '../src/keychain';
 import { Migration, PI_POOL_STORE } from '../src/migration';
 import { openStore, type Store } from '../src/store';
-import { insertAdoptionSlot, seedActiveSlots } from './support/adoption-slots';
-import { uuidPoolTransport } from './support/anthropic-pool-rehearse';
+import { insertAdoptionSlot, seedActiveSlots } from '../test-support/adoption-slots';
+import { uuidPoolTransport } from '../test-support/anthropic-pool-rehearse';
 
 const NOW = 1_700_000_000_000;
 const FRESH = NOW + 3 * 60 * 60 * 1000;

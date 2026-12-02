@@ -1,3 +1,4 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import type { execFileSync as ExecFileSync } from 'node:child_process';
 import test from 'node:test';
