@@ -1434,7 +1434,6 @@ describe('Pi migration S58 credential-first barrier', () => {
       };
       const timing = { staleMs: 10, retries: 0, retryMs: 1 };
     `;
-    // First taker: enters only after the second has judged the lock stale, and holds until it finishes.
     const firstTaker = `${prelude}
       waitFor('second-paused', 'second-done');
       let held = true;
@@ -1446,22 +1445,23 @@ describe('Pi migration S58 credential-first barrier', () => {
       }, timing);
       process.stdout.write(JSON.stringify({ held }));
     `;
-    // Second taker: pauses before its first takeover mutation; a third caller tries the lock after each mutation.
     const secondTaker = `${prelude}
       const overlaps = [];
       const enter = (who) => { if (seen('first-active')) overlaps.push(who); };
       let contended = false; let paused = false; let nested = false;
+      const pauseUntilFirstTakerHolds = () => { paused = true; mark('second-paused'); waitFor('first-entered'); };
+      const thirdCallerTries = (after) => {
+        nested = true;
+        try { withPiAuthLock(auth, () => enter('third after ' + after), timing); } catch {} finally { nested = false; }
+      };
       for (const name of ['mkdirSync', 'rmdirSync', 'rmSync', 'renameSync', 'unlinkSync', 'writeFileSync', 'openSync', 'linkSync', 'symlinkSync', 'utimesSync']) {
         const real = fs[name];
         fs[name] = function (...args) {
           if (nested || typeof args[0] !== 'string' || !args[0].startsWith(lock)) return real.apply(this, args);
-          if (contended && !paused) { paused = true; mark('second-paused'); waitFor('first-entered'); }
+          if (contended && !paused) pauseUntilFirstTakerHolds();
           try { return real.apply(this, args); } finally {
             if (!contended) contended = name === 'mkdirSync' && args[0] === lock;
-            else {
-              nested = true;
-              try { withPiAuthLock(auth, () => enter('third after ' + name), timing); } catch {} finally { nested = false; }
-            }
+            else thirdCallerTries(name);
           }
         };
       }
@@ -1515,7 +1515,6 @@ describe('Pi migration S58 credential-first barrier', () => {
         store: h.store,
         withAuthLock: (path, holderA) => withPiAuthLock(path, (refreshA) => {
           const lock = `${path}.lock`;
-          // Holder A's record is replaced by one that looks dead.
           for (const name of readdirSync(lock)) rmSync(join(lock, name));
           writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'misjudged-stale' }));
           utimesSync(lock, new Date(now() - 2), new Date(now() - 2));

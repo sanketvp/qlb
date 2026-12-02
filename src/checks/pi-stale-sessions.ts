@@ -15,7 +15,6 @@ export interface PiProcess {
 
 const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.extensionHash', 'pi.anthropic.migratedAt'] as const;
 
-/** The config values the stale-session verdict depends on. */
 export type PiDeployRecord = Readonly<Record<(typeof PI_DEPLOY_RECORD_KEYS)[number], string | null>>;
 
 export type PiStaleSessionsOptions = ({ dbPath: string } | { record: PiDeployRecord }) & { list?: () => string };

@@ -224,15 +224,14 @@ function recordOwner(lock: string, name: string): AuthLockOwner | null {
     return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && typeof nonce === 'string' && nonce.length > 0 ? { pid, nonce } : null;
   } catch { return null; }
 }
-function holdsLock(lock: string, owner: AuthLockOwner): boolean {
+function ownsSoleRecord(lock: string, owner: AuthLockOwner): boolean {
   const records = lockRecords(lock);
   return records?.length === 1 && records[0] === ownerRecordName(owner);
 }
 function ownerIsDead(owner: AuthLockOwner): boolean {
   try { process.kill(owner.pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
-/** The records of a lock no live owner can hold: an old mtime, and every record dead or unreadable. */
-function staleRecords(lock: string, staleMs: number, now: () => number): string[] | undefined {
+function claimableRecords(lock: string, staleMs: number, now: () => number): string[] | undefined {
   const records = lockRecords(lock);
   if (records === null) return undefined;
   try { if (now() - statSync(lock).mtimeMs <= staleMs) return undefined; } catch { return undefined; }
@@ -251,16 +250,12 @@ function releaseLock(lock: string, owner: AuthLockOwner): void {
     if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   }
 }
-/**
- * Takers unlink only records they judged dead, and a caller enters only while its own record is the only one.
- * A live holder's record is never removed by another caller, so of two overlapping callers the later one sees the earlier.
- */
 function tryAcquireLock(lock: string, owner: AuthLockOwner, staleMs: number, now: () => number): boolean {
   try { mkdirSync(lock, { recursive: false, mode: 0o700 }); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const stale = staleRecords(lock, staleMs, now);
-    if (stale === undefined) return false;
-    for (const name of stale) {
+    const claimable = claimableRecords(lock, staleMs, now);
+    if (claimable === undefined) return false;
+    for (const name of claimable) {
       try { unlinkSync(join(lock, name)); } catch (unlinkError) {
         if ((unlinkError as NodeJS.ErrnoException).code === 'ENOENT') return false;
         throw unlinkError;
@@ -271,7 +266,7 @@ function tryAcquireLock(lock: string, owner: AuthLockOwner, staleMs: number, now
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
-  if (holdsLock(lock, owner)) return true;
+  if (ownsSoleRecord(lock, owner)) return true;
   releaseLock(lock, owner);
   return false;
 }
@@ -283,13 +278,12 @@ export function withPiAuthLock<T>(authPath: string, fn: (refresh: () => void) =>
     sleepSync(retryMs);
   }
   const refresh = () => {
-    if (!holdsLock(lock, owner)) throw lockLostError();
-    // Another record may appear, or the directory may go, between the check and the touch.
+    if (!ownsSoleRecord(lock, owner)) throw lockLostError();
     try { utimesSync(lock, new Date(now()), new Date(now())); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw lockLostError();
       throw error;
     }
-    if (!holdsLock(lock, owner)) throw lockLostError();
+    if (!ownsSoleRecord(lock, owner)) throw lockLostError();
   };
   try { refresh(); return fn(refresh); } finally { releaseLock(lock, owner); }
 }

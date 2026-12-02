@@ -538,10 +538,8 @@ export function commitCutover(
 ): LifecycleResult {
   const admission = assertAdmitted(store, 'cutover-commit');
   if (!admission.ok) return admission;
-  // ps runs outside the write lock. Every gate, the transition and the deferred marker share one write lock,
-  // inside which a deploy record that changed since the scan refuses the commit.
-  const deployRecord = withDb(store, readPiDeployRecord);
-  const sessions = piStaleSessionsCheck({ record: deployRecord, list: opts.piProcessList });
+  const scannedDeployRecord = withDb(store, readPiDeployRecord);
+  const sessions = piStaleSessionsCheck({ record: scannedDeployRecord, list: opts.piProcessList });
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const current = db.prepare('SELECT note FROM lifecycle WHERE id = ? AND state = ?').get(admission.row!.id, 'cutting-over') as { note?: string | null } | undefined;
@@ -562,7 +560,7 @@ export function commitCutover(
       if (sessions.level !== 'PASS') {
         return { ok: false, code: sessions.detail === undefined ? 'pi-stale-sessions-unknown' : 'pi-stale-sessions-shared' };
       }
-      if (!samePiDeployRecord(readPiDeployRecord(db), deployRecord)) return { ok: false, code: 'pi-stale-sessions-unknown' };
+      if (!samePiDeployRecord(readPiDeployRecord(db), scannedDeployRecord)) return { ok: false, code: 'pi-stale-sessions-unknown' };
     }
     const now = opts.now ?? Date.now();
     const changed = db.prepare(`UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?, release_sha = ?
