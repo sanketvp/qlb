@@ -2493,7 +2493,10 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     const h = switchHarness();
     try {
       const authLock = codexAuthLockDir({ home: h.root });
-      const result = await h.runWith({ journalOptions: { fsyncDirectory: () => { rmSync(authLock, { recursive: true, force: true }); mkdirSync(authLock, { recursive: true }); } } });
+      const takeOverAtJournalSync = (dir: string) => {
+        if (dir === join(h.root, 'journal')) { rmSync(authLock, { recursive: true, force: true }); mkdirSync(authLock, { recursive: true }); }
+      };
+      const result = await h.runWith({ journalOptions: { fsyncDirectory: takeOverAtJournalSync } });
       assert.deepEqual(result, { outcome: 'refused', reason: 'lock-lost' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
       assert.equal(ownerState(h.root), 'released');

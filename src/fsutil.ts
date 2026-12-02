@@ -235,14 +235,23 @@ export function fsyncDirSync(dir: string, platform: NodeJS.Platform = process.pl
   syncDir(dir, () => false);
 }
 
+export type ParentSync = 'every-call' | 'on-create';
+
 /**
- * Create `dir` and sync the parent of every level it creates. The parent of
- * `dir` is synced on every call, so a retry finishes a sync an earlier attempt
- * failed.
+ * Create `dir` and sync the parent of every level this call creates. With
+ * `every-call`, the parent of `dir` is synced even when it already exists, so a
+ * retry finishes that sync if an earlier attempt failed; the parents of higher
+ * levels are synced only by the call that creates them.
  */
-export function mkdirDurable(dir: string, mode: number, syncDirectory: (dir: string) => void = fsyncDirSync): void {
+export function mkdirDurable(
+  dir: string,
+  mode: number,
+  syncDirectory: (dir: string) => void = fsyncDirSync,
+  parentSync: ParentSync = 'every-call',
+): void {
   const target = resolve(dir);
   const firstCreated = mkdirSync(target, { recursive: true, mode });
+  if (firstCreated === undefined && parentSync === 'on-create') return;
   const outermost = dirname(firstCreated ?? target);
   for (let parent = dirname(target); ; parent = dirname(parent)) {
     syncDirectory(parent);

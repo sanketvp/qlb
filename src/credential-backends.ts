@@ -19,12 +19,11 @@ import {
 import {
   chmodSync,
   existsSync,
-  mkdirSync,
   readFileSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteText, fsyncDirSync } from './fsutil';
+import { atomicWriteText, fsyncDirSync, mkdirDurable } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -209,15 +208,12 @@ function chmodPrivate(path: string, mode: number): void {
 }
 
 export function ensurePrivateDir(dir: string): void {
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
+  mkdirDurable(dir, 0o700, fsyncDirSync, 'on-create');
   chmodPrivate(dir, 0o700);
 }
 
 function atomicWritePrivate(path: string, contents: string): void {
   ensurePrivateDir(dirname(path));
-  fsyncDirSync(dirname(dirname(path)));
   atomicWriteText(path, contents, {
     mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: fsyncDirSync,
   });
