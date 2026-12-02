@@ -24,6 +24,7 @@ import {
 } from '../src/cc-resync';
 import { consumeClaudeSlot } from '../src/cc-consume';
 import { InMemoryCredentialBackend, writeLiveClaudeCredentials } from '../src/cc-credentials';
+import { OAUTH_EXPIRY_BUFFER_MS } from '../src/anthropic-oauth';
 import { CREDENTIALS_STALENESS_MS, ClaudeCodeLockTimeout, claudeLockPaths, withClaudeConfigPathLock, withClaudeCredentialLocks } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
@@ -986,6 +987,34 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
       assert.notEqual(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued-1');
     });
   }
+
+  it('never adopts back the spent live login the slot descends from when only its expiry moved by 1 ms', async () => {
+    const fixture = await refreshFixture();
+    const spentAt = NOW + OAUTH_EXPIRY_BUFFER_MS;
+    const spent = buildCredential('slot', { expiresAt: spentAt });
+    await fixture.slots.writeSlot('account-a', spent, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', spent);
+    const successor = buildCredential('issued', { expiresAt: NOW + 60 * 60_000 });
+    await fixture.slots.stashUnclaimed('fixture-stash', successor, credentialLineage(spent)!, 'account-a');
+    assert.equal((await fixture.slots.adoptStashedSuccessor('account-a'))?.credential, successor);
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', buildCredential('slot', { expiresAt: spentAt + 1 }));
+    const posted: string[] = [];
+    const postRefresh = async (request: { body?: string }) => {
+      const token = JSON.parse(request.body!).refresh_token as string;
+      posted.push(token);
+      if (token === 'refresh-slot') return { status: 400, body: '{"error":"invalid_grant"}' };
+      return { status: 200, body: JSON.stringify({ access_token: 'access-next', refresh_token: 'refresh-next', expires_in: 3600 }) };
+    };
+
+    const first = await refresh(fixture, { postRefresh }, { creds: spent });
+    assert.equal(first.outcome, 'restored');
+    assert.equal(credentialLineage((await fixture.slots.readSlot('account-a')).credential), credentialLineage(successor));
+    assert.equal(credentialLineage(await readLive(fixture)), credentialLineage(successor));
+    const later = NOW + 2 * 60 * 60_000;
+    await refresh(fixture, { postRefresh, now: () => later }, { creds: await readLive(fixture) });
+    assert.deepEqual(posted, ['refresh-issued']);
+    assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+  });
 
   for (const status of [307, 308] as const) {
     it(`sends a refresh answered with ${status} once and changes nothing`, async () => {
