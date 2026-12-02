@@ -64,6 +64,7 @@ function choice(input: Partial<Parameters<typeof chooseRefreshInput>[0]> = {}) {
     backupUsable: true,
     slotFp: credentialLineage(backup),
     attributed: false,
+    liveSuperseded: false,
     forceRefresh: false,
     now: NOW,
     ...input,
@@ -171,6 +172,12 @@ describe('Claude active refresh provenance decisions (K6-2)', () => {
     assert.deepEqual(choice({ live: credential('moved'), creds: credential('observed') }), {
       kind: 'defer', reason: 'live-moved',
     });
+  });
+
+  it('never picks a live login the slot descends from, however late it expires', () => {
+    const live = credential('live', NOW + 2 * 60 * 60_000);
+    assert.deepEqual(choice({ live, creds: live, attributed: true, liveSuperseded: true }), { kind: 'restore' });
+    assert.deepEqual(choice({ live, creds: live, attributed: true, liveSuperseded: true, backupUsable: false }), { kind: 'defer', reason: 'unattributable' });
   });
 
   it('a wiped live credential is never adopted', () => {
@@ -945,6 +952,38 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     assert.deepEqual(posted.filter((token) => token === 'refresh-slot'), ['refresh-slot']);
     assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
   });
+  for (const { name, lifetimesS, then } of [
+    { name: 'a 30 s login and its 10 s successor', lifetimesS: [30, 10], then: 'posted' },
+    { name: 'a 30 min login and its 10 min successor', lifetimesS: [30 * 60, 10 * 60], then: 'restored' },
+  ]) {
+    it(`never sends a spent live login again after adopting its shorter-lived successor (${name})`, async () => {
+      const fixture = await refreshFixture();
+      const posted: string[] = [];
+      const postRefresh = async (request: { body?: string }) => {
+        const token = JSON.parse(request.body!).refresh_token as string;
+        const again = posted.includes(token);
+        posted.push(token);
+        if (again) return { status: 400, body: '{"error":"invalid_grant"}' };
+        return { status: 200, body: JSON.stringify({ access_token: `access-issued-${posted.length}`, refresh_token: `refresh-issued-${posted.length}`, expires_in: lifetimesS.shift() ?? 3600 }) };
+      };
+      assert.equal((await refresh(fixture, { postRefresh })).outcome, 'posted');
+      const spent = await readLive(fixture);
+      const get = fixture.backend.get.bind(fixture.backend);
+      let liveUnreadable = false;
+      fixture.backend.get = async (service, account) => {
+        if (liveUnreadable && service === fixture.liveOptions.paths.keychainService) throw new Error('fixture keychain locked');
+        return get(service, account);
+      };
+      const unanswered = await refresh(fixture, { postRefresh: async (request) => { const answer = await postRefresh(request); liveUnreadable = true; return answer; } }, { creds: spent });
+      liveUnreadable = false;
+      assert.equal(unanswered.outcome, 'stashed');
+      const next = await refresh(fixture, { postRefresh }, { creds: spent });
+      assert.deepEqual(posted.filter((token) => token === 'refresh-issued-1'), ['refresh-issued-1']);
+      assert.equal(next.outcome, then);
+      assert.equal(fixture.slots.getSlot('account-a')!.dead, false);
+      assert.notEqual(JSON.parse(await readLive(fixture)).claudeAiOauth.refreshToken, 'refresh-issued-1');
+    });
+  }
 });
 
 describe('Claude active refresh never sends a refresh token twice after an unknown answer (SAN-255)', () => {
