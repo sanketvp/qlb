@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -199,6 +199,15 @@ describe('qlb claude threshold: refusals write nothing', () => {
     assert.equal(result.code, 3);
     assert.match(result.err, /refused: phase=pre-cutover/);
     assert.deepEqual(storedThresholds(), before);
+  });
+
+  it('refuses a write without creating a missing database', async () => {
+    for (const args of [['--default', '80'], ['--weekly', '--clear'], ['nobody', '80']]) {
+      const result = await qlb(...args);
+      assert.equal(result.code, 3, args.join(' '));
+      assert.match(result.err, /refused: no-store/);
+    }
+    assert.deepEqual(readdirSync(root), []);
   });
 
   it('refuses an unknown or archived account', async () => {
