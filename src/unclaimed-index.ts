@@ -1,8 +1,10 @@
 // Durable, non-secret discovery index for unclaimed credential stashes.
 // The credential bytes remain in the Keychain or the S36 fallback file.
 
-import { chmod, link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+
+import { chmodBestEffort, warnNotDurable } from './fsutil';
 
 /**
  * Exact name of a Codex lock-loss emergency stash: defaultCodexStashId(now)
@@ -82,16 +84,16 @@ function parseEntry(text: string): UnclaimedIndexEntry {
   };
 }
 
-async function privateDirectory(path: string): Promise<void> {
+export async function privateDirectory(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
-  await chmod(path, 0o700);
+  chmodBestEffort(path, 0o700);
 }
 
 export interface UnclaimedIndexWriteOptions {
   replace?: boolean;
   /** Injectable for Windows behavior tests; defaults to the host platform. */
   platform?: NodeJS.Platform;
-  /** Injectable directory sync for tests; failures are preserved off Windows. */
+  /** Injectable directory sync for tests. */
   directorySync?: (path: string) => Promise<void>;
 }
 
@@ -102,6 +104,15 @@ export async function fsyncDirectory(path: string, options: UnclaimedIndexWriteO
   if (options.directorySync) return options.directorySync(path);
   const handle = await open(path, 'r');
   try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function syncRowDirectories(dir: string, options: UnclaimedIndexWriteOptions): Promise<void> {
+  await fsyncDirectory(dir, options);
+  try {
+    await fsyncDirectory(dirname(dir), options);
+  } catch (error) {
+    warnNotDurable(dirname(dir), error);
+  }
 }
 
 /**
@@ -123,8 +134,12 @@ async function writeEntry(path: string, contents: string, options: UnclaimedInde
   try {
     if (options.replace) await rename(temporary, path);
     else await link(temporary, path);
-    await chmod(path, 0o600);
-    await fsyncDirectory(dir, options);
+    chmodBestEffort(path, 0o600);
+    await syncRowDirectories(dir, options);
+  } catch (error) {
+    const foundExistingRow = (error as NodeJS.ErrnoException).code === 'EEXIST';
+    if (foundExistingRow) await syncRowDirectories(dir, options);
+    throw error;
   } finally {
     await rm(temporary, { force: true });
   }

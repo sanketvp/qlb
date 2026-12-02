@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_NAMED_REFUSALS } from '../src/codex-refusals';
@@ -465,5 +465,34 @@ describe('Codex switch latch check (U7)', () => {
     for (const reason of ['codex-stop-latched', 'codex-switch-disabled', 'codex-auto-outside-stage-2']) {
       assert.ok(CODEX_NAMED_REFUSALS.has(reason), reason);
     }
+  });
+});
+
+function failTempFsyncIn(t: TestContext, dir: string): void {
+  const fs = require('node:fs') as typeof import('node:fs');
+  const { openSync, fsyncSync } = fs;
+  const temps = new Set<number>();
+  t.mock.method(fs, 'openSync', (...args: Parameters<typeof openSync>) => {
+    const fd = openSync(...args);
+    if (String(args[0]).startsWith(join(dir, '.qlb-'))) temps.add(fd);
+    return fd;
+  });
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (temps.delete(fd)) throw Object.assign(new Error('fixture journal fsync failure'), { code: 'EINVAL' });
+    return fsyncSync(fd);
+  });
+}
+
+describe('Codex switch journal durability', () => {
+  it('a journal whose content cannot be synced stops the switch before auth.json is published', async (t) => {
+    const h = harness();
+    try {
+      stageStart(h, 1);
+      const before = live(h);
+      failTempFsyncIn(t, join(h.root, 'journal'));
+      const result = await switchCodex(h.deps(), { target: 'b:account', trigger: 'manual' }).catch((error: unknown) => error);
+      assert.notEqual((result as { outcome?: unknown }).outcome, 'ok', JSON.stringify(result));
+      assert.equal(live(h), before, 'auth.json still holds the outgoing login');
+    } finally { close(h); }
   });
 });

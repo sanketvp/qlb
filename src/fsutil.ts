@@ -7,12 +7,14 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   constants,
   fchmodSync,
   fstatSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readlinkSync,
   readdirSync,
@@ -42,9 +44,12 @@ const LEGACY_STRAY_TEMP_MIN_AGE_MS = 24 * 60 * 60_000;
 export type AtomicWriteOptions = {
   mode?: number;
   followSymlinks?: boolean;
-  reportEveryFailure?: boolean;
+  chmod?: 'required' | 'best-effort';
   beforeRename?: () => void;
-};
+} & (
+  | { reportEveryFailure?: boolean; syncDirectory?: undefined }
+  | { reportEveryFailure: true; syncDirectory: (dir: string) => void }
+);
 
 export function errno(error: unknown): string | undefined {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -57,7 +62,7 @@ export function isAbsent(path: string): boolean {
 }
 
 /** Windows and some filesystems cannot open or fsync directory handles. */
-export function isUnsupportedDirectoryFsync(error: unknown): boolean {
+function isUnsupportedDirectoryFsync(error: unknown): boolean {
   const code = errno(error);
   return code === 'EISDIR' || code === 'EPERM' || FSYNC_UNSUPPORTED.has(code ?? '');
 }
@@ -175,19 +180,22 @@ function writeAll(fd: number, data: Uint8Array): void {
 /**
  * Atomically publish bytes beside `path` and return the inode of the published
  * file. Failures before rename leave the destination untouched and remove the
- * private temporary file. No ordinary fallible operation follows rename: the
- * content is fsynced before publish, but durability of the rename itself is
- * the directory's business and is not promised.
+ * private temporary file.
  */
 export function atomicWriteBytes(path: string, data: Uint8Array, options: AtomicWriteOptions = {}): number {
-  const { mode = 0o600, followSymlinks = true, reportEveryFailure = false, beforeRename } = options;
+  const { mode = 0o600, followSymlinks = true, chmod = 'required', reportEveryFailure = false, beforeRename, syncDirectory } = options;
   const target = followSymlinks ? publishTarget(path) : path;
   const temp = createTemp(target);
   let fd = temp.fd;
 
   try {
     writeAll(fd, data);
-    fchmodSync(fd, mode);
+    try {
+      fchmodSync(fd, mode);
+    } catch (error) {
+      if (chmod === 'required') throw error;
+      warnChmodRefused(target, error);
+    }
     try {
       fsyncSync(fd);
     } catch (error) {
@@ -198,6 +206,7 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
     fd = -1;
     beforeRename?.();
     renameSync(temp.path, target);
+    syncDirectory?.(dirname(target));
     return inode;
   } catch (error) {
     if (fd >= 0) {
@@ -219,12 +228,61 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
   }
 }
 
-/**
- * Request durability for prior directory-entry updates. Call this after an
- * atomic rename when recovery depends on its ordering.
- */
-export function fsyncDirSync(dir: string): void {
+/** Windows cannot fsync a directory handle, so there it does nothing. */
+export function fsyncDirSync(dir: string, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32') return;
   syncDir(dir, () => false);
+}
+
+export function fsyncDirOrWarn(dir: string): void {
+  try {
+    fsyncDirSync(dir);
+  } catch (error) {
+    warnNotDurable(dir, error);
+  }
+}
+
+export function warnNotDurable(dir: string, error: unknown): void {
+  console.warn(`qlb: the write in ${dir} is kept, but the directory could not be synced (${errno(error) ?? 'unknown error'}); a crash may lose it`);
+}
+
+export type ParentSync = 'created-levels' | 'created-levels-and-parent';
+
+export function mkdirDurable(
+  dir: string,
+  mode: number,
+  syncDirectory: (dir: string) => void = fsyncDirSync,
+  parentSync: ParentSync = 'created-levels-and-parent',
+): void {
+  const target = resolve(dir);
+  const firstCreated = mkdirSync(target, { recursive: true, mode });
+  if (firstCreated === undefined && parentSync === 'created-levels') return;
+  const outermost = dirname(firstCreated ?? target);
+  for (let parent = dirname(target); ; parent = dirname(parent)) {
+    syncDirectory(parent);
+    if (parent === outermost || parent === dirname(parent)) return;
+  }
+}
+
+export function fsyncFileSync(path: string): void {
+  const fd = openSync(path, constants.O_RDONLY);
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function chmodBestEffort(path: string, mode: number): void {
+  try {
+    chmodSync(path, mode);
+  } catch (error) {
+    warnChmodRefused(path, error);
+  }
+}
+
+function warnChmodRefused(path: string, error: unknown): void {
+  console.warn(`qlb: the filesystem refused chmod on ${path} (${errno(error) ?? 'unknown error'}); it keeps the private mode it was created with`);
 }
 
 export function fsyncDirIfSupported(dir: string): void {

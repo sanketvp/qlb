@@ -1,9 +1,9 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { projectAnthropicReceipt, readAnthropicReceiptSources } from '../src/anthropic-receipt';
@@ -11,7 +11,9 @@ import { defaultConfig } from '../src/config';
 import { doctorQlb } from '../src/diagnostics';
 import { PROOF_FRESH_MS, assessAnthropicForwardAdmission } from '../src/anthropic-forward-admission';
 import { MockKeychain } from '../src/keychain';
-import { Migration, PI_POOL_STORE, projectMigrationStatusDetail, type MigrationConfig } from '../src/migration';
+import { createSingleGrantMigration, Migration, PI_POOL_STORE, projectMigrationStatusDetail, type MigrationConfig } from '../src/migration';
+import { withPiAuthLock } from '../src/pi-migrate';
+import { isPiPlaceholder } from '../src/pi-placeholder';
 import { openStore, type Store } from '../src/store';
 import { seedActiveSlots } from '../test-support/adoption-slots';
 
@@ -87,6 +89,61 @@ function refuseCommit(live: Live): Error & { exitCode?: number } {
 }
 
 describe('anthropic commit adoption', () => {
+  it('commit does not reach QLB_OWNED until the Pi placeholder\'s directory entry is synced, retries included (SAN-260)', async () => {
+    let failSync = true;
+    const placeholderWritten = (dir: string) => {
+      try {
+        return isPiPlaceholder((JSON.parse(readFileSync(join(dir, 'auth.json'), 'utf8')) as Record<string, unknown>).anthropic);
+      } catch {
+        return false;
+      }
+    };
+    let authDir: string | undefined;
+    const live = openReady({
+      fsyncDirectory: (path) => {
+        if (failSync && authDir !== undefined && realpathSync(path) === realpathSync(authDir) && placeholderWritten(authDir)) {
+          throw new Error('fixture placeholder directory sync failure');
+        }
+      },
+    });
+    authDir = live.dir;
+    try {
+      await rehearse(live);
+      assert.throws(() => live.mig.commit(), /fixture placeholder directory sync failure/);
+      assert.throws(() => live.mig.resume(), /fixture placeholder directory sync failure/);
+      assert.notEqual(live.mig.status().state, 'QLB_OWNED');
+      failSync = false;
+      live.mig.resume();
+      assert.equal(live.mig.status().state, 'QLB_OWNED');
+    } finally {
+      live.close();
+    }
+  });
+
+  it('a single-grant commit after the pool commit waits for the lock Pi takes on a symlinked auth.json\'s target', async () => {
+    const authLockTiming = { retries: 0 };
+    const live = openReady({ authLockTiming });
+    try {
+      const authPath = join(live.dir, 'auth.json');
+      const target = join(live.dir, 'pi-real', 'auth.json');
+      mkdirSync(dirname(target), { mode: 0o700 });
+      const xaiGrant = { type: 'oauth', access: 'xai-access-fake', refresh: 'xai-refresh-fake', expires: Date.now() + 3_600_000 };
+      writeFileSync(target, `${JSON.stringify({ xai: xaiGrant }, null, 2)}\n`, { mode: 0o600 });
+      symlinkSync(target, authPath);
+      await rehearse(live);
+      live.mig.commit();
+      const xai = createSingleGrantMigration(live.store, new MockKeychain(), 'xai', authPath, live.ownerPath, 'xai', { authLockTiming });
+      xai.stage();
+      await xai.rehearse(async () => ({ ok: true as const }));
+      withPiAuthLock(realpathSync(authPath), () => {
+        assert.throws(() => xai.commit(), /pi-auth-locked/);
+      });
+      assert.notEqual(live.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+    } finally {
+      live.close();
+    }
+  });
+
   it('commit refuses adoption-mismatch when active login changes between rehearse and commit', async () => {
     const live = openReady({
       beforeFinalPublicationAdmission: () => {

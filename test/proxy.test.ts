@@ -173,6 +173,58 @@ describe('qlb-proxy — loopback helper §4.9.2 / §4.9.3', () => {
     }
   });
 
+  it('starts on a filesystem that refuses chmod, with proxy.json no wider than 0600, and warns', async (t) => {
+    const store = openStore(':memory:');
+    const mock = await listenMock((_req, res) => {
+      res.writeHead(200);
+      res.end('{}');
+    });
+    const fs = require('node:fs') as typeof import('node:fs');
+    t.mock.method(fs, 'fchmodSync', () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); });
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const umask = process.umask(0o022);
+    let proxy: LoopbackProxy | undefined;
+    try {
+      proxy = await startProxy({ store, mockUrl: mock.url });
+      assert.equal(statSync(proxy.infoPath).mode & 0o777, 0o600);
+      assert.equal(warnings.mock.callCount(), 1);
+    } finally {
+      process.umask(umask);
+      await proxy?.stop();
+      mock.server.close();
+      store.close();
+    }
+  });
+
+  it('a proxy.json that cannot be published leaves no listener behind', async (t) => {
+    const store = openStore(':memory:');
+    const fs = require('node:fs') as typeof import('node:fs');
+    const { renameSync } = fs;
+    t.mock.method(fs, 'renameSync', (from: string, to: string) => {
+      if (String(to).endsWith('proxy.json')) throw Object.assign(new Error('fixture publish failure'), { code: 'EIO' });
+      return renameSync(from, to);
+    });
+    let port = 0;
+    const proxy = new LoopbackProxy({
+      store,
+      infoPath: join(tmp(), 'proxy.json'),
+      getCredentialForAccount: async () => 'upstream-secret',
+      pauseAfterListen: async () => { port = proxy.address().port; },
+    });
+    try {
+      await assert.rejects(proxy.start(), /fixture publish failure/);
+      assert.ok(port > 0);
+      const reached = await new Promise<string>((resolve) => {
+        const request = http.get({ host: PROXY_BIND_HOST, port, path: '/' }, (res) => { res.resume(); resolve('listening'); });
+        request.on('error', (error: NodeJS.ErrnoException) => resolve(error.code ?? 'error'));
+      });
+      assert.equal(reached, 'ECONNREFUSED');
+    } finally {
+      await proxy.stop();
+      store.close();
+    }
+  });
+
   it('binds a fixed loopback port when `port` is given', async () => {
     const store = openStore(':memory:');
     // Reserve then release a free port so the test is deterministic.

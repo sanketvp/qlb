@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { anthropicBreakerRowsDrill } from '../src/auto/anthropic';
@@ -25,6 +25,15 @@ const NOW = 20 * DAY_MS;
 const PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter'];
 
 type Fixture = ReturnType<typeof fixture>;
+
+function failFsync(t: TestContext, kind: 'file' | 'directory', code: string): void {
+  const fs = require('node:fs') as typeof import('node:fs');
+  const { fsyncSync, fstatSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fstatSync(fd).isDirectory() === (kind === 'directory')) throw Object.assign(new Error(`fixture ${kind} fsync failure`), { code });
+    return fsyncSync(fd);
+  });
+}
 
 function fixture(): {
   root: string;
@@ -580,7 +589,7 @@ describe('qlb retire cswap (AC22 retire)', () => {
         if (existsSync(path)) durablePhases.push((JSON.parse(readFileSync(path, 'utf8')) as { phase: string }).phase);
       };
       assert.equal((await retireCswap(f.store, f.deps)).ok, true);
-      assert.deepEqual(durableDirs, Array(9).fill([f.deps.journalDir, f.root]).flat());
+      assert.deepEqual(durableDirs, Array(9).fill([f.root, f.deps.journalDir]).flat());
       assert.deepEqual(durablePhases, [
         'started', 'drain-cswap', 'archive', 'delete-cswap-items', 'uninstall-cswap',
         'remove-launch-artifacts', 'delete-pi-baselines', 'archive-stash', 'committed',
@@ -823,6 +832,106 @@ describe('qlb retire cswap (AC22 retire)', () => {
       assert.deepEqual(await retireCswap(f.store, f.deps), { ok: false, code: 'retirement-effect-failed:uninstall-cswap' });
       assert.equal(existsSync(join(f.deps.journalDir, 'retire-cswap.json')), true);
       assert.equal(phase(f.store).note, 'retirement-in-progress');
+    } finally { f.cleanup(); }
+  });
+
+  it('a journal directory that cannot be synced stops retirement before any effect (SAN-260)', async (t) => {
+    const f = fixture();
+    try {
+      failFsync(t, 'directory', 'EINVAL');
+      const result = await retireCswap(f.store, f.deps).catch((error: unknown) => error);
+      assert.notEqual((result as { ok?: boolean }).ok, true);
+      assert.deepEqual(f.calls, []);
+    } finally { f.cleanup(); }
+  });
+
+  it('a journal whose content cannot be synced stops retirement before any effect', async (t) => {
+    const f = fixture();
+    try {
+      failFsync(t, 'file', 'EINVAL');
+      const result = await retireCswap(f.store, f.deps).catch((error: unknown) => error);
+      assert.notEqual((result as { ok?: boolean }).ok, true);
+      assert.deepEqual(f.calls, []);
+    } finally { f.cleanup(); }
+  });
+
+  describe('a resume trusts a checkpoint only after re-syncing it', () => {
+    const journalFile = (f: Fixture) => join(f.deps.journalDir, 'retire-cswap.json');
+
+    async function leaveUnsyncedStarted(f: Fixture): Promise<void> {
+      f.deps.fsyncJournalDir = () => {
+        if (existsSync(journalFile(f))) throw new Error('fixture journal directory sync failure');
+      };
+      await assert.rejects(retireCswap(f.store, f.deps), /fixture journal directory sync failure/);
+      assert.equal((JSON.parse(readFileSync(journalFile(f), 'utf8')) as { phase: string }).phase, 'started');
+    }
+
+    it('a directory sync that still fails stops the resume before the fence and the drain', async () => {
+      const f = fixture();
+      try {
+        await leaveUnsyncedStarted(f);
+        await assert.rejects(retireCswap(f.store, f.deps), /fixture journal directory sync failure/);
+        assert.deepEqual(f.calls, []);
+        assert.notEqual(phase(f.store).note, 'retirement-in-progress');
+      } finally { f.cleanup(); }
+    });
+
+    it('a journal file that cannot be synced stops the resume before any effect', async (t) => {
+      const f = fixture();
+      try {
+        await leaveUnsyncedStarted(f);
+        f.deps.fsyncJournalDir = () => {};
+        failFsync(t, 'file', 'EINVAL');
+        const result = await retireCswap(f.store, f.deps).catch((error: unknown) => error);
+        assert.notEqual((result as { ok?: boolean }).ok, true);
+        assert.deepEqual(f.calls, []);
+      } finally { f.cleanup(); }
+    });
+
+    it('a resume syncs the journal directory and its parent before draining', async () => {
+      const f = fixture();
+      try {
+        await leaveUnsyncedStarted(f);
+        const order: string[] = [];
+        f.deps.fsyncJournalDir = (dir) => { order.push(dir); };
+        f.deps.effects.drainCswap = () => { order.push('drain-cswap'); return { ok: true }; };
+        assert.equal((await retireCswap(f.store, f.deps)).ok, true);
+        const drained = order.indexOf('drain-cswap');
+        assert.ok(order.indexOf(f.deps.journalDir) >= 0 && order.indexOf(f.deps.journalDir) < drained, order.join(', '));
+        assert.ok(order.indexOf(f.root) >= 0 && order.indexOf(f.root) < drained, order.join(', '));
+      } finally { f.cleanup(); }
+    });
+  });
+
+  it('the production archive sync fails when the archive directory cannot be synced (SAN-260)', (t) => {
+    const f = fixture();
+    try {
+      const ctx = { stdout: () => {}, stderr: () => {}, env: { QLB_HOME: f.root, QLB_TEST_MODE: '1' }, home: f.root,
+        config: { ...defaultConfig(f.root), dbPath: f.store.dbPath }, loadConfig: () => defaultConfig(f.root), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [] };
+      const archive = join(f.root, 'cswap-retired.tar.gz');
+      writeFileSync(archive, 'archive');
+      failFsync(t, 'directory', 'EINVAL');
+      assert.throws(() => productionDependencies(f.store, ctx, unavailableCswapAgent, () => []).fsyncArchive!(archive), { code: 'EINVAL' });
+    } finally { f.cleanup(); }
+  });
+
+  it('the production archive sync also syncs the directory that holds the archive directory', (t) => {
+    const f = fixture();
+    try {
+      const ctx = { stdout: () => {}, stderr: () => {}, env: { QLB_HOME: f.root, QLB_TEST_MODE: '1' }, home: f.root,
+        config: { ...defaultConfig(f.root), dbPath: f.store.dbPath }, loadConfig: () => defaultConfig(f.root), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [] };
+      const archiveDir = join(f.root, 'retired-archives');
+      mkdirSync(archiveDir);
+      const archive = join(archiveDir, 'cswap-retired.tar.gz');
+      writeFileSync(archive, 'archive');
+      const fs = require('node:fs') as typeof import('node:fs');
+      const { fsyncSync, fstatSync, statSync } = fs;
+      const parentInode = statSync(f.root).ino;
+      t.mock.method(fs, 'fsyncSync', (fd: number) => {
+        if (fstatSync(fd).ino === parentInode) throw Object.assign(new Error('fixture parent fsync failure'), { code: 'EIO' });
+        return fsyncSync(fd);
+      });
+      assert.throws(() => productionDependencies(f.store, ctx, unavailableCswapAgent, () => []).fsyncArchive!(archive), { code: 'EIO' });
     } finally { f.cleanup(); }
   });
 
