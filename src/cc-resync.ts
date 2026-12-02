@@ -37,7 +37,7 @@ import { claudePaths } from './cc-paths';
 import {
   CLAUDE_LOCKED_POST_TIMEOUT_MS,
   ClaudeCodeLockTimeout,
-  withClaudeConfigLock,
+  withClaudeConfigPathLock,
   withClaudeConsumeLock,
   withClaudeCredentialLocks,
   withClaudeSwitchLock,
@@ -598,8 +598,8 @@ export async function refreshActiveLogin(
   const credentialLocks: CredentialLock = deps.withCredentialLocks ?? ((fn, options) => withClaudeCredentialLocks({
     configDir: paths.configHome, env: lockEnv, timeoutMs: options?.timeoutMs,
   }, fn));
-  const configLock: ConfigLock = deps.withConfigLock ?? ((fn, options) => withClaudeConfigLock({
-    configDir: paths.configHome, env: lockEnv, timeoutMs: options?.timeoutMs,
+  const configLock: ConfigLock = deps.withConfigLock ?? ((fn, options) => withClaudeConfigPathLock(paths.globalConfigPath, {
+    env: lockEnv, timeoutMs: options?.timeoutMs,
   }, () => fn()));
 
   try {
