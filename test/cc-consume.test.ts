@@ -585,7 +585,7 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
   for (const { record, token, holder } of [
     { record: 'sent', token: 'rt2', holder: 'the Keychain' },
     { record: 'unreadable', token: 'rt2', holder: 'the Keychain' },
-    { record: 'unreadable', token: 'rt1', holder: 'the slot row' },
+    { record: 'unreadable', token: 'rt1', holder: 'the slot row of a store with no lineage log' },
   ] as const) {
     it(`a re-login with the token ${holder} holds keeps the hold (${record} record) after a crash left the two apart`, async () => {
       const f = sqliteFixture();
@@ -594,6 +594,10 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
       store.close();
       await f.connect().createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
       await f.backend.set('qlb:anthropic:account-a', 'qlb', credential('rt2'));
+      if (token === 'rt1') {
+        const db = openStoreConnection(f.dbPath);
+        try { db.exec('DELETE FROM lineage_log'); } finally { db.close(); }
+      }
       posted.length = 0;
       if (record === 'sent') {
         await consumeClaudeSlot(gate(f.connect(), async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt2') });
@@ -609,6 +613,23 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
       assert.deepEqual(posted, record === 'sent' ? ['refresh-rt2'] : []);
     });
   }
+
+  it('a held token is still held when the slot returns to it after a new login', async () => {
+    const f = sqliteFixture();
+    const store = openStore(f.dbPath);
+    beginCutover(store);
+    store.close();
+    await f.connect().createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    posted.length = 0;
+    await consumeClaudeSlot(gate(f.connect(), async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') });
+    await f.connect().applyAdd({
+      accountId: 'account-a', credential: credential('rt2'), email: null, alias: null, orgUuid: null, configJson: '{}', replace: true,
+    });
+    await f.connect().writeSlot('account-a', credential('rt1'), { cause: 'adopt' });
+    assert.equal(claudeRefreshHoldCheck(f.dbPath, 'cutover').level, 'WARN');
+    assert.equal((await consumeClaudeSlot(gate(f.connect(), issue), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'held');
+    assert.deepEqual(posted, ['refresh-rt1']);
+  });
 
   it('sends the successor of an answered token', async () => {
     const f = sqliteFixture();
