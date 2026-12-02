@@ -22,11 +22,11 @@ import { runExecutingCommand } from '../src/app';
 import type { CommandContext } from '../src/registry';
 import { beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
+import { collectChild } from '../test-support/child-output';
 import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from '../test-support/wal-store';
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 
-type ProcessResult = { code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string };
 
 function testEnv(home: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return { ...process.env, ...extra, QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
@@ -34,19 +34,6 @@ function testEnv(home: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv
 
 function start(args: string[], env: NodeJS.ProcessEnv, cwd?: string): ChildProcess {
   return spawn(process.execPath, [CLI, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-}
-
-function collect(child: ChildProcess): Promise<ProcessResult> {
-  return new Promise((resolve, reject) => {
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
-    child.on('error', reject);
-    child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
-  });
 }
 
 function snapshot(root: string, prefix = ''): Map<string, string> {
@@ -73,19 +60,23 @@ async function waitForFile(path: string): Promise<void> {
   throw new Error(`lock was not created: ${path}`);
 }
 
-function waitForOutput(child: ChildProcess, marker: string): Promise<void> {
+function waitForOutput(child: ChildProcess, marker: string, timeoutMs = 30_000): Promise<void> {
   return new Promise((resolve, reject) => {
     let output = '';
+    const timer = setTimeout(() => settle(new Error(`no ${marker} on stderr within ${timeoutMs} ms`)), timeoutMs);
+    const settle = (error?: Error): void => {
+      clearTimeout(timer);
+      child.stderr?.off('data', onData);
+      if (error) reject(error);
+      else resolve();
+    };
     const onData = (chunk: string): void => {
       output += chunk;
-      if (output.includes(marker)) {
-        child.stderr?.off('data', onData);
-        resolve();
-      }
+      if (output.includes(marker)) settle();
     };
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', onData);
-    child.once('close', (code, signal) => reject(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
+    child.once('close', (code, signal) => settle(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
   });
 }
 
@@ -647,13 +638,13 @@ describe('qlb auto --once (G12)', () => {
     try {
       await waitForFile(join(home, '.qlb', 'locks', 'auto.lock'));
       await waitForOutput(first, 'auto:');
-      const second = await collect(start(['auto', '--once'], env));
+      const second = await collectChild(start(['auto', '--once'], env));
       assert.equal(second.code, 3, second.stderr);
       assert.match(second.stderr, /auto-already-running/);
     } finally {
       first.kill('SIGTERM');
-      await collect(first);
-      const later = await collect(start(['auto', '--once'], env));
+      await collectChild(first);
+      const later = await collectChild(start(['auto', '--once'], env));
       assert.equal(later.code, 0, later.stderr);
       assert.equal(existsSync(join(home, '.qlb', 'locks', 'auto.lock')), true, 'release retains the lock file');
       close(root);
@@ -704,7 +695,7 @@ describe('qlb auto --once (G12)', () => {
     const before = snapshot(home);
     const contents = storeContents(config.dbPath);
     try {
-      const result = await collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, {
+      const result = await collectChild(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, {
         NODE_OPTIONS: `--require=${probe}`,
       })));
       assert.equal(result.code, 0, result.stderr);
@@ -772,7 +763,7 @@ describe('qlb auto --once (G12)', () => {
     assert.equal(transition(store, 'cutover', 2).ok, true);
     store.close();
     try {
-      const result = await collect(start(['auto', '--once'], testEnv(home), cwd));
+      const result = await collectChild(start(['auto', '--once'], testEnv(home), cwd));
       assert.equal(result.code, 0, result.stderr);
       assert.equal(existsSync(marker), false, 'the planted fcntl module must not run');
     } finally {
@@ -1100,7 +1091,7 @@ describe('qlb auto --dry-run reads committed WAL changes and leaves the store un
   }
 
   async function predict(home: string, env: NodeJS.ProcessEnv = {}): Promise<{ kind: string; targetId?: string }> {
-    const result = await collect(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, env)));
+    const result = await collectChild(start(['auto', '--once', '--dry-run', '--json'], testEnv(home, env)));
     assert.equal(result.code, 0, result.stderr);
     return (JSON.parse(result.stdout) as { decisions: Array<{ kind: string; targetId?: string }> }).decisions[0];
   }
