@@ -1,8 +1,8 @@
 // Ported from claude-swap v0.28.0 (MIT) tests/test_switcher.py:2039-3513,7857-7946,8098-8180
 import assert from 'node:assert/strict';
-import { mkdtempSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
@@ -961,6 +961,15 @@ describe('Claude active refresh never sends a refresh token twice after an unkno
     const again = await refresh(fixture, { postRefresh }, { creds: 'working' in first ? first.working : '' });
     assert.equal(again.outcome, 'posted');
     assert.deepEqual(posted, ['refresh-slot', 'refresh-slot']);
+  });
+
+  it('writes the hold to auto.log when the caller passes no warning sink, as the Pi gate does', async () => {
+    const fixture = await refreshFixture();
+    const postRefresh = async () => ({ status: 503, body: '' });
+    await refresh(fixture, { postRefresh });
+    assert.deepEqual(await refresh(fixture, { postRefresh }), { outcome: 'refused', reason: 'refresh-held' });
+    const autoLog = join(dirname(fixture.store.dbPath), 'auto.log');
+    assert.match(existsSync(autoLog) ? readFileSync(autoLog, 'utf8') : '', new RegExp(`^claude:refresh-held provider=anthropic account=account-a at=${NOW}$`, 'm'));
   });
 
   it('a POST that never answers holds the token for every later refresher', async () => {

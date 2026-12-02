@@ -557,6 +557,16 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     assert.equal(claudeRefreshHoldCheck(f.dbPath, 'retired').level, 'PASS');
   });
 
+  it('qlb doctor names a hold made while the cutover is in progress', async () => {
+    const f = sqliteFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    await consumeClaudeSlot(gate(slots, async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') });
+    const held = claudeRefreshHoldCheck(f.dbPath, 'cutting-over');
+    assert.equal(held.level, 'WARN');
+    assert.match(held.message, /held: account-a;/);
+  });
+
   it('sends nothing when the spend cannot be recorded first', async () => {
     const f = sqliteFixture();
     const slots = f.connect();
