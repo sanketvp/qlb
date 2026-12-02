@@ -254,6 +254,7 @@ export function sameAccountCredential(left: string | null, right: string | null)
 function slotSupersedesLive(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): boolean {
   const liveFp = credentialFingerprint(live);
   if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return !sameTokenCopyIsNewer(live, slotCredential);
+  if (slotCredential !== null && liveFp === slot.fingerprint) return true;
   return liveFp !== null && slot.fingerprint !== null && isSuccessor(store, 'anthropic', slot.accountId, liveFp, slot.fingerprint);
 }
 
