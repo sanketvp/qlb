@@ -747,7 +747,7 @@ export async function refreshActiveLogin(
         try {
           spentUnchanged = (await deps.slots.readSlot(input.accountId, { fresh: true })).credential === slotBeforePost
             && await readLiveClaudeCredentials(liveOptions) === live;
-        } catch { /* an unreadable credential cannot prove that nothing newer was written */ }
+        } catch {}
         if (!spentUnchanged) {
           warn(deps, 'Claude refresh successor stashed: the login changed during the refresh');
           return stashSuccessor();
