@@ -1469,6 +1469,25 @@ describe('Pi migration S58 credential-first barrier', () => {
     }
   });
 
+  it('retries when its record lands in a lock directory that is being removed', () => {
+    const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
+    const realWriteFileSync = fs.writeFileSync;
+    const h = setup();
+    try {
+      const lock = `${h.paths.authJsonPath}.lock`;
+      let removedWhileWriting = false;
+      fs.writeFileSync = (...args: any[]) => {
+        if (!removedWhileWriting && String(args[0]).startsWith(`${lock}/`)) {
+          removedWhileWriting = true;
+          throw Object.assign(new Error('EINVAL: invalid argument, open'), { code: 'EINVAL' });
+        }
+        return realWriteFileSync(...args);
+      };
+      const outcome = withPiAuthLock(h.paths.authJsonPath, () => 'entered', { staleMs: 1_000, retries: 1, retryMs: 1 });
+      assert.deepEqual({ removedWhileWriting, outcome }, { removedWhileWriting: true, outcome: 'entered' });
+    } finally { fs.writeFileSync = realWriteFileSync; h.cleanup(); }
+  });
+
   it('keeps the lock while a slower stale-lock taker briefly adds its record before backing off', () => {
     const h = setup();
     try {
