@@ -970,7 +970,6 @@ function credentialExpiry(credential: string): number | null {
   return typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? expiresAt : null;
 }
 
-/** A copy that kept the current refresh token is newer only with a known expiry later than the current one's. */
 export function sameTokenCopyIsNewer(copy: string, current: string): boolean {
   const copyExpiry = credentialExpiry(copy);
   const currentExpiry = credentialExpiry(current);

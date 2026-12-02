@@ -251,11 +251,10 @@ export function sameAccountCredential(left: string | null, right: string | null)
     && JSON.stringify(canonicalAccountCredential(leftCredential, true)) === JSON.stringify(canonicalAccountCredential(rightCredential, true));
 }
 
-/** Lineage, not expiry, decides succession; expiry ranks only two copies of one refresh token. */
-function outgoingLiveSucceedsSlot(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): boolean {
+function slotSupersedesLive(store: ClaudeSwitchStore, slot: ClaudeSlot, slotCredential: string | null, live: string): boolean {
   const liveFp = credentialFingerprint(live);
-  if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return sameTokenCopyIsNewer(live, slotCredential);
-  return liveFp === null || slot.fingerprint === null || !isSuccessor(store, 'anthropic', slot.accountId, liveFp, slot.fingerprint);
+  if (slotCredential !== null && credentialFingerprint(slotCredential) === liveFp) return !sameTokenCopyIsNewer(live, slotCredential);
+  return liveFp !== null && slot.fingerprint !== null && isSuccessor(store, 'anthropic', slot.accountId, liveFp, slot.fingerprint);
 }
 
 export function targetOauthAccount(configJson: string | null | undefined, accountId: string): JsonObject | null {
@@ -593,7 +592,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             }
           };
           if (classified.kind === 'own-family' || classified.kind === 'own-rotated' || classified.kind === 'unresolved') {
-            if (outgoingLiveSucceedsSlot(deps.store, outgoingSlot, outgoing.credential, outgoingLive)) {
+            if (!slotSupersedesLive(deps.store, outgoingSlot, outgoing.credential, outgoingLive)) {
               try { await deps.slots.writeSlot(from, outgoingLive, { cause: 'adopt', by: deps.by, evidence: classified.kind === 'own-rotated' ? 'oracle' : classified.kind === 'unresolved' ? null : 'lineage' }); } catch (error) { return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind); }
             }
           } else if (classified.kind === 'foreign' || classified.kind === 'alien' || classified.kind === 'known-foreign') {

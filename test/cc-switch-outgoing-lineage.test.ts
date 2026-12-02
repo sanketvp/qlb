@@ -21,13 +21,9 @@ const identity = { [OUTGOING]: { email: 'a@example.test', org: 'org-a' }, [TARGE
 const AWAY_AND_BACK: SwitchClaudeInput[] = [{ to: TARGET, trigger: 'manual' }, { to: OUTGOING, trigger: 'manual' }];
 
 interface Scenario {
-  /** The outgoing slot's history, oldest first; each later entry is a refresh QLB recorded. */
   slotHistory: string[];
-  /** Claude Code's live login when the first switch starts. */
   live: string;
-  /** Refresh tokens the token endpoint still accepts. */
   accepted: string[];
-  /** Whether the profile endpoint names the outgoing account for the live access token. */
   profile: 'own' | 'unavailable';
   switches?: SwitchClaudeInput[];
 }
@@ -40,7 +36,6 @@ function oauthOf(blob: string): { accessToken: string } {
   return (JSON.parse(blob) as { claudeAiOauth: { accessToken: string } }).claudeAiOauth;
 }
 
-/** Runs the switches through the production switch composition over a real store and the test Keychain. */
 async function runSwitches(scenario: Scenario) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-switch-outgoing-'));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home, USER: macosKeychainAccountName() };
