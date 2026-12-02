@@ -1,4 +1,4 @@
-import type { CodexAuthDocument } from '../../src/codex-auth';
+import type { CodexAuthDocument } from '../src/codex-auth';
 
 function unsignedJwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;

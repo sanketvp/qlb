@@ -1,10 +1,11 @@
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { credential, credentialWithFixtureAccess } from './support/claude-fixtures';
+import { credential, credentialWithFixtureAccess } from '../test-support/claude-fixtures';
 
 import { defaultConfig } from '../src/config';
 import { claudePaths } from '../src/cc-paths';

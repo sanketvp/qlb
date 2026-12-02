@@ -1,5 +1,6 @@
 // Ported from claude-swap 0.28.0 (MIT, Copyright (c) realiti4) — tests/test_autoswitch.py
 
+import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
