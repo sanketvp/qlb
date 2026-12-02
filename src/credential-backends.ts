@@ -701,6 +701,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   getSync(service: string, account: string): string {
     try {
+      ensurePrivateDir(this.dir);
       const key = this.loadOrCreateKey();
       const store = readLinuxStore(this.filePath);
       const item = store.items[credentialItemKey(service, account)];
@@ -896,6 +897,7 @@ function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   try {
     chmodPrivate(staged, 0o700);
     writeFileSync(join(staged, owner), ownIdentity(), { mode: 0o600 });
+    chmodPrivate(join(staged, owner), 0o600);
     acquireKeyLock(staged, lock);
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });

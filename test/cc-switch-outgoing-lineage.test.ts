@@ -32,7 +32,7 @@ interface Scenario {
   recordedEdges?: [string, string][];
   outgoingReadAtStep5?: { fails: true } | { thenSlotBecomes: string };
   replaceWithLiveAfterFirst?: true;
-  doctor?: true;
+  doctor?: 'claude:outgoing-lineage' | 'claude:outgoing-identity';
   live: string;
   accepted: string[];
   profile: 'own' | 'unavailable';
@@ -75,9 +75,9 @@ async function runSwitches(scenario: Scenario) {
     return reply(500, {});
   };
 
-  const outgoingLineageRow = async () => (await doctorQlb({ ...defaultConfig(home), dbPath }, {
+  const outgoingDoctorRow = async () => (await doctorQlb({ ...defaultConfig(home), dbPath }, {
     command: () => '', hostCommand: () => '', keychain: new MockKeychain(), piProcessList: () => '', cswapAgentStatus: () => 'not-loaded', cswapProcesses: () => [],
-  })).checks.find((row) => row.name === 'claude:outgoing-lineage');
+  })).checks.find((row) => row.name === scenario.doctor);
   let doctorBeforeReplace;
 
   let setupNow = NOW - 60_000;
@@ -137,14 +137,14 @@ async function runSwitches(scenario: Scenario) {
         liveAfterFirst = await platformKeychain.get(...liveItem);
         if (scenario.replaceWithLiveAfterFirst) {
           beginCutover(store, NOW);
-          if (scenario.doctor) doctorBeforeReplace = await outgoingLineageRow();
+          if (scenario.doctor) doctorBeforeReplace = await outgoingDoctorRow();
           setupNow = NOW + 60_000;
           const oauthAccount = { accountUuid: OUTGOING, emailAddress: identity[OUTGOING].email, organizationUuid: identity[OUTGOING].org };
           await addClaudeLogin({ credential: liveAfterFirst!, config: { oauthAccount }, replace: OUTGOING, slots });
         }
       }
     }
-    const doctorAfter = scenario.doctor ? await outgoingLineageRow() : undefined;
+    const doctorAfter = scenario.doctor ? await outgoingDoctorRow() : undefined;
     return { doctorBeforeReplace, doctorAfter, results, last: results.at(-1)!, slotAfterFirst, liveAfterFirst, activeAfter: store.getActiveLogin('anthropic')?.accountId, posted, warnings, live: (await platformKeychain.get(...liveItem))!, dead: slots.getSlot(OUTGOING)?.dead };
   } finally {
     for (const accountId of [OUTGOING, TARGET]) await slots.deleteSlot(accountId).catch(() => undefined);
@@ -220,7 +220,7 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
   it('qlb doctor names the account a refused switch left unordered, with its remedy, until claude add --replace records it', async () => {
     const run = await runSwitches({
       slotHistory: [good], crashedWrite: { keychainSlot: stale }, live: good, accepted: [refreshTokenOf(good)], profile: 'own',
-      replaceWithLiveAfterFirst: true, doctor: true, switches: [{ to: TARGET, trigger: 'manual' }],
+      replaceWithLiveAfterFirst: true, doctor: 'claude:outgoing-lineage', switches: [{ to: TARGET, trigger: 'manual' }],
     });
     assert.equal(run.last.reason, 'outgoing-lineage-unknown');
     assert.equal(run.doctorBeforeReplace?.level, 'WARN');
@@ -324,6 +324,19 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     assert.equal(run.slotAfterFirst, old);
     assert.equal(run.live, rotated);
     assert.deepEqual(run.posted, []);
+  });
+
+  it('qlb doctor names the account a refused switch could not attribute, with its remedy, until claude add --replace records it', async () => {
+    const old = credential('old', { expiresAt: NOW + 30_000 });
+    const rotated = credential('rotated', { expiresAt: NOW + 10_000 });
+    const run = await runSwitches({
+      slotHistory: [old], live: rotated, accepted: [refreshTokenOf(rotated)], profile: 'unavailable',
+      replaceWithLiveAfterFirst: true, doctor: 'claude:outgoing-identity', switches: [{ to: TARGET, trigger: 'manual' }],
+    });
+    assert.equal(run.last.reason, 'outgoing-identity-unknown');
+    assert.equal(run.doctorBeforeReplace?.level, 'WARN');
+    assert.match(run.doctorBeforeReplace?.message ?? '', new RegExp(`qlb claude add --replace ${OUTGOING}$`));
+    assert.equal(run.doctorAfter?.level, 'PASS');
   });
 
   it('adopts a live login the lineage log records as the slot\'s successor when the profile is unavailable', async () => {

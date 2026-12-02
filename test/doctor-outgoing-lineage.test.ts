@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { claudeOutgoingIdentityCheck } from '../src/checks/claude-outgoing-identity';
 import { claudeOutgoingLineageCheck } from '../src/checks/claude-outgoing-lineage';
 import { openStore } from '../src/store';
 
@@ -82,5 +83,50 @@ describe('qlb doctor claude:outgoing-lineage', () => {
     assert.equal(claudeOutgoingLineageCheck(fx.dbPath, 'pre-cutover').level, 'N/A');
     assert.equal(claudeOutgoingLineageCheck(fx.dbPath, 'unknown').level, 'WARN');
     assert.equal(claudeOutgoingLineageCheck(fx.dbPath, 'not-a-phase').level, 'WARN');
+  });
+});
+
+describe('qlb doctor claude:outgoing-identity', () => {
+  it('names each live account whose switch away was refused for an unconfirmed login, with its remedy', () => {
+    const fx = fixture({ id: 'acct-a' }, { id: 'acct-b' }, { id: 'acct-c' });
+    fx.switchRow(T, 'acct-a', 'refused', 'outgoing-identity-unknown');
+    fx.switchRow(T, 'acct-b', 'refused', 'republish:outgoing-identity-unknown');
+    fx.switchRow(T, 'acct-c', 'refused', 'outgoing-lineage-unknown');
+    fx.close();
+    const row = claudeOutgoingIdentityCheck(fx.dbPath, 'cutover');
+    assert.equal(row.name, 'claude:outgoing-identity');
+    assert.equal(row.level, 'WARN');
+    assert.match(row.message, /: acct-a, acct-b;/);
+    assert.match(row.message, /wait until the Claude profile lookup works, then switch again/);
+    assert.match(row.message, /qlb claude add --replace acct-a; qlb claude add --replace acct-b$/);
+    assert.doesNotMatch(row.message, /acct-c/);
+    assert.doesNotMatch(claudeOutgoingLineageCheck(fx.dbPath, 'cutover').message, /acct-a|acct-b/);
+  });
+
+  for (const [name, clear] of [
+    ['a later refresh records lineage', (fx: ReturnType<typeof fixture>) => fx.lineageRow(T + 1, 'acct-a')],
+    ['a later switch away succeeds', (fx: ReturnType<typeof fixture>) => fx.switchRow(T, 'acct-a', 'ok')],
+  ] as const) {
+    it(`passes once ${name}`, () => {
+      const fx = fixture({ id: 'acct-a' });
+      fx.switchRow(T, 'acct-a', 'refused', 'outgoing-identity-unknown');
+      clear(fx);
+      fx.close();
+      assert.equal(claudeOutgoingIdentityCheck(fx.dbPath, 'cutover').level, 'PASS');
+    });
+  }
+
+  it('passes once claude add --replace stores a login after the refusal', () => {
+    const fx = fixture({ id: 'acct-a', healedAt: T + 1 });
+    fx.switchRow(T, 'acct-a', 'refused', 'outgoing-identity-unknown');
+    fx.close();
+    assert.equal(claudeOutgoingIdentityCheck(fx.dbPath, 'retired').level, 'PASS');
+  });
+
+  it('is not applicable before cutover and warns when the phase is unknown', () => {
+    const fx = fixture();
+    fx.close();
+    assert.equal(claudeOutgoingIdentityCheck(fx.dbPath, 'pre-cutover').level, 'N/A');
+    assert.equal(claudeOutgoingIdentityCheck(fx.dbPath, 'unknown').level, 'WARN');
   });
 });

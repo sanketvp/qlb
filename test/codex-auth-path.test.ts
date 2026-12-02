@@ -1,15 +1,16 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { createCodexAdapter } from '../src/adapters/codex';
-import { readCodexAuthFromDisk } from '../src/codex-gate';
+import { readCodexAuthFromDisk, sendCodexRequestDefault } from '../src/codex-gate';
 import { runCodexAddCommand } from '../src/commands/codex-add';
 import { defaultConfig, resolveCodexAuthPath, type QlbConfig } from '../src/config';
-import { initializeQlb, inspectProviders } from '../src/diagnostics';
+import { doctorQlb, initializeQlb, inspectProviders } from '../src/diagnostics';
+import { MockKeychain } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { defaultNativePathForHarness } from '../src/retire';
@@ -65,6 +66,27 @@ describe('Codex auth.json path resolution', () => {
   it('the Codex gate reads auth.json under CODEX_HOME', async () => {
     await withCodexHome(async () => {
       assert.equal((await readCodexAuthFromDisk())?.accountId, 'fixture-account');
+    });
+  });
+
+  it('the Codex gate sender reads auth.json under CODEX_HOME', async () => {
+    await withCodexHome(async (codexHome) => {
+      rmSync(join(codexHome, 'auth.json'));
+      await assert.rejects(sendCodexRequestDefault({}, 'fixture'), { message: `no valid Codex credentials in ${join(codexHome, 'auth.json')} (read-only)` });
+    });
+  });
+
+  it('doctor looks for stray temps beside auth.json under CODEX_HOME', async () => {
+    await withCodexHome(async (codexHome, root) => {
+      const stray = join(codexHome, '.qlb-auth.json.999999999.aaaaaaaaaaaaaaaa.tmp');
+      writeFileSync(stray, '{}');
+      const old = new Date(Date.now() - 120_000);
+      utimesSync(stray, old, old);
+      const config = { ...defaultConfig(root), dbPath: join(root, 'qlb.db'), codexAuthJsonPath: join(root, 'configured', 'auth.json') };
+      const report = await doctorQlb(config, {
+        command: () => '', hostCommand: () => '', keychain: new MockKeychain(), piProcessList: () => '', cswapAgentStatus: () => 'not-loaded', cswapProcesses: () => [],
+      });
+      assert.match(report.checks.find((row) => row.name === 'fs:stray-temps')?.message ?? '', /\.qlb-auth\.json\.999999999\.aaaaaaaaaaaaaaaa\.tmp/);
     });
   });
 
