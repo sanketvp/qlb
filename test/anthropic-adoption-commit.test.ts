@@ -1,9 +1,9 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { projectAnthropicReceipt, readAnthropicReceiptSources } from '../src/anthropic-receipt';
@@ -11,7 +11,8 @@ import { defaultConfig } from '../src/config';
 import { doctorQlb } from '../src/diagnostics';
 import { PROOF_FRESH_MS, assessAnthropicForwardAdmission } from '../src/anthropic-forward-admission';
 import { MockKeychain } from '../src/keychain';
-import { Migration, PI_POOL_STORE, projectMigrationStatusDetail, type MigrationConfig } from '../src/migration';
+import { createSingleGrantMigration, Migration, PI_POOL_STORE, projectMigrationStatusDetail, type MigrationConfig } from '../src/migration';
+import { withPiAuthLock } from '../src/pi-migrate';
 import { isPiPlaceholder } from '../src/pi-placeholder';
 import { openStore, type Store } from '../src/store';
 import { seedActiveSlots } from '../test-support/adoption-slots';
@@ -114,6 +115,30 @@ describe('anthropic commit adoption', () => {
       failSync = false;
       live.mig.resume();
       assert.equal(live.mig.status().state, 'QLB_OWNED');
+    } finally {
+      live.close();
+    }
+  });
+
+  it('a single-grant commit after the pool commit waits for the lock Pi takes on a symlinked auth.json\'s target', async () => {
+    const authLockTiming = { retries: 0 };
+    const live = openReady({ authLockTiming });
+    try {
+      const authPath = join(live.dir, 'auth.json');
+      const target = join(live.dir, 'pi-real', 'auth.json');
+      mkdirSync(dirname(target), { mode: 0o700 });
+      const xaiGrant = { type: 'oauth', access: 'xai-access-fake', refresh: 'xai-refresh-fake', expires: Date.now() + 3_600_000 };
+      writeFileSync(target, `${JSON.stringify({ xai: xaiGrant }, null, 2)}\n`, { mode: 0o600 });
+      symlinkSync(target, authPath);
+      await rehearse(live);
+      live.mig.commit();
+      const xai = createSingleGrantMigration(live.store, new MockKeychain(), 'xai', authPath, live.ownerPath, 'xai', { authLockTiming });
+      xai.stage();
+      await xai.rehearse(async () => ({ ok: true as const }));
+      withPiAuthLock(realpathSync(authPath), () => {
+        assert.throws(() => xai.commit(), /pi-auth-locked/);
+      });
+      assert.notEqual(live.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
     } finally {
       live.close();
     }
