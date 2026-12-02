@@ -97,11 +97,13 @@ async function assertCaseQuiet(dir: string, port: number): Promise<void> {
   assert.fail(`fixture still live for ${dir} port ${port}`);
 }
 
+function reapChild(child: ChildProcess): void {
+  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  closePipes(child);
+}
+
 after(() => {
-  for (const child of children) {
-    try { child.kill('SIGKILL'); } catch { /* ignore */ }
-    closePipes(child);
-  }
+  for (const child of children) reapChild(child);
   const leftover: Array<{ pid: number; cmd: string }> = [];
   for (const dir of temps) {
     leftover.push(...fixtureProxyProcs(dir).filter((p) => p.cmd.includes('cli.js proxy') || /\sproxy\s+--/.test(p.cmd)));
@@ -319,6 +321,49 @@ describe('fixture cleanup', () => {
       bystander.kill('SIGKILL');
       closePipes(bystander);
     }
+  });
+
+  it('spares a proxy whose directory only starts with the case directory', async () => {
+    const dir = tmp();
+    const fixture = spawnTracked(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'proxy', '--info-path', join(dir, 'proxy.json')], {});
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'proxy', '--info-path', join(`${dir}9`, 'proxy.json')], { stdio: 'ignore' });
+    try {
+      await waitFor(() => fixtureProxyProcs(dir).some((p) => p.pid === fixture.pid), 5_000, 'fixture listed');
+      reapDir(dir);
+      await waitExit(fixture, 5_000);
+      await delay(200);
+      assert.equal(bystander.signalCode, null);
+      assert.equal(bystander.exitCode, null);
+    } finally {
+      bystander.kill('SIGKILL');
+    }
+  });
+
+  it('kills a wrapper\'s waiting setup helper so it cannot launch a proxy after teardown', async () => {
+    const dir = tmp();
+    const port = await freePort();
+    const lock = join(dir, 'proxy.lock');
+    const fifo = join(dir, 'hold.fifo');
+    spawnSync('mkfifo', [fifo]);
+    const holder = spawnTracked('/usr/bin/python3', [MUTEX, lock, '--', '/bin/sh', '-c', 'echo HELD; exec cat "$1"', 'sh', fifo], {
+      env: process.env,
+    });
+    const holdOut = collect(holder);
+    await waitFor(() => holdOut.stdout.includes('HELD'), 5_000, 'mutex held');
+    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit', '0'], { env: envFor(dir, port, writeFakeClaude(dir)) });
+    let helper = 0;
+    await waitFor(() => {
+      helper = pidsReferencing(lock).find((pid) => pid !== holder.pid) ?? 0;
+      return helper > 0;
+    }, 10_000, 'setup helper waiting on the mutex');
+    reapChild(w);
+    writeFileSync(fifo, 'x');
+    await waitExit(holder, 5_000);
+    await delay(1_000);
+    let alive = true;
+    try { process.kill(helper, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'setup helper must not outlive teardown');
+    await assertCaseQuiet(dir, port);
   });
 });
 
