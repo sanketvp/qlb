@@ -71,6 +71,14 @@ export function defaultConfig(home: string = qlbHomeDir()): QlbConfig {
   };
 }
 
+export function resolveCodexAuthPath(env: NodeJS.ProcessEnv, config: Pick<QlbConfig, 'codexAuthJsonPath'>): string {
+  return env.CODEX_HOME ? join(env.CODEX_HOME, 'auth.json') : config.codexAuthJsonPath;
+}
+
+export function codexAuthPathSetting(env: NodeJS.ProcessEnv): string {
+  return env.CODEX_HOME ? 'CODEX_HOME' : CONFIG_ENV_VARS.codexAuthJsonPath;
+}
+
 function expandPath(value: string, home: string): string {
   if (value === '~') return home;
   if (value.startsWith('~/') || value.startsWith('~\\')) {
