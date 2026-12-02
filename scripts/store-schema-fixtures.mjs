@@ -135,7 +135,7 @@ try {
   const seen = new Map();
   mkdirSync(outDir, { recursive: true });
   for (const file of readdirSync(outDir, { withFileTypes: true })) {
-    if (file.isFile() && file.name.endsWith('.sql')) rmSync(join(outDir, file.name));
+    if (file.isFile() && /^v\d+-.*\.sql$/.test(file.name)) rmSync(join(outDir, file.name));
   }
   for (const { sha, date } of schemaCommits()) {
     const store = compile(work, sha);
