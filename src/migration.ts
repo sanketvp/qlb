@@ -2781,7 +2781,7 @@ export class Migration {
 
   private writeStagingOwnerFile(owner: OwnerFile): void {
     atomicWriteText(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n', {
-      mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: this.fsyncDirectory,
+      mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: this.fsyncDirectory,
     });
   }
 

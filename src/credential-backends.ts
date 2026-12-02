@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteText, fsyncDirSync, mkdirDurable } from './fsutil';
+import { atomicWriteText, fsyncDirOrWarn, mkdirDurable } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -208,14 +208,14 @@ function chmodPrivate(path: string, mode: number): void {
 }
 
 export function ensurePrivateDir(dir: string): void {
-  mkdirDurable(dir, 0o700, fsyncDirSync, 'created-levels');
+  mkdirDurable(dir, 0o700, fsyncDirOrWarn, 'created-levels');
   chmodPrivate(dir, 0o700);
 }
 
 function atomicWritePrivate(path: string, contents: string): void {
   ensurePrivateDir(dirname(path));
   atomicWriteText(path, contents, {
-    mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: fsyncDirSync,
+    mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: fsyncDirOrWarn,
   });
 }
 

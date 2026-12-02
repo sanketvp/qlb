@@ -234,6 +234,18 @@ export function fsyncDirSync(dir: string, platform: NodeJS.Platform = process.pl
   syncDir(dir, () => false);
 }
 
+export function fsyncDirOrWarn(dir: string): void {
+  try {
+    fsyncDirSync(dir);
+  } catch (error) {
+    warnNotDurable(dir, error);
+  }
+}
+
+export function warnNotDurable(dir: string, error: unknown): void {
+  console.warn(`qlb: the write in ${dir} is kept, but the directory could not be synced (${errno(error) ?? 'unknown error'}); a crash may lose it`);
+}
+
 export type ParentSync = 'created-levels' | 'created-levels-and-parent';
 
 export function mkdirDurable(

@@ -6,7 +6,7 @@ import { link, open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isCredentialNotFound } from './credential-backends';
-import { fsyncDirSync } from './fsutil';
+import { fsyncDirSync, warnNotDurable } from './fsutil';
 import { qlbHomeDir } from './home';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import {
@@ -104,27 +104,18 @@ function warn(deps: Pick<SingleStashDeps, 'warn'>, message: string): void {
   try { deps.warn?.(message); } catch { /* Diagnostics cannot affect credential safety. */ }
 }
 
-async function fsyncDirectory(
+async function syncDirectoryOrWarn(
   path: string,
   directorySync?: (path: string) => Promise<void> | void,
 ): Promise<void> {
-  if (directorySync) await directorySync(path);
-  else fsyncDirSync(path);
+  try {
+    if (directorySync) await directorySync(path);
+    else fsyncDirSync(path);
+  } catch (error) {
+    warnNotDurable(path, error);
+  }
 }
 
-/** Create the provider directory before publishing body files beneath it. */
-async function ensureStashFileDirectory(
-  root: string,
-  provider: SingleStashProvider,
-  directorySync?: (path: string) => Promise<void> | void,
-): Promise<string> {
-  const directory = stashFileDirectory(root, provider);
-  await privateDirectory(directory);
-  await fsyncDirectory(root, directorySync);
-  return directory;
-}
-
-/** Publish a fully fsynced fallback with link(2), never replacing a contender's body. */
 async function writeStashFile(
   root: string,
   provider: SingleStashProvider,
@@ -132,7 +123,8 @@ async function writeStashFile(
   record: string,
   directorySync?: (path: string) => Promise<void> | void,
 ): Promise<void> {
-  const directory = await ensureStashFileDirectory(root, provider, directorySync);
+  const directory = stashFileDirectory(root, provider);
+  await privateDirectory(directory);
   const path = stashFilePath(root, provider, stashId);
   const temporary = join(directory, `.${stashId}.tmp.${process.pid}.${randomBytes(8).toString('hex')}`);
   const handle = await open(temporary, 'wx', 0o600);
@@ -144,10 +136,11 @@ async function writeStashFile(
   }
   try {
     await link(temporary, path);
-    await fsyncDirectory(directory, directorySync);
   } finally {
     await rm(temporary, { force: true });
   }
+  await syncDirectoryOrWarn(directory, directorySync);
+  await syncDirectoryOrWarn(root, directorySync);
 }
 
 /**
@@ -193,7 +186,7 @@ export async function persistStash(
       // Keep this non-secret reservation for the both-absent recovery rule.
       break;
     }
-    // The body is already durable. A stale keychain location still discovers
+    // The body is already published. A stale keychain location still discovers
     // the file because adoption always probes Keychain then fallback.
     try { await updateStash(root, { ...entry, location: 'file' }); } catch { /* self-heals */ }
     return;

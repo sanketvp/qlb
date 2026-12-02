@@ -4,7 +4,7 @@
 import { link, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { chmodBestEffort } from './fsutil';
+import { chmodBestEffort, warnNotDurable } from './fsutil';
 
 /**
  * Exact name of a Codex lock-loss emergency stash: defaultCodexStashId(now)
@@ -93,7 +93,7 @@ export interface UnclaimedIndexWriteOptions {
   replace?: boolean;
   /** Injectable for Windows behavior tests; defaults to the host platform. */
   platform?: NodeJS.Platform;
-  /** Injectable directory sync for tests; failures are preserved off Windows. */
+  /** Injectable directory sync for tests. */
   directorySync?: (path: string) => Promise<void>;
 }
 
@@ -108,7 +108,11 @@ export async function fsyncDirectory(path: string, options: UnclaimedIndexWriteO
 
 async function syncRowDirectories(dir: string, options: UnclaimedIndexWriteOptions): Promise<void> {
   await fsyncDirectory(dir, options);
-  await fsyncDirectory(dirname(dir), options);
+  try {
+    await fsyncDirectory(dirname(dir), options);
+  } catch (error) {
+    warnNotDurable(dirname(dir), error);
+  }
 }
 
 /**
