@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { describe, it, mock } from 'node:test';
 import { createOwnedCredentialSource } from '../src/credentials';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
@@ -4229,6 +4229,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       h.mig.stage();
       await h.mig.rehearse(mockRehearse([]));
       h.mig.commit();
+      synced.length = 0;
       let syncedBeforeMarker = false;
       const originalUpsertMigration = h.store.upsertMigration.bind(h.store);
       h.store.upsertMigration = (store, state, detail) => {
@@ -6144,6 +6145,105 @@ describe('static-key migration — openrouter (single API key, no OAuth)', () =>
         // already closed
       }
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Pi auth.json and staging writes are atomic and durable (SAN-238, SAN-260)', () => {
+  const realDir = (h: Harness) => realpathSync(h.dir);
+  const placeholderWritten = (h: Harness) =>
+    isPiPlaceholder((JSON.parse(readFileSync(h.authPath, 'utf8')) as Record<string, unknown>).xai);
+
+  it('commit writes the placeholder through a symlinked auth.json', async () => {
+    const h = setup('xai');
+    try {
+      const target = join(h.dir, 'pi-real', 'auth.json');
+      mkdirSync(dirname(target), { mode: 0o700 });
+      renameSync(h.authPath, target);
+      symlinkSync(target, h.authPath);
+      h.mig.stage();
+      await h.mig.rehearse(mockRehearse([]));
+      h.mig.commit();
+      assert.equal(lstatSync(h.authPath).isSymbolicLink(), true, 'the symlink is kept');
+      assert.equal(isPiPlaceholder((JSON.parse(readFileSync(target, 'utf8')) as Record<string, unknown>).xai), true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('commit does not complete until the placeholder\'s directory entry is synced, retries included', async () => {
+    let failSync = true;
+    const h = setup('xai', new MockKeychain(), {
+      fsyncDirectory: (path) => {
+        if (failSync && realpathSync(path) === realDir(h) && placeholderWritten(h)) throw new Error('fixture placeholder directory sync failure');
+      },
+    });
+    try {
+      h.mig.stage();
+      await h.mig.rehearse(mockRehearse([]));
+      assert.throws(() => h.mig.commit(), /fixture placeholder directory sync failure/);
+      assert.throws(() => h.mig.commit(), /fixture placeholder directory sync failure/);
+      assert.notEqual(h.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+      failSync = false;
+      h.mig.commit();
+      assert.equal(h.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('stage does not report MIRRORED until the staging owner file is synced', () => {
+    const h = setup('xai', new MockKeychain(), {
+      fsyncDirectory: (path) => {
+        if (realpathSync(path) === realDir(h) && existsSync(stagingOwnerPath(h.ownerPath, 'xai'))) {
+          throw new Error('fixture staging directory sync failure');
+        }
+      },
+    });
+    try {
+      assert.throws(() => h.mig.stage(), /fixture staging directory sync failure/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('a failed placeholder write leaves no temporary copy of the Pi tokens', async (t) => {
+    const h = setup('xai');
+    try {
+      h.mig.stage();
+      await h.mig.rehearse(mockRehearse([]));
+      const fs = require('node:fs') as typeof import('node:fs');
+      const original = fs.renameSync;
+      t.mock.method(fs, 'renameSync', (from: string, to: string) => {
+        if (String(to).endsWith(`${sep}auth.json`)) throw Object.assign(new Error('fixture rename failure'), { code: 'EACCES' });
+        return original(from, to);
+      });
+      assert.throws(() => h.mig.commit(), /fixture rename failure/);
+      assert.deepEqual(readdirSync(h.dir).filter((name) => name.endsWith('.tmp')), []);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('a backup-directory sync the filesystem does not support keeps the hand-back marker', (t) => {
+    const marker = {
+      phase: 'cleanup-pending', keychainDisposition: 'keep', piFingerprint: null, decision: null,
+      fencedGeneration: null, rolledBackAt: 123,
+    };
+    const h = setup('xai');
+    try {
+      writePiAuthBackup(h.authPath, 'xai', 'fixture');
+      h.store.upsertMigration('pi-xai', 'NATIVE', JSON.stringify({ handback: marker }));
+      const fs = require('node:fs') as typeof import('node:fs');
+      const { fsyncSync, fstatSync } = fs;
+      t.mock.method(fs, 'fsyncSync', (fd: number) => {
+        if (fstatSync(fd).isDirectory()) throw Object.assign(new Error('fixture directory fsync failure'), { code: 'EINVAL' });
+        return fsyncSync(fd);
+      });
+      assert.throws(() => h.mig.resume(), { code: 'EINVAL' });
+      assert.deepEqual(JSON.parse(h.store.getMigration('pi-xai')!.detail_json).handback, marker);
+    } finally {
+      h.cleanup();
     }
   });
 });

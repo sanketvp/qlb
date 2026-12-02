@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend, type ClaudeSlotFileOps } from '../src/cc-slots';
@@ -200,11 +200,11 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
 
   it('reports already exists when reservation cleanup after a Keychain collision fails', async () => {
     const warnings: string[] = [];
-    let syncs = 0;
     const { slots, backend } = fixture({
-      directorySync: async () => {
-        syncs += 1;
-        if (syncs === 2) throw new Error('fixture index cleanup failed');
+      directorySync: async (path) => {
+        if (basename(path) === 'anthropic' && !existsSync(join(path, 'cleanup-failure.json'))) {
+          throw new Error('fixture index cleanup failed');
+        }
       },
       warn: (message) => warnings.push(message),
     });

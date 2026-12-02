@@ -69,4 +69,39 @@ describe('unclaimed stash index', () => {
     await removeStash(root, entry);
     assert.deepEqual(await listStashes(root, 'anthropic', 'account-a'), []);
   });
+
+  describe('a row survives a crash once recordStash returns (SAN-249)', () => {
+    const entry = {
+      provider: 'openai-codex', accountId: 'account-a', stashId: 'durable-stash', consumedFp: 'sha256:lineage-a',
+      location: 'file' as const, createdAt: 1_000,
+    };
+
+    it('syncs the row\'s directory and the index directory, leaving the stash root to the body writer', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-'));
+      const synced: string[] = [];
+      await recordStash(root, entry, { directorySync: async (path) => { synced.push(path); } });
+      assert.deepEqual(synced, [join(root, 'index', 'openai-codex'), join(root, 'index')]);
+    });
+
+    it('a retry that finds the row re-syncs it before answering that it exists', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-'));
+      await assert.rejects(recordStash(root, entry, {
+        directorySync: async () => { throw new Error('fixture directory sync failure'); },
+      }), /fixture directory sync failure/);
+
+      const synced: string[] = [];
+      await assert.rejects(recordStash(root, entry, { directorySync: async (path) => { synced.push(path); } }), { code: 'EEXIST' });
+      assert.ok(synced.includes(join(root, 'index', 'openai-codex')), `the existing row's directory is synced (synced: ${synced.join(', ')})`);
+      assert.ok(synced.includes(join(root, 'index')), `its parent is synced (synced: ${synced.join(', ')})`);
+    });
+
+    it('a retry whose re-sync fails reports the sync failure, never that the row exists', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-unclaimed-index-'));
+      await recordStash(root, entry, { directorySync: async () => {} });
+      await assert.rejects(
+        recordStash(root, entry, { directorySync: async () => { throw new Error('fixture directory sync failure'); } }),
+        (error: NodeJS.ErrnoException) => error.code !== 'EEXIST' && /fixture directory sync failure/.test(error.message),
+      );
+    });
+  });
 });

@@ -368,6 +368,21 @@ describe('Linux encrypted-file backend', () => {
     assert.throws(() => backend.getSync(service, account), /item not found/);
   });
 
+  for (const kind of ['file', 'directory'] as const) {
+    it(`a credential write fails when its ${kind} cannot be synced (SAN-238)`, (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-durable-'));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      backend.setSync('qlb-test-durable', 'acct', 'first');
+      const fs = require('node:fs') as typeof import('node:fs');
+      const { fsyncSync, fstatSync } = fs;
+      t.mock.method(fs, 'fsyncSync', (fd: number) => {
+        if (fstatSync(fd).isDirectory() === (kind === 'directory')) throw Object.assign(new Error(`fixture ${kind} fsync failure`), { code: 'EINVAL' });
+        return fsyncSync(fd);
+      });
+      assert.throws(() => backend.setSync('qlb-test-durable', 'acct', 'second'));
+    });
+  }
+
   it('fails closed on a wrong key and on a tampered ciphertext', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-tamper-'));
     const backend = new LinuxEncryptedFileBackend({ dir });

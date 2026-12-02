@@ -110,27 +110,27 @@ describe('single-grant stash store', () => {
     }
   });
 
-  it('a directory fsync that the platform does not support does not stop the file fallback', async () => {
+  it('a directory fsync error on the file fallback fails the stash and keeps the body for adoption (SAN-260)', async () => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
     const keychain = new StashFailingKeychain();
-    const directorySyncCalls: string[] = [];
     keychain.failStashWrites = true;
     const deps = {
       home,
       now: () => NOW,
       directorySync: async (path: string) => {
-        directorySyncCalls.push(path);
+        if (path !== join(root(home), 'xai')) return;
         const error = new Error('unsupported directory fsync') as NodeJS.ErrnoException;
         error.code = 'EINVAL';
         throw error;
       },
     };
     try {
-      await persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps);
+      await assert.rejects(
+        persistStash('xai', oauthCredential('issued', 'next'), lineage('before'), keychain, deps),
+        /successor-unpersisted/,
+      );
       const [entry] = await listStashes(root(home), 'xai', 'default');
-      assert.equal(entry?.location, 'file');
-      assert.equal(existsSync(join(root(home), 'xai', `${entry?.stashId}.json`)), true);
-      assert.deepEqual(directorySyncCalls, [root(home), join(root(home), 'xai')]);
+      assert.equal(existsSync(join(root(home), 'xai', `${entry?.stashId}.json`)), true, 'the published body stays for adoption');
     } finally {
       await rm(home, { recursive: true, force: true });
     }

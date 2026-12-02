@@ -172,6 +172,27 @@ describe('qlb-proxy — loopback helper §4.9.2 / §4.9.3', () => {
     }
   });
 
+  it('never publishes proxy.json wider than 0600, even when chmod fails (SAN-238)', async (t) => {
+    const store = openStore(':memory:');
+    const mock = await listenMock((_req, res) => {
+      res.writeHead(200);
+      res.end('{}');
+    });
+    const fs = require('node:fs') as typeof import('node:fs');
+    t.mock.method(fs, 'chmodSync', () => { throw Object.assign(new Error('fixture chmod failure'), { code: 'EPERM' }); });
+    const umask = process.umask(0o022);
+    let proxy: LoopbackProxy | undefined;
+    try {
+      proxy = await startProxy({ store, mockUrl: mock.url });
+      assert.equal(statSync(proxy.infoPath).mode & 0o777, 0o600);
+    } finally {
+      process.umask(umask);
+      await proxy?.stop();
+      mock.server.close();
+      store.close();
+    }
+  });
+
   it('binds a fixed loopback port when `port` is given', async () => {
     const store = openStore(':memory:');
     // Reserve then release a free port so the test is deterministic.

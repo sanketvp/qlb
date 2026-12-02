@@ -24,8 +24,8 @@ import { describe, it } from 'node:test';
 
 type Fsutil = {
   atomicWriteBytes(path: string, data: Uint8Array, options?: { mode?: number; followSymlinks?: boolean }): number;
-  atomicWriteText(path: string, text: string, options?: { mode?: number; followSymlinks?: boolean }): number;
-  fsyncDirSync(dir: string): void;
+  atomicWriteText(path: string, text: string, options?: { mode?: number; followSymlinks?: boolean; syncDirectory?: (dir: string) => void }): number;
+  fsyncDirSync(dir: string, platform?: NodeJS.Platform): void;
   fsyncDirIfSupported(dir: string): void;
   publishTarget(path: string): string;
   listStrayTemps(dir: string, options?: { isProcessAlive?: (pid: number) => boolean }): string[];
@@ -211,6 +211,40 @@ describe('fsutil atomic publish primitives', () => {
       assert.throws(() => fsutil.fsyncDirSync(dir), { code });
       assert.throws(() => fsutil.fsyncDirIfSupported(dir), { code });
     }
+  }));
+
+  it('the strict directory sync does nothing on Windows, which cannot fsync a directory (#508)', (t) => withFixture((dir) => {
+    t.mock.method(mutableFs, 'openSync', () => { throw Object.assign(new Error('opened a directory on Windows'), { code: 'EISDIR' }); });
+    fsutil.fsyncDirSync(dir, 'win32');
+  }));
+
+  it('a durable write syncs the directory the rename landed in, after the rename', () => withFixture((dir) => {
+    const real = join(dir, 'real');
+    require('node:fs').mkdirSync(real);
+    writeFileSync(join(real, 'config.json'), 'old');
+    symlinkSync(join(real, 'config.json'), join(dir, 'config.json'));
+    const synced: Array<[string, string]> = [];
+    fsutil.atomicWriteText(join(dir, 'config.json'), 'new', {
+      syncDirectory: (path) => { synced.push([path, readFileSync(join(real, 'config.json'), 'utf8')]); },
+    });
+    assert.deepEqual(synced, [[realpathSync.native(real), 'new']]);
+  }));
+
+  it('a durable write that cannot sync its directory fails with the file published and no temp left', () => withFixture((dir) => {
+    const target = join(dir, 'config.json');
+    assert.throws(() => fsutil.atomicWriteText(target, 'new', {
+      syncDirectory: () => { throw Object.assign(new Error('fixture directory sync failure'), { code: 'EIO' }); },
+    }), { code: 'EIO' });
+    assert.equal(readFileSync(target, 'utf8'), 'new');
+    assert.deepEqual(readdirSync(dir), ['config.json']);
+  }));
+
+  it('a durable write reports a content fsync the filesystem does not support', (t) => withFixture((dir) => {
+    const target = join(dir, 'config.json');
+    writeFileSync(target, 'old');
+    t.mock.method(mutableFs, 'fsyncSync', () => { throw Object.assign(new Error('unsupported'), { code: 'EINVAL' }); });
+    assert.throws(() => fsutil.atomicWriteText(target, 'new', { syncDirectory: () => {} }), { code: 'EINVAL' });
+    assert.equal(readFileSync(target, 'utf8'), 'old');
   }));
 
   it('does not create a missing parent', () => withFixture((dir) => {

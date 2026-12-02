@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, type TestContext } from 'node:test';
 
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { anthropicBreakerRowsDrill } from '../src/auto/anthropic';
@@ -24,6 +24,15 @@ const NOW = 20 * DAY_MS;
 const PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter'];
 
 type Fixture = ReturnType<typeof fixture>;
+
+function failDirectoryFsync(t: TestContext, code: string): void {
+  const fs = require('node:fs') as typeof import('node:fs');
+  const { fsyncSync, fstatSync } = fs;
+  t.mock.method(fs, 'fsyncSync', (fd: number) => {
+    if (fstatSync(fd).isDirectory()) throw Object.assign(new Error('fixture directory fsync failure'), { code });
+    return fsyncSync(fd);
+  });
+}
 
 function fixture(): {
   root: string;
@@ -822,6 +831,28 @@ describe('qlb retire cswap (AC22 retire)', () => {
       assert.deepEqual(await retireCswap(f.store, f.deps), { ok: false, code: 'retirement-effect-failed:uninstall-cswap' });
       assert.equal(existsSync(join(f.deps.journalDir, 'retire-cswap.json')), true);
       assert.equal(phase(f.store).note, 'retirement-in-progress');
+    } finally { f.cleanup(); }
+  });
+
+  it('a journal directory that cannot be synced stops retirement before any effect (SAN-260)', async (t) => {
+    const f = fixture();
+    try {
+      failDirectoryFsync(t, 'EINVAL');
+      const result = await retireCswap(f.store, f.deps).catch((error: unknown) => error);
+      assert.notEqual((result as { ok?: boolean }).ok, true);
+      assert.deepEqual(f.calls, []);
+    } finally { f.cleanup(); }
+  });
+
+  it('the production archive sync fails when the archive directory cannot be synced (SAN-260)', (t) => {
+    const f = fixture();
+    try {
+      const ctx = { stdout: () => {}, stderr: () => {}, env: { QLB_HOME: f.root, QLB_TEST_MODE: '1' }, home: f.root,
+        config: { ...defaultConfig(f.root), dbPath: f.store.dbPath }, loadConfig: () => defaultConfig(f.root), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [] };
+      const archive = join(f.root, 'cswap-retired.tar.gz');
+      writeFileSync(archive, 'archive');
+      failDirectoryFsync(t, 'EINVAL');
+      assert.throws(() => productionDependencies(f.store, ctx, unavailableCswapAgent, () => []).fsyncArchive!(archive), { code: 'EINVAL' });
     } finally { f.cleanup(); }
   });
 
