@@ -123,6 +123,8 @@ If QLB recognizes an admission refusal but cannot read its reason as text, it pr
 
 A dry run never creates a store. When the resolved store path (`QLB_DB_PATH`, `--db-path`, `config.json`, or the default `~/.qlb/qlb.db`) does not exist, `qlb auto --dry-run` prints `qlb auto: refused: no-store` to stderr, prints nothing to stdout (with or without `--json`), and exits `3` without opening SQLite or making a usage request. A store path that exists but cannot be read, or a file that is not a valid store, still exits `1`.
 
+A dry run reads the store through a read-only SQLite connection. It sees every committed change, including changes still in `qlb.db-wal`, as the live loop would. It never changes the database's rows, schema or file mode, and never discards a committed WAL frame. Like any SQLite reader, it may create `qlb.db-shm`, and an empty `qlb.db-wal`, beside the database. `qlb claude threshold` reads the store the same way.
+
 On the verified Gate 5 host, `pi-pool` is `QLB_OWNED` and this loop is the Pi auto-switcher. It runs under the per-user LaunchAgent `com.modus.qlb-auto` (`~/Library/LaunchAgents/com.modus.qlb-auto.plist`). `qlb auto install-agent` writes that plist (mode `0600`) and does not call `launchctl`. The plist runs the release CLI:
 
 ```text
@@ -906,7 +908,7 @@ Exit codes:
 
 - `0`: shown, or written.
 - `2`: bad usage, or a `<pct>` that is not a number from 50 to 99.9. Nothing is written.
-- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is `no-store` when the database does not exist, `schema-migration-required` when the database is not at the current schema (a `qlb` command that opens the store for writing, such as `qlb auto`, migrates it), a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`), or `unknown Claude account <id>` for an account that is missing or archived. The database file, its mode and its folder are left unchanged.
+- `3`: refused, with `qlb claude threshold: refused: <reason>`. The reason is `no-store` when the database does not exist, `schema-migration-required` when the database is not at the current schema (a `qlb` command that opens the store for writing, such as `qlb auto`, migrates it), a lifecycle refusal (`phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`), or `unknown Claude account <id>` for an account that is missing or archived. The database's contents and file mode are left unchanged, and no backup is made. SQLite may create its `-shm` and `-wal` files beside the database.
 
 ## `qlb claude journal resolve`
 
