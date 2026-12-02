@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { piStaleSessionsCheck, readPiDeployRecord, samePiDeployRecord } from './checks/pi-stale-sessions';
+import { confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import type { Store } from './store';
@@ -539,7 +539,7 @@ export function commitCutover(
   const admission = assertAdmitted(store, 'cutover-commit');
   if (!admission.ok) return admission;
   const scannedDeployRecord = withDb(store, readPiDeployRecord);
-  const sessions = piStaleSessionsCheck({ record: scannedDeployRecord, list: opts.piProcessList });
+  const scan = scanPiStaleSessions(scannedDeployRecord, opts.piProcessList);
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const current = db.prepare('SELECT note FROM lifecycle WHERE id = ? AND state = ?').get(admission.row!.id, 'cutting-over') as { note?: string | null } | undefined;
@@ -557,10 +557,10 @@ export function commitCutover(
       }
     }
     if (hasSharedAnthropicTarget(db)) {
+      const sessions = confirmPiDeployRecord(scan, scannedDeployRecord, readPiDeployRecord(db));
       if (sessions.level !== 'PASS') {
         return { ok: false, code: sessions.detail === undefined ? 'pi-stale-sessions-unknown' : 'pi-stale-sessions-shared' };
       }
-      if (!samePiDeployRecord(readPiDeployRecord(db), scannedDeployRecord)) return { ok: false, code: 'pi-stale-sessions-unknown' };
     }
     const now = opts.now ?? Date.now();
     const changed = db.prepare(`UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?, release_sha = ?

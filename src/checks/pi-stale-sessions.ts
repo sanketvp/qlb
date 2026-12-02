@@ -17,8 +17,6 @@ const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.extensio
 
 export type PiDeployRecord = Readonly<Record<(typeof PI_DEPLOY_RECORD_KEYS)[number], string | null>>;
 
-export type PiStaleSessionsOptions = ({ dbPath: string } | { record: PiDeployRecord }) & { list?: () => string };
-
 export function readPiDeployRecord(db: DatabaseSync): PiDeployRecord {
   const select = db.prepare('SELECT value FROM config WHERE key = ?');
   return Object.fromEntries(PI_DEPLOY_RECORD_KEYS.map((key) => {
@@ -27,8 +25,13 @@ export function readPiDeployRecord(db: DatabaseSync): PiDeployRecord {
   })) as PiDeployRecord;
 }
 
-export function samePiDeployRecord(left: PiDeployRecord, right: PiDeployRecord): boolean {
-  return PI_DEPLOY_RECORD_KEYS.every((key) => left[key] === right[key]);
+const RECORD_CHANGED: DoctorCheck = {
+  name: 'pi:stale-sessions', level: 'WARN',
+  message: 'unknown: a qlb pi deploy changed the deployment record during the check; run it again',
+};
+
+export function confirmPiDeployRecord(scan: DoctorCheck, scanned: PiDeployRecord, current: PiDeployRecord): DoctorCheck {
+  return PI_DEPLOY_RECORD_KEYS.every((key) => scanned[key] === current[key]) ? scan : RECORD_CHANGED;
 }
 
 const NO_DEPLOY_RECORD = Object.fromEntries(PI_DEPLOY_RECORD_KEYS.map((key) => [key, null])) as PiDeployRecord;
@@ -108,9 +111,14 @@ function deploymentThreshold(record: PiDeployRecord): DeploymentThreshold {
   return values.length > 0 ? { state: 'recorded', atMs: Math.max(...values) } : { state: 'absent' };
 }
 
-/** Finds Pi processes whose loaded extension predates deployment or Anthropic migration. */
-export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorCheck {
-  const threshold = deploymentThreshold('record' in options ? options.record : readPiDeployRecordAt(options.dbPath));
+export function piStaleSessionsCheck(options: { dbPath: string; list?: () => string }): DoctorCheck {
+  const scanned = readPiDeployRecordAt(options.dbPath);
+  const scan = scanPiStaleSessions(scanned, options.list);
+  return confirmPiDeployRecord(scan, scanned, readPiDeployRecordAt(options.dbPath));
+}
+
+export function scanPiStaleSessions(record: PiDeployRecord, list: () => string = listProcesses): DoctorCheck {
+  const threshold = deploymentThreshold(record);
   if (threshold.state === 'absent') {
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: Pi deployment or Anthropic migration time is absent' };
   }
@@ -120,7 +128,7 @@ export function piStaleSessionsCheck(options: PiStaleSessionsOptions): DoctorChe
 
   let parsed: ReturnType<typeof parseProcesses>;
   try {
-    parsed = parseProcesses((options.list ?? listProcesses)());
+    parsed = parseProcesses(list());
   } catch {
     return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: unable to list Pi processes' };
   }

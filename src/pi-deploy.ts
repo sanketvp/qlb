@@ -200,8 +200,8 @@ export function deployPiExtension(options: PiDeployOptions): PiDeployResult {
   const plan = piDeployPlan(options);
   if (options.dryRun) return { ...plan, dryRun: true };
 
-  const lock = join(dirname(options.dbPath), 'locks', 'pi-deploy');
-  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  const lock = join(dirname(piSharedSrcDirFor(plan.target)), '.qlb-pi-deploy');
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o755 });
   try {
     return withPiAuthLock(lock, () => publishAndRecord(options, plan), { staleMs: 1_000 });
   } catch (error) {
