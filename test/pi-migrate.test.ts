@@ -89,6 +89,13 @@ const STORE_PICK_STUBS = {
 
 function gitInit(dir: string): void { execFileSync('git', ['init', '-q', dir]); }
 
+function replaceLockWithLiveHolder(authPath: string, nonce: string): void {
+  const lock = `${authPath}.lock`;
+  rmSync(lock, { recursive: true, force: true });
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce }));
+}
+
 function snapshotDirectory(path: string): Array<[string, Buffer]> | null {
   return existsSync(path)
     ? readdirSync(path).sort().map((name) => [name, readFileSync(join(path, name))])
@@ -1393,6 +1400,204 @@ describe('Pi migration S58 credential-first barrier', () => {
     } finally { h.cleanup(); }
   });
 
+  const lockWithoutLiveOwner: Array<{ name: string; plant(lock: string): void }> = [
+    { name: 'dead owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'dead' })) },
+    { name: 'no owner', plant: () => {} },
+    { name: 'unreadable owner', plant: (lock) => writeFileSync(join(lock, 'qlb-lock-owner.json'), '{') },
+  ];
+
+  it('takes over a lock with no live owner only once it is older than staleMs, as a live Pi lock has no QLB owner', () => {
+    for (const fixture of lockWithoutLiveOwner) {
+      for (const { ageMs, enters } of [{ ageMs: 0, enters: false }, { ageMs: 2_000, enters: true }]) {
+        const h = setup();
+        try {
+          const lock = `${h.paths.authJsonPath}.lock`;
+          mkdirSync(lock); fixture.plant(lock);
+          const at = new Date(Date.now() - ageMs);
+          utimesSync(lock, at, at);
+          let entered = false;
+          const run = () => withPiAuthLock(h.paths.authJsonPath, () => { entered = true; }, { staleMs: 1_000, retries: 0, retryMs: 1 });
+          if (enters) run();
+          else assert.throws(run, (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-locked');
+          assert.equal(entered, enters, `${fixture.name}, ${ageMs} ms old`);
+        } finally { h.cleanup(); }
+      }
+    }
+  });
+
+  it('neither enters nor removes the lock Pi makes when Pi takes over the same stale lock mid-takeover, even on a reused inode', () => {
+    const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
+    const mutators = ['rmdirSync', 'unlinkSync', 'writeFileSync', 'utimesSync', 'renameSync', 'rmSync'];
+    const real = Object.fromEntries([...mutators, 'statSync'].map((name) => [name, fs[name]]));
+    for (const reusedInode of [false, true]) for (const fixture of lockWithoutLiveOwner) {
+      const h = setup();
+      try {
+        const lock = `${h.paths.authJsonPath}.lock`;
+        mkdirSync(lock); fixture.plant(lock);
+        const old = new Date(Date.now() - 2_000);
+        utimesSync(lock, old, old);
+        let piLock: number | undefined;
+        const piTakesOverOnceEmpty = () => {
+          if (piLock !== undefined) return;
+          try { real.rmdirSync(lock); } catch { return; }
+          mkdirSync(lock);
+          piLock = real.statSync(lock).ino;
+        };
+        for (const name of mutators) {
+          fs[name] = (...args: any[]) => {
+            if (String(args[0]).startsWith(lock)) piTakesOverOnceEmpty();
+            return real[name](...args);
+          };
+        }
+        if (reusedInode) {
+          fs.statSync = (...args: any[]) => {
+            const stats = real.statSync(...args);
+            return String(args[0]) === lock ? { ...stats, dev: 1, ino: 1 } : stats;
+          };
+        }
+        let outcome = 'entered';
+        let enteredWhilePiHeld = false;
+        try {
+          withPiAuthLock(h.paths.authJsonPath, () => { enteredWhilePiHeld = piLock !== undefined; }, { staleMs: 1_000, retries: 0, retryMs: 1 });
+        } catch (error) { outcome = String((error as { code?: unknown }).code); }
+        Object.assign(fs, real);
+        assert.deepEqual(
+          { outcome, enteredWhilePiHeld, piTookOver: piLock !== undefined, piLockKept: existsSync(lock) && statSync(lock).ino === piLock },
+          { outcome: 'pi-auth-locked', enteredWhilePiHeld: false, piTookOver: true, piLockKept: true },
+          `${fixture.name}${reusedInode ? ', reused inode' : ''}`,
+        );
+      } finally { Object.assign(fs, real); h.cleanup(); }
+    }
+  });
+
+  it('retries when its record lands in a lock directory that is being removed', () => {
+    const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
+    const realWriteFileSync = fs.writeFileSync;
+    const h = setup();
+    try {
+      const lock = `${h.paths.authJsonPath}.lock`;
+      let removedWhileWriting = false;
+      fs.writeFileSync = (...args: any[]) => {
+        if (!removedWhileWriting && String(args[0]).startsWith(`${lock}/`)) {
+          removedWhileWriting = true;
+          rmSync(lock, { recursive: true });
+          throw Object.assign(new Error('EINVAL: invalid argument, open'), { code: 'EINVAL' });
+        }
+        return realWriteFileSync(...args);
+      };
+      const outcome = withPiAuthLock(h.paths.authJsonPath, () => 'entered', { staleMs: 1_000, retries: 1, retryMs: 1 });
+      assert.deepEqual({ removedWhileWriting, outcome }, { removedWhileWriting: true, outcome: 'entered' });
+    } finally { fs.writeFileSync = realWriteFileSync; h.cleanup(); }
+  });
+
+  it('leaves the lock that replaced its own untouched when refresh finds its record gone', () => {
+    const h = setup();
+    try {
+      const lock = `${h.paths.authJsonPath}.lock`;
+      const old = new Date(Date.now() - 60_000);
+      assert.throws(() => withPiAuthLock(h.paths.authJsonPath, (refresh) => {
+        replaceLockWithLiveHolder(h.paths.authJsonPath, 'holder-b');
+        utimesSync(lock, old, old);
+        refresh();
+      }), (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost');
+      assert.ok(Math.abs(statSync(lock).mtimeMs - old.getTime()) < 1, 'the replacing lock keeps its age');
+    } finally { h.cleanup(); }
+  });
+
+  it('keeps the lock while a slower stale-lock taker briefly adds its record before backing off', () => {
+    const h = setup();
+    try {
+      const lock = `${h.paths.authJsonPath}.lock`;
+      const slowerTaker = join(lock, `qlb-lock-owner.${process.pid}.slower-taker`);
+      const outcome = withPiAuthLock(h.paths.authJsonPath, (refresh) => {
+        writeFileSync(slowerTaker, '');
+        try { refresh(); return 'kept'; } finally { rmSync(slowerTaker); }
+      }, { staleMs: 10, retries: 0, retryMs: 1 });
+      assert.equal(outcome, 'kept');
+      assert.equal(existsSync(lock), false);
+    } finally { h.cleanup(); }
+  });
+
+  it('admits no caller while the taker of a stale lock holds it, however a slower taker interleaves', async () => {
+    const fixtures = lockWithoutLiveOwner;
+    const prelude = `
+      const fs = require('node:fs'); const path = require('node:path');
+      const { withPiAuthLock } = require(process.env.PI_MIGRATE_MODULE);
+      const auth = process.env.PI_AUTH; const race = process.env.PI_RACE; const lock = auth + '.lock';
+      const mark = (name) => fs.writeFileSync(path.join(race, name), '');
+      const seen = (name) => fs.existsSync(path.join(race, name));
+      const waitFor = (...names) => {
+        const end = Date.now() + 10_000;
+        while (!names.some(seen)) {
+          if (Date.now() > end) throw new Error('timed out waiting for ' + names.join(' or '));
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+        }
+      };
+      const timing = { staleMs: 10, retries: 0, retryMs: 1 };
+    `;
+    const firstTaker = `${prelude}
+      waitFor('second-paused', 'second-done');
+      let held = true;
+      withPiAuthLock(auth, (refresh) => {
+        mark('first-active'); mark('first-entered');
+        waitFor('second-done');
+        try { refresh(); } catch { held = false; }
+        fs.unlinkSync(path.join(race, 'first-active'));
+      }, timing);
+      process.stdout.write(JSON.stringify({ held }));
+    `;
+    const secondTaker = `${prelude}
+      const overlaps = [];
+      const enter = (who) => { if (seen('first-active')) overlaps.push(who); };
+      let contended = false; let paused = false; let nested = false;
+      const pauseUntilFirstTakerHolds = () => { paused = true; mark('second-paused'); waitFor('first-entered'); };
+      const thirdCallerTries = (after) => {
+        nested = true;
+        try { withPiAuthLock(auth, () => enter('third after ' + after), timing); } catch {} finally { nested = false; }
+      };
+      for (const name of ['mkdirSync', 'rmdirSync', 'rmSync', 'renameSync', 'unlinkSync', 'writeFileSync', 'openSync', 'linkSync', 'symlinkSync', 'utimesSync']) {
+        const real = fs[name];
+        fs[name] = function (...args) {
+          if (nested || typeof args[0] !== 'string' || !args[0].startsWith(lock)) return real.apply(this, args);
+          if (contended && !paused) pauseUntilFirstTakerHolds();
+          try { return real.apply(this, args); } finally {
+            if (!contended) contended = name === 'mkdirSync' && args[0] === lock;
+            else thirdCallerTries(name);
+          }
+        };
+      }
+      let outcome = 'entered';
+      try { withPiAuthLock(auth, () => enter('second'), { ...timing, retries: 3 }); } catch (error) { outcome = String(error.code || error.message); }
+      mark('second-done');
+      process.stdout.write(JSON.stringify({ overlaps, outcome }));
+    `;
+    for (const fixture of fixtures) {
+      const h = setup();
+      try {
+        const lock = `${h.paths.authJsonPath}.lock`; const race = join(h.dir, 'race');
+        mkdirSync(race); mkdirSync(lock); fixture.plant(lock);
+        utimesSync(lock, new Date(Date.now() - 2_000), new Date(Date.now() - 2_000));
+        const run = (script: string) => new Promise<{ code: number | null; output: string }>((resolveChild, rejectChild) => {
+          const proc = spawn(process.execPath, ['-e', script], {
+            env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: h.dir, HOME: h.dir, PI_MIGRATE_MODULE: join(process.cwd(), 'dist-test', 'src', 'pi-migrate.js'), PI_AUTH: h.paths.authJsonPath, PI_RACE: race },
+            stdio: ['ignore', 'pipe', 'inherit'],
+          });
+          let output = '';
+          proc.stdout.on('data', (chunk) => { output += String(chunk); });
+          proc.once('error', rejectChild);
+          proc.once('close', (code) => resolveChild({ code, output }));
+        });
+        const [first, second] = await Promise.all([run(firstTaker), run(secondTaker)]);
+        const detail = `${fixture.name}: ${JSON.stringify({ first, second })}`;
+        assert.equal(first.code, 0, detail);
+        assert.equal(second.code, 0, detail);
+        assert.deepEqual(JSON.parse(second.output), { overlaps: [], outcome: 'pi-auth-locked' }, detail);
+        assert.deepEqual(JSON.parse(first.output), { held: true }, `${detail}: the first taker keeps its lock`);
+        assert.equal(existsSync(lock), false, `${detail}: the lock is released`);
+      } finally { h.cleanup(); }
+    }
+  });
+
   it('P7a-r: holder A makes no write after holder B takes over its stale lock', () => {
     const h = setup();
     try {
@@ -1411,6 +1616,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         store: h.store,
         withAuthLock: (path, holderA) => withPiAuthLock(path, (refreshA) => {
           const lock = `${path}.lock`;
+          for (const name of readdirSync(lock)) rmSync(join(lock, name));
           writeFileSync(join(lock, 'qlb-lock-owner.json'), JSON.stringify({ pid: 999_999, nonce: 'misjudged-stale' }));
           utimesSync(lock, new Date(now() - 2), new Date(now() - 2));
           return withPiAuthLock(path, () => {
@@ -1437,7 +1643,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         setSync(service: string, account: string, value: string) {
           h.keychain.setSync(service, account, value);
           // Barrier: holder B takes the lock over right after A's stash write.
-          if (service === kept.stashService) writeFileSync(lockOwner, JSON.stringify({ pid: process.pid, nonce: 'holder-b' }));
+          if (service === kept.stashService) replaceLockWithLiveHolder(h.paths.authJsonPath, 'holder-b');
         },
         getSync: h.keychain.getSync.bind(h.keychain),
         deleteSync(service: string, account: string) { deletes.push(`${service}/${account}`); h.keychain.deleteSync(service, account); },
@@ -1456,7 +1662,6 @@ describe('Pi migration S58 credential-first barrier', () => {
     const h = setup();
     try {
       const kept = plantKeptGenericCopy(h, 'xai');
-      const lockOwner = join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json');
       const deletes: string[] = [];
       let stashReads = 0;
       const keychain = {
@@ -1466,7 +1671,7 @@ describe('Pi migration S58 credential-first barrier', () => {
           // The presence check throws not-found above, so the first stash value read is the verify read.
           // Barrier: the read-back differs and holder B takes the lock over at the same moment.
           if (service !== kept.stashService || ++stashReads !== 1) return value;
-          writeFileSync(lockOwner, JSON.stringify({ pid: process.pid, nonce: 'holder-b' }));
+          replaceLockWithLiveHolder(h.paths.authJsonPath, 'holder-b');
           return value.slice(0, 10);
         },
         deleteSync(service: string, account: string) { deletes.push(`${service}/${account}`); h.keychain.deleteSync(service, account); },
@@ -1487,8 +1692,8 @@ describe('Pi migration S58 credential-first barrier', () => {
   });
 
   describe('P7a-r-Q2: pi-auth-lock-lost exits 3 before the first write and 1 once a write has landed', () => {
-    // Barrier: holder B takes the lock over by rewriting its owner file.
-    const takeOver = (path: string) => writeFileSync(join(`${path}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'holder-b' }));
+    // Barrier: holder B replaces the lock with its own.
+    const takeOver = (path: string) => replaceLockWithLiveHolder(path, 'holder-b');
     // Lock wrapper that lets B take over after A acquires the lock and before A runs.
     const takenOverOnEntry = <T>(path: string, fn: (refresh: () => void) => T): T => withPiAuthLock(path, (refresh) => { takeOver(path); return fn(refresh); });
     const lockLostWithExit = (exit: number) => (error: unknown) => (error as { code?: unknown }).code === 'pi-auth-lock-lost' && exitCodeForError(error) === exit;
@@ -1636,7 +1841,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         keychain: h.keychain,
         store: h.store,
         afterWrite: (point) => {
-          if (point === 'owner-entry') writeFileSync(owner, JSON.stringify({ pid: process.pid, nonce: 'foreign' }));
+          if (point === 'owner-entry') replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign');
         },
       }), /lock-lost/);
       assert.equal(existsSync(lock), true, 'a superseded holder must leave the new owner lock intact');
@@ -1978,7 +2183,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         keychain: h.keychain, store: h.store, enabledProviders: ALL,
         withAuthLock: (path, fn) => withPiAuthLock(path, fn),
         afterWrite: (point) => {
-          if (point === 'owner-entry') writeFileSync(join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' }));
+          if (point === 'owner-entry') replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign');
         },
       }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 1);
       assert.equal(placeholderPresent(h.paths, 'openai-codex'), true);
@@ -2224,7 +2429,7 @@ describe('Pi migration S58 credential-first barrier', () => {
       const h = setupAnthropicRollback(); try {
         assert.throws(() => rollbackPiSingleProvider('anthropic', h.paths, {
           keychain: h.keychain, store: h.store, enabledProviders: ALL, withAuthLock: (path, fn) => withPiAuthLock(path, fn),
-          afterWrite: (actual) => { if (actual === point) writeFileSync(join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' })); },
+          afterWrite: (actual) => { if (actual === point) replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign'); },
         }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 1);
         if (point === 'owner-entry') assert.equal(placeholderPresent(h.paths, 'anthropic'), true, point);
         if (point === 'entry-restored') { assert.equal(lstatPresent(h.disabledPool), true, point); assert.equal(lstatPresent(h.livePool), false, point); }
@@ -2527,7 +2732,7 @@ describe('Pi migration S58 credential-first barrier', () => {
     try {
       writeFileSync(h.paths.authJsonPath, JSON.stringify({ 'openai-codex': oauth('native') }), { mode: 0o600 });
       const takenOverOnEntry = <T,>(path: string, fn: (refresh: () => void) => T): T => withPiAuthLock(path, (refresh) => {
-        writeFileSync(join(`${path}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' }));
+        replaceLockWithLiveHolder(path, 'foreign');
         return fn(refresh);
       });
       assert.throws(() => migratePiSingleProvider('openai-codex', h.paths, { keychain: h.keychain, store: h.store, enabledProviders: ALL, withAuthLock: takenOverOnEntry }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 3);
@@ -2542,7 +2747,7 @@ describe('Pi migration S58 credential-first barrier', () => {
         writeFileSync(h.paths.authJsonPath, JSON.stringify({ 'openai-codex': oauth('native') }), { mode: 0o600 });
         assert.throws(() => migratePiSingleProvider('openai-codex', h.paths, {
           keychain: h.keychain, store: h.store, enabledProviders: ALL, withAuthLock: (path, fn) => withPiAuthLock(path, fn),
-          afterWrite: (written) => { if (written === point) writeFileSync(join(`${h.paths.authJsonPath}.lock`, 'qlb-lock-owner.json'), JSON.stringify({ pid: process.pid, nonce: 'foreign' })); },
+          afterWrite: (written) => { if (written === point) replaceLockWithLiveHolder(h.paths.authJsonPath, 'foreign'); },
         }), (error: unknown) => (error as { code?: unknown; exitCode?: unknown }).code === 'pi-auth-lock-lost' && (error as { exitCode?: unknown }).exitCode === 1);
       } finally { h.cleanup(); }
     });
