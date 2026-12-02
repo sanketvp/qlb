@@ -559,6 +559,30 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     assert.deepEqual(posted, ['refresh-rt3']);
   });
 
+  for (const record of ['sent', 'unreadable'] as const) {
+    it(`a re-login with the token a crash left only in the Keychain keeps a ${record} hold`, async () => {
+      const f = sqliteFixture();
+      const store = openStore(f.dbPath);
+      beginCutover(store);
+      store.close();
+      await f.connect().createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+      await f.backend.set('qlb:anthropic:account-a', 'qlb', credential('rt2'));
+      posted.length = 0;
+      if (record === 'sent') {
+        await consumeClaudeSlot(gate(f.connect(), async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt2') });
+      } else {
+        corrupt(f.dbPath, '{');
+      }
+      const held = storedSpend(f.dbPath);
+      await f.connect().applyAdd({
+        accountId: 'account-a', credential: credential('rt2'), email: null, alias: null, orgUuid: null, configJson: '{}', replace: true,
+      });
+      assert.equal(storedSpend(f.dbPath), held);
+      assert.equal((await consumeClaudeSlot(gate(f.connect(), issue), { accountId: 'account-a', snapshot: credential('rt2') })).kind, 'held');
+      assert.deepEqual(posted, record === 'sent' ? ['refresh-rt2'] : []);
+    });
+  }
+
   it('sends the successor of an answered token', async () => {
     const f = sqliteFixture();
     const slots = f.connect();
