@@ -1,5 +1,5 @@
 import { chmodSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { withProperLockfile } from './cc-locks';
 import { atomicWriteText, errno, fsyncDirSync, mkdirDurable, type ParentSync } from './fsutil';
 import { qlbHomeDir } from './home';
@@ -47,7 +47,7 @@ export function assertNotSymlink(path: string, what: string): void {
 
 export function switchJournalStore<P extends string, J, O extends SwitchJournalOptions>(spec: SwitchJournalSpec<P, J, O>) {
   const dir = (options: SwitchJournalOptions = {}): string =>
-    options.journalDir || join(options.home ?? qlbHomeDir(options.env), '.qlb', 'journal');
+    options.journalDir ? resolve(options.journalDir) : join(options.home ?? qlbHomeDir(options.env), '.qlb', 'journal');
   const path = (options: SwitchJournalOptions = {}): string => join(dir(options), spec.file);
   const ownerLockPath = (options: SwitchJournalOptions = {}): string => `${path(options)}.lock`;
 
