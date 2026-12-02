@@ -1095,6 +1095,8 @@ deployed <hash> from ~/.qlb/app/<sha>/extensions/qlb-pi to ~/.pi/agent/extension
 
 `--dry-run` prints `would deploy …` and writes nothing. `--json` prints `{ "source", "target", "hash", "dryRun" }` and does not include the timestamp. A repeated or unknown flag exits `2` with `qlb pi deploy: expected [--dry-run] [--json]`. A missing `current` release exits `1` with `qlb pi deploy: current release is missing or invalid under ~/.qlb/app; run qlb release install first`. Publishing across volumes exits `1`. The thrown text is `qlb pi deploy: the Pi extensions folder and ~/.pi/agent are on different volumes; this layout is not supported`, and the command wrapper prefixes `qlb pi deploy:` again.
 
+Before the first installed file moves, deploy sets `pi.deployPending`; the transaction that records `pi.deployedAt` and `pi.extensionHash` clears it. If a deploy fails or is killed after that point, `pi:stale-sessions` reports `unknown: the last qlb pi deploy did not record; run qlb pi deploy again` and `qlb cutover commit` refuses with `pi-stale-sessions-unknown` until a deploy records. One deploy runs at a time: a second one waits a few seconds for `~/.qlb/locks/pi-deploy.lock`, then exits `1` with `another qlb pi deploy is running; try again when it finishes`.
+
 ## `/qlb` (Pi in-session command)
 
 When `qlb-pi` is active (see [README · qlb-pi footer](../README.md#qlb-pi-footer)), Pi registers an in-session `/qlb` command (`extensions/qlb-pi/index.ts`, `pi.registerCommand('qlb', ...)`):
