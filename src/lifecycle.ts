@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { piStaleSessionsCheck } from './checks/pi-stale-sessions';
+import { confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import type { Store } from './store';
@@ -538,7 +538,10 @@ export function commitCutover(
 ): LifecycleResult {
   const admission = assertAdmitted(store, 'cutover-commit');
   if (!admission.ok) return admission;
-  const commit = (db: DatabaseSync, transactional: boolean): LifecycleResult => {
+  const scannedDeployRecord = withDb(store, readPiDeployRecord);
+  const scan = scanPiStaleSessions(scannedDeployRecord, opts.piProcessList);
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
     const current = db.prepare('SELECT note FROM lifecycle WHERE id = ? AND state = ?').get(admission.row!.id, 'cutting-over') as { note?: string | null } | undefined;
     if (current?.note === CUTOVER_BEGIN_IN_PROGRESS) return { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS };
     if (!hasImportedClaudeSlot(db)) return { ok: false, code: 'import-not-complete' };
@@ -554,7 +557,7 @@ export function commitCutover(
       }
     }
     if (hasSharedAnthropicTarget(db)) {
-      const sessions = piStaleSessionsCheck({ dbPath: store.dbPath, list: opts.piProcessList });
+      const sessions = confirmPiDeployRecord(scan, scannedDeployRecord, readPiDeployRecord(db));
       if (sessions.level !== 'PASS') {
         return { ok: false, code: sessions.detail === undefined ? 'pi-stale-sessions-unknown' : 'pi-stale-sessions-shared' };
       }
@@ -568,13 +571,8 @@ export function commitCutover(
       db.prepare(`INSERT INTO config (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run('cutover.piDeferredAt', String(now));
     }
-    return { ok: true, row: transactional ? phaseForConnection(db) : phase(store) };
-  };
-
-  if (!opts.piDeferred) return withDb(store, (db) => commit(db, false));
-  // The consume proof, irreversible transition, and durable deferred marker
-  // must share one write lock: consume disable cannot interleave between them.
-  return store.runImmediate(() => commit((store as unknown as { db: DatabaseSync }).db, true));
+    return { ok: true, row: phaseForConnection(db) };
+  });
 }
 
 /** S55 permits exactly one extension from the fixed +7d window to +14d. */
