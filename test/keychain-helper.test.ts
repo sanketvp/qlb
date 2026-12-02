@@ -1,6 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -635,6 +636,73 @@ describe('Swift Keychain helper trust path', () => {
       assert.deepEqual(calls, [[
         '--verify', '--strict', '-R', `=certificate leaf = H"${pin}"`, helper,
       ]]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('stops a codesign that ignores SIGTERM at its 5 s bound and asks for a retry', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-codesign-hang-'));
+    const helper = join(dir, 'qlb-keychain-helper');
+    writeFileSync(helper, 'fixture helper');
+    const stubbornCodesign = (_command: string, _args: string[], options: { encoding: 'utf8' }) =>
+      spawnSync('/bin/sh', ['-c', "trap '' TERM; sleep 9; exit 0"], options);
+    try {
+      for (const check of [
+        () => verifyHelperIdentity(helper, 'c'.repeat(40), stubbornCodesign),
+        () => inspectHelperSigning(helper, stubbornCodesign),
+      ]) {
+        const started = performance.now();
+        assert.throws(check, /codesign timed out after 5 s; retry/);
+        assert.ok(performance.now() - started < 6_500);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('never reads a codesign run that did not finish as trusted or unsigned', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-codesign-incomplete-'));
+    const helper = join(dir, 'qlb-keychain-helper');
+    writeFileSync(helper, 'fixture helper');
+    const fixture = `Authority=QLB Keychain Helper\nCDHash=${'a'.repeat(40)}\ncertificate leaf = H"${'b'.repeat(40)}"\n`;
+    const runs = {
+      'exit 0 after its timeout': [{ status: 0, stdout: '', stderr: fixture, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) }, /codesign timed out after 5 s; retry/],
+      'killed by a signal': [{ status: null, signal: 'SIGKILL' as const }, /codesign was stopped by SIGKILL; retry/],
+      'failed to start': [{ status: null, error: Object.assign(new Error('spawnSync EACCES'), { code: 'EACCES' }) }, /codesign failed to run \(EACCES\); retry/],
+      'not installed': [{ status: null, error: Object.assign(new Error('spawnSync /usr/bin/codesign ENOENT'), { code: 'ENOENT' }) }, /: helper check unavailable: codesign not found$/],
+      'spawn threw': ['throw', /codesign failed to run \(Error\); retry/],
+    } as const;
+    try {
+      for (const [name, [run, message]] of Object.entries(runs)) {
+        const incomplete = () => {
+          if (run === 'throw') throw new Error('spawn failed');
+          return run;
+        };
+        const detailOnly = (_command: string, args: string[]) => args[0] === '-d' ? incomplete() : { status: 0 };
+        assert.throws(() => verifyHelperIdentity(helper, 'c'.repeat(40), incomplete), message, name);
+        assert.throws(() => inspectHelperSigning(helper, incomplete), message, name);
+        assert.throws(() => inspectHelperSigning(helper, detailOnly), message, `${name} on the detail read`);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('reports an incomplete codesign check from the Keychain backend as a retry, not a rebuild', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-codesign-backend-'));
+    const helper = join(dir, 'qlb-keychain-helper');
+    writeFileSync(helper, 'fixture helper');
+    const timedOut = () => ({ status: 0, error: Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' }) });
+    let helperCalls = 0;
+    try {
+      for (const pin of [null, 'c'.repeat(40)]) {
+        const backend = new MacosKeychainBackend({
+          helperPath: helper,
+          execFileSync: markFakeExecutor(() => { helperCalls += 1; return ''; }),
+          helperConfigReader: () => pin,
+          helperIdentityVerifier: (path, candidate) => verifyHelperIdentity(path, candidate, timedOut),
+          helperSigningInspector: (path) => inspectHelperSigning(path, timedOut),
+        });
+        assert.throws(() => backend.assertHelperUsable(), (error: Error) =>
+          /codesign timed out after 5 s; retry/.test(error.message) && !/build:helper/.test(error.message));
+        assert.throws(() => backend.setSync('qlb-test-helper', 'qlb', 'credential'), /codesign timed out after 5 s; retry/);
+      }
+      assert.equal(helperCalls, 0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

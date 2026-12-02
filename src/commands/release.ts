@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 
+import { CodesignIncompleteError } from '../helper-signing';
 import { installRelease, ReleaseIntegrityError, releaseSourceDir } from '../release';
 import type { CommandContext, CommandDefinition } from '../registry';
 
@@ -72,7 +73,7 @@ export async function runReleaseCommand(
     ctx.stdout(`installed ${sha} at ${result.releaseDir}`);
     return 0;
   } catch (err) {
-    if (err instanceof ReleaseIntegrityError) {
+    if (err instanceof ReleaseIntegrityError || err instanceof CodesignIncompleteError) {
       ctx.stderr(`qlb release: ${err.message}`);
       return 3;
     }
