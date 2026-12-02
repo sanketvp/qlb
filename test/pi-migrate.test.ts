@@ -1462,6 +1462,20 @@ describe('Pi migration S58 credential-first barrier', () => {
     }
   });
 
+  it('keeps the lock while a slower stale-lock taker briefly adds its record before backing off', () => {
+    const h = setup();
+    try {
+      const lock = `${h.paths.authJsonPath}.lock`;
+      const slowerTaker = join(lock, `qlb-lock-owner.${process.pid}.slower-taker`);
+      const outcome = withPiAuthLock(h.paths.authJsonPath, (refresh) => {
+        writeFileSync(slowerTaker, '');
+        try { refresh(); return 'kept'; } finally { rmSync(slowerTaker); }
+      }, { staleMs: 10, retries: 0, retryMs: 1 });
+      assert.equal(outcome, 'kept');
+      assert.equal(existsSync(lock), false);
+    } finally { h.cleanup(); }
+  });
+
   it('admits no caller while the taker of a stale lock holds it, however a slower taker interleaves', async () => {
     const fixtures = lockWithoutLiveOwner;
     const prelude = `
