@@ -20,7 +20,7 @@ import { looksLikeApiKey, readLiveClaudeCredentials } from '../cc-credentials';
 import { withClaudeCredentialLocks } from '../cc-locks';
 import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
-import { ClaudeSlots } from '../cc-slots';
+import { ClaudeSlots, claudeSpendHeld } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
 import { switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
@@ -168,16 +168,17 @@ function pollingState(slots: ReturnType<ClaudeSlots['listSlots']>, polls: Record
   ]));
 }
 
-export function freshAnthropicAccounts(slots: ClaudeSlots, store: Store, polls: Record<string, UsagePollRow>, nowS: number, models: readonly string[]): AutoswitchAccount[] {
+export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots']>, store: Store, polls: Record<string, UsagePollRow>, nowS: number, models: readonly string[]): AutoswitchAccount[] {
   const include = autoBucketIncludes(models);
-  return slots.listSlots().filter((slot) => slot.archivedAt == null).map((slot) => {
+  return slots.filter((slot) => slot.archivedAt == null).map((slot) => {
     const row = polls[slot.accountId];
     const snapshot = store.getAllSnapshots(slot.accountId);
     const failedAfterReadings = failedProviderAttemptAfterReadings(snapshot, row);
     const latestProviderReading = latestProviderReadingAt(snapshot, include);
     const hardFailureExpired = isHardUsageFailure(row?.lastStatus)
       && (latestProviderReading === undefined || nowS * 1000 - latestProviderReading > 180_000);
-    const buckets = (failedAfterReadings && isTransientUsageFailure(row?.lastStatus)) || hardFailureExpired || slots.spendHeld(slot)
+    const buckets = (failedAfterReadings && isTransientUsageFailure(row?.lastStatus)) || hardFailureExpired
+      || claudeSpendHeld(slot, (key) => store.getConfig(key))
       ? {}
       : Object.fromEntries(Object.entries(snapshot).flatMap(([label, reading]) => {
         if (include(label)
@@ -292,7 +293,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       // A switch can commit while the usage request is in flight. The reading
       // has no safe owner then, so leave both accounts' poll rows untouched.
       if (deps.store.getActiveLogin(PROVIDER)?.accountId !== activeId) {
-        return freshAnthropicAccounts(deps.slots, deps.store, pollingState(deps.slots.listSlots(), deps.store.listUsagePolls(PROVIDER)), nowS, models);
+        return freshAnthropicAccounts(deps.slots.listSlots(), deps.store, pollingState(deps.slots.listSlots(), deps.store.listUsagePolls(PROVIDER)), nowS, models);
       }
       if (result.usage && typeof result.usage === 'object' && 'buckets' in result.usage) {
         const lineage = result.servedLineage ?? null;
@@ -390,7 +391,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       }
     }
   }
-  return freshAnthropicAccounts(deps.slots, deps.store, pollingState(deps.slots.listSlots(), deps.store.listUsagePolls(PROVIDER)), nowS, models);
+  return freshAnthropicAccounts(deps.slots.listSlots(), deps.store, pollingState(deps.slots.listSlots(), deps.store.listUsagePolls(PROVIDER)), nowS, models);
 }
 
 export interface AnthropicTickDeps {
@@ -478,7 +479,7 @@ function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
     && nowMs - healthTickAt >= 0
     && nowMs - healthTickAt <= 60 * 60_000;
   const accounts = deps.accounts ?? freshAnthropicAccounts(
-    deps.slots, deps.store, polls, nowS, deps.models ?? [],
+    deps.slots.listSlots(), deps.store, polls, nowS, deps.models ?? [],
   );
   // The switch journal's committed row is authoritative. The config value is
   // retained only for legacy/test rows that predate this reader.
