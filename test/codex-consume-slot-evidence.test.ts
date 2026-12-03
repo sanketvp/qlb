@@ -31,7 +31,6 @@ function document(refresh = 'refresh-a', access = 'access-a'): CodexAuthDocument
 const issued = { status: 200, body: JSON.stringify({ refresh_token: 'refresh-b', access_token: 'access-b' }) };
 const successorFp = codexFingerprint(document('refresh-b', 'access-b'));
 
-/** A Keychain that cannot hold unclaimed stashes, so every stash takes the file fallback. */
 class NoUnclaimedKeychain extends MockKeychain {
   override setSync(service: string, account: string, value: string): void {
     if (service.includes(':unclaimed:')) throw new Error('fixture: unclaimed Keychain write refused');
@@ -61,7 +60,6 @@ function managedFixture() {
   };
 }
 
-/** Directory fsync fails (EIO) while `failing` is true; file content syncs still succeed. */
 function failDirectorySyncs(t: TestContext): { failing: boolean; warnings: string[] } {
   const fsPromises = require('node:fs/promises') as typeof import('node:fs/promises');
   const state = { failing: true, warnings: [] as string[] };

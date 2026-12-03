@@ -1072,7 +1072,7 @@ describe('Codex stash file fallback durability', () => {
             });
             const warnings = t.mock.method(console, 'warn', () => {});
 
-            assert.notEqual((await writer.write(slots) as { synced?: boolean }).synced, true);
+            assert.notEqual((await writer.write(slots) as { sync?: string }).sync, 'synced');
             assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes('is kept')));
             await assertOnlyReadableBody(root, slots);
           });
@@ -1209,7 +1209,7 @@ describe('Codex stash file fallback durability', () => {
         await originalLink(...args);
       });
 
-      assert.deepEqual(await slots.stashUnclaimedDurably('in-flight', successor, successorFp, accountId), { stashId: 'in-flight', location: 'file', synced: true });
+      assert.deepEqual(await slots.stashUnclaimedDurably('in-flight', successor, successorFp, accountId), { stashId: 'in-flight', location: 'file', sync: 'synced' });
       assert.equal(await searched, 'unclaimed credential unavailable');
     });
   });
@@ -1434,7 +1434,7 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
       await failIndexDirectorySyncs(t, root);
       t.mock.method(console, 'warn', () => {});
 
-      assert.deepEqual(await slots.stashUnclaimedDurably('index-eio', successor, consumedFp, accountId), { stashId: 'index-eio', location: 'file', synced: true });
+      assert.deepEqual(await slots.stashUnclaimedDurably('index-eio', successor, consumedFp, accountId), { stashId: 'index-eio', location: 'file', sync: 'synced' });
       assert.equal(inKeychain(keychain, 'index-eio'), false);
       assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.location), ['file']);
       const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);

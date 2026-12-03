@@ -22,7 +22,7 @@ import { codexFingerprint, codexIdentity, isMalformedCodexSlot, needsRefresh, ty
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { isCredentialNotFound } from './credential-backends';
 import type { CodexProcess } from './codex-sessions';
-import type { CodexSlots } from './codex-slots';
+import type { CodexSlots, StashSync } from './codex-slots';
 import { codexStopStoreOn, readBuildStamp, readCodexLatch, sweepCodexStops, type CodexStopContext } from './codex-stop';
 import { phaseForConnection } from './lifecycle';
 import type { Store } from './store';
@@ -105,7 +105,7 @@ type SqlStore = Pick<Store, 'dbPath'>;
 type StashedSuccessor = { stashId: string; document: CodexAuthDocument; consumedFp: string };
 type SlotStore = Pick<CodexSlots, 'readSlot' | 'writeSlot' | 'stashUnclaimed'> & Partial<Pick<CodexSlots, 'assertHelperUsable'>> & {
   readPrevious?: (accountId: string, options?: { fresh?: boolean }) => { fingerprint: string };
-  stashUnclaimedDurably?: (stashId: string, document: CodexAuthDocument, consumedFp: string, accountId: string) => Promise<{ stashId: string; synced: boolean }>;
+  stashUnclaimedDurably?: (stashId: string, document: CodexAuthDocument, consumedFp: string, accountId: string) => Promise<{ stashId: string; sync: StashSync }>;
   /** C6-3's append-only, body-first lock-loss preservation path. */
   stashSuccessorEmergency?: (accountId: string, successor: CodexAuthDocument, consumedFp: string, now: number) => Promise<{ stashId: string }>;
   findStashedSuccessor?: (accountId: string, consumedFp: string) => Promise<StashedSuccessor | null>;
@@ -307,7 +307,6 @@ function emit(options: CodexConsumeOptions, event: CodexConsumeEvent, now: numbe
 
 export type CodexSlotReadFailure = 'slot-removed' | 'slot-malformed' | 'transient';
 
-/** A failed slot read is proven absent, present but malformed, or unknown. */
 export function codexSlotReadFailure(error: unknown): CodexSlotReadFailure {
   if (isCredentialNotFound(error)) return 'slot-removed';
   return isMalformedCodexSlot(error) ? 'slot-malformed' : 'transient';
@@ -375,8 +374,8 @@ function repairDrift(options: CodexConsumeOptions, current: CurrentSlot, now: nu
 }
 
 /** An unsynced stash is on disk, but a crash may lose it, so it never replaces the slot's copy. */
-type StashKept = 'synced' | 'unsynced' | 'unpersisted';
-type StashResult = { kept: 'synced' | 'unsynced'; stashId: string } | { kept: 'unpersisted'; stashId: string; stashFailure: string };
+type StashKept = StashSync | 'unpersisted';
+type StashResult = { kept: StashSync; stashId: string } | { kept: 'unpersisted'; stashId: string; stashFailure: string };
 
 async function persistStash(
   options: CodexConsumeOptions,
@@ -387,8 +386,8 @@ async function persistStash(
   const stashId = defaultCodexStashId(now);
   try {
     if (options.slots.stashUnclaimedDurably) {
-      const { synced } = await options.slots.stashUnclaimedDurably(stashId, successor, consumedFp, options.accountId);
-      return { kept: synced ? 'synced' : 'unsynced', stashId };
+      const { sync } = await options.slots.stashUnclaimedDurably(stashId, successor, consumedFp, options.accountId);
+      return { kept: sync, stashId };
     }
     options.slots.stashUnclaimed(stashId, successor, consumedFp);
     return { kept: 'synced', stashId };
@@ -398,9 +397,6 @@ async function persistStash(
 }
 
 function reportStash(options: CodexConsumeOptions, consumedFp: string, successorFp: string, now: number, reason: string): void {
-  // A stash is already kept. Its audit row is diagnostic only and must not
-  // turn a retained successor into successor-unpersisted.
-  // That includes a lock loss: the audit row is skipped, never a second copy.
   try { emit(options, { kind: 'stash', accountId: options.accountId, fromFingerprint: consumedFp, toFingerprint: successorFp, reason }, now); } catch { /* retryable audit gap */ }
 }
 
@@ -429,9 +425,10 @@ function holdsAttempt(current: CurrentSlot, attempt: CodexAuthDocument): boolean
 }
 
 /** Restore only when the slot still holds this attempt's successor. */
-function compensateSlot(options: CodexConsumeOptions, predecessor: CodexAuthDocument, successor: CodexAuthDocument): void {
-  // Callers compensate only after the successor is durably stashed, so a lost
-  // lock skips the restore rather than writing a second (emergency) copy.
+function compensateSlot(options: CodexConsumeOptions, kept: StashKept, predecessor: CodexAuthDocument, successor: CodexAuthDocument): void {
+  if (kept !== 'synced') return;
+  // A synced stash already holds the successor, so a lost lock skips the
+  // restore rather than writing a second (emergency) copy.
   try { assertHeld(options); } catch { return; }
   try {
     const latest = options.slots.readSlot(options.accountId, { fresh: true });
@@ -439,7 +436,6 @@ function compensateSlot(options: CodexConsumeOptions, predecessor: CodexAuthDocu
   } catch { /* a racing or unavailable Keychain is never overwritten blindly */ }
 }
 
-/** Preserve an issued successor in the slot when no synced stash holds it. */
 function retainSuccessorInSlot(options: CodexConsumeOptions, predecessor: CodexAuthDocument, successor: CodexAuthDocument): void {
   assertHeld(options);
   try {
@@ -474,7 +470,7 @@ async function persistTransition(
     } catch (error) {
       if (error instanceof CodexLockLost) throw error;
       const kept = successorAlreadyStashed ? 'synced' : (await persistStash(options, successor, current.fingerprint, now)).kept;
-      if (kept === 'synced') compensateSlot(options, current.document, successor);
+      compensateSlot(options, kept, current.document, successor);
       return kept;
     }
   }
@@ -528,9 +524,9 @@ async function persistTransition(
     }
     // This await deliberately remains before ROLLBACK: the SQLite writer lock
     // prevents a metadata observer from advancing while the recovery copy is
-    // being made. Never restore a spent predecessor until a synced copy exists.
+    // being made.
     const kept = successorAlreadyStashed ? 'synced' : (await persistStash(options, successor, current.fingerprint, now)).kept;
-    if (kept === 'synced' && wroteSlot) compensateSlot(options, current.document, successor);
+    if (wroteSlot) compensateSlot(options, kept, current.document, successor);
     if (kept !== 'synced' && !wroteSlot) retainSuccessorInSlot(options, current.document, successor);
     try { connection?.db.exec('ROLLBACK'); } catch { /* preserve the typed recovery result */ }
     if (kept !== 'unpersisted' && !successorAlreadyStashed) {

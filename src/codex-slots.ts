@@ -90,6 +90,8 @@ export interface CodexSlotsOptions {
 
 type CachedSlot = ReadCodexSlot & { expiresAt: number };
 
+export type StashSync = 'synced' | 'unsynced';
+
 /**
  * Keychain boundary for native Codex documents. Cached reads are exclusively
  * for display paths; every correctness boundary must use `{ fresh: true }`.
@@ -162,7 +164,7 @@ export class CodexSlots {
     document: CodexAuthDocument,
     consumedFp: string,
     accountId: string,
-  ): Promise<{ stashId: string; location: 'keychain' | 'file'; synced: boolean }> {
+  ): Promise<{ stashId: string; location: 'keychain' | 'file'; sync: StashSync }> {
     if (!consumedFp || !accountId) throw new Error('unclaimed consumed lineage is required');
     const entry: UnclaimedIndexEntry = {
       provider: PROVIDER, accountId, stashId, consumedFp, location: 'keychain', createdAt: this.now(),
@@ -186,10 +188,10 @@ export class CodexSlots {
           if (!isCredentialNotFound(error)) throw error;
         }
         this.options.keychain.setSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT, text);
-        return { stashId, location: 'keychain', synced: true };
+        return { stashId, location: 'keychain', sync: 'synced' };
       } catch {}
     }
-    return { stashId, location: 'file', synced: await this.writeFileBody(entry, text) };
+    return { stashId, location: 'file', sync: await this.writeFileBody(entry, text) };
   }
 
   async findUnclaimedByFingerprint(fingerprint: string): Promise<UnclaimedIndexEntry | null> {
@@ -241,10 +243,10 @@ export class CodexSlots {
       throw new CodexStashUnverifiable();
     }
     if (!identity) throw new CodexStashUnverifiable();
-    const { stashId, synced } = await this.stashUnclaimedDurably(
+    const { stashId, sync } = await this.stashUnclaimedDurably(
       `${defaultCodexStashId(now)}${UNKNOWN_LOGIN_SUFFIX}`, document, fingerprint, identity,
     );
-    if (!synced) throw new Error('unable to persist unclaimed credential');
+    if (sync === 'unsynced') throw new Error('unable to persist unclaimed credential');
     return { stashId, created: true };
   }
 
@@ -401,8 +403,7 @@ export class CodexSlots {
     }
   }
 
-  /** Resolves false when the body is linked but its directory could not be synced. */
-  private async writeBodyDurably(stashId: string, contents: string): Promise<boolean> {
+  private async writeBodyDurably(stashId: string, contents: string): Promise<StashSync> {
     const root = this.stashRoot();
     await durablePrivateDirectory(root);
     const path = this.unclaimedFile(stashId);
@@ -434,9 +435,9 @@ export class CodexSlots {
       await this.syncStashDirectoryAndParent();
     } catch (error) {
       warnNotDurable(root, error);
-      return false;
+      return 'unsynced';
     }
-    return true;
+    return 'synced';
   }
 
   private async recoverBodyTemps(): Promise<LiveStashWriters> {
@@ -522,11 +523,11 @@ export class CodexSlots {
     try {
       this.options.keychain.setSync(this.unclaimedService(entry.stashId), QLB_KEYCHAIN_ACCOUNT, text);
     } catch {
-      if (!(await this.writeFileBody(entry, text))) throw new Error('unable to persist unclaimed credential');
+      if (await this.writeFileBody(entry, text) === 'unsynced') throw new Error('unable to persist unclaimed credential');
     }
   }
 
-  private async writeFileBody(entry: UnclaimedIndexEntry, text: string): Promise<boolean> {
+  private async writeFileBody(entry: UnclaimedIndexEntry, text: string): Promise<StashSync> {
     try {
       await recordStash(this.stashRoot(), { ...entry, location: 'file' }, { replace: true });
     } catch (error) {
