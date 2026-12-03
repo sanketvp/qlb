@@ -634,6 +634,37 @@ describe('Claude switch transaction (K5-5)', () => {
     assert.deepEqual({ outcome: result.outcome, exitCode: result.exitCode }, { outcome: 'noop', exitCode: 0 });
   });
 
+  for (const [read, reason] of [['live', 'live-credential-unreadable'], ['slot', 'target-unreadable']] as const) {
+    it(`a self-target whose ${read} read fails under the lock refuses ${reason} instead of reporting a noop`, async () => {
+      const subject = await transactionFixture();
+      subject.deps.store.setActiveLogin('anthropic', 'account-b', 'manual', NOW);
+      const head = (await subject.slots.readSlot('account-b', { fresh: true })).credential;
+      await subject.backend.set(subject.paths.keychainService, 'fixture-user', head);
+      let locked = false;
+      subject.deps.locks = { owner: async (options, fn) => { locked = true; return withClaudeSwitchJournalOwner(options, fn); } };
+      const outage = new Error('keychain get failed: transient');
+      if (read === 'live') {
+        const get = subject.backend.get.bind(subject.backend);
+        subject.backend.get = async (service, account) => {
+          if (locked && service === subject.paths.keychainService) throw outage;
+          return get(service, account);
+        };
+      } else {
+        const readSlot = subject.slots.readSlot.bind(subject.slots);
+        subject.slots.readSlot = async (accountId, options) => {
+          if (locked && accountId === 'account-b') throw outage;
+          return readSlot(accountId, options);
+        };
+      }
+
+      const result = await switchClaude(subject.deps, manual);
+
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'refused', reason, exitCode: 3 });
+      assert.equal(subject.rows.some((row) => row.outcome === 'noop'), false);
+      assert.equal(subject.backend.getSync(subject.paths.keychainService, 'fixture-user'), head);
+    });
+  }
+
   it('T4 republishes when an access-token-only refresh\'s exact predecessor is published concurrently', async () => {
     const predecessor = credentialWithSharedFields('b', NOW + 10 * 60_000);
     const stalePredecessor = predecessor;

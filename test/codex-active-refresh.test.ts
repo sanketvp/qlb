@@ -849,6 +849,18 @@ describe('codex active refresh helpers', () => {
     } finally { h.close(); }
   });
 
+  it('sends the refresh request straight after the Keychain helper check, with no hook in between', async () => {
+    const h = activeHarness();
+    try {
+      const order: string[] = [];
+      (h.deps.slots as { assertHelperUsable?: () => void }).assertHelperUsable = () => { order.push('helper-check'); };
+      h.deps.hooks = new Proxy({}, { get: (_target, name) => () => { order.push(String(name)); } });
+      h.deps.transport = async () => { order.push('transport'); return { status: 500, body: '{}' }; };
+      assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'transient');
+      assert.deepEqual(order.slice(order.indexOf('helper-check'), order.indexOf('transport') + 1), ['helper-check', 'transport']);
+    } finally { h.close(); }
+  });
+
   it('the signal window is entered before transport is invoked and exited after the post-publish verify (spy order afterObserve < enter < beforeSend < transport < beforeVerify < exit), is never entered when no POST happens, and is exited on a transport throw', async () => {
     const h = activeHarness();
     try {
