@@ -1506,14 +1506,15 @@ describe('Codex target freshen — C6-12b', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  for (const [message, reason] of [
-    ['keychain get failed: transient', 'target-freshen-transient'],
-    ['keychain get failed for service=qlb:openai-codex:account: item not found', 'target-freshen-slot-removed'],
+  for (const [label, error, reason] of [
+    ['a transient Keychain error', new Error('keychain get failed: transient'), 'target-freshen-transient'],
+    ['a missing item', new Error('keychain get failed for service=qlb:openai-codex:account: item not found'), 'target-freshen-slot-removed'],
+    ['macOS status 44', Object.assign(new Error('keychain get failed: The specified item could not be found in the keychain.'), { status: 44 }), 'target-freshen-slot-removed'],
   ] as const) {
-    it(`a target slot read that fails with "${message}" is refused ${reason} without a POST`, async () => {
+    it(`a target slot read that fails with ${label} is refused ${reason} without a POST`, async () => {
       const h = freshenHarness(9 * 60_000);
       try {
-        const readSlot = () => { throw new Error(message); };
+        const readSlot = () => { throw error; };
         assert.deepEqual(await h.run({ slots: { ...h.slots, readSlot } }), { kind: 'refused', reason });
         assert.equal(h.posts(), 0);
       } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
