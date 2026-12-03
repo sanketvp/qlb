@@ -18,8 +18,10 @@ import {
 } from '../src/anthropic-oauth';
 import { productionRequest } from '../src/auto';
 import { makeProductionSwitchDeps } from '../src/commands/switch-anthropic';
+import { productionProfileRequest } from '../src/commands/undo-cswap';
 import { defaultConfig } from '../src/config';
 import { sendRefresh } from '../src/gate/anthropic';
+import { anthropicGet } from '../src/migration';
 import { openStore } from '../src/store';
 import { credential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
@@ -188,4 +190,37 @@ describe('Claude usage and profile GETs follow a redirect (SAN-268)', () => {
       await server.close();
     }
   });
+});
+
+describe('the remaining Claude profile and usage GETs stay within the origin', () => {
+  for (const [name, send, build, body] of [
+    ['qlb undo cswap profile GET', productionProfileRequest, buildProfileRequest, PROFILE],
+    ['migrate rehearse profile GET', anthropicGet, buildProfileRequest, PROFILE],
+    ['migrate rehearse usage GET', anthropicGet, buildUsageRequest, USAGE],
+  ] as const) {
+    it(`${name} follows a same-origin 302`, async () => {
+      const server = await redirectingGetServer(302, body);
+      try {
+        const response = await send({ ...build('access-token'), url: `${server.origin}/redirect` });
+        assert.equal(response.status, 200);
+        assert.deepEqual(server.requests, ['GET /redirect', 'GET /target']);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it(`${name} does not follow a 302 to another origin`, async () => {
+      const elsewhere = await redirectingGetServer(302, body);
+      const server = await redirectingGetServer(302, body, `${elsewhere.origin}/target`);
+      try {
+        const response = await send({ ...build('access-token'), url: `${server.origin}/redirect` });
+        assert.equal(response.status, 302);
+        assert.deepEqual(server.requests, ['GET /redirect']);
+        assert.deepEqual(elsewhere.requests, []);
+      } finally {
+        await server.close();
+        await elsewhere.close();
+      }
+    });
+  }
 });

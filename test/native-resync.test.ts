@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1686,3 +1686,85 @@ describe('auth-failure classifiers', () => {
   });
 });
 
+
+describe('an unreadable native store is not an absent one', () => {
+  const secret = 'native-secret-access';
+
+  async function withFixture<T>(run: (dir: string) => Promise<T>): Promise<T> {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-native-unreadable-'));
+    temps.push(dir);
+    process.env.QLB_TEST_NATIVE_READER_ROOT = dir;
+    try {
+      return await run(dir);
+    } finally {
+      delete process.env.QLB_TEST_NATIVE_READER_ROOT;
+    }
+  }
+
+  it('reads a missing pool file, auth.json and OpenRouter item as absent', async () => {
+    await withFixture(async (dir) => {
+      const read = createNativeCredentialReader({
+        poolFilePath: join(dir, 'pool.json'),
+        authJsonPath: join(dir, 'auth.json'),
+        readOpenRouterKey: () => {
+          throw Object.assign(new Error('security: item could not be found'), { status: 44 });
+        },
+      });
+      assert.equal(await read('anthropic', 'acct-a'), null);
+      assert.equal(await read('xai', ADAPTER_ACCOUNT_IDS.xai), null);
+      assert.equal(await read('openrouter', ADAPTER_ACCOUNT_IDS.openrouter), null);
+    });
+  });
+
+  it('rejects an unreadable or malformed store with its code and no file contents', async () => {
+    await withFixture(async (dir) => {
+      const poolDir = join(dir, 'pool-dir');
+      mkdirSync(poolDir);
+      const malformedPool = join(dir, 'malformed-pool.json');
+      writeFileSync(malformedPool, `{"accounts":[{"id":"acct-a","credentials":{"access":"${secret}"`);
+      const authDir = join(dir, 'auth-dir');
+      mkdirSync(authDir);
+      const malformedAuth = join(dir, 'malformed-auth.json');
+      writeFileSync(malformedAuth, `{"xai":{"access":"${secret}"`);
+      const denied = () => {
+        throw Object.assign(new Error('security: user interaction is not allowed'), { status: 36 });
+      };
+      for (const [provider, accountId, poolFilePath, authJsonPath, code] of [
+        ['anthropic', 'acct-a', poolDir, authDir, 'EISDIR'],
+        ['anthropic', 'acct-a', malformedPool, authDir, 'malformed'],
+        ['xai', ADAPTER_ACCOUNT_IDS.xai, poolDir, authDir, 'EISDIR'],
+        ['xai', ADAPTER_ACCOUNT_IDS.xai, poolDir, malformedAuth, 'malformed'],
+        ['openrouter', ADAPTER_ACCOUNT_IDS.openrouter, poolDir, authDir, 'keychain'],
+      ] as const) {
+        const read = createNativeCredentialReader({ poolFilePath, authJsonPath, readOpenRouterKey: denied });
+        await assert.rejects(read(provider, accountId), (error: Error) => {
+          assert.equal(error.message, `native store unreadable: ${code}`);
+          return true;
+        }, `${provider} ${code}`);
+      }
+    });
+  });
+
+  it('warns that an unreadable Anthropic pool is unreadable instead of passing it as not present', async () => {
+    await withFixture(async (dir) => {
+      const pool = join(dir, 'pool.json');
+      writeFileSync(pool, `{"accounts":[{"id":"acct-a","credentials":{"access":"${secret}"`);
+      const accounts = [{ id: 'acct-a', provider: 'anthropic', label: 'a@example.com' }];
+      const drift = (poolFilePath: string) => inspectOwnedNativeDrift({
+        accounts,
+        migrations: [{ store: 'pi-pool', state: 'QLB_OWNED', detail_json: journalInventory(accounts) }],
+        readNativeCredential: createNativeCredentialReader({ poolFilePath, authJsonPath: join(dir, 'auth.json') }),
+        readOwnedCredential: async () => grant('owned'),
+      });
+
+      const [unreadable] = await drift(pool);
+      assert.equal(unreadable?.level, 'WARN');
+      assert.equal(unreadable?.message, 'QLB_OWNED account acct-a (anthropic): native store unreadable: malformed');
+      assert.equal(JSON.stringify(unreadable).includes(secret), false);
+
+      const [absent] = await drift(join(dir, 'missing.json'));
+      assert.equal(absent?.level, 'PASS');
+      assert.match(absent?.message ?? '', /native store not present/);
+    });
+  });
+});

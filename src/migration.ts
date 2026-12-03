@@ -892,7 +892,7 @@ export async function defaultRehearseFn(
   }
 }
 
-async function anthropicGet(request: HttpRequestDescription): Promise<AnthropicHttpResult> {
+export async function anthropicGet(request: HttpRequestDescription): Promise<AnthropicHttpResult> {
   const response = await fetch(request.url, {
     method: request.method,
     headers: request.headers,

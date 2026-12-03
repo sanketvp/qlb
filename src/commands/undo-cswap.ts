@@ -191,7 +191,7 @@ function drainMessage(error: CswapUndoDrainError): string {
   return [pids, locks].filter(Boolean).join('; ') || 'drain did not clear';
 }
 
-async function productionProfileRequest(request: HttpRequestDescription): Promise<ResyncProfileResponse> {
+export async function productionProfileRequest(request: HttpRequestDescription): Promise<ResyncProfileResponse> {
   const response = await fetch(request.url, {
     method: request.method,
     headers: request.headers,
