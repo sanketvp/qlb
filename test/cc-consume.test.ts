@@ -14,7 +14,7 @@ import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, 
 import { claudeRefreshHoldCheck } from '../src/checks/claude-refresh-hold';
 import { beginCutover } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
-import { MockKeychain } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { recordStash } from '../src/unclaimed-index';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
@@ -859,6 +859,91 @@ describe('Claude consume gate never sends a refresh token twice after an unknown
     const result = await consumeClaudeSlot(gate(slots, async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') });
     assert.deepEqual(posted, []);
     assert.notEqual(result.kind, 'refreshed');
+  });
+});
+
+describe('Claude consume gate marks a rejected inactive token dead and never sends it again', () => {
+  const invalidGrant = async () => ({ status: 400, body: '{"error":"invalid_grant"}' });
+  function storeFixture() {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-cc-consume-dead-'));
+    const dbPath = join(home, 'qlb.db');
+    openStore(dbPath).close();
+    const backend = new MockKeychain();
+    const connect = () => new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW });
+    const posted: string[] = [];
+    const gate = (slots: ClaudeSlots, answer: () => Promise<{ status: number; body: string }> = invalidGrant): ConsumeGateDeps => ({
+      slots, now: () => NOW,
+      withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn(),
+      postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return answer(); },
+    });
+    const refuseStrike = (): void => {
+      const db = openStoreConnection(dbPath);
+      try {
+        db.exec(`CREATE TRIGGER fixture_refuse_strike BEFORE UPDATE OF dead ON claude_slots WHEN NEW.dead = 1
+          BEGIN SELECT RAISE(ABORT, 'fixture store refuses'); END`);
+      } finally { db.close(); }
+    };
+    return { dbPath, backend, connect, gate, posted, refuseStrike };
+  }
+
+  it('strikes the slot on invalid_grant, and the next consume sends nothing', async () => {
+    const f = storeFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    const first = await consumeClaudeSlot(f.gate(slots), { accountId: 'account-a', snapshot: credential('rt1') });
+    assert.equal(first.kind, 'dead');
+    assert.deepEqual([f.connect().getSlot('account-a')?.dead, f.connect().getSlot('account-a')?.deadReason], [true, 'invalid_grant']);
+    const again = await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') });
+    assert.equal(again.kind, 'held');
+    assert.deepEqual(f.posted, ['refresh-rt1']);
+  });
+
+  it('keeps the rejected token held when the strike cannot be stored', async () => {
+    const f = storeFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    f.refuseStrike();
+    assert.equal((await consumeClaudeSlot(f.gate(slots), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'dead');
+    assert.equal(f.connect().getSlot('account-a')?.dead, false);
+    assert.equal((await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'held');
+    assert.deepEqual(f.posted, ['refresh-rt1']);
+    const doctor = claudeRefreshHoldCheck(f.dbPath, 'cutover');
+    assert.equal(doctor.level, 'WARN');
+    assert.match(doctor.message, /held: account-a;/);
+  });
+
+  it('does not strike a slot whose login moved on during the POST', async () => {
+    const f = storeFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    const result = await consumeClaudeSlot(f.gate(slots, async () => {
+      await slots.writeSlot('account-a', credential('rt2'), { cause: 'fixture' });
+      return invalidGrant();
+    }), { accountId: 'account-a', snapshot: credential('rt1') });
+    assert.equal(result.kind, 'dead');
+    assert.equal(f.connect().getSlot('account-a')?.dead, false);
+  });
+
+  it('does not strike a slot whose stored login moved on ahead of its row during the POST', async () => {
+    const f = storeFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    await consumeClaudeSlot(f.gate(slots, async () => {
+      await f.backend.set(qlbKeychainService('anthropic', 'account-a'), QLB_KEYCHAIN_ACCOUNT, credential('rt2'));
+      return invalidGrant();
+    }), { accountId: 'account-a', snapshot: credential('rt1') });
+    assert.equal(f.connect().getSlot('account-a')?.dead, false);
+  });
+
+  it('strikes a slot that has no refresh token, without a POST', async () => {
+    const f = storeFixture();
+    const slots = f.connect();
+    const tokenless = buildCredential('tokenless', { refreshToken: '', expiresAt: NOW - 1 });
+    await slots.createSlot({ accountId: 'account-a', credential: tokenless, source: 'cswap-import' });
+    const result = await consumeClaudeSlot(f.gate(slots), { accountId: 'account-a', snapshot: tokenless });
+    assert.equal(result.kind, 'dead');
+    assert.deepEqual([f.connect().getSlot('account-a')?.dead, f.connect().getSlot('account-a')?.deadReason], [true, 'no_refresh_token']);
+    assert.deepEqual(f.posted, []);
   });
 });
 
