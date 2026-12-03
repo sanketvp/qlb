@@ -10,7 +10,9 @@ alive() {
   [ -f "$INFO" ] || return 1
   local tok
   tok=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['token'])" "$INFO" 2>/dev/null) || return 1
-  curl -fsS -m 2 -H "Authorization: Bearer $tok" "http://127.0.0.1:$PORT/qlb/health" >/dev/null 2>&1
+  local code
+  code=$(curl -q -sS -m 2 --noproxy '*' -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $tok" "http://127.0.0.1:$PORT/qlb/health" 2>/dev/null) || return 1
+  [[ $code == 2?? ]]
 }
 
 if ! alive; then
