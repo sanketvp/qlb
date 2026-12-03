@@ -353,15 +353,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
             }, fn)),
           }, { accountId: inactiveId, snapshot: credential });
           if (consumed.kind === 'dead') {
-            let strike: 'struck' | 'already-dead' | 'lineage-moved' = 'lineage-moved';
-            if (consumed.consumedFp) {
-              try {
-                strike = await deps.slots.strikeDead(inactiveId, { reason: consumed.deadReason ?? 'invalid_grant', struckFp: consumed.consumedFp, ts: nowS * 1000 });
-              } catch { /* a failed strike is not a durable dead mark */ }
-            }
             record(inactiveId, previous, null, undefined, 'consume-dead', false);
             skipped = true;
-            if (strike === 'lineage-moved') { /* keep the slot eligible after ordinary failure backoff */ }
           } else if (consumed.kind === 'consume-gate-unpersisted') {
             // Like cc-switch, the successor is lost; refuse durably and defer retrying its spent predecessor until the hold ends.
             deps.store.recordClaudeSwitchRefusal({ from: activeId, to: inactiveId, trigger: 'auto', reason: 'freshen-consume-gate-unpersisted', injected: false, attempt: `poll-freshen-${inactiveId}-${nowS}`, now: nowS * 1000 });

@@ -139,9 +139,10 @@ export interface ClaudeSlotStrike {
 export interface ClaudeSpendRecord {
   fp: string;
   at: number;
+  rejected?: true;
 }
 
-export type ClaudeSpendStart = { kind: 'recorded' } | { kind: 'held'; at: number } | { kind: 'unreadable' };
+export type ClaudeSpendStart = { kind: 'recorded' } | { kind: 'held'; at: number } | { kind: 'rejected' } | { kind: 'unreadable' };
 
 type ClaudeSpendState = { kind: 'absent' } | ({ kind: 'sent' } & ClaudeSpendRecord) | { kind: 'unreadable' };
 
@@ -158,17 +159,19 @@ function readClaudeSpend(row: ConfigRow): ClaudeSpendState {
   if (row === undefined) return { kind: 'absent' };
   let parsed: unknown;
   try { parsed = typeof row.value === 'string' ? JSON.parse(row.value) : null; } catch { return { kind: 'unreadable' }; }
-  if (typeof parsed !== 'object' || parsed === null || Object.keys(parsed).sort().join() !== 'at,fp') return { kind: 'unreadable' };
-  const { fp, at } = parsed as Record<string, unknown>;
+  if (typeof parsed !== 'object' || parsed === null) return { kind: 'unreadable' };
+  const keys = Object.keys(parsed).sort().join();
+  const { fp, at, rejected } = parsed as Record<string, unknown>;
+  if (keys !== 'at,fp' && !(keys === 'at,fp,rejected' && rejected === true)) return { kind: 'unreadable' };
   return typeof fp === 'string' && SPENT_LINEAGE.test(fp) && typeof at === 'number' && Number.isInteger(at) && at >= 0 && at <= LATEST_DATE_MS
-    ? { kind: 'sent', fp, at }
+    ? { kind: 'sent', fp, at, ...(rejected === true ? { rejected } : {}) }
     : { kind: 'unreadable' };
 }
 
 export function spendHoldWarning(accountId: string, start: Exclude<ClaudeSpendStart, { kind: 'recorded' }>): string {
-  return start.kind === 'held'
-    ? `Claude refresh held for account ${accountId}: its refresh token was sent at ${new Date(start.at).toISOString()} with no known answer, so it is not sent again`
-    : `Claude refresh held for account ${accountId}: its spend record cannot be read, so no refresh token is sent until the account is logged in again`;
+  if (start.kind === 'held') return `Claude refresh held for account ${accountId}: its refresh token was sent at ${new Date(start.at).toISOString()} with no known answer, so it is not sent again`;
+  if (start.kind === 'rejected') return `Claude refresh held for account ${accountId}: Anthropic rejected its refresh token, so it is not sent again`;
+  return `Claude refresh held for account ${accountId}: its spend record cannot be read, so no refresh token is sent until the account is logged in again`;
 }
 
 export type ClaudeSpendHold = 'none' | 'held' | 'unreadable';
@@ -183,6 +186,7 @@ export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
   clearSpend(accountId: string, fp: string): boolean;
+  rejectSpend(accountId: string, fp: string): boolean;
   spendUnreadable(accountId: string): boolean;
   lineageNamed(accountId: string, fingerprint: string): boolean;
   dropSpend(accountId: string): void;
@@ -237,13 +241,20 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
 
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart {
     const sent = this.spends.get(accountId);
-    if (sent?.fp === record.fp) return { kind: 'held', at: sent.at };
+    if (sent?.fp === record.fp) return sent.rejected ? { kind: 'rejected' } : { kind: 'held', at: sent.at };
     this.spends.set(accountId, { ...record });
     return { kind: 'recorded' };
   }
 
   clearSpend(accountId: string, fp: string): boolean {
     return this.spends.get(accountId)?.fp === fp && this.spends.delete(accountId);
+  }
+
+  rejectSpend(accountId: string, fp: string): boolean {
+    const sent = this.spends.get(accountId);
+    if (sent?.fp !== fp) return false;
+    this.spends.set(accountId, { ...sent, rejected: true });
+    return true;
   }
 
   spendUnreadable(): boolean { return false; }
@@ -518,7 +529,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
         return;
       }
       if (current.kind === 'sent' && current.fp === record.fp) {
-        start = { kind: 'held', at: current.at };
+        start = current.rejected ? { kind: 'rejected' } : { kind: 'held', at: current.at };
         return;
       }
       this.db.prepare(`INSERT INTO config (key, value) VALUES (?, ?)
@@ -536,6 +547,18 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       cleared = true;
     });
     return cleared;
+  }
+
+  rejectSpend(accountId: string, fp: string): boolean {
+    let marked = false;
+    this.transaction(() => {
+      const current = this.spendState(accountId);
+      if (current.kind !== 'sent' || current.fp !== fp) return;
+      const record: ClaudeSpendRecord = { fp, at: current.at, rejected: true };
+      this.db.prepare('UPDATE config SET value = ? WHERE key = ?').run(JSON.stringify(record), claudeSpendKey(accountId));
+      marked = true;
+    });
+    return marked;
   }
 
   spendUnreadable(accountId: string): boolean {
@@ -1053,6 +1076,13 @@ export class ClaudeSlots {
     assertSlotId(accountId);
     return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
       this.options.repository.clearSpend(accountId, fp),
+    ));
+  }
+
+  async rejectSpend(accountId: string, fp: string): Promise<boolean> {
+    assertSlotId(accountId);
+    return this.withSlotWrite(accountId, () => this.options.repository.withWriteTransaction(async () =>
+      this.options.repository.rejectSpend(accountId, fp),
     ));
   }
 

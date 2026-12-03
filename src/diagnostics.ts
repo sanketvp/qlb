@@ -80,6 +80,7 @@ import { journalInProgressCheck } from './checks/journal-in-progress';
 import { journalOrphanedCheck } from './checks/journal-orphaned';
 import { claudeUnclaimedCheck } from './checks/claude-unclaimed';
 import { claudeRefreshHoldCheck } from './checks/claude-refresh-hold';
+import { claudeOutgoingBackupCheck } from './checks/claude-outgoing-backup';
 import { claudeOutgoingIdentityCheck } from './checks/claude-outgoing-identity';
 import { claudeOutgoingLineageCheck } from './checks/claude-outgoing-lineage';
 import { claudeUnpersistedTokenCheck } from './checks/claude-unpersisted-token';
@@ -943,6 +944,7 @@ export async function doctorQlb(
   checks.push(claudeRefreshHoldCheck(config.dbPath, phase));
   checks.push(claudeOutgoingLineageCheck(config.dbPath, phase));
   checks.push(claudeOutgoingIdentityCheck(config.dbPath, phase));
+  checks.push(claudeOutgoingBackupCheck(config.dbPath, phase));
   checks.push(claudeVersionDriftCheck(
     recordedConfig.get('sentinel.claudeCodeVersion') ?? null,
     options.claudeVersionRunner,
