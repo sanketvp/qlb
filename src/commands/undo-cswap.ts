@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { credentialFingerprint, type HttpRequestDescription } from '../anthropic-oauth';
+import { credentialFingerprint, sendClaudeRequest, type HttpRequestDescription } from '../anthropic-oauth';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
@@ -191,13 +191,8 @@ function drainMessage(error: CswapUndoDrainError): string {
   return [pids, locks].filter(Boolean).join('; ') || 'drain did not clear';
 }
 
-async function productionProfileRequest(request: HttpRequestDescription): Promise<ResyncProfileResponse> {
-  const response = await fetch(request.url, {
-    method: request.method,
-    headers: request.headers,
-    ...(request.body === undefined ? {} : { body: request.body }),
-    signal: AbortSignal.timeout(request.timeoutMs),
-  });
+export async function productionProfileRequest(request: HttpRequestDescription): Promise<ResyncProfileResponse> {
+  const response = await sendClaudeRequest(fetch, request);
   return { status: response.status, body: await response.text() };
 }
 
