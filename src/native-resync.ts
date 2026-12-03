@@ -530,6 +530,8 @@ export function createNativeCredentialReader(opts: {
       if (provider === 'anthropic') {
         const raw = readIfPresent(opts.poolFilePath) ?? readIfPresent(preQlbPath(opts.poolFilePath));
         if (raw === null) return null;
+        const pool = asRecord(JSON.parse(raw));
+        if (Array.isArray(pool?.accounts) && pool.accounts.length === 0) return null;
         const { accounts } = parsePoolFile(raw);
         const acct = accounts.find((a) => a.id === accountId);
         return acct?.grant ?? null;
@@ -543,6 +545,8 @@ export function createNativeCredentialReader(opts: {
         const raw = readIfPresent(opts.authJsonPath);
         if (raw === null) return null;
         const authJsonKey = genericAuthJsonKey(provider, migration?.detail_json);
+        const document = asRecord(JSON.parse(raw));
+        if (document !== null && document[authJsonKey] === undefined) return null;
         const parsed = parseAuthJsonGrant(raw, authJsonKey);
         if (isPiPlaceholder(parsed)) return null;
         const matches = provider === 'openai-codex'
