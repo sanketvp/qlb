@@ -254,6 +254,8 @@ describe('Anthropic gate 401 recovery (K6b)', () => {
       { outcome: { outcome: 'failed', reason: 'foreign-credential' }, expected: false },
       { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: 'sha256:fixture' }, expected: true },
       { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: null }, expected: false },
+      { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: 'sha256:fixture' }, expected: false },
+      { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: null }, expected: false },
       { outcome: { outcome: 'deferred', deferReason: 'locks-held' }, expected: false },
       { outcome: { outcome: 'refused', reason: 'store-unmirrored' }, expected: false },
     ];
@@ -282,6 +284,20 @@ describe('Anthropic gate 401 recovery holds its claim only after a refresh POST'
     assert.equal(second.code, 0);
     assert.equal(posts, 1);
     assert.equal(JSON.parse(second.stdout[0]!).token, 'access-issued');
+    f.store.close();
+  });
+
+  it('a credential without a refresh token is struck with no POST and leaves no claim', async () => {
+    const f = await fixture();
+    const bare = JSON.stringify({ claudeAiOauth: { accessToken: 'access-bare', expiresAt: NOW + 60 * 60_000 } });
+    await f.slots.writeSlot('account-a', bare, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    await f.backend.set(f.live.paths.keychainService, f.live.account, bare);
+    let posts = 0;
+    const result = await run(f, accessFingerprint('access-bare'), undefined, { postRefresh: async () => { posts += 1; return issued; } });
+    assert.deepEqual(result.stderr, ['relogin-needed']);
+    assert.equal(posts, 0);
+    assert.equal(f.slots.getSlot('account-a')?.dead, true);
+    assert.equal(f.store.getConfig('pi.anthropic.forced401'), null);
     f.store.close();
   });
 
