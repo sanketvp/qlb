@@ -183,6 +183,7 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
         return { kind: 'transient', consumedFp };
       }
       const spend = await deps.slots.beginSpend(input.accountId, consumedFp, now());
+      if (spend.kind === 'rejected') return markDead('invalid_grant');
       if (spend.kind !== 'recorded') {
         warn(spendHoldWarning(input.accountId, spend));
         return { kind: 'held', consumedFp };
@@ -198,7 +199,10 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       } catch { return { kind: 'transient', consumedFp }; }
       try { issuedAt = now(); } catch { /* Preserve the safe pre-POST fallback. */ }
       const classified = classifyRefreshResponse(response.status, response.body, request.refreshToken);
-      if (classified.kind === 'dead') return markDead('invalid_grant');
+      if (classified.kind === 'dead') {
+        await deps.slots.rejectSpend(input.accountId, consumedFp).catch(() => false);
+        return markDead('invalid_grant');
+      }
       if (classified.kind === 'invalid_client') return { kind: 'systemic', consumedFp };
       if (classified.kind !== 'success') return { kind: 'transient', consumedFp };
       const issued = refreshedCredential(reread.credential, classified, issuedAt);
