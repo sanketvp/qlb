@@ -1496,17 +1496,18 @@ describe('Codex target freshen — C6-12b', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  it('a slot whose document is another account is refused without a POST (C6-12b r1)', async () => {
+  it('a slot whose document is another account is refused slot-malformed without a POST (C6-12b r1)', async () => {
     const h = freshenHarness(9 * 60_000);
     try {
       const other = freshenDocument(h.now + 9 * 60_000);
       other.tokens = { ...other.tokens!, id_token: freshenJwt({ 'https://api.openai.com/auth': { chatgpt_user_id: 'someone-else', chatgpt_account_id: 'account' } }) };
-      assert.deepEqual(await h.run({ slots: { ...h.slots, readSlot: () => ({ document: other, fingerprint: codexFingerprint(other) }) } }), { kind: 'refused', reason: 'target-freshen-slot-removed' });
+      assert.deepEqual(await h.run({ slots: { ...h.slots, readSlot: () => ({ document: other, fingerprint: codexFingerprint(other) }) } }), { kind: 'refused', reason: 'target-freshen-slot-malformed' });
       assert.equal(h.posts(), 0);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
   for (const [label, error, reason] of [
+    ['a malformed stored document', new Error('stored Codex document is malformed'), 'target-freshen-slot-malformed'],
     ['a transient Keychain error', new Error('keychain get failed: transient'), 'target-freshen-transient'],
     ['a missing item', new Error('keychain get failed for service=qlb:openai-codex:account: item not found'), 'target-freshen-slot-removed'],
     ['macOS status 44', Object.assign(new Error('keychain get failed: The specified item could not be found in the keychain.'), { status: 44 }), 'target-freshen-slot-removed'],
