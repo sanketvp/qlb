@@ -627,6 +627,7 @@ describe('Claude active usage fetch (K6-4)', () => {
       [{ outcome: 'unpersisted', working, successorFailure: 'unable to persist refresh successor' }, { sentinel: 'token-expired', unpersisted: true }],
       [{ outcome: 'failed', reason: 'refresh-failed' }, { error: 'refresh-failed' }],
       [{ outcome: 'failed', reason: 'invalid_client' }, { error: 'invalid_client' }],
+      [{ outcome: 'failed', reason: 'refresh-not-sent' }, { error: 'refresh-failed' }],
       [{ outcome: 'failed', reason: 'foreign-credential' }, { sentinel: 'foreign-credential' }],
       [{ outcome: 'dead', reason: 'invalid_grant', struckFp: null }, { sentinel: 'relogin-needed', error: 'invalid_grant' }],
       [{ outcome: 'dead', reason: 'no_refresh_token', struckFp: null }, { sentinel: 'relogin-needed', error: 'no_refresh_token' }],
@@ -1362,7 +1363,7 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
       let posts = 0;
       const result = await refresh(fixture, { postRefresh: async () => { posts += 1; return issued; } });
       assert.equal(posts, 0);
-      assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-failed' });
+      assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-not-sent' });
       assert.equal((await fixture.slots.readSlot('account-a', { fresh: true })).credential, credential('slot'));
       assert.equal(await fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user'), credential('slot'));
       assert.deepEqual(await ClaudeSlots.listUnclaimedStashIndex(join(fixture.liveOptions.home, 'unclaimed')), []);
@@ -1374,10 +1375,23 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
     Object.assign(fixture.backend, { assertHelperUsable: refusals['the helper refuses'] });
     let posts = 0;
     const post = async () => { posts += 1; return issued; };
-    assert.deepEqual(await refresh(fixture, { postRefresh: post }), { outcome: 'failed', reason: 'refresh-failed' });
+    assert.deepEqual(await refresh(fixture, { postRefresh: post }), { outcome: 'failed', reason: 'refresh-not-sent' });
     Object.assign(fixture.backend, { assertHelperUsable: () => {} });
     assert.equal((await refresh(fixture, { postRefresh: post })).outcome, 'posted');
     assert.equal(posts, 1);
+  });
+
+  it('reports a usage fetch the helper probe stopped as refresh-failed, with no POST and no usage GET', async () => {
+    const fixture = await refreshFixture();
+    Object.assign(fixture.backend, { assertHelperUsable: refusals['the helper refuses'] });
+    let calls = 0;
+    const result = await fetchActiveUsage({
+      ...fixture.deps,
+      postRefresh: async () => { calls += 1; return issued; },
+      getUsage: async () => { calls += 1; return { status: 200, body: '{}' }; },
+    }, { accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a', creds: credential('slot'), degraded: false });
+    assert.deepEqual(result, { error: 'refresh-failed' });
+    assert.equal(calls, 0);
   });
 
   it('probes the helper before the POST and refreshes when it is usable', async () => {
@@ -1388,6 +1402,31 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
     assert.equal(result.outcome, 'posted');
     assert.deepEqual(calls.slice(0, 2), ['helper', 'post']);
   });
+});
+
+describe('Claude active refresh reports every exit before the POST as refresh-not-sent', () => {
+  const unsent: Record<string, { oauth: Record<string, unknown>; strikeDead?: () => Promise<never> }> = {
+    'a refresh token that is not a string': { oauth: { accessToken: 'access-odd', refreshToken: 42 } },
+    'no refresh token and a strike that throws': {
+      oauth: { accessToken: 'access-bare' },
+      strikeDead: async () => { throw new Error('fixture strike failure'); },
+    },
+  };
+
+  for (const [name, { oauth, strikeDead }] of Object.entries(unsent)) {
+    it(name, async () => {
+      const fixture = await refreshFixture();
+      const blob = JSON.stringify({ claudeAiOauth: oauth });
+      await fixture.slots.writeSlot('account-a', blob, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+      await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', blob);
+      if (strikeDead) Object.assign(fixture.slots, { strikeDead });
+      let posts = 0;
+      const result = await refresh(fixture, { postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } }, { creds: blob });
+      assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-not-sent' });
+      assert.equal(posts, 0);
+      assert.equal(fixture.store.getConfig('claude.spend.account-a'), null);
+    });
+  }
 });
 
 describe('Claude active refresh orders the live login and the slot by lineage, never by expiry (SAN-270)', () => {

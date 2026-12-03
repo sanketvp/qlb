@@ -522,6 +522,7 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
       { outcome: { outcome: 'stashed', working }, code: 1, error: 'token-expired' },
       { outcome: { outcome: 'unpersisted', working, successorFailure: 'fixture' }, code: 1, error: 'token-expired' },
       { outcome: { outcome: 'failed', reason: 'refresh-failed' }, code: 1, error: 'refresh-failed' },
+      { outcome: { outcome: 'failed', reason: 'refresh-not-sent' }, code: 1, error: 'refresh-failed' },
       { outcome: { outcome: 'failed', reason: 'invalid_client' }, code: 1, error: 'invalid-client' },
       { outcome: { outcome: 'failed', reason: 'foreign-credential' }, code: 1, error: 'foreign-credential' },
       { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: null }, code: 1, error: 'relogin-needed' },

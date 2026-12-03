@@ -65,14 +65,15 @@ async function fixture(): Promise<Fixture> {
 async function run(
   f: Fixture,
   retryAfter401Fp: string,
-  refresh: NonNullable<AnthropicGateDeps['refresh']>,
+  refresh: AnthropicGateDeps['refresh'],
+  overrides: Partial<AnthropicGateDeps> = {},
 ): Promise<{ code: number; stdout: string[]; stderr: string[] }> {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const gate = createAnthropicGate({
     store: f.store, slots: f.slots, live: f.live, env: f.env, now: () => NOW,
     readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
-    verdicts: new ProbeVerdictMemo(), refresh,
+    verdicts: new ProbeVerdictMemo(), ...(refresh ? { refresh } : {}), ...overrides,
   });
   const code = await runPiGate('anthropic', {
     dbPath: f.dbPath, env: f.env, deliver: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
@@ -249,12 +250,66 @@ describe('Anthropic gate 401 recovery (K6b)', () => {
       { outcome: { outcome: 'unpersisted', working, successorFailure: 'fixture' }, expected: true },
       { outcome: { outcome: 'failed', reason: 'refresh-failed' }, expected: true },
       { outcome: { outcome: 'failed', reason: 'invalid_client' }, expected: true },
+      { outcome: { outcome: 'failed', reason: 'refresh-not-sent' }, expected: false },
       { outcome: { outcome: 'failed', reason: 'foreign-credential' }, expected: false },
       { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: 'sha256:fixture' }, expected: true },
       { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: null }, expected: false },
+      { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: 'sha256:fixture' }, expected: false },
+      { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: null }, expected: false },
       { outcome: { outcome: 'deferred', deferReason: 'locks-held' }, expected: false },
       { outcome: { outcome: 'refused', reason: 'store-unmirrored' }, expected: false },
     ];
     for (const entry of cases) assert.equal(startedPost(entry.outcome), entry.expected, entry.outcome.outcome);
+  });
+});
+
+describe('Anthropic gate 401 recovery holds its claim only after a refresh POST', () => {
+  const issued = { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+
+  it('a Keychain helper failure sends no POST, writes no spend row and lets a different fingerprint recover at once', async () => {
+    const f = await fixture();
+    let posts = 0;
+    const postRefresh = async () => { posts += 1; return issued; };
+    Object.assign(f.backend, { assertHelperUsable: () => { throw new Error('keychain helper signature mismatch'); } });
+    const first = await run(f, accessFingerprint('access-slot'), undefined, { postRefresh });
+    assert.equal(first.code, 1);
+    assert.match(first.stderr.join('\n'), /refresh-failed/);
+    assert.equal(posts, 0);
+    assert.equal(f.store.getConfig('claude.spend.account-a'), null);
+    assert.equal(f.store.getConfig('pi.anthropic.forced401'), null);
+
+    Object.assign(f.backend, { assertHelperUsable: () => {} });
+    await f.backend.set(f.live.paths.keychainService, f.live.account, credentialWithTokens('access-second', 'refresh-slot', NOW + 60 * 60_000));
+    const second = await run(f, accessFingerprint('access-second'), undefined, { postRefresh });
+    assert.equal(second.code, 0);
+    assert.equal(posts, 1);
+    assert.equal(JSON.parse(second.stdout[0]!).token, 'access-issued');
+    f.store.close();
+  });
+
+  it('a credential without a refresh token is struck with no POST and leaves no claim', async () => {
+    const f = await fixture();
+    const bare = JSON.stringify({ claudeAiOauth: { accessToken: 'access-bare', expiresAt: NOW + 60 * 60_000 } });
+    await f.slots.writeSlot('account-a', bare, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+    await f.backend.set(f.live.paths.keychainService, f.live.account, bare);
+    let posts = 0;
+    const result = await run(f, accessFingerprint('access-bare'), undefined, { postRefresh: async () => { posts += 1; return issued; } });
+    assert.deepEqual(result.stderr, ['relogin-needed']);
+    assert.equal(posts, 0);
+    assert.equal(f.slots.getSlot('account-a')?.dead, true);
+    assert.equal(f.store.getConfig('pi.anthropic.forced401'), null);
+    f.store.close();
+  });
+
+  it('a refresh POST that times out keeps the claim and its spend row', async () => {
+    const f = await fixture();
+    const fp = accessFingerprint('access-slot');
+    let posts = 0;
+    const result = await run(f, fp, undefined, { postRefresh: async () => { posts += 1; throw new Error('fixture timeout'); } });
+    assert.equal(result.code, 1);
+    assert.equal(posts, 1);
+    assert.equal((JSON.parse(f.store.getConfig('pi.anthropic.forced401') ?? 'null') as { fp?: unknown } | null)?.fp, fp);
+    assert.notEqual(f.store.getConfig('claude.spend.account-a'), null);
+    f.store.close();
   });
 });
