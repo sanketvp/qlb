@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { claudeOutgoingBackupCheck } from '../src/checks/claude-outgoing-backup';
 import { claudeOutgoingIdentityCheck } from '../src/checks/claude-outgoing-identity';
 import { claudeOutgoingLineageCheck } from '../src/checks/claude-outgoing-lineage';
 import { openStore } from '../src/store';
@@ -128,5 +129,36 @@ describe('qlb doctor claude:outgoing-identity', () => {
     fx.close();
     assert.equal(claudeOutgoingIdentityCheck(fx.dbPath, 'pre-cutover').level, 'N/A');
     assert.equal(claudeOutgoingIdentityCheck(fx.dbPath, 'unknown').level, 'WARN');
+  });
+});
+
+describe('qlb doctor claude:outgoing-backup', () => {
+  it('names each live account whose switch away failed while saving its login, with its remedy', () => {
+    const fx = fixture({ id: 'acct-a' }, { id: 'acct-b' }, { id: 'acct-c' });
+    fx.switchRow(T, 'acct-a', 'failed', 'outgoing-backup-failed');
+    fx.switchRow(T, 'acct-b', 'failed', 'republish:outgoing-backup-failed');
+    fx.switchRow(T, 'acct-c', 'failed', 'switch-failed');
+    fx.close();
+    const row = claudeOutgoingBackupCheck(fx.dbPath, 'cutover');
+    assert.equal(row.name, 'claude:outgoing-backup');
+    assert.equal(row.level, 'WARN');
+    assert.match(row.message, /: acct-a, acct-b;/);
+    assert.match(row.message, /then switch again$/);
+    assert.doesNotMatch(row.message, /acct-c/);
+    assert.doesNotMatch(claudeOutgoingLineageCheck(fx.dbPath, 'cutover').message, /acct-a|acct-b/);
+  });
+
+  it('passes once a later switch away succeeds', () => {
+    const fx = fixture({ id: 'acct-a' });
+    fx.switchRow(T, 'acct-a', 'failed', 'outgoing-backup-failed');
+    fx.switchRow(T, 'acct-a', 'ok');
+    fx.close();
+    assert.equal(claudeOutgoingBackupCheck(fx.dbPath, 'cutover').level, 'PASS');
+  });
+
+  it('is not applicable before cutover', () => {
+    const fx = fixture();
+    fx.close();
+    assert.equal(claudeOutgoingBackupCheck(fx.dbPath, 'pre-cutover').level, 'N/A');
   });
 });
