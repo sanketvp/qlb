@@ -171,7 +171,9 @@ def bypass_proxy_for_loopback(env: dict[str, str]) -> None:
         for entry in env.get(name, "").split(",")
         if entry.strip()
     ]
-    env["NO_PROXY"] = env["no_proxy"] = ",".join(dict.fromkeys(entries + ["127.0.0.1"]))
+    if "*" not in entries:
+        entries.append("127.0.0.1")
+    env["NO_PROXY"] = env["no_proxy"] = ",".join(dict.fromkeys(entries))
 
 
 def lease_dir(home: str) -> str:
