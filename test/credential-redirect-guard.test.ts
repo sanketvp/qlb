@@ -31,6 +31,17 @@ describe('every fetch in src/ and extensions/ refuses to follow redirects on its
     assert.deepEqual(followingFetchLines("await (deps.fetchFn ?? fetch)(url, { headers: h });"), [1]);
     assert.deepEqual(followingFetchLines("await fetch(url, { method: 'POST', body: JSON.stringify({ refresh_token: t }), redirect: 'manual' });"), []);
     assert.deepEqual(followingFetchLines("await fetchWithinOrigin(fetch, { url, method: 'GET', headers });"), []);
+    assert.deepEqual(followingFetchLines("await fetch(url, {\n  headers: h,\n  // redirect: 'manual'\n});"), [1]);
+    assert.deepEqual(followingFetchLines("await fetch(url, { headers: h /* redirect: 'manual' */ });"), [1]);
+    assert.deepEqual(followingFetchLines("await (0, fetch)(url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines("await globalThis['fetch'](url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines("await globalThis.fetch(url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines("await fetch(url, { headers: { x: '(' } });\nconst o = { redirect: 'manual' };"), [1]);
+    assert.deepEqual(followingFetchLines("const f = fetch;\nawait f(url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines("await fetch(`${base}(`, { redirect: 'manual' });"), []);
+    assert.deepEqual(followingFetchLines("const re = /\\(/;\nawait fetch(url, { redirect: 'manual' });"), []);
+    assert.deepEqual(followingFetchLines("type F = typeof fetch;\nconst fetchFn = deps.fetchFn ?? fetch;\nconst g = deps.fetchFn ?? (fetch as unknown as G);"), [3]);
+    assert.deepEqual(followingFetchLines("const fetchFn = deps.fetchFn ?? (fetch as unknown as G);\nawait sendClaudeRequest(fetch, d);\nawait fetchWithinOrigin(deps.fetchFn ?? fetch, r);"), []);
   });
 
   it('finds no such fetch: credentialed requests go through fetchWithinOrigin or set redirect: manual', () => {

@@ -12,6 +12,7 @@ import { createOpenRouterAdapter } from '../src/adapters/openrouter';
 import { xaiAdapter } from '../src/adapters/xai';
 import { CODEX_BACKEND_URL, sendCodexRequestDefault } from '../src/codex-gate';
 import { config } from '../src/config';
+import { fetchWithinOrigin } from '../src/credentialed-fetch';
 import { defaultRehearseFn } from '../src/migration';
 import { openStore, setStoreForTests } from '../src/store';
 import { KIMI_USAGE_URL, probeKimiCodingUsage } from '../src/usage/kimi-coding';
@@ -172,28 +173,81 @@ const CALLERS: Caller[] = [
   },
 ];
 
-describe('a same-origin redirect whose body never ends', () => {
-  it('does not stall the kimi-coding usage probe, which has no timeout', async () => {
+async function neverEnding(status: number, location: (origin: string) => string): Promise<{ origin: string; seen: Seen[]; stop(): Promise<void> }> {
+  const seen: Seen[] = [];
+  const server = createServer((request, response) => {
+    seen.push({ line: `${request.method} ${request.url}`, authorization: request.headers.authorization });
+    request.resume();
+    response.writeHead(status, { Location: location(origin) }).write('moved');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    origin,
+    seen,
+    stop: async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+const UNBOUNDED_CALLERS: Array<{ name: string; url: string; run(fetchFn: typeof fetch): Promise<unknown> }> = [
+  {
+    name: 'kimi-coding usage probe', url: KIMI_USAGE_URL,
+    run: (fetchFn) => probeKimiCodingUsage({ access: 'fixture-access', fetchFn }),
+  },
+  {
+    name: 'codex gate G1', url: CODEX_BACKEND_URL,
+    run: (fetchFn) => {
+      const home = mkdtempSync(join(tmpdir(), 'qlb-credential-redirect-codex-'));
+      writeFixture(join(home, 'auth.json'), JSON.stringify(codexAuth));
+      process.env.CODEX_HOME = home;
+      globalThis.fetch = fetchFn;
+      return sendCodexRequestDefault({ model: 'fixture' }, 'G1-1');
+    },
+  },
+];
+
+const SHAPES = [
+  { name: 'cross-origin 302', status: 302, location: () => 'http://127.0.0.2:9/landed' },
+  { name: 'same-origin 307', status: 307, location: (origin: string) => `${origin}/landed` },
+];
+
+describe('a returned 3xx whose body never ends', { concurrency: true }, () => {
+  for (const caller of UNBOUNDED_CALLERS) {
+    for (const shape of SHAPES) {
+      it(`${caller.name} settles within its deadline on a ${shape.name}`, async () => {
+        const server = await neverEnding(shape.status, shape.location);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const stalled = new Promise<'stalled'>((resolve) => { timer = setTimeout(() => resolve('stalled'), 15_000); });
+          const settled = caller.run(routed(new URL(caller.url).origin, server)).then(() => 'settled' as const, () => 'settled' as const);
+          assert.equal(await Promise.race([settled, stalled]), 'settled');
+          assert.equal(server.seen.length, 1);
+        } finally {
+          clearTimeout(timer);
+          await server.stop();
+        }
+      });
+    }
+  }
+});
+
+describe('fetchWithinOrigin', () => {
+  it('returns a same-origin 302 whose Location carries userinfo instead of throwing', async () => {
     const seen: string[] = [];
     const server = createServer((request, response) => {
       seen.push(`${request.method} ${request.url}`);
-      if (request.url !== '/landed') {
-        response.writeHead(302, { Location: '/landed' }).write('moved');
-        return;
-      }
-      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ usage: {} }));
+      response.writeHead(302, { Location: `http://user:secret@${request.headers.host}/landed` }).end();
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     try {
-      let timer: NodeJS.Timeout | undefined;
-      const stalled = new Promise<'stalled'>((resolve) => { timer = setTimeout(() => resolve('stalled'), 5_000); });
-      const result = await Promise.race([probeKimiCodingUsage({ access: 'fixture-access', fetchFn: routed(new URL(KIMI_USAGE_URL).origin, { origin }) }), stalled]);
-      clearTimeout(timer);
-      assert.equal(result === 'stalled' ? result : result.status, 200);
-      assert.deepEqual(seen, [`GET ${new URL(KIMI_USAGE_URL).pathname}`, 'GET /landed']);
+      const response = await fetchWithinOrigin(realFetch, { url: `${origin}/start`, method: 'GET', headers: { Authorization: 'Bearer fixture' }, signal: AbortSignal.timeout(5_000) });
+      assert.equal(response.status, 302);
+      assert.deepEqual(seen, ['GET /start']);
     } finally {
-      server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
