@@ -139,7 +139,6 @@ export interface ClaudeSlotStrike {
 export interface ClaudeSpendRecord {
   fp: string;
   at: number;
-  /** Anthropic answered invalid_grant to this token. */
   rejected?: true;
 }
 
