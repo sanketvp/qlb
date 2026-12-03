@@ -1713,6 +1713,14 @@ describe('an unreadable native store is not an absent one', () => {
       assert.equal(await read('anthropic', 'acct-a'), null);
       assert.equal(await read('xai', ADAPTER_ACCOUNT_IDS.xai), null);
       assert.equal(await read('openrouter', ADAPTER_ACCOUNT_IDS.openrouter), null);
+
+      const loggedOut = join(dir, 'logged-out-auth.json');
+      writeFileSync(loggedOut, JSON.stringify({ 'kimi-coding': { type: 'oauth', access: 'kimi-a', refresh: 'kimi-r', expires: 9 } }));
+      const emptyPool = join(dir, 'empty-pool.json');
+      writeFileSync(emptyPool, JSON.stringify({ version: 1, accounts: [] }));
+      const readLoggedOut = createNativeCredentialReader({ poolFilePath: emptyPool, authJsonPath: loggedOut });
+      assert.equal(await readLoggedOut('xai', ADAPTER_ACCOUNT_IDS.xai), null);
+      assert.equal(await readLoggedOut('anthropic', 'acct-a'), null);
     });
   });
 
