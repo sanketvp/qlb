@@ -10,6 +10,7 @@ export interface RedirectableResponse {
   status: number;
   headers: { get(name: string): string | null };
   text(): Promise<string>;
+  body?: { cancel(): Promise<void> } | null;
 }
 
 export type ManualRedirectFetch<R extends RedirectableResponse> = (input: string, init: {
@@ -38,7 +39,7 @@ export async function fetchWithinOrigin<R extends RedirectableResponse>(fetchFn:
     if (request.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
     const next = URL.canParse(location, url) ? new URL(location, url) : null;
     if (next?.origin !== origin) return response;
-    await response.text();
+    await response.body?.cancel();
     url = next.href;
   }
 }
