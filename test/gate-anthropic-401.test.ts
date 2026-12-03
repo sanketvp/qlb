@@ -250,6 +250,7 @@ describe('Anthropic gate 401 recovery (K6b)', () => {
       { outcome: { outcome: 'unpersisted', working, successorFailure: 'fixture' }, expected: true },
       { outcome: { outcome: 'failed', reason: 'refresh-failed' }, expected: true },
       { outcome: { outcome: 'failed', reason: 'invalid_client' }, expected: true },
+      { outcome: { outcome: 'failed', reason: 'refresh-not-sent' }, expected: false },
       { outcome: { outcome: 'failed', reason: 'foreign-credential' }, expected: false },
       { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: 'sha256:fixture' }, expected: true },
       { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: null }, expected: false },
@@ -262,7 +263,6 @@ describe('Anthropic gate 401 recovery (K6b)', () => {
 
 describe('Anthropic gate 401 recovery holds its claim only after a refresh POST', () => {
   const issued = { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
-  const claimRow = (f: Fixture) => JSON.parse(f.store.getConfig('pi.anthropic.forced401') ?? 'null') as { fp?: unknown } | null;
 
   it('a Keychain helper failure sends no POST, writes no spend row and lets a different fingerprint recover at once', async () => {
     const f = await fixture();
@@ -292,7 +292,7 @@ describe('Anthropic gate 401 recovery holds its claim only after a refresh POST'
     const result = await run(f, fp, undefined, { postRefresh: async () => { posts += 1; throw new Error('fixture timeout'); } });
     assert.equal(result.code, 1);
     assert.equal(posts, 1);
-    assert.equal(claimRow(f)?.fp, fp);
+    assert.equal((JSON.parse(f.store.getConfig('pi.anthropic.forced401') ?? 'null') as { fp?: unknown } | null)?.fp, fp);
     assert.notEqual(f.store.getConfig('claude.spend.account-a'), null);
     f.store.close();
   });
