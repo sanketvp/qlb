@@ -220,44 +220,54 @@ function freePort(): Promise<number> {
   }));
 }
 
-describe('harness/claude native launch', () => {
-  it('keeps the loopback proxy out of any HTTP proxy the native child inherits', async () => {
-    const dir = tmp();
-    const received = join(dir, 'native-env.json');
-    const fakeQlb = join(dir, 'fake-qlb');
-    writeFileSync(fakeQlb, `#!/usr/bin/python3
+async function nativeEnv(proxyEnv: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+  const dir = tmp();
+  const received = join(dir, 'native-env.json');
+  const fakeQlb = join(dir, 'fake-qlb');
+  writeFileSync(fakeQlb, `#!/usr/bin/python3
 import json, os, sys
 info = sys.argv[sys.argv.index('--info-path') + 1]
 with open(info, 'w') as f: json.dump({'token': 'fake-token', 'pid': os.getpid(), 'lstart': '', 'startedBy': 'wrapper'}, f)
 `, { mode: 0o755 });
-    const fakeClaude = join(dir, 'fake-claude');
-    writeFileSync(fakeClaude, `#!/usr/bin/python3
+  const fakeClaude = join(dir, 'fake-claude');
+  writeFileSync(fakeClaude, `#!/usr/bin/python3
 import json, os, sys
 with open(sys.argv[sys.argv.index('--write-env') + 1], 'w') as f: json.dump(dict(os.environ), f)
 `, { mode: 0o755 });
-    const out = await run(PYTHON, [WRAPPER, '--write-env', received], cleanEnv({
-      QLB_HOME: dir,
-      QLB_BIN: fakeQlb,
-      QLB_CLAUDE_NATIVE: fakeClaude,
-      QLB_PROXY_INFO_PATH: join(dir, 'proxy.json'),
-      QLB_PROXY_PORT: String(await freePort()),
-      QLB_PLUGINS_DIR: join(dir, 'plugins'),
-      http_proxy: 'http://proxy.corp.example:3128',
-      HTTPS_PROXY: 'http://proxy.corp.example:3128',
-      NO_PROXY: 'internal.example',
-      no_proxy: 'other.example',
-    }));
-    assert.equal(out.code, 0, out.stdout + out.stderr);
-    const env = JSON.parse(readFileSync(received, 'utf8')) as NodeJS.ProcessEnv;
-    assert.equal(env.ANTHROPIC_BASE_URL?.startsWith('http://127.0.0.1:'), true);
+  const out = await run(PYTHON, [WRAPPER, '--write-env', received], cleanEnv({
+    QLB_HOME: dir,
+    QLB_BIN: fakeQlb,
+    QLB_CLAUDE_NATIVE: fakeClaude,
+    QLB_PROXY_INFO_PATH: join(dir, 'proxy.json'),
+    QLB_PROXY_PORT: String(await freePort()),
+    QLB_PLUGINS_DIR: join(dir, 'plugins'),
+    http_proxy: 'http://proxy.corp.example:3128',
+    HTTPS_PROXY: 'http://proxy.corp.example:3128',
+    ...proxyEnv,
+  }));
+  assert.equal(out.code, 0, out.stdout + out.stderr);
+  const env = JSON.parse(readFileSync(received, 'utf8')) as NodeJS.ProcessEnv;
+  assert.equal(env.ANTHROPIC_BASE_URL?.startsWith('http://127.0.0.1:'), true);
+  assert.equal(env.http_proxy, 'http://proxy.corp.example:3128');
+  assert.equal(env.HTTPS_PROXY, 'http://proxy.corp.example:3128');
+  return env;
+}
+
+describe('harness/claude native launch', () => {
+  it('keeps the loopback proxy out of any HTTP proxy the native child inherits', async () => {
+    const env = await nativeEnv({ NO_PROXY: 'internal.example', no_proxy: 'other.example' });
     for (const name of ['NO_PROXY', 'no_proxy']) {
       const entries = (env[name] ?? '').split(',');
       for (const host of ['127.0.0.1', 'internal.example', 'other.example']) {
         assert.ok(entries.includes(host), `${name}=${env[name]} lacks ${host}`);
       }
     }
-    assert.equal(env.http_proxy, 'http://proxy.corp.example:3128');
-    assert.equal(env.HTTPS_PROXY, 'http://proxy.corp.example:3128');
+  });
+
+  it('keeps an inherited NO_PROXY=* bypassing every host', async () => {
+    const env = await nativeEnv({ NO_PROXY: '*' });
+    assert.equal(env.NO_PROXY, '*');
+    assert.equal(env.no_proxy, '*');
   });
 });
 
