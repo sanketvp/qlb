@@ -45,6 +45,7 @@ export type CodexActiveInput =
 export type CodexActiveRefusalReason =
   | 'active-login-unset'
   | 'active-slot-missing'
+  | 'active-slot-malformed'
   | 'cswap-process-alive'
   | 'cswap-process-check-failed'
   | 'codex-process-check-failed'
@@ -599,6 +600,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
           deps.autoLog?.(`codex:unpersisted-token provider=openai-codex account=${active} at=${deps.now()}`);
           return finish({ status: 'unpersisted' });
         case 'slot-removed': return finish({ status: 'refused', reason: 'active-slot-missing' });
+        case 'slot-malformed': return finish({ status: 'refused', reason: 'active-slot-malformed' });
         case 'slot-split': return finish({ status: 'refused', reason: 'slot-split' });
         case 'switch-in-flight': return finish({ status: 'refused', reason: 'switch-in-flight' });
         // Not retried: only an owner clear lifts the latch.

@@ -33,6 +33,7 @@ const CONSUME_STATUSES: Record<CodexConsumeStatus, true> = {
   'stashed-lock-lost': true,
   'successor-unpersisted': true,
   'slot-removed': true,
+  'slot-malformed': true,
   'slot-split': true,
   'switch-in-flight': true,
   'stop-latched': true,

@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
+  codexSlotReadFailure,
   consumeCodexSlot,
   sendCodexRefresh,
   withCodexConsumeThenSwitchLocks,
@@ -8,10 +9,9 @@ import {
 } from '../codex-consume';
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import { codexRepairHint, readCodexSlotRow } from '../codex-repair';
-import { isCredentialNotFound } from '../credential-backends';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { codexIdentityParts, list, readCodexSwitchHistory, renewers } from '../codex-sessions';
-import { CodexSlots, isMalformedCodexSlot } from '../codex-slots';
+import { CodexSlots } from '../codex-slots';
 import { codexRecoveryFenceState } from '../codex-switch';
 import { codexSwitchJournalDir } from '../codex-switch-journal';
 import { ClaudeCodeLockTimeout } from '../cc-locks';
@@ -100,7 +100,7 @@ export async function runCodexRefreshCommand(args: string[], deps: CodexRefreshC
     error(result.message ?? 'codex refresh refused: switch-in-flight');
     return 3;
   }
-  if (result.status === 'slot-removed' && result.message) {
+  if ((result.status === 'slot-removed' || result.status === 'slot-malformed') && result.message) {
     error(result.message);
     return 3;
   }
@@ -145,17 +145,16 @@ export function readRefreshSnapshot(
   accountId: string,
   recorded: boolean,
 ): { ok: true; document: CodexAuthDocument } | { ok: false; result: CodexConsumeResult } {
-  const removed = (state: 'missing' | 'malformed') => ({ ok: false as const,
-    result: recorded ? { status: 'slot-removed' as const, message: codexRepairHint(accountId, state) } : { status: 'slot-removed' as const } });
+  const refused = (status: 'slot-removed' | 'slot-malformed') => ({ ok: false as const,
+    result: recorded ? { status, message: codexRepairHint(accountId, status === 'slot-removed' ? 'missing' : 'malformed') } : { status } });
   let document: CodexAuthDocument;
   try {
     document = slots.readSlot(accountId, { fresh: true }).document;
   } catch (error) {
-    if (isCredentialNotFound(error)) return removed('missing');
-    if (isMalformedCodexSlot(error)) return removed('malformed');
-    return { ok: false, result: { status: 'transient' } };
+    const failure = codexSlotReadFailure(error);
+    return failure === 'transient' ? { ok: false, result: { status: 'transient' } } : refused(failure);
   }
-  return hasCodexSlotIdentity(document, accountId) ? { ok: true, document } : removed('malformed');
+  return hasCodexSlotIdentity(document, accountId) ? { ok: true, document } : refused('slot-malformed');
 }
 
 async function execute(args: string[], ctx: CommandContext): Promise<number> {

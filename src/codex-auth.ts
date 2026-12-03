@@ -103,6 +103,13 @@ export function authTime(doc: CodexAuthDocument): number | undefined {
   return typeof payload?.auth_time === 'number' ? payload.auth_time : undefined;
 }
 
+export const MALFORMED_SLOT_MESSAGE = 'stored Codex document is malformed';
+
+/** Whether a slot read failed because the stored Keychain document is malformed (not because Keychain failed). */
+export function isMalformedCodexSlot(error: unknown): boolean {
+  return error instanceof Error && error.message === MALFORMED_SLOT_MESSAGE;
+}
+
 /** Parses an auth.json without exposing any credential value in errors. */
 export function parseCodexAuth(text: string): CodexAuthParseResult {
   let parsed: unknown;

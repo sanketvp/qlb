@@ -18,8 +18,9 @@ import {
   type RequestDescription,
   type CodexAuthDocument as OAuthCodexAuthDocument,
 } from './codex-oauth';
-import { codexFingerprint, codexIdentity, needsRefresh, type CodexAuthDocument } from './codex-auth';
+import { codexFingerprint, codexIdentity, isMalformedCodexSlot, needsRefresh, type CodexAuthDocument } from './codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
+import { isCredentialNotFound } from './credential-backends';
 import type { CodexProcess } from './codex-sessions';
 import type { CodexSlots } from './codex-slots';
 import { codexStopStoreOn, readBuildStamp, readCodexLatch, sweepCodexStops, type CodexStopContext } from './codex-stop';
@@ -104,7 +105,7 @@ type SqlStore = Pick<Store, 'dbPath'>;
 type StashedSuccessor = { stashId: string; document: CodexAuthDocument; consumedFp: string };
 type SlotStore = Pick<CodexSlots, 'readSlot' | 'writeSlot' | 'stashUnclaimed'> & Partial<Pick<CodexSlots, 'assertHelperUsable'>> & {
   readPrevious?: (accountId: string, options?: { fresh?: boolean }) => { fingerprint: string };
-  stashUnclaimedDurably?: (stashId: string, document: CodexAuthDocument, consumedFp: string, accountId: string) => Promise<{ stashId: string }>;
+  stashUnclaimedDurably?: (stashId: string, document: CodexAuthDocument, consumedFp: string, accountId: string) => Promise<{ stashId: string; synced: boolean }>;
   /** C6-3's append-only, body-first lock-loss preservation path. */
   stashSuccessorEmergency?: (accountId: string, successor: CodexAuthDocument, consumedFp: string, now: number) => Promise<{ stashId: string }>;
   findStashedSuccessor?: (accountId: string, consumedFp: string) => Promise<StashedSuccessor | null>;
@@ -126,6 +127,7 @@ export type CodexConsumeStatus =
   | 'stashed-lock-lost'
   | 'successor-unpersisted'
   | 'slot-removed'
+  | 'slot-malformed'
   | 'slot-split'
   | 'switch-in-flight'
   /** The Codex stop latch is set or cannot be read, and no refresh request was sent (KTD7). */
@@ -303,8 +305,12 @@ function emit(options: CodexConsumeOptions, event: CodexConsumeEvent, now: numbe
   return options.store ? recordInStore(options, options.store, event, now) : true;
 }
 
-function absentSlot(error: unknown): boolean {
-  return error instanceof Error && /item not found|slot not found/i.test(error.message);
+export type CodexSlotReadFailure = 'slot-removed' | 'slot-malformed' | 'transient';
+
+/** A failed slot read is proven absent, present but malformed, or unknown. */
+export function codexSlotReadFailure(error: unknown): CodexSlotReadFailure {
+  if (isCredentialNotFound(error)) return 'slot-removed';
+  return isMalformedCodexSlot(error) ? 'slot-malformed' : 'transient';
 }
 
 /**
@@ -368,32 +374,32 @@ function repairDrift(options: CodexConsumeOptions, current: CurrentSlot, now: nu
   }
 }
 
+/** An unsynced stash is on disk, but a crash may lose it, so it never replaces the slot's copy. */
+type StashKept = 'synced' | 'unsynced' | 'unpersisted';
+type StashResult = { kept: 'synced' | 'unsynced'; stashId: string } | { kept: 'unpersisted'; stashId: string; stashFailure: string };
+
 async function persistStash(
   options: CodexConsumeOptions,
   successor: CodexAuthDocument,
   consumedFp: string,
   now: number,
-): Promise<CodexConsumeResult> {
+): Promise<StashResult> {
   const stashId = defaultCodexStashId(now);
   try {
     if (options.slots.stashUnclaimedDurably) {
-      await options.slots.stashUnclaimedDurably(stashId, successor, consumedFp, options.accountId);
-    } else {
-      options.slots.stashUnclaimed(stashId, successor, consumedFp);
+      const { synced } = await options.slots.stashUnclaimedDurably(stashId, successor, consumedFp, options.accountId);
+      return { kept: synced ? 'synced' : 'unsynced', stashId };
     }
-    return { status: 'stashed', document: successor, stashId };
+    options.slots.stashUnclaimed(stashId, successor, consumedFp);
+    return { kept: 'synced', stashId };
   } catch (error) {
-    const stashFailure = error instanceof Error ? error.message : 'unable to persist unclaimed credential';
-    return {
-      status: 'successor-unpersisted', document: successor, stashId,
-      successorFailure: { kind: 'successor-unpersisted', stashFailure },
-    };
+    return { kept: 'unpersisted', stashId, stashFailure: error instanceof Error ? error.message : 'unable to persist unclaimed credential' };
   }
 }
 
 function reportStash(options: CodexConsumeOptions, consumedFp: string, successorFp: string, now: number, reason: string): void {
-  // A stash is already durable. Its audit row is diagnostic only and must not
-  // turn a safely retained successor into successor-unpersisted.
+  // A stash is already kept. Its audit row is diagnostic only and must not
+  // turn a retained successor into successor-unpersisted.
   // That includes a lock loss: the audit row is skipped, never a second copy.
   try { emit(options, { kind: 'stash', accountId: options.accountId, fromFingerprint: consumedFp, toFingerprint: successorFp, reason }, now); } catch { /* retryable audit gap */ }
 }
@@ -406,9 +412,15 @@ async function stashSuccessor(
   now: number,
   reason: string,
 ): Promise<CodexConsumeResult> {
-  const result = await persistStash(options, successor, consumedFp, now);
-  if (result.status === 'stashed') reportStash(options, consumedFp, successorFp, now, reason);
-  return result;
+  const stash = await persistStash(options, successor, consumedFp, now);
+  if (stash.kept === 'unpersisted') {
+    return {
+      status: 'successor-unpersisted', document: successor, stashId: stash.stashId,
+      successorFailure: { kind: 'successor-unpersisted', stashFailure: stash.stashFailure },
+    };
+  }
+  reportStash(options, consumedFp, successorFp, now, reason);
+  return { status: 'stashed', document: successor, stashId: stash.stashId };
 }
 
 function holdsAttempt(current: CurrentSlot, attempt: CodexAuthDocument): boolean {
@@ -427,7 +439,7 @@ function compensateSlot(options: CodexConsumeOptions, predecessor: CodexAuthDocu
   } catch { /* a racing or unavailable Keychain is never overwritten blindly */ }
 }
 
-/** Preserve an issued successor if durable stash recovery itself has failed. */
+/** Preserve an issued successor in the slot when no synced stash holds it. */
 function retainSuccessorInSlot(options: CodexConsumeOptions, predecessor: CodexAuthDocument, successor: CodexAuthDocument): void {
   assertHeld(options);
   try {
@@ -436,7 +448,7 @@ function retainSuccessorInSlot(options: CodexConsumeOptions, predecessor: CodexA
   } catch { /* an unavailable or raced slot cannot be overwritten blindly */ }
 }
 
-type PersistResult = 'committed' | 'stashed' | 'successor-unpersisted';
+type PersistResult = 'committed' | StashKept;
 
 /**
  * The single C10 write order: DB CAS check, Keychain write, metadata + lineage
@@ -461,11 +473,9 @@ async function persistTransition(
       return 'committed';
     } catch (error) {
       if (error instanceof CodexLockLost) throw error;
-      const stashed = successorAlreadyStashed
-        ? { status: 'stashed' as const }
-        : await persistStash(options, successor, current.fingerprint, now);
-      if (stashed.status === 'stashed') compensateSlot(options, current.document, successor);
-      return stashed.status === 'successor-unpersisted' ? 'successor-unpersisted' : 'stashed';
+      const kept = successorAlreadyStashed ? 'synced' : (await persistStash(options, successor, current.fingerprint, now)).kept;
+      if (kept === 'synced') compensateSlot(options, current.document, successor);
+      return kept;
     }
   }
 
@@ -479,10 +489,10 @@ async function persistTransition(
     const row = db.prepare('SELECT fingerprint FROM codex_slots WHERE account_id = ?').get(options.accountId) as { fingerprint: string | null } | undefined;
     if (!row || row.fingerprint !== current.fingerprint) {
       db.exec('ROLLBACK');
-      if (successorAlreadyStashed) return 'stashed';
-      const stashed = await persistStash(options, successor, current.fingerprint, now);
-      if (stashed.status === 'stashed') reportStash(options, current.fingerprint, successorFp, now, 'consume-gate-metadata-cas-conflict');
-      return stashed.status === 'successor-unpersisted' ? 'successor-unpersisted' : 'stashed';
+      if (successorAlreadyStashed) return 'synced';
+      const { kept } = await persistStash(options, successor, current.fingerprint, now);
+      if (kept !== 'unpersisted') reportStash(options, current.fingerprint, successorFp, now, 'consume-gate-metadata-cas-conflict');
+      return kept;
     }
 
     assertHeld(options);
@@ -518,19 +528,15 @@ async function persistTransition(
     }
     // This await deliberately remains before ROLLBACK: the SQLite writer lock
     // prevents a metadata observer from advancing while the recovery copy is
-    // being made. Never restore a spent predecessor until that copy exists.
-    const stashed = successorAlreadyStashed
-      ? { status: 'stashed' as const }
-      : await persistStash(options, successor, current.fingerprint, now);
-    if (stashed.status === 'stashed' && wroteSlot) compensateSlot(options, current.document, successor);
-    if (stashed.status === 'successor-unpersisted' && !wroteSlot) {
-      retainSuccessorInSlot(options, current.document, successor);
-    }
+    // being made. Never restore a spent predecessor until a synced copy exists.
+    const kept = successorAlreadyStashed ? 'synced' : (await persistStash(options, successor, current.fingerprint, now)).kept;
+    if (kept === 'synced' && wroteSlot) compensateSlot(options, current.document, successor);
+    if (kept !== 'synced' && !wroteSlot) retainSuccessorInSlot(options, current.document, successor);
     try { connection?.db.exec('ROLLBACK'); } catch { /* preserve the typed recovery result */ }
-    if (stashed.status === 'stashed' && !successorAlreadyStashed) {
+    if (kept !== 'unpersisted' && !successorAlreadyStashed) {
       reportStash(options, current.fingerprint, successorFp, now, 'consume-gate-persist-failed');
     }
-    return stashed.status === 'successor-unpersisted' ? 'successor-unpersisted' : 'stashed';
+    return kept;
   } finally {
     try { if (connection) closeDatabase(connection); } catch { /* preserve the typed recovery result */ }
   }
@@ -597,7 +603,7 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   let current!: CurrentSlot;
   try {
   try { current = options.slots.readSlot(options.accountId, { fresh: true }); } catch (error) {
-    return { status: absentSlot(error) ? 'slot-removed' : 'transient' };
+    return { status: codexSlotReadFailure(error) };
   }
 
   const repaired = repairDrift(options, current, now);
@@ -643,7 +649,7 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   if (classified.kind === 'dead') {
     let latest: CurrentSlot;
     try { latest = options.slots.readSlot(options.accountId, { fresh: true }); } catch (error) {
-      return { status: absentSlot(error) ? 'slot-removed' : 'transient' };
+      return { status: codexSlotReadFailure(error) };
     }
     if (latest.fingerprint !== current.fingerprint || !holdsAttempt(latest, current.document)) return { status: 'superseded', document: latest.document };
     if (!options.allowHeld && isReuse(classified.reason)) {
@@ -662,7 +668,7 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   let latest: CurrentSlot;
   try { latest = options.slots.readSlot(options.accountId, { fresh: true }); } catch (error) {
     return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now,
-      absentSlot(error) ? 'consume-gate-slot-removed' : 'consume-gate-store-unreadable');
+      isCredentialNotFound(error) ? 'consume-gate-slot-removed' : 'consume-gate-store-unreadable');
   }
   if (!holdsAttempt(latest, current.document)) {
     return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now, 'consume-gate-cas-conflict');
@@ -670,7 +676,7 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
 
   const persisted = await persistTransition(options, current, successor, now, 'post', options.allowHeld === true, false);
   if (persisted === 'committed') return { status: 'refreshed', document: successor };
-  if (persisted === 'successor-unpersisted') {
+  if (persisted === 'unpersisted') {
     return {
       status: 'successor-unpersisted', document: successor,
       successorFailure: { kind: 'successor-unpersisted', stashFailure: 'unable to persist unclaimed credential' },
