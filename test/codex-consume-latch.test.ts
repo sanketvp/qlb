@@ -319,12 +319,16 @@ describe('Codex active refresh while latched (U8)', () => {
     } finally { h.close(); }
   });
 
-  it('a stop committed during beforeSend lets that one request through, and the next refresh is refused (R21)', async () => {
+  it('a stop committed after the latch check lets that one request through, and the next refresh is refused (R21)', async () => {
     const h = active();
     try {
       stageStart(h.store);
       let committed = false;
-      h.deps.hooks = { beforeSend: () => { if (!committed) { committed = true; revertedVerdict(h.store, NOW - 1); } } };
+      const transport = h.deps.transport;
+      h.deps.transport = async (request) => {
+        if (!committed) { committed = true; revertedVerdict(h.store, NOW - 1); }
+        return transport(request);
+      };
       assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'scheduled' })).status, 'posted');
       assert.equal(h.posts(), 1);
       assert.deepEqual(await refreshActiveCodexLogin(h.deps, { trigger: 'scheduled' }), { status: 'refused', reason: 'codex-stop-latched' });

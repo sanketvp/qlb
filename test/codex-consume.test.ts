@@ -374,6 +374,97 @@ describe('Codex consume gate — AC34', () => {
     }
   });
 
+  it('reports an adopted stash it could not remove, keeps it listed, and does not adopt it again after the refresh token rotates', async () => {
+    const h = managedFixture();
+    const warnings: string[] = [];
+    const warn = console.warn;
+    try {
+      const stashDir = join(h.home, 'unclaimed');
+      const successor = document('refresh-b', 'access-b');
+      await h.slots.stashUnclaimedDurably('adoption-stash', successor, codexFingerprint(h.initial), h.plan.slotId);
+      const deleteSync = h.keychain.deleteSync.bind(h.keychain);
+      h.keychain.deleteSync = () => { throw new Error('keychain delete failed: transient'); };
+      console.warn = (message: string) => { warnings.push(message); };
+
+      const adopted = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'scheduled', slots: h.slots, store: h.store,
+        holders: async () => [], now: () => 2,
+        transport: async () => { throw new Error('must adopt the stashed successor before POSTing'); },
+      });
+
+      assert.deepEqual({ status: adopted.status, stashId: adopted.stashId }, { status: 'fresh', stashId: 'adoption-stash' });
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /adoption-stash/);
+      assert.deepEqual((await listStashes(stashDir, 'openai-codex', h.plan.slotId)).map((entry) => entry.stashId), ['adoption-stash']);
+
+      h.keychain.deleteSync = deleteSync;
+      let posts = 0;
+      const next = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: successor, trigger: 'force', force: true, slots: h.slots, store: h.store,
+        holders: async () => [], now: () => 3,
+        transport: async (request) => {
+          posts += 1;
+          assert.match(String(request.body), /refresh-b/);
+          return { status: 200, body: JSON.stringify({ refresh_token: 'refresh-c', access_token: 'access-c' }) };
+        },
+      });
+
+      assert.equal(next.status, 'refreshed');
+      assert.equal(posts, 1);
+      assert.equal(h.slots.readSlot(h.plan.slotId, { fresh: true }).document.tokens.refresh_token, 'refresh-c');
+      assert.deepEqual((await listStashes(stashDir, 'openai-codex', h.plan.slotId)).map((entry) => entry.stashId), ['adoption-stash']);
+    } finally {
+      console.warn = warn;
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
+  it('never adopts a stash twice when the refresh kept its refresh token and the stash cannot be removed', { todo: 'stash lineage matches by refresh-token fingerprint, so a same-token refresh cannot tell a spent stash from a successor' }, async () => {
+    const h = managedFixture();
+    const warnings: string[] = [];
+    const warn = console.warn;
+    try {
+      let dbPath = h.store.dbPath;
+      const store = { get dbPath(): string { return dbPath; } };
+      const stashed = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true, slots: h.slots, store,
+        holders: async () => [], now: () => 2,
+        transport: async () => {
+          dbPath = join(h.home, 'missing', 'qlb.db');
+          return { status: 200, body: JSON.stringify({ access_token: document('refresh-a', 'access-2').tokens.access_token }) };
+        },
+      });
+      dbPath = h.store.dbPath;
+      assert.equal(stashed.status, 'stashed');
+      h.keychain.deleteSync = () => { throw new Error('keychain delete failed: persistent'); };
+      console.warn = (message: string) => { warnings.push(message); };
+
+      let posts = 0;
+      const statuses: string[] = [];
+      for (const now of [3, 4]) {
+        const result = await consumeCodexSlot({
+          accountId: h.plan.slotId, snapshot: h.slots.readSlot(h.plan.slotId, { fresh: true }).document, trigger: 'force', force: true,
+          slots: h.slots, store: h.store, holders: async () => [], now: () => now,
+          transport: async () => {
+            posts += 1;
+            return { status: 200, body: JSON.stringify({ refresh_token: 'refresh-c', access_token: document('refresh-c', 'access-3').tokens.access_token }) };
+          },
+        });
+        statuses.push(result.status);
+      }
+
+      assert.deepEqual(statuses, ['fresh', 'refreshed']);
+      assert.equal(posts, 1);
+      assert.equal(h.slots.readSlot(h.plan.slotId, { fresh: true }).document.tokens.refresh_token, 'refresh-c');
+      assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 1);
+    } finally {
+      console.warn = warn;
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
   it('refuses an unrelated Keychain/metadata split without POSTing', async () => {
     const h = managedFixture();
     try {

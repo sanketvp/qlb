@@ -530,11 +530,12 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           let verifiedPredecessor: string | null = null;
           if (!input.republish && from === input.to) {
             let liveHead: string | null = null;
-            let slotHead: string | null = null;
-            try {
-              liveHead = await readLiveClaudeCredentials(live);
-              slotHead = (await deps.slots.readSlot(input.to, { fresh: true })).credential;
-            } catch { /* noop below */ }
+            try { liveHead = await readLiveClaudeCredentials(live); } catch (error) {
+              if (!isCredentialNotFound(error)) return refusal(deps, input, attempt, from, 'live-credential-unreadable');
+            }
+            const slotRead = await readSlotState(deps, input.to);
+            if (!slotRead.readable) return refusal(deps, input, attempt, from, 'target-unreadable');
+            const slotHead = slotRead.credential;
             if (liveHead && slotHead && !sameAccountCredential(slotHead, liveHead)) {
               // Only this run's own freshen record proves live is older than
               // the slot head. prevFingerprint is not used: it hashes only the

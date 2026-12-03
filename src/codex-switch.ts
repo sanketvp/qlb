@@ -830,13 +830,13 @@ export async function freshenCodexTarget(
   const configured = freshenDeps(deps);
   // Same adapter guard as codex refresh: an unreadable slot, or a document
   // that is not account `target`, is never spent.
-  const readTarget = (): CodexAuthDocument | null => {
+  const readTarget = (): CodexAuthDocument | 'slot-removed' | 'transient' => {
     let document: CodexAuthDocument;
-    try { document = configured.slots.readSlot(target, { fresh: true }).document; } catch { return null; }
-    return hasCodexSlotIdentity(document, target) ? document : null;
+    try { document = configured.slots.readSlot(target, { fresh: true }).document; } catch (error) { return isCredentialNotFound(error) ? 'slot-removed' : 'transient'; }
+    return hasCodexSlotIdentity(document, target) ? document : 'slot-removed';
   };
   const initial = readTarget();
-  if (!initial) return { kind: 'refused', reason: 'target-freshen-slot-removed' };
+  if (typeof initial === 'string') return { kind: 'refused', reason: `target-freshen-${initial}` };
   if (expiresAfter(initial, now + 10 * 60_000)) return { kind: 'go' };
 
   const holders = async (document: CodexAuthDocument): Promise<CodexProcess[]> => {
@@ -871,7 +871,7 @@ export async function freshenCodexTarget(
       }
       if (deps.store.getCodexActiveLogin() === target) return { kind: 'go' };
       const snapshot = readTarget();
-      if (!snapshot) return { kind: 'refused', reason: 'target-freshen-slot-removed' };
+      if (typeof snapshot === 'string') return { kind: 'refused', reason: `target-freshen-${snapshot}` };
       // Another process may have refreshed it while this call waited for the locks.
       if (expiresAfter(snapshot, now + 10 * 60_000)) return { kind: 'go' };
       lockedSnapshot = snapshot;
