@@ -52,7 +52,7 @@ async function loopback(answer: Answer, redirect?: { status: number; location: s
   };
 }
 
-function routed(providerOrigin: string, server: Loopback): typeof fetch {
+function routed(providerOrigin: string, server: Pick<Loopback, 'origin'>): typeof fetch {
   return ((input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     return realFetch(url.startsWith(providerOrigin) ? `${server.origin}${url.slice(providerOrigin.length)}` : url, init);
@@ -171,6 +171,33 @@ const CALLERS: Caller[] = [
     },
   },
 ];
+
+describe('a same-origin redirect whose body never ends', () => {
+  it('does not stall the kimi-coding usage probe, which has no timeout', async () => {
+    const seen: string[] = [];
+    const server = createServer((request, response) => {
+      seen.push(`${request.method} ${request.url}`);
+      if (request.url !== '/landed') {
+        response.writeHead(302, { Location: '/landed' }).write('moved');
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ usage: {} }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      const stalled = new Promise<'stalled'>((resolve) => { timer = setTimeout(() => resolve('stalled'), 5_000); });
+      const result = await Promise.race([probeKimiCodingUsage({ access: 'fixture-access', fetchFn: routed(new URL(KIMI_USAGE_URL).origin, { origin }) }), stalled]);
+      clearTimeout(timer);
+      assert.equal(result === 'stalled' ? result : result.status, 200);
+      assert.deepEqual(seen, [`GET ${new URL(KIMI_USAGE_URL).pathname}`, 'GET /landed']);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
 
 describe('credentialed requests never follow a redirect to another origin', () => {
   for (const caller of CALLERS) {
