@@ -1,9 +1,9 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import childProcess = require('node:child_process');
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { LinuxEncryptedFileBackend } from '../src/credential-backends';
@@ -23,6 +23,11 @@ const bootId = () => readOrEmpty(() => readFileSync('/proc/sys/kernel/random/boo
 const ownNamespace = (kind: string) => readOrEmpty(() => readlinkSync(`/proc/self/ns/${kind}`));
 const deadPid = () => childProcess.spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
 const lockLeftovers = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('.credkey.lock') || name.startsWith('.qlb-.credkey.'));
+const STAGED = '.credkey.lock.';
+const age = (path: string, ms: number) => {
+  const then = new Date(Date.now() - ms);
+  utimesSync(path, then, then);
+};
 
 describe('Linux credential store: lost key (SAN-271)', () => {
   it('a missing key beside saved credentials is refused on read and save, and neither file changes', () => {
@@ -229,11 +234,87 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
       backend.setSync(SERVICE, 'next', `after-step-${step}`);
       assert.ok(performance.now() - begun < 2_000, `step ${step}: the next save waited on a dead holder`);
       assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'next'), `after-step-${step}`);
+      const ownerless = lockLeftovers(dir);
+      for (const name of ownerless) {
+        assert.ok(name.startsWith(STAGED) && !existsSync(join(dir, name, name.slice(STAGED.length))), `step ${step}: ${name}`);
+        age(join(dir, name), 2 * 60 * 60_000);
+      }
+      if (ownerless.length > 0) backend.setSync(SERVICE, 'aged', `after-step-${step}`);
       assert.deepEqual(lockLeftovers(dir), [], `step ${step}`);
     }
     assert.equal(completed, true);
     assert.ok(killed > 5);
   });
+});
+
+describe('Linux credential store: staged lock directories still being built', () => {
+  for (const [step, umask] of [['mkdirSync', 0o077], ['writeFileSync', 0o077], ['mkdirSync', 0o177]] as const) {
+    it(`a save whose pid looks dead to a concurrent sweep during its staged ${step} under umask ${umask.toString(8)} still lands`, (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-building-'));
+      new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'saved', 'saved-credential');
+      const fs = require('node:fs') as typeof import('node:fs');
+      const real = (fs[step] as (...args: unknown[]) => unknown).bind(fs);
+      const kill = process.kill.bind(process);
+      let foreign = false;
+      let swept = false;
+      t.mock.method(process, 'kill', ((pid: number, signal?: string | number) => {
+        if (foreign && pid === process.pid && signal === 0) throw Object.assign(new Error('fixture ESRCH'), { code: 'ESRCH' });
+        return kill(pid, signal);
+      }) as typeof process.kill);
+      const sweep = () => {
+        swept = true;
+        foreign = true;
+        try {
+          new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'other', 'other-credential');
+        } finally {
+          foreign = false;
+        }
+      };
+      t.mock.method(fs, step, ((path: string, ...rest: unknown[]) => {
+        const staging = !swept && (step === 'mkdirSync' ? basename(path) : basename(dirname(path))).startsWith(STAGED);
+        if (!staging) return real(path, ...rest);
+        if (step === 'mkdirSync') {
+          const made = real(path, ...rest);
+          sweep();
+          return made;
+        }
+        real(path, '', ...rest.slice(1));
+        sweep();
+        return real(path, ...rest);
+      }) as never);
+
+      const previous = process.umask(umask);
+      try {
+        new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'acct', 'credential');
+      } finally {
+        process.umask(previous);
+      }
+
+      assert.equal(swept, true);
+      const reader = new LinuxEncryptedFileBackend({ dir });
+      assert.equal(reader.getSync(SERVICE, 'acct'), 'credential');
+      assert.equal(reader.getSync(SERVICE, 'other'), 'other-credential');
+      assert.deepEqual(lockLeftovers(dir), []);
+    });
+  }
+
+  for (const [label, ageMs, kept] of [
+    ['younger than an hour is kept', 59 * 60_000, true],
+    ['older than an hour is removed', 61 * 60_000, false],
+  ] as const) {
+    it(`a dead saver's staged lock directory with no owner file ${label}`, () => {
+      const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-ownerless-'));
+      const backend = new LinuxEncryptedFileBackend({ dir });
+      const staged = `${STAGED}${deadPid()}.${'0'.repeat(16)}`;
+      mkdirSync(join(dir, staged));
+      age(join(dir, staged), ageMs);
+
+      backend.setSync(SERVICE, 'acct', 'credential');
+
+      assert.deepEqual(lockLeftovers(dir), kept ? [staged] : []);
+      assert.equal(new LinuxEncryptedFileBackend({ dir }).getSync(SERVICE, 'acct'), 'credential');
+    });
+  }
 });
 
 describe('Linux credential store: modes (SAN-244)', () => {
