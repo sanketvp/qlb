@@ -1,0 +1,226 @@
+import '../test-support/runtime-guard';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+
+import { kimiAdapter } from '../src/adapters/kimi';
+import { createOpenRouterAdapter } from '../src/adapters/openrouter';
+import { xaiAdapter } from '../src/adapters/xai';
+import { CODEX_BACKEND_URL, sendCodexRequestDefault } from '../src/codex-gate';
+import { config } from '../src/config';
+import { defaultRehearseFn } from '../src/migration';
+import { openStore, setStoreForTests } from '../src/store';
+import { KIMI_USAGE_URL, probeKimiCodingUsage } from '../src/usage/kimi-coding';
+import { CODEX_USAGE_WHAM_URL, probeCodexUsage } from '../src/usage/openai-codex';
+
+const realFetch = globalThis.fetch;
+const realCodexHome = process.env.CODEX_HOME;
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  setStoreForTests(null);
+  if (realCodexHome === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = realCodexHome;
+});
+
+interface Seen { line: string; authorization: string | undefined }
+
+interface Loopback { origin: string; seen: Seen[]; close(): Promise<void> }
+
+interface Answer { body: unknown; headers?: Record<string, string> }
+
+async function loopback(answer: Answer, redirect?: { status: number; location: string }): Promise<Loopback> {
+  const seen: Seen[] = [];
+  const server = createServer((request, response) => {
+    seen.push({ line: `${request.method} ${request.url}`, authorization: request.headers.authorization });
+    request.resume();
+    if (redirect !== undefined && request.url !== '/landed') {
+      response.writeHead(redirect.status, { Location: redirect.location }).end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json', ...answer.headers }).end(JSON.stringify(answer.body));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    seen,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function routed(providerOrigin: string, server: Loopback): typeof fetch {
+  return ((input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    return realFetch(url.startsWith(providerOrigin) ? `${server.origin}${url.slice(providerOrigin.length)}` : url, init);
+  }) as typeof fetch;
+}
+
+function tempStore(): void {
+  setStoreForTests(openStore(join(mkdtempSync(join(tmpdir(), 'qlb-credential-redirect-')), 'qlb.db')));
+}
+
+function writeFixture(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+const codexAuth = {
+  tokens: { id_token: 'fixture-id', access_token: 'fixture-access', refresh_token: 'fixture-refresh', account_id: 'acct-fixture' },
+};
+
+function staged(provider: string) {
+  return {
+    id: provider === 'openai-codex' ? 'codex-default' : `${provider}-default`,
+    provider,
+    label: provider,
+    fingerprint: 'fixture',
+    grant: { access: 'fixture-access', refresh: 'fixture-refresh', expires: 0, generation: 1 },
+  };
+}
+
+const RATE_LIMIT_HEADERS = {
+  'x-ratelimit-limit-tokens': '100', 'x-ratelimit-remaining-tokens': '90',
+  'x-ratelimit-limit-requests': '10', 'x-ratelimit-remaining-requests': '9',
+};
+
+interface Caller {
+  name: string;
+  url: string;
+  method: 'GET' | 'POST';
+  answer: Answer;
+  succeeded(fetchFn: typeof fetch): Promise<boolean>;
+}
+
+const CALLERS: Caller[] = [
+  {
+    name: 'kimi adapter', url: 'https://api.kimi.com/coding/v1/usages', method: 'GET',
+    answer: { body: { usage: { limit: '100', used: '1', remaining: '99' } } },
+    async succeeded(fetchFn) {
+      tempStore();
+      writeFixture(config.kimiCredentialsFile, 'sk-kimi-FIXTURE');
+      globalThis.fetch = fetchFn;
+      const [snapshot] = await kimiAdapter.fetchSnapshots();
+      return snapshot?.error === undefined;
+    },
+  },
+  {
+    name: 'xai adapter', url: 'https://api.x.ai/v1/chat/completions', method: 'POST',
+    answer: { body: {}, headers: RATE_LIMIT_HEADERS },
+    async succeeded(fetchFn) {
+      tempStore();
+      writeFixture(config.piAuthJsonPath, JSON.stringify({ xai: { access: 'fixture-access', expires: Date.now() + 3_600_000 } }));
+      globalThis.fetch = fetchFn;
+      const [snapshot] = await xaiAdapter.fetchSnapshots();
+      return snapshot?.error === undefined;
+    },
+  },
+  {
+    name: 'openrouter adapter', url: 'https://openrouter.ai/api/v1/credits', method: 'GET',
+    answer: { body: { data: { total_credits: 10, total_usage: 1 } } },
+    async succeeded(fetchFn) {
+      const adapter = createOpenRouterAdapter({
+        readKey: async () => 'fixture-key',
+        fetchFn,
+        fetchAndCacheFn: (_accountId, fetcher) => fetcher(),
+        upsertAccount: () => {},
+      });
+      const [snapshot] = await adapter.fetchSnapshots();
+      return snapshot?.error === undefined;
+    },
+  },
+  {
+    name: 'kimi-coding usage probe', url: KIMI_USAGE_URL, method: 'GET',
+    answer: { body: { usage: {} } },
+    async succeeded(fetchFn) {
+      return (await probeKimiCodingUsage({ access: 'fixture-access', fetchFn })).status === 200;
+    },
+  },
+  {
+    name: 'codex usage probe', url: CODEX_USAGE_WHAM_URL, method: 'GET',
+    answer: { body: { primary: { used_percent: 12, window_minutes: 300 } } },
+    async succeeded(fetchFn) {
+      return (await probeCodexUsage({ auth: codexAuth, fetchFn, readRollout: async () => [] })).source === 'wham';
+    },
+  },
+  ...([
+    ['xai', 'https://api.x.ai/v1/chat/completions', 'POST', {}],
+    ['kimi-coding', 'https://api.kimi.com/coding/v1/usages', 'GET', {}],
+    ['openai-codex', 'https://chatgpt.com/backend-api/codex/responses', 'POST', {}],
+    ['openrouter', 'https://openrouter.ai/api/v1/credits', 'GET', {}],
+  ] as const).map(([provider, url, method, body]): Caller => ({
+    name: `migrate rehearse ${provider}`, url, method, answer: { body },
+    async succeeded(fetchFn) {
+      globalThis.fetch = fetchFn;
+      return (await defaultRehearseFn(staged(provider))).ok;
+    },
+  })),
+  {
+    name: 'codex gate G1', url: CODEX_BACKEND_URL, method: 'POST',
+    answer: { body: {} },
+    async succeeded(fetchFn) {
+      const home = mkdtempSync(join(tmpdir(), 'qlb-credential-redirect-codex-'));
+      writeFixture(join(home, 'auth.json'), JSON.stringify(codexAuth));
+      process.env.CODEX_HOME = home;
+      globalThis.fetch = fetchFn;
+      const { status } = await sendCodexRequestDefault({ model: 'fixture' }, 'G1-1');
+      return status >= 200 && status < 300;
+    },
+  },
+];
+
+describe('credentialed requests never follow a redirect to another origin', () => {
+  for (const caller of CALLERS) {
+    const { origin, pathname } = new URL(caller.url);
+    const first = `${caller.method} ${pathname}`;
+
+    it(`${caller.name} reads a 200 with one credentialed request`, async () => {
+      const server = await loopback(caller.answer);
+      try {
+        assert.equal(await caller.succeeded(routed(origin, server)), true);
+        assert.deepEqual(server.seen.map((s) => s.line), [first]);
+        assert.match(server.seen[0]?.authorization ?? '', /^Bearer \S+/);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it(`${caller.name} sends nothing to another origin and reports the 3xx as a failed reading`, async () => {
+      const elsewhere = await loopback(caller.answer);
+      const server = await loopback(caller.answer, { status: caller.method === 'GET' ? 302 : 307, location: `${elsewhere.origin}/landed` });
+      try {
+        assert.equal(await caller.succeeded(routed(origin, server)), false);
+        assert.deepEqual(server.seen.map((s) => s.line), [first]);
+        assert.deepEqual(elsewhere.seen, []);
+      } finally {
+        await server.close();
+        await elsewhere.close();
+      }
+    });
+
+    if (caller.method === 'GET') {
+      it(`${caller.name} follows a same-origin 302`, async () => {
+        const server = await loopback(caller.answer, { status: 302, location: '/landed' });
+        try {
+          assert.equal(await caller.succeeded(routed(origin, server)), true);
+          assert.deepEqual(server.seen.map((s) => s.line), [first, 'GET /landed']);
+        } finally {
+          await server.close();
+        }
+      });
+    } else {
+      it(`${caller.name} sends its POST once and reports a same-origin 307 as a failed reading`, async () => {
+        const server = await loopback(caller.answer, { status: 307, location: '/landed' });
+        try {
+          assert.equal(await caller.succeeded(routed(origin, server)), false);
+          assert.deepEqual(server.seen.map((s) => s.line), [first]);
+        } finally {
+          await server.close();
+        }
+      });
+    }
+  }
+});
