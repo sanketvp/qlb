@@ -30,7 +30,8 @@ async function fixture(activeThreshold?: number) {
   const store = openStore(':memory:');
   const backend = new MockKeychain();
   let now = NOW;
-  const slots = new ClaudeSlots({ backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(home, 'unclaimed'), now: () => now * 1000 });
+  const repository = new InMemoryClaudeSlotRepository();
+  const slots = new ClaudeSlots({ backend, repository, stashDir: join(home, 'unclaimed'), now: () => now * 1000 });
   await slots.createSlot({ accountId: 'active', credential: credential('active'), email: 'active@example.test', orgUuid: 'active-org', slotNum: 1, threshold: activeThreshold, source: 'fixture' });
   await slots.createSlot({ accountId: 'inactive', credential: credential('inactive'), email: 'inactive@example.test', orgUuid: 'inactive-org', slotNum: 2, source: 'fixture' });
   store.setActiveLogin('anthropic', 'active', 'fixture', NOW);
@@ -59,7 +60,7 @@ async function fixture(activeThreshold?: number) {
     },
   });
   return {
-    store, slots, backend, paths, stashDir: join(home, 'unclaimed'), deps, calls: () => ({ gets, posts }), usageGets: (accessToken: string) => usageGets.get(accessToken) ?? 0,
+    store, slots, repository, backend, paths, stashDir: join(home, 'unclaimed'), deps, calls: () => ({ gets, posts }), usageGets: (accessToken: string) => usageGets.get(accessToken) ?? 0,
     now: (value: number) => { now = value; },
     response: (value: typeof response) => { response = value; },
   };
@@ -820,7 +821,7 @@ describe('auto anthropic poll (G8)', () => {
       });
     }
 
-    it('keeps the slot and its stash while Claude Code holds its own locks', async () => {
+    it('keeps the slot and its stash while Claude Code holds its own locks, then spends the stash without sending the rejected token again', async () => {
       const f = await rejectedSlot(['refresh-rt2']);
       await f.stash('foreign-stash', 'rt2', 'inactive');
       await f.poll(undefined, undefined, { withCredentialLocks: async () => { throw new ClaudeCodeLockTimeout('fixture.lock'); } });
@@ -831,7 +832,19 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(await f.stashes(), ['foreign-stash']);
       f.backoffOver();
       await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
       assert.equal(await f.slotToken(), 'next-refresh-rt2');
+      assert.equal(f.slot()?.dead, false);
+    });
+
+    it('a held account with no stash stays held and sends nothing', async () => {
+      const f = await rejectedSlot();
+      await f.poll((token) => token === 'refresh-rt1' ? { status: 503, body: '' } : undefined);
+      f.backoffOver();
+      await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.status(), 'consume-held');
+      assert.equal(f.slot()?.dead, false);
     });
 
     it('tries the newest tagged stash first and then the older one', async () => {
@@ -843,6 +856,7 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-newer', 'refresh-older']);
       assert.equal(f.slot()?.dead, false);
       assert.equal(await f.slotToken(), 'next-refresh-older');
+      assert.deepEqual(f.repository.relogins.filter((row) => row.kind === 'dead'), []);
     });
 
     it('strikes the slot only after every tagged stash was rejected', async () => {
@@ -1027,6 +1041,28 @@ describe('auto anthropic poll (G8)', () => {
     (f.slots as unknown as { strikeDead: () => Promise<'lineage-moved'> }).strikeDead = async () => 'lineage-moved';
     await pollAnthropic(deps);
     assert.equal(f.slots.getSlot('inactive')?.dead, false);
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'consume-dead');
+  });
+
+  it('a dead inactive token whose strike fails is never posted again, and a later poll strikes it', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', credential('expired', (NOW - 1) * 1000), { cause: 'fixture' });
+    skipActive(f);
+    const deps = f.deps();
+    let deadPosts = 0;
+    deps.consumeDeps.postRefresh = async () => { deadPosts += 1; return { status: 400, body: '{"error":"invalid_grant"}' }; };
+    const refusing = f.slots as unknown as { strikeDead?: () => Promise<never> };
+    refusing.strikeDead = async () => { throw new Error('fixture store refuses'); };
+    await pollAnthropic(deps);
+    assert.equal(f.slots.getSlot('inactive')?.dead, false);
+    f.now(f.store.listUsagePolls('anthropic').inactive!.nextDueAt!);
+    await pollAnthropic(deps);
+    assert.equal(f.slots.getSlot('inactive')?.dead, false);
+    delete refusing.strikeDead;
+    f.now(f.store.listUsagePolls('anthropic').inactive!.nextDueAt!);
+    await pollAnthropic(deps);
+    assert.equal(deadPosts, 1);
+    assert.equal(f.slots.getSlot('inactive')?.dead, true);
     assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'consume-dead');
   });
 
