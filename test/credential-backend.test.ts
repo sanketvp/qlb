@@ -2,9 +2,9 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import childProcess = require('node:child_process');
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { describe, it, mock, type TestContext } from 'node:test';
 
 import {
@@ -40,6 +40,8 @@ import {
   runKeychainClientSync,
 } from '../src/keychain-client';
 import { portableLockf } from '../test-support/portable-lockf';
+
+const deadPid = () => childProcess.spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
 
 describe('isCredentialNotFound', () => {
   it('accepts only definitive absent-item errors, including wrapped causes', () => {
@@ -435,6 +437,72 @@ describe('Linux encrypted-file backend', () => {
     }
   });
 
+  it('every chmod the store refuses is named in a warning, and the credential is kept', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-named-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync('qlb-test-chmod', 'acct', 'first');
+    chmodSync(dir, 0o755);
+    const leftover = join(dir, `.credkey.lock.${deadPid()}.${'0'.repeat(16)}`);
+    mkdirSync(leftover);
+    writeFileSync(join(leftover, basename(leftover).slice('.credkey.lock.'.length)), '');
+    const fs = require('node:fs') as typeof import('node:fs');
+    t.mock.method(fs, 'chmodSync', () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); });
+    const warnings = t.mock.method(console, 'warn', () => {});
+    const refused = () => warnings.mock.calls.map((call) => /refused chmod on (\S+) \(EPERM\)/.exec(String(call.arguments[0]))?.[1]);
+
+    assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'first');
+    assert.ok(refused().includes(dir), 'store directory');
+    assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes(`chmod on ${dir} (EPERM); it stays at mode 755`)), 'store directory mode');
+
+    backend.setSync('qlb-test-chmod', 'acct', 'second');
+    assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'second');
+    const named = refused();
+    assert.ok(named.some((path) => path !== undefined && /\.credkey\.lock\.\d+\.[a-f0-9]{16}$/.test(path) && path !== leftover), 'staged lock directory');
+    assert.ok(named.some((path) => path !== undefined && /\.credkey\.lock\.(\d+\.[a-f0-9]{16})\/\1/.test(path)), 'lock owner file');
+    assert.ok(named.includes(leftover), 'dead leftover being removed');
+  });
+
+  it('a dead lock leftover that cannot be removed after a refused chmod is named in a warning, and the save still lands', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-leftover-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync('qlb-test-chmod', 'acct', 'first');
+    const leftover = join(dir, `.credkey.lock.${deadPid()}.${'0'.repeat(16)}`);
+    mkdirSync(leftover);
+    writeFileSync(join(leftover, basename(leftover).slice('.credkey.lock.'.length)), '');
+    chmodSync(leftover, 0o500);
+    const fs = require('node:fs') as typeof import('node:fs');
+    t.mock.method(fs, 'chmodSync', () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); });
+    const warnings = t.mock.method(console, 'warn', () => {});
+    try {
+      backend.setSync('qlb-test-chmod', 'acct', 'second');
+      assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'second');
+      assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes(`could not remove ${leftover} `)));
+    } finally {
+      t.mock.restoreAll();
+      chmodSync(leftover, 0o700);
+    }
+  });
+
+  it('a store created where chmod is refused under umask 0 gives no group or other access', (t) => {
+    const parent = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-umask-'));
+    const backend = new LinuxEncryptedFileBackend({ dir: join(parent, 'credentials') });
+    const fs = require('node:fs') as typeof import('node:fs');
+    const refuse = () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); };
+    t.mock.method(fs, 'fchmodSync', refuse);
+    t.mock.method(fs, 'chmodSync', refuse);
+    t.mock.method(console, 'warn', () => {});
+    const previous = process.umask(0);
+    try {
+      backend.setSync('qlb-test-chmod', 'acct', 'credential');
+    } finally {
+      process.umask(previous);
+    }
+    for (const path of [join(parent, 'credentials'), backend.keyPath, backend.filePath]) {
+      assert.equal(statSync(path).mode & 0o077, 0, path);
+    }
+    assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'credential');
+  });
+
   it('a filesystem that refuses chmod keeps the credential and warns, as main did', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-'));
     const backend = new LinuxEncryptedFileBackend({ dir });
@@ -504,7 +572,6 @@ describe('Linux credential key creation (SAN-269)', () => {
     t.mock.method(fs, 'linkSync', () => { throw Object.assign(new Error('fixture link ENOTSUP'), { code: 'ENOTSUP' }); });
   };
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const deadPid = () => childProcess.spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
 
   const trackKeySyncBeforeStore = (t: TestContext, backend: LinuxEncryptedFileBackend) => {
     const { fsyncSync, fstatSync, renameSync } = fs;

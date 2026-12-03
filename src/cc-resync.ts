@@ -77,7 +77,7 @@ export type RefreshOutcome = (
   | { outcome: 'posted-slot-unwritten'; working: string }
   | { outcome: 'stashed'; working: string }
   | { outcome: 'unpersisted'; working: string; successorFailure: string }
-  | { outcome: 'failed'; reason: 'refresh-failed' | 'invalid_client' | 'foreign-credential' }
+  | { outcome: 'failed'; reason: 'refresh-not-sent' | 'refresh-failed' | 'invalid_client' | 'foreign-credential' }
   | { outcome: 'dead'; reason: 'invalid_grant' | 'no_refresh_token'; struckFp: string | null }
   | { outcome: 'deferred'; deferReason: 'degraded-read' | 'unattributable' | 'live-read-error' | 'identity-mismatch' | 'live-unattributed-newer' | 'live-moved' | 'locks-held' | 'budget-exhausted' | 'slot-write-failed' | 'unexpected' }
   | { outcome: 'refused'; reason: 'cswap-process-alive' | 'cswap-process-check-failed' | 'store-unmirrored' | 'refresh-held' }
@@ -452,9 +452,11 @@ export function mapRefreshOutcome(outcome: RefreshOutcome): RefreshOutcomeMappin
     case 'unpersisted':
       return { sentinel: 'token-expired', unpersisted: true };
     case 'failed':
-      return outcome.reason === 'foreign-credential'
-        ? { sentinel: 'foreign-credential' }
-        : { error: outcome.reason };
+      switch (outcome.reason) {
+        case 'foreign-credential': return { sentinel: 'foreign-credential' };
+        case 'refresh-not-sent': return { error: 'refresh-failed' };
+        default: return { error: outcome.reason };
+      }
     case 'dead':
       return { sentinel: 'relogin-needed', error: outcome.reason };
     case 'deferred':
@@ -661,21 +663,21 @@ export async function refreshActiveLogin(
       const request = buildRefreshRequest(choice.input, CLAUDE_LOCKED_POST_TIMEOUT_MS);
       if (request.kind === 'no_refresh_token') {
         const fp = credentialLineage(choice.input);
-        if (!fp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
+        if (!fp) return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
         try {
           const strike = await deps.slots.strikeDead(input.accountId, { reason: 'no_refresh_token', struckFp: fp, ts: deps.now() });
-          return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-failed' }) : finish({ outcome: 'dead', reason: 'no_refresh_token', struckFp: fp });
-        } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
+          return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-not-sent' }) : finish({ outcome: 'dead', reason: 'no_refresh_token', struckFp: fp });
+        } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-not-sent' }); }
       }
-      if (request.kind !== 'request') return finish({ outcome: 'failed', reason: 'refresh-failed' });
+      if (request.kind !== 'request') return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
       try { deps.slots.assertHelperUsable(); } catch {
         warn(deps, `Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
-        return finish({ outcome: 'failed', reason: 'refresh-failed' });
+        return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
       }
 
       return (deps.deferSignals ?? defaultDeferSignals)(async () => {
         const postedFp = credentialLineage(choice.input);
-        if (!postedFp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
+        if (!postedFp) return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
         const spend = await deps.slots.beginSpend(input.accountId, postedFp, deps.now());
         if (spend.kind !== 'recorded') {
           warn(deps, spendHoldWarning(input.accountId, spend));

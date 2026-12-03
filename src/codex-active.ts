@@ -32,7 +32,6 @@ export interface CodexActiveHooks {
   afterCheck?: () => void | Promise<void>;
   afterLock?: () => void | Promise<void>;
   afterObserve?: () => void | Promise<void>;
-  beforeSend?: () => void | Promise<void>;
   afterPost?: () => void | Promise<void>;
   beforeRename?: () => void | Promise<void>;
   afterRename?: () => void | Promise<void>;
@@ -545,7 +544,6 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
           const guardedTransport: CodexActiveDeps['transport'] = async (request) => {
             postIssued = true;
             deps.signalWindow?.enter();
-            await deps.hooks?.beforeSend?.();
             const response = await deps.transport(request);
             try {
               await deps.hooks?.afterPost?.();

@@ -20,6 +20,7 @@ import {
   readdirSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
@@ -194,7 +195,7 @@ export function atomicWriteBytes(path: string, data: Uint8Array, options: Atomic
       fchmodSync(fd, mode);
     } catch (error) {
       if (chmod === 'required') throw error;
-      warnChmodRefused(target, error);
+      warnChmodRefused(target, error, () => fstatSync(fd).mode);
     }
     try {
       fsyncSync(fd);
@@ -277,12 +278,18 @@ export function chmodBestEffort(path: string, mode: number): void {
   try {
     chmodSync(path, mode);
   } catch (error) {
-    warnChmodRefused(path, error);
+    warnChmodRefused(path, error, () => statSync(path).mode);
   }
 }
 
-function warnChmodRefused(path: string, error: unknown): void {
-  console.warn(`qlb: the filesystem refused chmod on ${path} (${errno(error) ?? 'unknown error'}); it keeps the private mode it was created with`);
+function warnChmodRefused(path: string, error: unknown, currentMode: () => number): void {
+  let outcome: string;
+  try {
+    outcome = `it stays at mode ${(currentMode() & 0o777).toString(8).padStart(3, '0')}`;
+  } catch (statError) {
+    outcome = `its mode could not be read (${errno(statError) ?? 'unknown error'})`;
+  }
+  console.warn(`qlb: the filesystem refused chmod on ${path} (${errno(error) ?? 'unknown error'}); ${outcome}`);
 }
 
 export function fsyncDirIfSupported(dir: string): void {

@@ -189,9 +189,20 @@ export function startedPost(outcome: RefreshOutcome): boolean {
     case 'refused':
       return false;
     case 'dead':
-      return outcome.struckFp !== null;
+      return outcome.reason === 'invalid_grant' && outcome.struckFp !== null;
     case 'failed':
-      return outcome.reason === 'refresh-failed' || outcome.reason === 'invalid_client';
+      switch (outcome.reason) {
+        case 'refresh-failed':
+        case 'invalid_client':
+          return true;
+        case 'refresh-not-sent':
+        case 'foreign-credential':
+          return false;
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
     default: {
       const exhaustive: never = outcome;
       return exhaustive;
@@ -230,6 +241,7 @@ function mapRefreshOutcome(
     case 'unpersisted': throw new GateFailure('token-expired');
     case 'failed':
       switch (outcome.reason) {
+        case 'refresh-not-sent':
         case 'refresh-failed': throw new GateFailure('refresh-failed');
         case 'invalid_client': throw new GateFailure('invalid-client');
         case 'foreign-credential': throw new GateFailure('foreign-credential');

@@ -17,7 +17,6 @@ import {
   randomBytes,
 } from 'node:crypto';
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -27,9 +26,10 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
+  type Stats,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteBytes, atomicWriteText, errno, fsyncDirIfSupported, fsyncDirOrWarn, mkdirDurable, processIsAlive } from './fsutil';
+import { atomicWriteBytes, atomicWriteText, chmodBestEffort, errno, fsyncDirIfSupported, fsyncDirOrWarn, mkdirDurable, processIsAlive } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -205,17 +205,9 @@ export function credentialItemKey(service: string, account: string): string {
   return `${service}\0${account}`;
 }
 
-function chmodPrivate(path: string, mode: number): void {
-  try {
-    chmodSync(path, mode);
-  } catch {
-    // Windows and some filesystems cannot honor Unix modes.
-  }
-}
-
 export function ensurePrivateDir(dir: string): void {
   mkdirDurable(dir, 0o700, fsyncDirOrWarn, 'created-levels');
-  chmodPrivate(dir, 0o700);
+  chmodBestEffort(dir, 0o700);
 }
 
 function atomicWritePrivate(path: string, contents: string): void {
@@ -755,6 +747,7 @@ const KEY_LOCK_WAIT_MS = 10_000;
 const KEY_LOCK_RETRY_MS = 10;
 const KEY_DIR_SYNC_ATTEMPTS = 3;
 const OWNED_NAME = /^([1-9]\d*)\.[a-f0-9]{16}(?:\.tmp)?$/;
+const OWNERLESS_STAGED_GRACE_MS = 60 * 60_000;
 
 function readKeyFile(keyPath: string): Buffer | null {
   try {
@@ -855,13 +848,16 @@ function ownIdentity(): string {
 }
 
 function holderIsLive(holderPath: string): boolean {
-  const name = basename(holderPath);
   let identity = '';
   try {
     identity = readFileSync(holderPath, 'utf8');
   } catch (err) {
     if (errno(err) === 'ENOENT') return false;
   }
+  return identityIsLive(basename(holderPath), identity);
+}
+
+function identityIsLive(name: string, identity: string): boolean {
   const fields = identity.split(' ');
   if (fields.length !== 4) return ownerIsAlive(name);
   if (fields.slice(0, 3).join(' ') !== ownScope()) return true;
@@ -877,16 +873,33 @@ function removeDeadKeyLeftovers(keyPath: string): void {
     const prefix = prefixes.find((candidate) => name.startsWith(candidate));
     if (prefix === undefined) continue;
     const owned = name.slice(prefix.length);
-    if (!ownerIsAlive(owned) && !(prefix === prefixes[1] && holderIsLive(join(dir, name, owned)))) {
-      const path = join(dir, name);
-      try {
-        if (lstatSync(path).isDirectory()) chmodPrivate(path, 0o700);
-      } catch (err) {
-        if (errno(err) !== 'ENOENT') throw err;
-      }
+    if (ownerIsAlive(owned)) continue;
+    const path = join(dir, name);
+    let stat: Stats;
+    try {
+      stat = lstatSync(path);
+    } catch (err) {
+      if (errno(err) === 'ENOENT') continue;
+      throw err;
+    }
+    if (prefix === prefixes[1] && stagedLockIsLive(path, owned, stat.mtimeMs)) continue;
+    if (stat.isDirectory()) chmodBestEffort(path, 0o700);
+    try {
       rmSync(path, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(`qlb: could not remove ${path} (${errno(err) ?? 'unknown error'}), a dead credential lock leftover; it does not block saves, so remove it by hand`);
     }
   }
+}
+
+function stagedLockIsLive(staged: string, owned: string, builtAtMs: number): boolean {
+  let identity: string;
+  try {
+    identity = readFileSync(join(staged, owned), 'utf8');
+  } catch {
+    return Date.now() - builtAtMs < OWNERLESS_STAGED_GRACE_MS;
+  }
+  return identityIsLive(owned, identity);
 }
 
 function withCredentialLock<T>(keyPath: string, fn: () => T): T {
@@ -895,9 +908,11 @@ function withCredentialLock<T>(keyPath: string, fn: () => T): T {
   const staged = `${lock}.${owner}`;
   mkdirSync(staged, { mode: 0o700 });
   try {
-    chmodPrivate(staged, 0o700);
-    writeFileSync(join(staged, owner), ownIdentity(), { mode: 0o600 });
-    chmodPrivate(join(staged, owner), 0o600);
+    chmodBestEffort(staged, 0o700);
+    const building = join(staged, `${owner}.tmp`);
+    writeFileSync(building, ownIdentity(), { mode: 0o600 });
+    chmodBestEffort(building, 0o600);
+    renameSync(building, join(staged, owner));
     acquireKeyLock(staged, lock);
   } catch (err) {
     rmSync(staged, { recursive: true, force: true });
