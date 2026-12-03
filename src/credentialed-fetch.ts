@@ -3,7 +3,7 @@ export interface CredentialedRequest {
   method: 'GET' | 'POST';
   headers: Record<string, string>;
   body?: string;
-  signal?: AbortSignal;
+  signal: AbortSignal;
 }
 
 export interface RedirectableResponse {
@@ -18,7 +18,7 @@ export type ManualRedirectFetch<R extends RedirectableResponse> = (input: string
   headers: Record<string, string>;
   body?: string;
   redirect: 'manual';
-  signal?: AbortSignal;
+  signal: AbortSignal;
 }) => Promise<R>;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -33,12 +33,12 @@ export async function fetchWithinOrigin<R extends RedirectableResponse>(fetchFn:
       headers: request.headers,
       ...(request.body === undefined ? {} : { body: request.body }),
       redirect: 'manual',
-      ...(request.signal === undefined ? {} : { signal: request.signal }),
+      signal: request.signal,
     });
     const location = response.headers.get('Location');
     if (request.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
     const next = URL.canParse(location, url) ? new URL(location, url) : null;
-    if (next?.origin !== origin) return response;
+    if (next?.origin !== origin || next.username !== '' || next.password !== '') return response;
     await response.body?.cancel();
     url = next.href;
   }

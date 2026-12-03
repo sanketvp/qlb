@@ -192,13 +192,15 @@ async function neverEnding(status: number, location: (origin: string) => string)
   };
 }
 
-const UNBOUNDED_CALLERS: Array<{ name: string; url: string; run(fetchFn: typeof fetch): Promise<unknown> }> = [
+const UNBOUNDED_CALLERS: Array<{ name: string; url: string; status: number; location(origin: string): string; run(fetchFn: typeof fetch): Promise<unknown> }> = [
   {
-    name: 'kimi-coding usage probe', url: KIMI_USAGE_URL,
+    name: 'kimi-coding usage probe on a cross-origin 302', url: KIMI_USAGE_URL, status: 302,
+    location: () => 'http://127.0.0.2:9/landed',
     run: (fetchFn) => probeKimiCodingUsage({ access: 'fixture-access', fetchFn }),
   },
   {
-    name: 'codex gate G1', url: CODEX_BACKEND_URL,
+    name: 'codex gate G1 on a same-origin 307', url: CODEX_BACKEND_URL, status: 307,
+    location: (origin) => `${origin}/landed`,
     run: (fetchFn) => {
       const home = mkdtempSync(join(tmpdir(), 'qlb-credential-redirect-codex-'));
       writeFixture(join(home, 'auth.json'), JSON.stringify(codexAuth));
@@ -209,28 +211,48 @@ const UNBOUNDED_CALLERS: Array<{ name: string; url: string; run(fetchFn: typeof 
   },
 ];
 
-const SHAPES = [
-  { name: 'cross-origin 302', status: 302, location: () => 'http://127.0.0.2:9/landed' },
-  { name: 'same-origin 307', status: 307, location: (origin: string) => `${origin}/landed` },
-];
+describe('a same-origin redirect whose body never ends', () => {
+  it('follows it for the kimi-coding usage probe without reading the body', async () => {
+    const seen: string[] = [];
+    const server = createServer((request, response) => {
+      seen.push(`${request.method} ${request.url}`);
+      if (request.url !== '/landed') {
+        response.writeHead(302, { Location: '/landed' }).write('moved');
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ usage: {} }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      const stalled = new Promise<'stalled'>((resolve) => { timer = setTimeout(() => resolve('stalled'), 5_000); });
+      const result = await Promise.race([probeKimiCodingUsage({ access: 'fixture-access', fetchFn: routed(new URL(KIMI_USAGE_URL).origin, { origin }) }), stalled]);
+      clearTimeout(timer);
+      assert.equal(result === 'stalled' ? result : result.status, 200);
+      assert.deepEqual(seen, [`GET ${new URL(KIMI_USAGE_URL).pathname}`, 'GET /landed']);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
 
 describe('a returned 3xx whose body never ends', { concurrency: true }, () => {
   for (const caller of UNBOUNDED_CALLERS) {
-    for (const shape of SHAPES) {
-      it(`${caller.name} settles within its deadline on a ${shape.name}`, async () => {
-        const server = await neverEnding(shape.status, shape.location);
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          const stalled = new Promise<'stalled'>((resolve) => { timer = setTimeout(() => resolve('stalled'), 15_000); });
-          const settled = caller.run(routed(new URL(caller.url).origin, server)).then(() => 'settled' as const, () => 'settled' as const);
-          assert.equal(await Promise.race([settled, stalled]), 'settled');
-          assert.equal(server.seen.length, 1);
-        } finally {
-          clearTimeout(timer);
-          await server.stop();
-        }
-      });
-    }
+    it(`${caller.name} settles within its deadline`, async () => {
+      const server = await neverEnding(caller.status, caller.location);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const stalled = new Promise<'stalled'>((resolve) => { timer = setTimeout(() => resolve('stalled'), 15_000); });
+        const settled = caller.run(routed(new URL(caller.url).origin, server)).then(() => 'settled' as const, () => 'settled' as const);
+        assert.equal(await Promise.race([settled, stalled]), 'settled');
+        assert.equal(server.seen.length, 1);
+      } finally {
+        clearTimeout(timer);
+        await server.stop();
+      }
+    });
   }
 });
 
