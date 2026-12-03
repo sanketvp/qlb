@@ -1,4 +1,5 @@
 import { config } from '../config';
+import { fetchWithinOrigin } from '../credentialed-fetch';
 import { openRouterMissingKeyMessage, readNativeOpenRouterKey } from '../keychain';
 import { fetchAndCache } from '../single-flight';
 import { getStore } from '../store';
@@ -116,7 +117,9 @@ export function createOpenRouterAdapter(
         const buckets = await fetchCached(ACCOUNT_ID, async () => {
           let response: Response;
           try {
-            response = await fetchFn(CREDITS_URL, {
+            response = await fetchWithinOrigin(fetchFn, {
+              url: CREDITS_URL,
+              method: 'GET',
               headers: { Authorization: `Bearer ${key}` },
               signal: AbortSignal.timeout(TIMEOUT_MS),
             });

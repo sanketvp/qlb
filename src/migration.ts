@@ -111,6 +111,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { isCredentialNotFound } from './credential-backends';
+import { fetchWithinOrigin } from './credentialed-fetch';
 import {
   closeSync,
   fchmodSync,
@@ -823,7 +824,8 @@ export async function defaultRehearseFn(
       return { ok: true };
     }
     if (account.provider === 'xai') {
-      const res = await fetch('https://api.x.ai/v1/chat/completions', {
+      const res = await fetchWithinOrigin(fetch, {
+        url: 'https://api.x.ai/v1/chat/completions',
         method: 'POST',
         headers: {
           Authorization: `Bearer ${account.grant.access}`,
@@ -840,7 +842,9 @@ export async function defaultRehearseFn(
       return { ok: true };
     }
     if (account.provider === 'kimi-coding') {
-      const res = await fetch('https://api.kimi.com/coding/v1/usages', {
+      const res = await fetchWithinOrigin(fetch, {
+        url: 'https://api.kimi.com/coding/v1/usages',
+        method: 'GET',
         headers: { Authorization: `Bearer ${account.grant.access}` },
         signal: AbortSignal.timeout(10_000),
       });
@@ -855,7 +859,8 @@ export async function defaultRehearseFn(
       };
       const accountId = codexHeaderAccountId(null, account.id);
       if (accountId !== undefined) headers['chatgpt-account-id'] = accountId;
-      const res = await fetch('https://chatgpt.com/backend-api/codex/responses', {
+      const res = await fetchWithinOrigin(fetch, {
+        url: 'https://chatgpt.com/backend-api/codex/responses',
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -866,13 +871,15 @@ export async function defaultRehearseFn(
         }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401 || res.status === 403 || (res.status >= 300 && res.status < 400)) {
         return { ok: false, error: `rehearse HTTP ${res.status}` };
       }
       return { ok: true };
     }
     if (account.provider === 'openrouter') {
-      const res = await fetch('https://openrouter.ai/api/v1/credits', {
+      const res = await fetchWithinOrigin(fetch, {
+        url: 'https://openrouter.ai/api/v1/credits',
+        method: 'GET',
         headers: { Authorization: `Bearer ${account.grant.access}` },
         signal: AbortSignal.timeout(10_000),
       });

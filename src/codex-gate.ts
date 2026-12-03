@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import * as http from 'node:http';
 import { config, resolveCodexAuthPath } from './config';
+import { fetchWithinOrigin } from './credentialed-fetch';
 import { promisify } from 'node:util';
 
 import type { Store } from './store';
@@ -441,7 +442,8 @@ export async function sendCodexRequestDefault(
   if (!auth) {
     throw new Error(`no valid Codex credentials in ${path} (read-only)`);
   }
-  const res = await fetch(CODEX_BACKEND_URL, {
+  const res = await fetchWithinOrigin(fetch, {
+    url: CODEX_BACKEND_URL,
     method: 'POST',
     headers: {
       authorization: `Bearer ${auth.accessToken}`,

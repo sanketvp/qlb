@@ -15,7 +15,6 @@ function callArguments(source: string, open: number): string {
   return source.slice(open);
 }
 
-/** Lines whose fetch call keeps fetch's default redirect: follow. */
 function followingFetchLines(source: string): number[] {
   const lines: number[] = [];
   for (const match of source.matchAll(FETCH_CALL)) {

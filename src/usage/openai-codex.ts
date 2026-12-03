@@ -5,6 +5,7 @@ import { lstat, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config, resolveCodexAuthPath } from '../config';
 import { readCodexAuthStable, type CodexAuthDocument } from '../codex-auth';
+import { fetchWithinOrigin } from '../credentialed-fetch';
 import { buildUsageRequest, parseUsage, type UsageParseResult, type UsageWindow } from '../codex-oauth';
 import type { CodexUsageDiagnosticAttempt } from '../codex-usage-diagnostic-shared';
 
@@ -120,7 +121,8 @@ async function attemptUsage(
 ): Promise<Attempt> {
   try {
     const request = buildUsageRequest(accessToken, activeAccountId);
-    const response = await fetchFn(url, {
+    const response = await fetchWithinOrigin(fetchFn, {
+      url,
       method: request.method,
       headers: request.headers,
       signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS),

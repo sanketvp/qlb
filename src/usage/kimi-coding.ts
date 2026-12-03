@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { fetchWithinOrigin } from '../credentialed-fetch';
 import type { KeychainBackend } from '../keychain';
 import { isPiPlaceholder } from '../pi-placeholder';
 import { resolve } from '../token/kimi-coding';
@@ -85,7 +86,8 @@ export async function probeKimiCodingUsage(deps: KimiCodingUsageProbeDeps = {}):
   }
 
   try {
-    const response = await (deps.fetchFn ?? fetch)(KIMI_USAGE_URL, {
+    const response = await fetchWithinOrigin(deps.fetchFn ?? fetch, {
+      url: KIMI_USAGE_URL,
       method: 'GET',
       headers: { Authorization: `Bearer ${access}` },
     });
