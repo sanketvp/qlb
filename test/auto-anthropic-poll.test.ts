@@ -30,7 +30,8 @@ async function fixture(activeThreshold?: number) {
   const store = openStore(':memory:');
   const backend = new MockKeychain();
   let now = NOW;
-  const slots = new ClaudeSlots({ backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(home, 'unclaimed'), now: () => now * 1000 });
+  const repository = new InMemoryClaudeSlotRepository();
+  const slots = new ClaudeSlots({ backend, repository, stashDir: join(home, 'unclaimed'), now: () => now * 1000 });
   await slots.createSlot({ accountId: 'active', credential: credential('active'), email: 'active@example.test', orgUuid: 'active-org', slotNum: 1, threshold: activeThreshold, source: 'fixture' });
   await slots.createSlot({ accountId: 'inactive', credential: credential('inactive'), email: 'inactive@example.test', orgUuid: 'inactive-org', slotNum: 2, source: 'fixture' });
   store.setActiveLogin('anthropic', 'active', 'fixture', NOW);
@@ -59,7 +60,7 @@ async function fixture(activeThreshold?: number) {
     },
   });
   return {
-    store, slots, backend, paths, stashDir: join(home, 'unclaimed'), deps, calls: () => ({ gets, posts }), usageGets: (accessToken: string) => usageGets.get(accessToken) ?? 0,
+    store, slots, repository, backend, paths, stashDir: join(home, 'unclaimed'), deps, calls: () => ({ gets, posts }), usageGets: (accessToken: string) => usageGets.get(accessToken) ?? 0,
     now: (value: number) => { now = value; },
     response: (value: typeof response) => { response = value; },
   };
@@ -855,6 +856,7 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-newer', 'refresh-older']);
       assert.equal(f.slot()?.dead, false);
       assert.equal(await f.slotToken(), 'next-refresh-older');
+      assert.deepEqual(f.repository.relogins.filter((row) => row.kind === 'dead'), []);
     });
 
     it('strikes the slot only after every tagged stash was rejected', async () => {
