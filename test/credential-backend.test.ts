@@ -452,6 +452,7 @@ describe('Linux encrypted-file backend', () => {
 
     assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'first');
     assert.ok(refused().includes(dir), 'store directory');
+    assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes(`chmod on ${dir} (EPERM); it stays at mode 755`)), 'store directory mode');
 
     backend.setSync('qlb-test-chmod', 'acct', 'second');
     assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'second');
@@ -459,6 +460,27 @@ describe('Linux encrypted-file backend', () => {
     assert.ok(named.some((path) => path !== undefined && /\.credkey\.lock\.\d+\.[a-f0-9]{16}$/.test(path) && path !== leftover), 'staged lock directory');
     assert.ok(named.some((path) => path !== undefined && /\.credkey\.lock\.(\d+\.[a-f0-9]{16})\/\1/.test(path)), 'lock owner file');
     assert.ok(named.includes(leftover), 'dead leftover being removed');
+  });
+
+  it('a dead lock leftover that cannot be removed after a refused chmod is named in a warning, and the save still lands', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-linux-chmod-leftover-'));
+    const backend = new LinuxEncryptedFileBackend({ dir });
+    backend.setSync('qlb-test-chmod', 'acct', 'first');
+    const leftover = join(dir, `.credkey.lock.${deadPid()}.${'0'.repeat(16)}`);
+    mkdirSync(leftover);
+    writeFileSync(join(leftover, basename(leftover).slice('.credkey.lock.'.length)), '');
+    chmodSync(leftover, 0o500);
+    const fs = require('node:fs') as typeof import('node:fs');
+    t.mock.method(fs, 'chmodSync', () => { throw Object.assign(new Error('fixture chmod refusal'), { code: 'EPERM' }); });
+    const warnings = t.mock.method(console, 'warn', () => {});
+    try {
+      backend.setSync('qlb-test-chmod', 'acct', 'second');
+      assert.equal(backend.getSync('qlb-test-chmod', 'acct'), 'second');
+      assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes(`could not remove ${leftover} `)));
+    } finally {
+      t.mock.restoreAll();
+      chmodSync(leftover, 0o700);
+    }
   });
 
   it('a store created where chmod is refused under umask 0 gives no group or other access', (t) => {

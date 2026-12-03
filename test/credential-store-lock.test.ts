@@ -248,8 +248,8 @@ describe('Linux credential store: killed saves (SAN-271)', () => {
 });
 
 describe('Linux credential store: staged lock directories still being built', () => {
-  for (const step of ['mkdirSync', 'writeFileSync'] as const) {
-    it(`a save whose pid looks dead to a concurrent sweep during its staged ${step} still lands`, (t) => {
+  for (const [step, umask] of [['mkdirSync', 0o077], ['writeFileSync', 0o077], ['mkdirSync', 0o177]] as const) {
+    it(`a save whose pid looks dead to a concurrent sweep during its staged ${step} under umask ${umask.toString(8)} still lands`, (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'qlb-credstore-building-'));
       new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'saved', 'saved-credential');
       const fs = require('node:fs') as typeof import('node:fs');
@@ -283,7 +283,12 @@ describe('Linux credential store: staged lock directories still being built', ()
         return real(path, ...rest);
       }) as never);
 
-      new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'acct', 'credential');
+      const previous = process.umask(umask);
+      try {
+        new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, 'acct', 'credential');
+      } finally {
+        process.umask(previous);
+      }
 
       assert.equal(swept, true);
       const reader = new LinuxEncryptedFileBackend({ dir });
