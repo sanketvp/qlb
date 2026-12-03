@@ -1362,7 +1362,7 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
       let posts = 0;
       const result = await refresh(fixture, { postRefresh: async () => { posts += 1; return issued; } });
       assert.equal(posts, 0);
-      assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-failed' });
+      assert.deepEqual(result, { outcome: 'failed', reason: 'refresh-not-sent' });
       assert.equal((await fixture.slots.readSlot('account-a', { fresh: true })).credential, credential('slot'));
       assert.equal(await fixture.backend.get(fixture.liveOptions.paths.keychainService, 'fixture-user'), credential('slot'));
       assert.deepEqual(await ClaudeSlots.listUnclaimedStashIndex(join(fixture.liveOptions.home, 'unclaimed')), []);
@@ -1374,7 +1374,7 @@ describe('Keychain helper probe before the active Claude refresh POST (SAN-252)'
     Object.assign(fixture.backend, { assertHelperUsable: refusals['the helper refuses'] });
     let posts = 0;
     const post = async () => { posts += 1; return issued; };
-    assert.deepEqual(await refresh(fixture, { postRefresh: post }), { outcome: 'failed', reason: 'refresh-failed' });
+    assert.deepEqual(await refresh(fixture, { postRefresh: post }), { outcome: 'failed', reason: 'refresh-not-sent' });
     Object.assign(fixture.backend, { assertHelperUsable: () => {} });
     assert.equal((await refresh(fixture, { postRefresh: post })).outcome, 'posted');
     assert.equal(posts, 1);
