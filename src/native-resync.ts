@@ -17,11 +17,11 @@
 // This is NOT a re-migration. No stage/rehearse/commit. One Keychain
 // overwrite. Safe to call on every 401; never throws.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 
 import { codexSlotIdFromAccessToken } from './codex-auth';
 import { isPiPlaceholder } from './pi-placeholder';
-import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
+import { isNativeOpenRouterKeyNotFound, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { isCredentialNotFound } from './credential-backends';
 import { decodeJournalEvidence } from './migration-health';
 import {
@@ -249,7 +249,7 @@ export async function detectAndResyncFromNative(
     if (!native || !nativeAccess) {
       return {
         resynced: false,
-        reason: `native credential unreadable for ${provider}/${accountId}`,
+        reason: `native credential not found for ${provider}/${accountId}`,
       };
     }
 
@@ -498,11 +498,28 @@ export function writeOwnedCredentialToKeychain(
   keychain.setSync(service, account, JSON.stringify(credential));
 }
 
-/**
- * Production native-credential reader. Tests MUST inject a fake
- * `readNativeCredential` instead of calling this against live files /
- * live OpenRouter Keychain.
- */
+export class NativeStoreUnreadable extends Error {
+  constructor(code: string) {
+    super(`native store unreadable: ${code}`);
+    this.name = 'NativeStoreUnreadable';
+  }
+}
+
+function unreadableCode(error: unknown, provider: string): string {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (typeof code === 'string') return code;
+  return isStaticKeyProvider(provider) ? 'keychain' : 'malformed';
+}
+
+function readIfPresent(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 export function createNativeCredentialReader(opts: {
   poolFilePath: string;
   authJsonPath: string;
@@ -511,11 +528,9 @@ export function createNativeCredentialReader(opts: {
   return async (provider, accountId, migration) => {
     try {
       if (provider === 'anthropic') {
-        const live = opts.poolFilePath;
-        const retired = preQlbPath(live);
-        const path = existsSync(live) ? live : existsSync(retired) ? retired : null;
-        if (!path) return null;
-        const { accounts } = parsePoolFile(readFileSync(path, 'utf8'));
+        const raw = readIfPresent(opts.poolFilePath) ?? readIfPresent(preQlbPath(opts.poolFilePath));
+        if (raw === null) return null;
+        const { accounts } = parsePoolFile(raw);
         const acct = accounts.find((a) => a.id === accountId);
         return acct?.grant ?? null;
       }
@@ -525,15 +540,10 @@ export function createNativeCredentialReader(opts: {
         return { type: 'api-key', access: key, writtenBy: 'native-resync-read' };
       }
       if (isSingleGrantProvider(provider)) {
-        if (!existsSync(opts.authJsonPath)) return null;
+        const raw = readIfPresent(opts.authJsonPath);
+        if (raw === null) return null;
         const authJsonKey = genericAuthJsonKey(provider, migration?.detail_json);
-        const parsed = parseAuthJsonGrant(
-          readFileSync(opts.authJsonPath, 'utf8'),
-          authJsonKey,
-        );
-        // A generic P7b6 commit deliberately replaces the native entry with
-        // QLB's placeholder. It is an ownership marker, never a credential
-        // that native-resync may copy back into the managed Keychain item.
+        const parsed = parseAuthJsonGrant(raw, authJsonKey);
         if (isPiPlaceholder(parsed)) return null;
         const matches = provider === 'openai-codex'
           ? accountId.includes(':')
@@ -556,8 +566,9 @@ export function createNativeCredentialReader(opts: {
         return grant;
       }
       return null;
-    } catch {
-      return null;
+    } catch (error) {
+      if (isNativeOpenRouterKeyNotFound(error)) return null;
+      throw new NativeStoreUnreadable(unreadableCode(error, provider));
     }
   };
 }
@@ -660,13 +671,6 @@ function nativeExpectedToExist(provider: string): boolean {
   return provider !== 'anthropic';
 }
 
-/**
- * Read-only drift report for `qlb doctor`. Never writes Keychain.
- * A QLB_OWNED or RETIRED store is checked only for accounts named by its
- * trusted journal inventory (`qlbAccountIds` and `accounts`, which must
- * agree). Other rows for the same provider are not members. An untrusted
- * inventory is not guessed from the accounts table.
- */
 export async function inspectOwnedNativeDrift(opts: {
   accounts: Array<{ id: string; provider: string; label: string }>;
   migrations: Array<{ store: string; state: string; detail_json?: string | null }>;
@@ -702,12 +706,13 @@ export async function inspectOwnedNativeDrift(opts: {
     if (recordedProvider !== undefined && recordedProvider !== acct.provider) continue;
 
     let native: ResyncCredential | null = null;
+    let nativeUnreadable: string | null = null;
     let owned: ResyncCredential | null = null;
     let ownedMissing = false;
     try {
       native = await opts.readNativeCredential(acct.provider, acct.id);
-    } catch {
-      native = null;
+    } catch (error) {
+      nativeUnreadable = error instanceof NativeStoreUnreadable ? error.message : 'native store unreadable';
     }
     try {
       owned = await opts.readOwnedCredential(acct.provider, acct.id, acct.label);
@@ -731,6 +736,16 @@ export async function inspectOwnedNativeDrift(opts: {
       });
       continue;
     }
+    if (nativeUnreadable !== null) {
+      reports.push({
+        provider: acct.provider,
+        accountId: acct.id,
+        level: 'WARN',
+        matches: null,
+        message: `QLB_OWNED account ${acct.id} (${acct.provider}): ${nativeUnreadable}`,
+      });
+      continue;
+    }
     if (!nativeAccess) {
       const expected = nativeExpectedToExist(acct.provider);
       reports.push({
@@ -739,7 +754,7 @@ export async function inspectOwnedNativeDrift(opts: {
         level: expected ? 'WARN' : 'PASS',
         matches: null,
         message: expected
-          ? `QLB_OWNED account ${acct.id} (${acct.provider}): native credential unreadable (shadow-retain native should still exist)`
+          ? `QLB_OWNED account ${acct.id} (${acct.provider}): native credential not found (shadow-retain native should still exist)`
           : `QLB_OWNED account ${acct.id} (${acct.provider}): native store not present (rename-strategy); no drift comparison`,
       });
       continue;

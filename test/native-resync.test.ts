@@ -12,7 +12,7 @@ import { isAuthFailureText, isAuthHttpStatus } from '../extensions/qlb-pi/outcom
 import { doctorQlb } from '../src/diagnostics';
 import { codexSlotIdFromAccessToken, type CodexAuthDocument } from '../src/codex-auth';
 import { defaultConfig } from '../src/config';
-import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, NativeOpenRouterKeyNotFoundError, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import {
   ADAPTER_ACCOUNT_IDS,
   ADAPTER_ACCOUNT_LABELS,
@@ -138,7 +138,7 @@ describe('detectAndResyncFromNative', () => {
       },
     });
     assert.equal(missing.resynced, false);
-    assert.match(missing.reason, /unreadable/);
+    assert.match(missing.reason, /native credential not found/);
     assert.equal(writes, 0);
   });
 
@@ -1707,7 +1707,7 @@ describe('an unreadable native store is not an absent one', () => {
         poolFilePath: join(dir, 'pool.json'),
         authJsonPath: join(dir, 'auth.json'),
         readOpenRouterKey: () => {
-          throw Object.assign(new Error('security: item could not be found'), { status: 44 });
+          throw new NativeOpenRouterKeyNotFoundError('pi-openrouter');
         },
       });
       assert.equal(await read('anthropic', 'acct-a'), null);

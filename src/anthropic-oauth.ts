@@ -34,6 +34,44 @@ export interface HttpRequestDescription {
   body?: string;
 }
 
+export type ClaudeFetch = (input: string, init: {
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+  redirect: 'manual';
+  signal: AbortSignal;
+}) => Promise<ClaudeResponse>;
+
+export interface ClaudeResponse {
+  status: number;
+  headers: { get(name: string): string | null };
+  text(): Promise<string>;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECT_HOPS = 20;
+
+export async function sendClaudeRequest(fetchFn: ClaudeFetch, description: HttpRequestDescription): Promise<ClaudeResponse> {
+  const signal = AbortSignal.timeout(description.timeoutMs);
+  const origin = new URL(description.url).origin;
+  let url = description.url;
+  for (let hops = 0; ; hops += 1) {
+    const response = await fetchFn(url, {
+      method: description.method,
+      headers: description.headers,
+      ...(description.body === undefined ? {} : { body: description.body }),
+      redirect: 'manual',
+      signal,
+    });
+    const location = response.headers.get('Location');
+    if (description.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
+    const next = URL.canParse(location, url) ? new URL(location, url) : null;
+    if (next?.origin !== origin) return response;
+    await response.text();
+    url = next.href;
+  }
+}
+
 /** The pre-request outcomes from C-swap's `try_refresh_oauth_credentials`. */
 export type RefreshRequestClassification =
   | { kind: 'request'; request: HttpRequestDescription; refreshToken: string }

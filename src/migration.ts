@@ -139,7 +139,7 @@ import {
   isForwardRefusal,
   type ForwardAdmissionDecision,
 } from './anthropic-forward-admission';
-import { buildProfileRequest, buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
+import { ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_USAGE_URL, buildProfileRequest, buildUsageRequest, sendClaudeRequest, type HttpRequestDescription } from './anthropic-oauth';
 import {
   assembleIdentityProof,
   identityMismatchRefusal,
@@ -801,11 +801,6 @@ export function parseAuthJsonGrant(raw: string, keyName: string): AuthJsonGrantI
   return out;
 }
 
-/**
- * Default rehearsal: one live Anthropic usage GET with the staged access
- * token. NEVER used by tests — they inject a mock. NEVER refreshes.
- * Expired grants fail closed (QLB must not refresh a grant it does not own).
- */
 export async function defaultRehearseFn(
   account: StagedAccount,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
@@ -818,14 +813,13 @@ export async function defaultRehearseFn(
   }
   try {
     if (account.provider === 'anthropic') {
-      const res = await fetch('https://api.anthropic.com/api/oauth/usage', {
-        headers: {
-          Authorization: `Bearer ${account.grant.access}`,
-          'anthropic-beta': 'oauth-2025-04-20',
-        },
-        signal: AbortSignal.timeout(10_000),
+      const { status } = await anthropicGet({
+        url: ANTHROPIC_USAGE_URL,
+        method: 'GET',
+        headers: { Authorization: `Bearer ${account.grant.access}`, 'anthropic-beta': ANTHROPIC_OAUTH_BETA_HEADER },
+        timeoutMs: 10_000,
       });
-      if (!res.ok) return { ok: false, error: `rehearse HTTP ${res.status}` };
+      if (status < 200 || status > 299) return { ok: false, error: `rehearse HTTP ${status}` };
       return { ok: true };
     }
     if (account.provider === 'xai') {
@@ -893,11 +887,7 @@ export async function defaultRehearseFn(
 }
 
 export async function anthropicGet(request: HttpRequestDescription): Promise<AnthropicHttpResult> {
-  const response = await fetch(request.url, {
-    method: request.method,
-    headers: request.headers,
-    signal: AbortSignal.timeout(request.timeoutMs),
-  });
+  const response = await sendClaudeRequest(fetch, request);
   const text = await response.text();
   try {
     return { status: response.status, body: JSON.parse(text) as unknown };

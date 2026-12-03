@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
-import { buildProfileRequest, buildUsageRequest, parseProfileResponse, type HttpRequestDescription } from '../anthropic-oauth';
+import { buildProfileRequest, buildUsageRequest, parseProfileResponse, sendClaudeRequest, type ClaudeFetch, type HttpRequestDescription } from '../anthropic-oauth';
 import { bootstrap, type BootstrapHooks } from '../bootstrap';
 import { readClaudeConfig } from '../cc-credentials';
 import { claudePaths } from '../cc-paths';
@@ -17,25 +17,10 @@ import { assertAdmitted } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStore, type Store } from '../store';
 
+export { sendClaudeRequest };
+
 type ParsedArgs = { accountId: string; json: boolean; republish: boolean };
 export type SwitchResources = { deps: ClaudeSwitchDeps; close?: () => void };
-
-type FetchLike = (input: string, init: {
-  method: string;
-  headers: Record<string, string>;
-  body?: string;
-  redirect: 'manual';
-  signal: AbortSignal;
-}) => Promise<ClaudeResponse>;
-
-interface ClaudeResponse {
-  status: number;
-  headers: { get(name: string): string | null };
-  text(): Promise<string>;
-}
-
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const MAX_REDIRECT_HOPS = 20;
 
 export interface SwitchAnthropicCommandDeps {
   openStore?: typeof openStore;
@@ -51,7 +36,7 @@ export interface SwitchAnthropicCommandDeps {
   claudePaths?: typeof claudePaths;
   randomUUID?: () => string;
   processLstart?: typeof processLstart;
-  fetchFn?: FetchLike;
+  fetchFn?: ClaudeFetch;
   fetchActiveUsage?: typeof fetchActiveUsage;
   now?: () => number;
   reconcileJournals?: () => void | Promise<void>;
@@ -113,28 +98,7 @@ function exitCode(result: ClaudeSwitchResult): 0 | 1 | 3 {
   }
 }
 
-export async function sendClaudeRequest(fetchFn: FetchLike, description: HttpRequestDescription): Promise<ClaudeResponse> {
-  const signal = AbortSignal.timeout(description.timeoutMs);
-  const origin = new URL(description.url).origin;
-  let url = description.url;
-  for (let hops = 0; ; hops += 1) {
-    const response = await fetchFn(url, {
-      method: description.method,
-      headers: description.headers,
-      ...(description.body === undefined ? {} : { body: description.body }),
-      redirect: 'manual',
-      signal,
-    });
-    const location = response.headers.get('Location');
-    if (description.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
-    const next = URL.canParse(location, url) ? new URL(location, url) : null;
-    if (next?.origin !== origin) return response;
-    await response.text();
-    url = next.href;
-  }
-}
-
-async function request(fetchFn: FetchLike, description: HttpRequestDescription): Promise<RefreshHttpResponse> {
+async function request(fetchFn: ClaudeFetch, description: HttpRequestDescription): Promise<RefreshHttpResponse> {
   const response = await sendClaudeRequest(fetchFn, description);
   return { status: response.status, body: await response.text() };
 }
@@ -153,7 +117,7 @@ export function makeProductionSwitchDeps(commandDeps: Pick<SwitchAnthropicComman
     stashDir: join(qlbHomeDir(ctx.env), '.qlb', 'unclaimed'),
     onDeadStrike: (accountId, reason) => defaultAutoLog(store, `auto: slot-dead(${accountId},${reason})`),
   });
-  const fetchFn = commandDeps.fetchFn ?? (fetch as unknown as FetchLike);
+  const fetchFn = commandDeps.fetchFn ?? (fetch as unknown as ClaudeFetch);
   const send = (description: HttpRequestDescription) => request(fetchFn, description);
   const now = commandDeps.now ?? Date.now;
   const fetchUsage = commandDeps.fetchActiveUsage ?? fetchActiveUsage;
