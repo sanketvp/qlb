@@ -62,3 +62,7 @@ Any other `qlb` or `node dist/cli.js` run from an agent session uses `QLB_TEST_M
 - One slice per pull request, Conventional Commits. Run `npm run build`, `npm run typecheck:pi` and `npm test` before opening it, and say what you ran.
 - The owner merges. Do not merge, approve, enable auto-merge or force-push.
 - Never commit credentials, account addresses, machine-specific absolute paths, or `dist/` / `dist-test/` output.
+
+## Threat model
+
+In scope: accidents, crashes (kill, power loss) and races between QLB's own processes, Pi and the Claude Code CLI. Out of scope: an active attacker running as the same user.
