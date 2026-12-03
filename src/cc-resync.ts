@@ -43,7 +43,7 @@ import {
   withClaudeSwitchLock,
   type HeldClaudeCredentialLocks,
 } from './cc-locks';
-import { defaultStashTimestamp } from './cc-consume';
+import { defaultStashTimestamp, strikeRejectedLineage } from './cc-consume';
 import { ClaudeSlots, sameTokenCopyIsNewer, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
 import { listCswapProcesses, type CswapProcess } from './cswap-processes';
 import { externalLoginCheck, isSuccessor, lineageOrder, recordTransition, type HolderObservation } from './lineage-log';
@@ -686,17 +686,11 @@ export async function refreshActiveLogin(
         try { response = await deps.postRefresh(request.request); } catch { return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
         const classified = classifyRefreshResponse(response.status, response.body, request.refreshToken);
         if (classified.kind === 'dead') {
-          // Re-read the source of the POSTed credential before a permanent
-          // strike. Live and slot blobs can differ while sharing a lineage.
-          let sourceNow: string | null = null;
           try {
-            sourceNow = choice.source === 'live'
-              ? await readLiveClaudeCredentials(liveOptions)
-              : (await deps.slots.readSlot(input.accountId, { fresh: true })).credential;
-          } catch { /* an unreadable source does not falsely demote the strike */ }
-          if (sourceNow && credentialLineage(sourceNow) !== postedFp) return finish({ outcome: 'failed', reason: 'refresh-failed' });
-          try {
-            const strike = await deps.slots.strikeDead(input.accountId, { reason: 'invalid_grant', struckFp: postedFp, ts: deps.now() });
+            const strike = await strikeRejectedLineage(deps.slots, input.accountId, { reason: 'invalid_grant', struckFp: postedFp, ts: deps.now() },
+              async () => choice.source === 'live'
+                ? readLiveClaudeCredentials(liveOptions)
+                : (await deps.slots.readSlot(input.accountId, { fresh: true })).credential);
             return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-failed' }) : finish({ outcome: 'dead', reason: 'invalid_grant', struckFp: postedFp });
           } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
         }

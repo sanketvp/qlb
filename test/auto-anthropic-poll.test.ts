@@ -820,7 +820,7 @@ describe('auto anthropic poll (G8)', () => {
       });
     }
 
-    it('keeps the slot and its stash while Claude Code holds its own locks', async () => {
+    it('keeps the slot and its stash while Claude Code holds its own locks, and never sends the rejected token again', async () => {
       const f = await rejectedSlot(['refresh-rt2']);
       await f.stash('foreign-stash', 'rt2', 'inactive');
       await f.poll(undefined, undefined, { withCredentialLocks: async () => { throw new ClaudeCodeLockTimeout('fixture.lock'); } });
@@ -831,7 +831,9 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(await f.stashes(), ['foreign-stash']);
       f.backoffOver();
       await f.poll();
-      assert.equal(await f.slotToken(), 'next-refresh-rt2');
+      assert.deepEqual(f.posted, ['refresh-rt1']);
+      assert.equal(f.status(), 'consume-held');
+      assert.deepEqual(await f.stashes(), ['foreign-stash']);
     });
 
     it('tries the newest tagged stash first and then the older one', async () => {

@@ -71,6 +71,8 @@ export interface ConsumeClaudeSlotInput {
   snapshot: string;
   beforePost?: (credential: string, consumedFp: string) => Promise<ConsumeGateResult | null>;
   postTimeoutMs?: number;
+  /** The caller marks a dead result itself, after it has tried a stash rescue. */
+  deferStrike?: boolean;
 }
 
 function slotMissing(error: unknown): boolean {
@@ -86,6 +88,28 @@ function refreshedCredential(current: string, response: Extract<ReturnType<typeo
   if (response.refreshToken) oauth.refreshToken = response.refreshToken;
   if (response.scopes) oauth.scopes = response.scopes;
   return serializeCredentialBlob(blob);
+}
+
+/** Strike only while the source still holds the rejected lineage; an unreadable source leaves the slot row's lineage check to decide. */
+export async function strikeRejectedLineage(
+  slots: ClaudeSlots,
+  accountId: string,
+  strike: ClaudeSlotStrike,
+  readSource: () => Promise<string | null>,
+): Promise<'struck' | 'already-dead' | 'lineage-moved'> {
+  let sourceNow: string | null = null;
+  try { sourceNow = await readSource(); } catch { /* unreadable */ }
+  if (sourceNow && credentialFingerprint(sourceNow) !== strike.struckFp) return 'lineage-moved';
+  return slots.strikeDead(accountId, strike);
+}
+
+async function markSlotDead(deps: ConsumeGateDeps, switchLock: GateLock, accountId: string, consumedFp: string, reason: ClaudeSlotStrike['reason']): Promise<void> {
+  try {
+    await switchLock(() => strikeRejectedLineage(deps.slots, accountId, { reason, struckFp: consumedFp, ts: deps.now() },
+      async () => (await deps.slots.readSlot(accountId, { fresh: true })).credential));
+  } catch {
+    try { deps.warn?.(`Claude slot ${accountId} could not be marked dead; log in to that account again and run qlb claude add --replace ${accountId}`); } catch { /* diagnostics only */ }
+  }
 }
 
 /** Collision-free across processes while remaining a non-secret S36 identifier. */
@@ -145,8 +169,12 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
       // Lineage remains refresh-token based, but the CAS must guard all bytes:
       // a concurrent access-token/expiry update may retain the refresh token.
       const consumedContentFingerprint = reread.contentFingerprint;
+      const markDead = async (reason: ClaudeSlotStrike['reason']): Promise<ConsumeGateResult> => {
+        if (!input.deferStrike) await markSlotDead(deps, switchLock, input.accountId, consumedFp, reason);
+        return { kind: 'dead', consumedFp, deadReason: reason };
+      };
       const request = buildRefreshRequest(reread.credential, input.postTimeoutMs);
-      if (request.kind === 'no_refresh_token') return { kind: 'dead', consumedFp, deadReason: 'no_refresh_token' };
+      if (request.kind === 'no_refresh_token') return markDead('no_refresh_token');
       if (request.kind !== 'request') return { kind: 'transient', consumedFp };
       const instead = await input.beforePost?.(reread.credential, consumedFp);
       if (instead) return instead;
@@ -169,20 +197,16 @@ export async function consumeClaudeSlot(deps: ConsumeGateDeps, input: ConsumeCla
         response = await deps.postRefresh(request.request);
       } catch { return { kind: 'transient', consumedFp }; }
       try { issuedAt = now(); } catch { /* Preserve the safe pre-POST fallback. */ }
-      const settle = async (): Promise<void> => {
-        try { await deps.slots.clearSpend(input.accountId, consumedFp); }
-        catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after a definite answer`); }
-      };
       const classified = classifyRefreshResponse(response.status, response.body, request.refreshToken);
-      if (classified.kind === 'dead') {
-        await settle();
-        return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
-      }
+      if (classified.kind === 'dead') return markDead('invalid_grant');
       if (classified.kind === 'invalid_client') return { kind: 'systemic', consumedFp };
       if (classified.kind !== 'success') return { kind: 'transient', consumedFp };
       const issued = refreshedCredential(reread.credential, classified, issuedAt);
       if (!issued) return { kind: 'transient', consumedFp };
-      if (credentialFingerprint(issued) === consumedFp) await settle();
+      if (credentialFingerprint(issued) === consumedFp) {
+        try { await deps.slots.clearSpend(input.accountId, consumedFp); }
+        catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after a definite answer`); }
+      }
       issuedSuccessor = issued;
       issuedConsumedFp = consumedFp;
 
@@ -291,6 +315,7 @@ export async function consumeClaudeSlotOrStash(
       await adopt?.();
       return consumeClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld }, {
         ...input,
+        deferStrike: true,
         postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
         beforePost: async (_credential, consumedFp) => {
           if (rejectedLineages.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
@@ -298,9 +323,14 @@ export async function consumeClaudeSlotOrStash(
         },
       });
     })));
+  const struck = async (result: ConsumeGateResult, consumedFp: string): Promise<ConsumeGateResult> => {
+    await markSlotDead(deps, switchLock, input.accountId, consumedFp, result.deadReason ?? 'invalid_grant');
+    return result;
+  };
   try {
     let result = await consumeClaudeSlot(deps, {
       ...input,
+      deferStrike: true,
       beforePost: async (credential, consumedFp) => deps.slots.identityAdopted(input.accountId, consumedFp)
         ? { kind: 'busy', consumedFp, credential } : null,
     });
@@ -314,9 +344,9 @@ export async function consumeClaudeSlotOrStash(
       if (result.kind !== 'dead' || !deadFp) return result;
       rejectedLineages.add(deadFp);
       const stash = await deps.slots.newestUnusedIdentityStash(input.accountId);
-      if (stash === null) return result;
+      if (stash === null) return struck(result, deadFp);
       const adoption = await deps.stashAdoption(stash.credential);
-      if (adoption.kind === 'needs-owner') return result;
+      if (adoption.kind === 'needs-owner') return struck(result, deadFp);
       if (adoption.kind !== 'now') return { kind: 'busy' };
       result = await spendWhile(adoption.loginUnchanged, () => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp));
     }
