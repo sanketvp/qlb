@@ -165,15 +165,17 @@ def health_ok(port: int, token: str) -> bool:
 
 
 def bypass_proxy_for_loopback(env: dict[str, str]) -> None:
-    entries = [
-        entry.strip()
-        for name in ("NO_PROXY", "no_proxy")
-        for entry in env.get(name, "").split(",")
-        if entry.strip()
-    ]
-    if "*" not in entries:
-        entries.append("127.0.0.1")
-    env["NO_PROXY"] = env["no_proxy"] = ",".join(dict.fromkeys(entries))
+    bypass = {}
+    for name in ("no_proxy", "NO_PROXY"):
+        raw = env.get(name, "")
+        entries = [entry.strip() for entry in raw.split(",") if entry.strip()]
+        if raw == "*":
+            bypass[name] = raw
+        elif entries:
+            bypass[name] = ",".join(dict.fromkeys(entries + ["127.0.0.1"]))
+    fallback = next(iter(bypass.values()), "127.0.0.1")
+    env["no_proxy"] = bypass.get("no_proxy", fallback)
+    env["NO_PROXY"] = bypass.get("NO_PROXY", fallback)
 
 
 def lease_dir(home: str) -> str:
