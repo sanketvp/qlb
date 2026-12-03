@@ -543,7 +543,10 @@ async function adoptSuccessor(options: CodexConsumeOptions, current: CurrentSlot
   if (!stashed) return null;
   const persisted = await persistTransition(options, current, stashed.document, now, 'stash-adopt', false, true);
   if (persisted !== 'committed') return { status: 'stashed', document: stashed.document, stashId: stashed.stashId };
-  try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch {}
+  try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch {
+    console.warn(`qlb: adopted Codex stash ${stashed.stashId} could not be removed; it stays in the unclaimed stash`);
+    return { status: 'fresh', document: stashed.document, stashId: stashed.stashId };
+  }
   return { status: 'fresh', document: stashed.document };
 }
 

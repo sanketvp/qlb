@@ -861,23 +861,23 @@ describe('codex active refresh helpers', () => {
     } finally { h.close(); }
   });
 
-  it('the signal window is entered before transport is invoked and exited after the post-publish verify (spy order afterObserve < enter < beforeSend < transport < beforeVerify < exit), is never entered when no POST happens, and is exited on a transport throw', async () => {
+  it('the signal window is entered before transport is invoked and exited after the post-publish verify (spy order afterObserve < enter < transport < beforeVerify < exit), is never entered when no POST happens, and is exited on a transport throw', async () => {
     const h = activeHarness();
     try {
       const order: string[] = [];
       h.deps.signalWindow = { enter: () => order.push('enter'), exit: () => order.push('exit') };
-      h.deps.hooks = { afterObserve: () => { order.push('afterObserve'); }, beforeSend: () => { order.push('beforeSend'); }, beforeVerify: () => { order.push('beforeVerify'); } };
+      h.deps.hooks = { afterObserve: () => { order.push('afterObserve'); }, beforeVerify: () => { order.push('beforeVerify'); } };
       h.deps.transport = async () => { order.push('transport'); return { status: 200, body: JSON.stringify({ refresh_token: 'fixture-refresh-window', access_token: document(NOW + 600_000, 'fixture-access-window').tokens.access_token }) }; };
       assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'posted');
-      assert.deepEqual(order, ['afterObserve', 'enter', 'beforeSend', 'transport', 'beforeVerify', 'exit']);
+      assert.deepEqual(order, ['afterObserve', 'enter', 'transport', 'beforeVerify', 'exit']);
       const failing = activeHarness();
       try {
         const failureOrder: string[] = [];
         failing.deps.signalWindow = { enter: () => { failureOrder.push('enter'); }, exit: () => { failureOrder.push('exit'); } };
-        failing.deps.hooks = { afterObserve: () => { failureOrder.push('afterObserve'); }, beforeSend: () => { failureOrder.push('beforeSend'); } };
+        failing.deps.hooks = { afterObserve: () => { failureOrder.push('afterObserve'); } };
         failing.deps.transport = async () => { failureOrder.push('transport'); throw new Error('fixture transport failure'); };
         assert.equal((await refreshActiveCodexLogin(failing.deps, { trigger: 'proactive-expiry' })).status, 'transient');
-        assert.deepEqual(failureOrder, ['afterObserve', 'enter', 'beforeSend', 'transport', 'exit']);
+        assert.deepEqual(failureOrder, ['afterObserve', 'enter', 'transport', 'exit']);
       } finally { failing.close(); }
       order.length = 0;
       assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'noop');
