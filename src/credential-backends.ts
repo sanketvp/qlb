@@ -847,17 +847,14 @@ function ownIdentity(): string {
   return started === '' ? '' : `${ownScope()} ${started}`;
 }
 
-function readHolder(holderPath: string): string | undefined {
-  try {
-    return readFileSync(holderPath, 'utf8');
-  } catch (err) {
-    return errno(err) === 'ENOENT' ? undefined : '';
-  }
-}
-
 function holderIsLive(holderPath: string): boolean {
-  const identity = readHolder(holderPath);
-  return identity !== undefined && identityIsLive(basename(holderPath), identity);
+  let identity = '';
+  try {
+    identity = readFileSync(holderPath, 'utf8');
+  } catch (err) {
+    if (errno(err) === 'ENOENT') return false;
+  }
+  return identityIsLive(basename(holderPath), identity);
 }
 
 function identityIsLive(name: string, identity: string): boolean {
@@ -887,15 +884,22 @@ function removeDeadKeyLeftovers(keyPath: string): void {
     }
     if (prefix === prefixes[1] && stagedLockIsLive(path, owned, stat.mtimeMs)) continue;
     if (stat.isDirectory()) chmodBestEffort(path, 0o700);
-    rmSync(path, { recursive: true, force: true });
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(`qlb: could not remove ${path} (${errno(err) ?? 'unknown error'}), a dead credential lock leftover; it does not block saves, so remove it by hand`);
+    }
   }
 }
 
 function stagedLockIsLive(staged: string, owned: string, builtAtMs: number): boolean {
-  const identity = readHolder(join(staged, owned));
-  return identity === undefined
-    ? Date.now() - builtAtMs < OWNERLESS_STAGED_GRACE_MS
-    : identityIsLive(owned, identity);
+  let identity: string;
+  try {
+    identity = readFileSync(join(staged, owned), 'utf8');
+  } catch {
+    return Date.now() - builtAtMs < OWNERLESS_STAGED_GRACE_MS;
+  }
+  return identityIsLive(owned, identity);
 }
 
 function withCredentialLock<T>(keyPath: string, fn: () => T): T {
