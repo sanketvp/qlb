@@ -234,6 +234,7 @@ with open(info, 'w') as f: json.dump({'token': 'fake-token', 'pid': os.getpid(),
 import json, os, sys
 with open(sys.argv[sys.argv.index('--write-env') + 1], 'w') as f: json.dump(dict(os.environ), f)
 `, { mode: 0o755 });
+  const inherited = { http_proxy: 'http://proxy.corp.example:3128', HTTPS_PROXY: 'http://proxy.corp.example:3128', ...proxyEnv };
   const out = await run(PYTHON, [WRAPPER, '--write-env', received], cleanEnv({
     QLB_HOME: dir,
     QLB_BIN: fakeQlb,
@@ -241,34 +242,58 @@ with open(sys.argv[sys.argv.index('--write-env') + 1], 'w') as f: json.dump(dict
     QLB_PROXY_INFO_PATH: join(dir, 'proxy.json'),
     QLB_PROXY_PORT: String(await freePort()),
     QLB_PLUGINS_DIR: join(dir, 'plugins'),
-    http_proxy: 'http://proxy.corp.example:3128',
-    HTTPS_PROXY: 'http://proxy.corp.example:3128',
-    ...proxyEnv,
+    ...inherited,
   }));
   assert.equal(out.code, 0, out.stdout + out.stderr);
   const env = JSON.parse(readFileSync(received, 'utf8')) as NodeJS.ProcessEnv;
   assert.equal(env.ANTHROPIC_BASE_URL?.startsWith('http://127.0.0.1:'), true);
-  assert.equal(env.http_proxy, 'http://proxy.corp.example:3128');
-  assert.equal(env.HTTPS_PROXY, 'http://proxy.corp.example:3128');
+  assert.equal(env.http_proxy, inherited.http_proxy);
+  assert.equal(env.HTTPS_PROXY, inherited.HTTPS_PROXY);
   return env;
 }
 
-describe('harness/claude native launch', () => {
-  it('keeps the loopback proxy out of any HTTP proxy the native child inherits', async () => {
-    const env = await nativeEnv({ NO_PROXY: 'internal.example', no_proxy: 'other.example' });
-    for (const name of ['NO_PROXY', 'no_proxy']) {
-      const entries = (env[name] ?? '').split(',');
-      for (const host of ['127.0.0.1', 'internal.example', 'other.example']) {
-        assert.ok(entries.includes(host), `${name}=${env[name]} lacks ${host}`);
-      }
-    }
+async function curlToLoopback(env: NodeJS.ProcessEnv, target: Listener): Promise<void> {
+  const out = await run('curl', ['-q', '-sS', '-o', '/dev/null', '-m', '5', '-H', `Authorization: Bearer ${TOKEN}`,
+    `http://127.0.0.1:${target.port}/v1/messages`], { ...env, HOME: tmp() });
+  assert.equal(out.code, 0, out.stderr);
+}
+
+const BYPASS_CASES: Array<{ name: string; inherited: Record<string, string>; no_proxy: string; NO_PROXY: string }> = [
+  { name: 'no_proxy=* beside NO_PROXY=corp.example', inherited: { no_proxy: '*', NO_PROXY: 'corp.example' }, no_proxy: '*', NO_PROXY: 'corp.example,127.0.0.1' },
+  { name: 'NO_PROXY=* with no_proxy unset', inherited: { NO_PROXY: '*' }, no_proxy: '*', NO_PROXY: '*' },
+  { name: 'a list holding *', inherited: { no_proxy: '*,corp.example' }, no_proxy: '*,corp.example,127.0.0.1', NO_PROXY: '*,corp.example,127.0.0.1' },
+  { name: 'a padded *', inherited: { no_proxy: ' * ' }, no_proxy: '*,127.0.0.1', NO_PROXY: '*,127.0.0.1' },
+  { name: 'both empty', inherited: { no_proxy: '', NO_PROXY: '' }, no_proxy: '127.0.0.1', NO_PROXY: '127.0.0.1' },
+  { name: 'an empty no_proxy beside a list', inherited: { no_proxy: '', NO_PROXY: 'corp.example' }, no_proxy: 'corp.example,127.0.0.1', NO_PROXY: 'corp.example,127.0.0.1' },
+  { name: 'both unset', inherited: {}, no_proxy: '127.0.0.1', NO_PROXY: '127.0.0.1' },
+  { name: 'two ordinary lists', inherited: { NO_PROXY: 'internal.example', no_proxy: 'other.example' }, no_proxy: 'other.example,127.0.0.1', NO_PROXY: 'internal.example,127.0.0.1' },
+  { name: 'a list already holding loopback', inherited: { no_proxy: ' a.example , 127.0.0.1 ,a.example' }, no_proxy: 'a.example,127.0.0.1', NO_PROXY: 'a.example,127.0.0.1' },
+];
+
+describe('harness/claude native launch', { concurrency: true }, () => {
+  it('curl sends to an inherited http_proxy when nothing bypasses loopback', async () => {
+    const decoy = await otherOrigin();
+    const target = await otherOrigin();
+    const env = await nativeEnv({ http_proxy: `http://127.0.0.1:${decoy.port}` });
+    delete env.no_proxy;
+    delete env.NO_PROXY;
+    await curlToLoopback(env, target);
+    assert.equal(decoy.seen.length, 1);
+    assert.deepEqual(target.seen, []);
   });
 
-  it('keeps an inherited NO_PROXY=* bypassing every host', async () => {
-    const env = await nativeEnv({ NO_PROXY: '*' });
-    assert.equal(env.NO_PROXY, '*');
-    assert.equal(env.no_proxy, '*');
-  });
+  for (const c of BYPASS_CASES) {
+    it(`${c.name}: curl reaches loopback directly and the inherited http_proxy sees nothing`, async () => {
+      const decoy = await otherOrigin();
+      const target = await otherOrigin();
+      const env = await nativeEnv({ http_proxy: `http://127.0.0.1:${decoy.port}`, ...c.inherited });
+      await curlToLoopback(env, target);
+      assert.deepEqual(decoy.seen, []);
+      assert.equal(target.seen.length, 1);
+      assert.equal(sentToken(target.seen), true);
+      assert.deepEqual({ no_proxy: env.no_proxy, NO_PROXY: env.NO_PROXY }, { no_proxy: c.no_proxy, NO_PROXY: c.NO_PROXY });
+    });
+  }
 });
 
 function hermesEnv(dir: string, port: number, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
