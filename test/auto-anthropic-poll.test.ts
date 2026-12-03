@@ -820,7 +820,7 @@ describe('auto anthropic poll (G8)', () => {
       });
     }
 
-    it('keeps the slot and its stash while Claude Code holds its own locks, and never sends the rejected token again', async () => {
+    it('keeps the slot and its stash while Claude Code holds its own locks, then spends the stash without sending the rejected token again', async () => {
       const f = await rejectedSlot(['refresh-rt2']);
       await f.stash('foreign-stash', 'rt2', 'inactive');
       await f.poll(undefined, undefined, { withCredentialLocks: async () => { throw new ClaudeCodeLockTimeout('fixture.lock'); } });
@@ -831,9 +831,19 @@ describe('auto anthropic poll (G8)', () => {
       assert.deepEqual(await f.stashes(), ['foreign-stash']);
       f.backoffOver();
       await f.poll();
+      assert.deepEqual(f.posted, ['refresh-rt1', 'refresh-rt2']);
+      assert.equal(await f.slotToken(), 'next-refresh-rt2');
+      assert.equal(f.slot()?.dead, false);
+    });
+
+    it('a held account with no stash stays held and sends nothing', async () => {
+      const f = await rejectedSlot();
+      await f.poll((token) => token === 'refresh-rt1' ? { status: 503, body: '' } : undefined);
+      f.backoffOver();
+      await f.poll();
       assert.deepEqual(f.posted, ['refresh-rt1']);
       assert.equal(f.status(), 'consume-held');
-      assert.deepEqual(await f.stashes(), ['foreign-stash']);
+      assert.equal(f.slot()?.dead, false);
     });
 
     it('tries the newest tagged stash first and then the older one', async () => {
