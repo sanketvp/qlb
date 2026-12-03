@@ -1506,6 +1506,20 @@ describe('Codex target freshen — C6-12b', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  for (const [message, reason] of [
+    ['keychain get failed: transient', 'target-freshen-transient'],
+    ['keychain get failed for service=qlb:openai-codex:account: item not found', 'target-freshen-slot-removed'],
+  ] as const) {
+    it(`a target slot read that fails with "${message}" is refused ${reason} without a POST`, async () => {
+      const h = freshenHarness(9 * 60_000);
+      try {
+        const readSlot = () => { throw new Error(message); };
+        assert.deepEqual(await h.run({ slots: { ...h.slots, readSlot } }), { kind: 'refused', reason });
+        assert.equal(h.posts(), 0);
+      } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+    });
+  }
+
   it('a target another process refreshed while this freshen waited for the locks is not refreshed again (C6-12b r2)', async () => {
     const h = freshenHarness(9 * 60_000);
     try {

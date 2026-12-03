@@ -420,6 +420,51 @@ describe('Codex consume gate — AC34', () => {
     }
   });
 
+  it('never adopts a stash twice when the refresh kept its refresh token and the stash cannot be removed', async () => {
+    const h = managedFixture();
+    const warnings: string[] = [];
+    const warn = console.warn;
+    try {
+      let dbPath = h.store.dbPath;
+      const store = { get dbPath(): string { return dbPath; } };
+      const stashed = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true, slots: h.slots, store,
+        holders: async () => [], now: () => 2,
+        transport: async () => {
+          dbPath = join(h.home, 'missing', 'qlb.db');
+          return { status: 200, body: JSON.stringify({ access_token: document('refresh-a', 'access-2').tokens.access_token }) };
+        },
+      });
+      dbPath = h.store.dbPath;
+      assert.equal(stashed.status, 'stashed');
+      h.keychain.deleteSync = () => { throw new Error('keychain delete failed: persistent'); };
+      console.warn = (message: string) => { warnings.push(message); };
+
+      let posts = 0;
+      const statuses: string[] = [];
+      for (const now of [3, 4]) {
+        const result = await consumeCodexSlot({
+          accountId: h.plan.slotId, snapshot: h.slots.readSlot(h.plan.slotId, { fresh: true }).document, trigger: 'force', force: true,
+          slots: h.slots, store: h.store, holders: async () => [], now: () => now,
+          transport: async () => {
+            posts += 1;
+            return { status: 200, body: JSON.stringify({ refresh_token: 'refresh-c', access_token: document('refresh-c', 'access-3').tokens.access_token }) };
+          },
+        });
+        statuses.push(result.status);
+      }
+
+      assert.deepEqual(statuses, ['fresh', 'refreshed']);
+      assert.equal(posts, 1);
+      assert.equal(h.slots.readSlot(h.plan.slotId, { fresh: true }).document.tokens.refresh_token, 'refresh-c');
+      assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 1);
+    } finally {
+      console.warn = warn;
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
   it('refuses an unrelated Keychain/metadata split without POSTing', async () => {
     const h = managedFixture();
     try {
