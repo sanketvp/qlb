@@ -189,7 +189,7 @@ export function startedPost(outcome: RefreshOutcome): boolean {
     case 'refused':
       return false;
     case 'dead':
-      return outcome.struckFp !== null;
+      return outcome.reason === 'invalid_grant' && outcome.struckFp !== null;
     case 'failed':
       switch (outcome.reason) {
         case 'refresh-failed':
