@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 
 import {
   ProperLockfileCompromised,
@@ -304,7 +303,7 @@ function emit(options: CodexConsumeOptions, event: CodexConsumeEvent, now: numbe
   return options.store ? recordInStore(options, options.store, event, now) : true;
 }
 
-export function absentSlot(error: unknown): boolean {
+function absentSlot(error: unknown): boolean {
   return error instanceof Error && /item not found|slot not found/i.test(error.message);
 }
 
@@ -542,22 +541,13 @@ async function adoptSuccessor(options: CodexConsumeOptions, current: CurrentSlot
   let stashed: StashedSuccessor | null;
   try { stashed = await options.slots.findStashedSuccessor(options.accountId, current.fingerprint); } catch { return { status: 'transient' }; }
   if (!stashed) return null;
-  if (isDeepStrictEqual(stashed.document, current.document)) {
-    await removeAdoptedStash(options, stashed.stashId);
-    return null;
-  }
   const persisted = await persistTransition(options, current, stashed.document, now, 'stash-adopt', false, true);
   if (persisted !== 'committed') return { status: 'stashed', document: stashed.document, stashId: stashed.stashId };
-  return await removeAdoptedStash(options, stashed.stashId)
-    ? { status: 'fresh', document: stashed.document }
-    : { status: 'fresh', document: stashed.document, stashId: stashed.stashId };
-}
-
-async function removeAdoptedStash(options: CodexConsumeOptions, stashId: string): Promise<boolean> {
-  try { await options.slots.removeStashedSuccessor?.(stashId); return true; } catch {
-    console.warn(`qlb: adopted Codex stash ${stashId} could not be removed; it stays in the unclaimed stash`);
-    return false;
+  try { await options.slots.removeStashedSuccessor?.(stashed.stashId); } catch {
+    console.warn(`qlb: adopted Codex stash ${stashed.stashId} could not be removed; it stays in the unclaimed stash`);
+    return { status: 'fresh', document: stashed.document, stashId: stashed.stashId };
   }
+  return { status: 'fresh', document: stashed.document };
 }
 
 /** The open lifecycle row, for stamping only: a failed read stamps null rather than refusing. */

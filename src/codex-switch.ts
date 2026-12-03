@@ -4,7 +4,7 @@ import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint,
 import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions } from './cc-locks';
-import { absentSlot, consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck } from './codex-consume';
+import { consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck } from './codex-consume';
 import { fsyncDirSync, publishTarget } from './fsutil';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { admitCodexAction, deriveLatch } from './codex-stage';
@@ -832,7 +832,7 @@ export async function freshenCodexTarget(
   // that is not account `target`, is never spent.
   const readTarget = (): CodexAuthDocument | 'slot-removed' | 'transient' => {
     let document: CodexAuthDocument;
-    try { document = configured.slots.readSlot(target, { fresh: true }).document; } catch (error) { return absentSlot(error) ? 'slot-removed' : 'transient'; }
+    try { document = configured.slots.readSlot(target, { fresh: true }).document; } catch (error) { return isCredentialNotFound(error) ? 'slot-removed' : 'transient'; }
     return hasCodexSlotIdentity(document, target) ? document : 'slot-removed';
   };
   const initial = readTarget();
