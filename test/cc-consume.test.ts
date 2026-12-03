@@ -883,7 +883,11 @@ describe('Claude consume gate marks a rejected inactive token dead and never sen
           BEGIN SELECT RAISE(ABORT, 'fixture store refuses'); END`);
       } finally { db.close(); }
     };
-    return { dbPath, backend, connect, gate, posted, refuseStrike };
+    const allowStrike = (): void => {
+      const db = openStoreConnection(dbPath);
+      try { db.exec('DROP TRIGGER fixture_refuse_strike'); } finally { db.close(); }
+    };
+    return { dbPath, backend, connect, gate, posted, refuseStrike, allowStrike };
   }
 
   it('strikes the slot on invalid_grant, and the next consume sends nothing', async () => {
@@ -894,22 +898,36 @@ describe('Claude consume gate marks a rejected inactive token dead and never sen
     assert.equal(first.kind, 'dead');
     assert.deepEqual([f.connect().getSlot('account-a')?.dead, f.connect().getSlot('account-a')?.deadReason], [true, 'invalid_grant']);
     const again = await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') });
-    assert.equal(again.kind, 'held');
+    assert.equal(again.kind, 'dead');
     assert.deepEqual(f.posted, ['refresh-rt1']);
   });
 
-  it('keeps the rejected token held when the strike cannot be stored', async () => {
+  it('keeps the rejected token unsent while the strike cannot be stored, and strikes at the next consume once it can', async () => {
     const f = storeFixture();
     const slots = f.connect();
     await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
     f.refuseStrike();
     assert.equal((await consumeClaudeSlot(f.gate(slots), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'dead');
     assert.equal(f.connect().getSlot('account-a')?.dead, false);
-    assert.equal((await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'held');
-    assert.deepEqual(f.posted, ['refresh-rt1']);
+    assert.equal((await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'dead');
+    assert.equal(f.connect().getSlot('account-a')?.dead, false);
     const doctor = claudeRefreshHoldCheck(f.dbPath, 'cutover');
     assert.equal(doctor.level, 'WARN');
     assert.match(doctor.message, /held: account-a;/);
+    f.allowStrike();
+    assert.equal((await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'dead');
+    assert.deepEqual([f.connect().getSlot('account-a')?.dead, f.connect().getSlot('account-a')?.deadReason], [true, 'invalid_grant']);
+    assert.deepEqual(f.posted, ['refresh-rt1']);
+  });
+
+  it('keeps a token held after an answer that was not a rejection', async () => {
+    const f = storeFixture();
+    const slots = f.connect();
+    await slots.createSlot({ accountId: 'account-a', credential: credential('rt1'), source: 'cswap-import' });
+    assert.equal((await consumeClaudeSlot(f.gate(slots, async () => ({ status: 503, body: '' })), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'transient');
+    assert.equal((await consumeClaudeSlot(f.gate(f.connect()), { accountId: 'account-a', snapshot: credential('rt1') })).kind, 'held');
+    assert.equal(f.connect().getSlot('account-a')?.dead, false);
+    assert.deepEqual(f.posted, ['refresh-rt1']);
   });
 
   it('does not strike a slot whose login moved on during the POST', async () => {

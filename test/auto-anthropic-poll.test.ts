@@ -1042,20 +1042,26 @@ describe('auto anthropic poll (G8)', () => {
     assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'consume-dead');
   });
 
-  it('a dead inactive token whose strike fails is never posted again', async () => {
+  it('a dead inactive token whose strike fails is never posted again, and a later poll strikes it', async () => {
     const f = await fixture();
     await f.slots.writeSlot('inactive', credential('expired', (NOW - 1) * 1000), { cause: 'fixture' });
     skipActive(f);
     const deps = f.deps();
     let deadPosts = 0;
     deps.consumeDeps.postRefresh = async () => { deadPosts += 1; return { status: 400, body: '{"error":"invalid_grant"}' }; };
-    (f.slots as unknown as { strikeDead: () => Promise<never> }).strikeDead = async () => { throw new Error('fixture store refuses'); };
+    const refusing = f.slots as unknown as { strikeDead?: () => Promise<never> };
+    refusing.strikeDead = async () => { throw new Error('fixture store refuses'); };
     await pollAnthropic(deps);
     assert.equal(f.slots.getSlot('inactive')?.dead, false);
     f.now(f.store.listUsagePolls('anthropic').inactive!.nextDueAt!);
     await pollAnthropic(deps);
+    assert.equal(f.slots.getSlot('inactive')?.dead, false);
+    delete refusing.strikeDead;
+    f.now(f.store.listUsagePolls('anthropic').inactive!.nextDueAt!);
+    await pollAnthropic(deps);
     assert.equal(deadPosts, 1);
-    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'consume-held');
+    assert.equal(f.slots.getSlot('inactive')?.dead, true);
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'consume-dead');
   });
 
   it('records an unpersisted inactive successor as a failed consume without using it', async () => {

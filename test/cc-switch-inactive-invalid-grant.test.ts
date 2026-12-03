@@ -100,7 +100,7 @@ describe('qlb switch to an inactive account whose refresh token Anthropic reject
     const run = await switchTwiceToRejectedTarget({ strikeFails: true });
     assert.deepEqual(run.first, { outcome: 'refused', reason: 'freshen-dead', posts: 1 });
     assert.equal(run.dead, false);
-    assert.deepEqual(run.second, { outcome: 'refused', reason: 'freshen-held', posts: 1 });
+    assert.deepEqual(run.second, { outcome: 'refused', reason: 'freshen-dead', posts: 1 });
     assert.equal(run.holdCheck.level, 'WARN');
     assert.match(run.holdCheck.message, new RegExp(`held: ${TARGET};`));
     assert.notEqual(run.autoTargetAfter, TARGET);
