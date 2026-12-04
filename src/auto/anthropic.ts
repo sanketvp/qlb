@@ -120,9 +120,13 @@ function isTransientUsageFailure(status: string | null | undefined): boolean {
     || status === 'usage-unknown' || /^http-5\d\d$/u.test(status ?? '');
 }
 
+function slotReadFailure(error: unknown): 'slot-removed' | 'slot-unreadable' {
+  return isCredentialNotFound(error) ? 'slot-removed' : 'slot-unreadable';
+}
+
 function isHardUsageFailure(status: string | null | undefined): boolean {
   return status === 'foreign-credential' || status === 'live-unattributed' || status === 'no-credentials'
-    || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'relogin-needed'
+    || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'slot-removed' || status === 'relogin-needed'
     || status === 'consume-held' || status === 'refresh-held'
     || status === 'http-401' || status === 'http-403';
 }
@@ -282,8 +286,9 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       record(active.accountId, previous, null, undefined, 'http-500', true);
     } else {
       let current: Awaited<ReturnType<ClaudeSlots['readSlot']>> | null = null;
-      try { current = await deps.slots.readSlot(active.accountId, { fresh: true }); } catch { /* unknown below */ }
-      if (!current) record(active.accountId, previous, null, undefined, 'slot-unreadable', true);
+      let readFailure = 'slot-unreadable';
+      try { current = await deps.slots.readSlot(active.accountId, { fresh: true }); } catch (error) { readFailure = slotReadFailure(error); }
+      if (!current) record(active.accountId, previous, null, undefined, readFailure, true);
       else {
       let creds = current.credential;
       let degraded = false;
@@ -331,8 +336,9 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
   if (inactiveId) {
     const previous = readUsage(deps.store.getAllSnapshots(inactiveId));
     let credential: string | null = null;
-    try { credential = (await deps.slots.readSlot(inactiveId, { fresh: true })).credential; } catch { /* unknown below */ }
-    if (!credential) record(inactiveId, previous, null, undefined, 'slot-unreadable', false);
+    let readFailure = 'slot-unreadable';
+    try { credential = (await deps.slots.readSlot(inactiveId, { fresh: true })).credential; } catch (error) { readFailure = slotReadFailure(error); }
+    if (!credential) record(inactiveId, previous, null, undefined, readFailure, false);
     else {
       let skipped = false;
       const expiresAt = parseCredentialBlob(credential)?.oauth?.expiresAt;

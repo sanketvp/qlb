@@ -15,9 +15,11 @@ import { defaultConfig } from '../src/config';
 import { doctorQlb, s64DoctorVerdict } from '../src/diagnostics';
 import { sweepStrayTemps } from '../src/fsutil';
 import { LIFECYCLE_STATES } from '../src/checks/lifecycle-phase';
-import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { LinuxEncryptedFileBackend, MacosKeychainBackend, markFakeExecutor } from '../src/credential-backends';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { openStore } from '../src/store';
 import { recordStash } from '../src/unclaimed-index';
+import { missingItem, missingItemNoStderr, otherReadFailures } from '../test-support/security-read-keychain';
 
 const NOW = Date.UTC(2026, 0, 1, 0, 0, 0);
 const credentialWithRefreshTokenExpiry = (expiresAt: unknown, tokens: Record<string, string> = {}) => JSON.stringify({ claudeAiOauth: { refreshTokenExpiresAt: expiresAt, ...tokens } });
@@ -59,6 +61,10 @@ function insertSlot(dbPath: string, accountId: string, archivedAt: number | null
   }
 }
 
+function failingSecurity(failure: () => unknown): MacosKeychainBackend {
+  return new MacosKeychainBackend({ execFileSync: markFakeExecutor(() => { throw failure(); }) });
+}
+
 function keychain(...entries: Array<[string, string]>): MockKeychain {
   const result = new MockKeychain();
   for (const [accountId, value] of entries) {
@@ -82,9 +88,9 @@ describe('claude:login-expiry doctor check', () => {
     });
     assert.doesNotMatch(JSON.stringify(row), /refresh-token-value|access-token-value/);
 
-    const unreadable = claudeLoginExpiryCheck(dbPath, keychain(), NOW);
-    assert.equal(unreadable.level, 'WARN');
-    assert.equal(unreadable.message, 'Claude credential unreadable for slot expired');
+    const removed = claudeLoginExpiryCheck(dbPath, keychain(), NOW);
+    assert.equal(removed.level, 'WARN');
+    assert.equal(removed.message, 'Claude credential removed for slot expired; log in to Claude Code as each account and run qlb claude add --replace <id>');
   });
 
   it('reports missing expiry, near expiry, and valid expiry without refresh or writes', () => {
@@ -129,14 +135,14 @@ describe('claude:login-expiry doctor check', () => {
   it('reports every non-passing login expiry observation together', () => {
     const dbPath = fixture();
     insertSlot(dbPath, 'expired');
-    insertSlot(dbPath, 'unreadable');
+    insertSlot(dbPath, 'removed');
     insertSlot(dbPath, 'expiring');
     assert.deepEqual(claudeLoginExpiryCheck(dbPath, keychain(
       ['expired', credentialWithRefreshTokenExpiry(NOW - 1)],
       ['expiring', credentialWithRefreshTokenExpiry(NOW + 7 * 24 * 60 * 60 * 1_000)],
     ), NOW), {
       name: 'claude:login-expiry', level: 'FAIL',
-      message: 'expired Claude login: expired (2025-12-31T23:59:59Z); Claude credential unreadable for slot unreadable; Claude login expires within 7 days: expiring (2026-01-08T00:00:00Z)',
+      message: 'expired Claude login: expired (2025-12-31T23:59:59Z); Claude credential removed for slot removed; log in to Claude Code as each account and run qlb claude add --replace <id>; Claude login expires within 7 days: expiring (2026-01-08T00:00:00Z)',
     });
   });
 
@@ -162,6 +168,33 @@ describe('claude:login-expiry doctor check', () => {
         checks: [{ name: 'claude:login-expiry', level: 'FAIL', message: 'expired Claude login: slot' }],
         providers: [],
       }), { overall: 'PASS', autoAgent: 'FAIL' }, state);
+    }
+  });
+
+  it('names a slot whose credential is gone as removed, with the fix, on every backend', () => {
+    const removedBackends: Array<[string, Pick<KeychainBackend, 'getSync'>]> = [
+      ['macOS security status 44', failingSecurity(missingItem)],
+      ['macOS security status 44 with no stderr', failingSecurity(missingItemNoStderr)],
+      ['the in-memory backend', keychain()],
+      ['the Linux encrypted-file backend', new LinuxEncryptedFileBackend({ dir: mkdtempSync(join(tmpdir(), 'qlb-doctor-linux-file-')) })],
+    ];
+    for (const [label, backend] of removedBackends) {
+      const dbPath = fixture();
+      insertSlot(dbPath, 'gone');
+      assert.deepEqual(claudeLoginExpiryCheck(dbPath, backend, NOW), {
+        name: 'claude:login-expiry', level: 'WARN',
+        message: 'Claude credential removed for slot gone; log in to Claude Code as each account and run qlb claude add --replace <id>',
+      }, label);
+    }
+  });
+
+  it('keeps a credential read that fails for any other reason unreadable', () => {
+    for (const [label, failure] of otherReadFailures) {
+      const dbPath = fixture();
+      insertSlot(dbPath, 'locked');
+      assert.deepEqual(claudeLoginExpiryCheck(dbPath, failingSecurity(failure), NOW), {
+        name: 'claude:login-expiry', level: 'WARN', message: 'Claude credential unreadable for slot locked',
+      }, label);
     }
   });
 
