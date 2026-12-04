@@ -9,14 +9,13 @@ Do not PATH-install this file until live-change approvals land.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import signal
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
 from typing import Any, Optional
 
@@ -154,16 +153,29 @@ def port_listening(port: int, host: str = "127.0.0.1") -> bool:
 
 
 def health_ok(port: int, token: str) -> bool:
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/qlb/health",
-        headers={"Authorization": f"Bearer {token}", "Host": f"127.0.0.1:{port}"},
-        method="GET",
-    )
+    """http.client follows no redirect and reads no proxy variables, so the token reaches only this port."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            return 200 <= getattr(resp, "status", 200) < 300
-    except (urllib.error.URLError, TimeoutError, OSError):
+        conn.request("GET", "/qlb/health", headers={"Authorization": f"Bearer {token}"})
+        return 200 <= conn.getresponse().status < 300
+    except (http.client.HTTPException, OSError):
         return False
+    finally:
+        conn.close()
+
+
+def bypass_proxy_for_loopback(env: dict[str, str]) -> None:
+    bypass = {}
+    for name in ("no_proxy", "NO_PROXY"):
+        raw = env.get(name, "")
+        entries = [entry.strip() for entry in raw.split(",") if entry.strip()]
+        if raw == "*":
+            bypass[name] = raw
+        elif entries:
+            bypass[name] = ",".join(dict.fromkeys(entries + ["127.0.0.1"]))
+    fallback = next(iter(bypass.values()), "127.0.0.1")
+    env["no_proxy"] = bypass.get("no_proxy", fallback)
+    env["NO_PROXY"] = bypass.get("NO_PROXY", fallback)
 
 
 def lease_dir(home: str) -> str:
@@ -521,6 +533,7 @@ def intercepted(argv: list[str]) -> int:
         child_env.pop("ANTHROPIC_AUTH_TOKEN", None)
         child_env.pop("ANTHROPIC_API_KEY", None)
         child_env.pop("CLAUDE_CONFIG_DIR", None)
+        bypass_proxy_for_loopback(child_env)
         native = native_claude()
 
         pause = os.environ.get("QLB_WRAPPER_PAUSE_BEFORE_LAUNCH")
