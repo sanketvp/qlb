@@ -64,7 +64,7 @@ export type ClaudeSwitchPreconditionReason =
   | 'republish-not-active' | 'republish-live-not-own' | 'journal-identity-invalid';
 
 export type ClaudeSwitchPhaseAReason = ClaudeSwitchPreconditionReason | 'claude:config-file'
-  | 'live-credential-empty' | 'live-credential-unreadable' | 'target-unreadable' | `freshen-${string}`;
+  | 'live-credential-empty' | 'live-credential-unreadable' | 'target-unreadable' | 'target-slot-removed' | `freshen-${string}`;
 
 type ClaudeSwitchStore = Pick<Store, 'getActiveLogin' | 'getConfig' | 'setActiveLogin' | 'recordSwitch'
   | 'recordRelogin' | 'commitClaudeSwitch' | 'recordClaudeSwitchRefusal' | 'findCommittedSwitchByAttempt'
@@ -185,6 +185,11 @@ export function checkClaudeSwitchPreconditions(deps: ClaudeSwitchDeps, input: Sw
   return { kind: 'go', active, outgoingSlot, targetSlot: target };
 }
 function warn(deps: ClaudeSwitchDeps, message: string): void { try { deps.warn?.(message); } catch { /* diagnostics are never transaction effects */ } }
+function targetReadFailure(deps: ClaudeSwitchDeps, accountId: string, error: unknown): 'target-slot-removed' | 'target-unreadable' {
+  if (!isCredentialNotFound(error)) return 'target-unreadable';
+  warn(deps, `Claude slot ${accountId}: its stored login was removed. Log in to Claude Code as this account and run \`qlb claude add --replace ${accountId}\``);
+  return 'target-slot-removed';
+}
 type SlotRead = { readable: true; credential: string | null } | { readable: false };
 async function readSlotState(deps: ClaudeSwitchDeps, accountId: string): Promise<SlotRead> {
   try { return { readable: true, credential: (await deps.slots.readSlot(accountId, { fresh: true })).credential }; } catch (error) { return isCredentialNotFound(error) ? { readable: true, credential: null } : { readable: false }; }
@@ -199,7 +204,7 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   let config: JsonObject; try { config = deps.readConfig(paths.globalConfigPath); } catch { return { kind: 'failed', reason: 'claude:config-file' }; }
   let liveCredential: string; try { liveCredential = await readLiveClaudeCredentials(live); } catch (error) { return isCredentialNotFound(error) ? { kind: 'refused', reason: 'live-credential-empty' } : { kind: 'refused', reason: 'live-credential-unreadable' }; }
   if (!liveCredential) return { kind: 'refused', reason: 'live-credential-empty' };
-  let targetCredential: string; try { targetCredential = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch { return { kind: 'failed', reason: 'target-unreadable' }; }
+  let targetCredential: string; try { targetCredential = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) { return { kind: 'failed', reason: targetReadFailure(deps, input.to, error) }; }
   const outgoingRead = await readSlotState(deps, active);
   const classifiedSlots: ClassifyClaudeSlot[] = [{ accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: outgoingRead.readable ? outgoingRead.credential : null }];
   for (const slot of deps.slots.listSlots()) {
@@ -643,7 +648,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           // Step 6: write intent before the staged Keychain copy.
           deps.crashAt?.('before-step-6');
           let targetCredential: string;
-          try { targetCredential = (await deps.slots.readSlot(transactionInput.to, { fresh: true })).credential; } catch { return failed(deps, transactionInput, attempt, from, 'target-unreadable', undefined, state, 6, undefined, classified.kind); }
+          try { targetCredential = (await deps.slots.readSlot(transactionInput.to, { fresh: true })).credential; } catch (error) { return failed(deps, transactionInput, attempt, from, targetReadFailure(deps, transactionInput.to, error), undefined, state, 6, undefined, classified.kind); }
           const targetOauth = targetOauthAccount(target.configJson, transactionInput.to);
           if (!parseCredentialBlob(targetCredential)?.oauth || targetOauth === null) return failed(deps, transactionInput, attempt, from, 'target-invalid', undefined, state, 6, undefined, classified.kind);
           const timestamp = (deps.stashTimestamp ?? (() => defaultStashTimestamp(deps.now())))();
