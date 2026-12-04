@@ -214,6 +214,14 @@ describe('harness/claude health_ok', () => {
     });
   }
 
+  it('reports a 200 that follows a 100 Continue healthy', async () => {
+    const port = await rawListener((socket) => {
+      socket.once('data', () => socket.end('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'));
+    });
+    const { healthy } = await probe(port);
+    assert.equal(healthy, true);
+  });
+
   it('treats a 200 with an oversize body as unhealthy', async () => {
     const port = await rawListener((socket) => {
       socket.once('data', () => socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${1 << 20}\r\n\r\n${'x'.repeat(1 << 20)}`));
