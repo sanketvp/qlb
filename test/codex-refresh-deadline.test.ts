@@ -219,6 +219,7 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
     ['a 504 gateway timeout', { status: 504, body: '<html>gateway timeout</html>' }],
     ['a 524 origin timeout', { status: 524, body: '' }],
     ['a 200 with no usable grant', { status: 200, body: '<html>ok</html>' }],
+    ['a 303 see other', { status: 303, body: '' }],
   ] as const) {
     it(`${label} may follow a rotation, so the token is held and not sent again`, async () => {
       const h = harness();
@@ -248,6 +249,22 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
     }
   });
 
+  it('a 200 that keeps the refresh token leaves it unheld and refreshable', async () => {
+    const h = harness();
+    const renewal = JSON.stringify({ access_token: jwt({ exp: Math.floor((NOW + 3_600_000) / 1_000), tag: 'a0-renewed' }) });
+    const server = await tokenServer({ status: 200, body: renewal });
+    try {
+      assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+      assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+      assert.equal(codexRefreshHold(h).level, 'PASS');
+      assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+      assert.equal(server.posts(), 2);
+    } finally {
+      await server.close();
+      h.close();
+    }
+  });
+
   it('a 200 whose successor cannot be saved keeps the spent token held', async () => {
     const h = harness();
     const server = await tokenServer({ status: 200, body: GRANT });
@@ -264,6 +281,35 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
       assert.equal(first.status, 'successor-unpersisted');
       assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
       assert.equal(server.posts(), 1);
+    } finally {
+      await server.close();
+      h.close();
+    }
+  });
+
+  it('a stashed successor keeps the spent token held until a forced refresh adopts it with no POST', async () => {
+    const h = harness();
+    const server = await tokenServer({ status: 200, body: GRANT });
+    try {
+      let reads = 0;
+      const flaky = Object.create(h.slots) as typeof h.slots;
+      flaky.readSlot = (accountId, options) => {
+        reads += 1;
+        if (reads === 2) throw new Error('fixture keychain read failed after the POST');
+        return h.slots.readSlot(accountId, options);
+      };
+      const first = await within(consumeCodexSlot({
+        accountId: A, snapshot: h.a0, trigger: 'force', force: true, slots: flaky,
+        store: { dbPath: h.store.dbPath }, holders: async () => [], now: () => NOW, transport: server.transport,
+      }));
+      assert.equal(first.status, 'stashed');
+      const held = codexRefreshHold(h);
+      assert.equal(held.level, 'WARN');
+      assert.match(held.message, /qlb codex refresh <id> --force/);
+      assert.equal((await within(h.consume(server.transport))).status, 'fresh');
+      assert.equal(server.posts(), 1);
+      assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
+      assert.equal(codexRefreshHold(h).level, 'PASS');
     } finally {
       await server.close();
       h.close();
