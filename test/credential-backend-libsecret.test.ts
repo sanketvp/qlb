@@ -35,22 +35,41 @@ case "$FAKE_SECRET_TOOL_MODE:$1" in
 esac
 `;
 
+const FAKE_GDBUS = `#!/bin/sh
+[ "$1 $2 $3 $4 $5" = "call --session --dest org.freedesktop.secrets --object-path" ] || exit 98
+[ "$7 $8" = "--method org.freedesktop.DBus.Properties.Get" ] || exit 98
+case "$FAKE_COLLECTIONS:\${10}:$6" in
+  *:Collections:/org/freedesktop/secrets)
+    case "$FAKE_COLLECTIONS" in
+      none) printf '(<@ao []>,)\\n' ;;
+      error) printf 'Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: not provided\\n' >&2; exit 1 ;;
+      garbage) printf "(<'login'>,)\\n" ;;
+      hangs) exec sleep 5 ;;
+      *) printf "(<[objectpath '/org/freedesktop/secrets/collection/login', '/org/freedesktop/secrets/collection/session']>,)\\n" ;;
+    esac ;;
+  locked:Locked:/org/freedesktop/secrets/collection/login) printf '(<true>,)\\n' ;;
+  *:Locked:/org/freedesktop/secrets/collection/*) printf '(<false>,)\\n' ;;
+  *) exit 97 ;;
+esac
+`;
+
 const FAKE_TIMEOUT_MS = 300;
 const binDir = mkdtempSync(join(tmpdir(), 'qlb-fake-secret-tool-'));
-writeFileSync(join(binDir, 'secret-tool'), FAKE_SECRET_TOOL);
-chmodSync(join(binDir, 'secret-tool'), 0o755);
+for (const [name, script] of [['secret-tool', FAKE_SECRET_TOOL], ['gdbus', FAKE_GDBUS]] as const) {
+  writeFileSync(join(binDir, name), script);
+  chmodSync(join(binDir, name), 0o755);
+}
 
-function fakeSecretTool(mode: string): { backend: LinuxLibsecretBackend; commands: string[] } {
+function fakeSecretTool(mode: string, collections = 'unlocked'): { backend: LinuxLibsecretBackend; commands: string[] } {
   const commands: string[] = [];
   const exec: ExecFileSyncFn = (file, args, options) => {
-    assert.equal(file, 'secret-tool');
     assert.equal(options?.timeout, LINUX_SECRET_TOOL_TIMEOUT_MS);
-    commands.push(String(args[0]));
+    commands.push(file === 'secret-tool' ? String(args[0]) : `${file}:${String(args[args.length - 1])}`);
     return execFileSync(file, [...args], {
       ...options,
       encoding: 'utf8',
       timeout: FAKE_TIMEOUT_MS,
-      env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_SECRET_TOOL_MODE: mode },
+      env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_SECRET_TOOL_MODE: mode, FAKE_COLLECTIONS: collections },
     });
   };
   return { backend: new LinuxLibsecretBackend({ execFileSync: exec }), commands };
@@ -75,14 +94,24 @@ const operations = [
 
 describe('Linux libsecret absent-item classification', { skip: process.platform === 'win32' }, () => {
   for (const operation of operations) {
-    it(`${operation.name}: an absent item is not-found, proven by an empty search`, () => {
+    it(`${operation.name}: an absent item is not-found, proven by an empty search with every collection unlocked`, () => {
       const { backend, commands } = fakeSecretTool('absent');
       const error = thrownBy(() => operation.run(backend));
       assert.equal(isCredentialNotFound(error), true);
       assert.equal((error as Error).message,
         `keychain ${operation.name} failed for service=${SERVICE} account=${ACCOUNT}: item not found`);
-      assert.deepEqual(commands, [operation.command, 'search']);
+      assert.deepEqual(commands, [operation.command, 'search', 'gdbus:Collections', 'gdbus:Locked', 'gdbus:Locked']);
     });
+
+    for (const collections of ['locked', 'none', 'error', 'garbage', 'hangs']) {
+      it(`${operation.name}: an empty search with ${collections} collection evidence stays a read error`, () => {
+        const { backend, commands } = fakeSecretTool('absent', collections);
+        const error = thrownBy(() => operation.run(backend));
+        assert.equal(isCredentialNotFound(error), false);
+        assert.equal((error as { status?: unknown }).status, 1);
+        assert.deepEqual(commands.slice(0, 3), [operation.command, 'search', 'gdbus:Collections']);
+      });
+    }
 
     it(`${operation.name}: a locked item whose unlock was dismissed stays a read error`, () => {
       const { backend, commands } = fakeSecretTool('locked');
