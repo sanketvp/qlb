@@ -4,7 +4,7 @@ import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint,
 import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions } from './cc-locks';
-import { codexSlotReadFailure, consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck, type CodexSlotReadFailure } from './codex-consume';
+import { codexSlotReadFailure, codexSpendHeld, consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck, type CodexSlotReadFailure } from './codex-consume';
 import { fsyncDirSync, publishTarget } from './fsutil';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { admitCodexAction, deriveLatch } from './codex-stage';
@@ -44,6 +44,7 @@ export type CodexSwitchPreconditionReason =
   | 'target-missing'
   | 'target-dead'
   | 'target-pending-adopt'
+  | 'target-spend-held'
   | 'codex-l13-unverified';
 
 export type CodexSwitchPreconditionsResult =
@@ -190,6 +191,9 @@ export function checkCodexSwitchPreconditions(
   if (target === null) return refuse('target-missing');
   if (target.dead) return refuse('target-dead');
   if (target.pendingAdopt) return refuse('target-pending-adopt');
+  if (target.fingerprint !== null && codexSpendHeld((key) => deps.store.getConfig(key), input.target, target.fingerprint)) {
+    return refuse('target-spend-held');
+  }
   if (input.trigger !== 'manual' && codexL13ReceiptAt(deps.store.getConfig('codex.l13VerifiedAt')) == null) {
     return refuse('codex-l13-unverified');
   }

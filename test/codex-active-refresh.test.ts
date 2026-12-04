@@ -843,7 +843,7 @@ describe('codex active refresh helpers', () => {
     try {
       let body = '';
       h.deps.transport = async (request) => { body = request.body ?? '';  return { status: 500, body: '{}' }; };
-      assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'transient');
+      assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'refused');
       assert.match(body, /"refresh_reason":"proactive_expiry"/);
       assert.doesNotMatch(body, /forced/);
     } finally { h.close(); }
@@ -856,7 +856,7 @@ describe('codex active refresh helpers', () => {
       (h.deps.slots as { assertHelperUsable?: () => void }).assertHelperUsable = () => { order.push('helper-check'); };
       h.deps.hooks = new Proxy({}, { get: (_target, name) => () => { order.push(String(name)); } });
       h.deps.transport = async () => { order.push('transport'); return { status: 500, body: '{}' }; };
-      assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'transient');
+      assert.equal((await refreshActiveCodexLogin(h.deps, { trigger: 'proactive-expiry' })).status, 'refused');
       assert.deepEqual(order.slice(order.indexOf('helper-check'), order.indexOf('transport') + 1), ['helper-check', 'transport']);
     } finally { h.close(); }
   });
@@ -876,7 +876,7 @@ describe('codex active refresh helpers', () => {
         failing.deps.signalWindow = { enter: () => { failureOrder.push('enter'); }, exit: () => { failureOrder.push('exit'); } };
         failing.deps.hooks = { afterObserve: () => { failureOrder.push('afterObserve'); } };
         failing.deps.transport = async () => { failureOrder.push('transport'); throw new Error('fixture transport failure'); };
-        assert.equal((await refreshActiveCodexLogin(failing.deps, { trigger: 'proactive-expiry' })).status, 'transient');
+        assert.deepEqual(await refreshActiveCodexLogin(failing.deps, { trigger: 'proactive-expiry' }), { status: 'refused', reason: 'spend-held' });
         assert.deepEqual(failureOrder, ['afterObserve', 'enter', 'transport', 'exit']);
       } finally { failing.close(); }
       order.length = 0;

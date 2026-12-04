@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { subscribe } from 'node:diagnostics_channel';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 
@@ -131,7 +132,8 @@ export type CodexConsumeStatus =
   | 'slot-split'
   | 'switch-in-flight'
   /** The Codex stop latch is set or cannot be read, and no refresh request was sent (KTD7). */
-  | 'stop-latched';
+  | 'stop-latched'
+  | 'spend-held';
 
 /** Why a consume returned `stop-latched`: a recorded stop, an unreadable stage log, or a check that failed to run. */
 export type CodexLatchCheck = 'set' | 'unknown' | 'check-failed';
@@ -142,8 +144,35 @@ export interface CodexRefreshResponse {
   body: string;
 }
 
-export async function sendCodexRefresh(request: RequestDescription): Promise<CodexRefreshResponse> {
-  const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual' });
+export const CODEX_REFRESH_DEADLINE_MS = 60_000;
+
+export class CodexRefreshNotSent extends Error {
+  constructor() {
+    super('Codex refresh request was not sent');
+    this.name = 'CodexRefreshNotSent';
+  }
+}
+
+// undici publishes every failure to open a connection (DNS, TCP, TLS) here, before any request byte is written.
+const connectFailures = new WeakSet<object>();
+subscribe('undici:client:connectError', (message) => {
+  const { error } = message as { error?: unknown };
+  if (typeof error === 'object' && error !== null) connectFailures.add(error);
+});
+
+function neverConnected(error: unknown): boolean {
+  const cause = error instanceof Error ? error.cause : undefined;
+  return typeof cause === 'object' && cause !== null && connectFailures.has(cause);
+}
+
+export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
+  const signal = AbortSignal.timeout(deadlineMs);
+  let response: Response;
+  try {
+    response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual', signal });
+  } catch (error) {
+    throw neverConnected(error) ? new CodexRefreshNotSent() : error;
+  }
   return { status: response.status, body: await response.text() };
 }
 
@@ -298,6 +327,52 @@ function recordInStore(options: CodexConsumeOptions, store: SqlStore, event: Cod
   } finally {
     closeDatabase(connection);
   }
+}
+
+function codexSpendKey(accountId: string, fingerprint: string): string {
+  return `codex.spend.${accountId}.${fingerprint}`;
+}
+
+export function codexSpendHeld(readConfig: (key: string) => unknown, accountId: string, fingerprint: string): boolean {
+  return readConfig(codexSpendKey(accountId, fingerprint)) != null;
+}
+
+type CodexSpendStart = 'recorded' | 'held';
+
+function beginSpend(options: CodexConsumeOptions, fingerprint: string, now: number): CodexSpendStart {
+  if (!options.store) return 'recorded';
+  const connection = openDatabase(options.store);
+  try {
+    const inserted = connection.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
+      .run(codexSpendKey(options.accountId, fingerprint), String(now)).changes;
+    return Number(inserted) === 1 ? 'recorded' : 'held';
+  } finally {
+    closeDatabase(connection);
+  }
+}
+
+function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
+  if (!options.store) return;
+  try {
+    const connection = openDatabase(options.store);
+    try {
+      connection.db.prepare('DELETE FROM config WHERE key = ?').run(codexSpendKey(options.accountId, fingerprint));
+    } finally {
+      closeDatabase(connection);
+    }
+  } catch {}
+}
+
+function refusedUnspent(status: number): boolean {
+  return status >= 400 && status < 500;
+}
+
+export function codexSpendHeldSlots(db: DatabaseSync): string[] {
+  const slots = db.prepare(`SELECT account_id AS accountId, fingerprint FROM codex_slots
+    WHERE dead = 0 AND archived_at IS NULL AND fingerprint IS NOT NULL ORDER BY account_id`).all() as Array<{ accountId: string; fingerprint: string }>;
+  const spent = db.prepare('SELECT 1 FROM config WHERE key = ?');
+  return slots.filter(({ accountId, fingerprint }) => codexSpendHeld((key) => spent.get(key), accountId, fingerprint))
+    .map(({ accountId }) => accountId);
 }
 
 function emit(options: CodexConsumeOptions, event: CodexConsumeEvent, now: number): boolean {
@@ -630,14 +705,28 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
     return { status: 'transient' };
   }
 
+  let start: CodexSpendStart;
+  try { start = beginSpend(options, current.fingerprint, now); } catch {
+    emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: 'spend-record-failed' }, now);
+    return { status: 'transient' };
+  }
+  if (start === 'held') return { status: 'spend-held' };
+
   let response: CodexRefreshResponse;
   try {
     response = await options.transport(buildRefreshRequest(refreshToken, refreshReasonFor(options.trigger)));
-  } catch {
+  } catch (error) {
+    if (!(error instanceof CodexRefreshNotSent)) return { status: 'spend-held' };
+    releaseSpend(options, current.fingerprint);
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint }, now);
     return { status: 'transient' };
   }
   const classified = classifyRefreshResponse(response.status, response.body);
+  if (classified.kind !== 'ok') {
+    // Only a 4xx refusal proves the token unspent: a 303, a 5xx (a gateway timeout among them) or an unusable 2xx may follow a rotation.
+    if (!refusedUnspent(response.status)) return { status: 'spend-held' };
+    releaseSpend(options, current.fingerprint);
+  }
   if (classified.kind === 'transient') {
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: classified.reason }, now);
     return { status: 'transient' };
@@ -661,13 +750,15 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
 
   const successor = applyRefresh(current.document as OAuthCodexAuthDocument, classified.tokens, now) as CodexAuthDocument;
   issuedSuccessor = successor;
+  const successorFp = codexFingerprint(successor);
+  if (successorFp === current.fingerprint) releaseSpend(options, current.fingerprint);
   let latest: CurrentSlot;
   try { latest = options.slots.readSlot(options.accountId, { fresh: true }); } catch (error) {
-    return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now,
+    return stashSuccessor(options, successor, current.fingerprint, successorFp, now,
       isCredentialNotFound(error) ? 'consume-gate-slot-removed' : 'consume-gate-store-unreadable');
   }
   if (!holdsAttempt(latest, current.document)) {
-    return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now, 'consume-gate-cas-conflict');
+    return stashSuccessor(options, successor, current.fingerprint, successorFp, now, 'consume-gate-cas-conflict');
   }
 
   const persisted = await persistTransition(options, current, successor, now, 'post', options.allowHeld === true, false);

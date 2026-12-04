@@ -15,6 +15,7 @@ const PRECONDITION_REASONS: Record<CodexSwitchPreconditionReason, true> = {
   'target-missing': true,
   'target-dead': true,
   'target-pending-adopt': true,
+  'target-spend-held': true,
   'codex-l13-unverified': true,
 };
 
@@ -37,6 +38,7 @@ const CONSUME_STATUSES: Record<CodexConsumeStatus, true> = {
   'slot-split': true,
   'switch-in-flight': true,
   'stop-latched': true,
+  'spend-held': true,
 };
 
 type UnresolvedFenceReason = Extract<CodexRecoveryVerdict, { class: 'unresolved' }>['reason'];

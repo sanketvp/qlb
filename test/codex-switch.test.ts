@@ -2414,7 +2414,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     const h = switchHarness();
     const withExpiry = (document: CodexAuthDocument, expiry: number) => ({ ...document, tokens: { ...document.tokens, access_token: freshenJwt({ exp: Math.floor(expiry / 1_000) }) } });
     const soon = withExpiry(h.b, 1_700_000_000_000 + 6 * 60_000);
-    const near = withExpiry(h.b, 1_700_000_000_000 + 4 * 60_000);
+    const near = { ...withExpiry(h.b, 1_700_000_000_000 + 4 * 60_000), tokens: { ...withExpiry(h.b, 1_700_000_000_000 + 4 * 60_000).tokens, refresh_token: 'fixture-refresh-near' } };
     const locks = { ...codexLockPaths(h.store.dbPath, 'b:account'), auth: codexAuthLockDir({ home: h.root }) };
     const held = () => ({ consume: existsSync(locks.consume), switch: existsSync(locks.switch), auth: existsSync(locks.auth) });
     try {

@@ -1224,10 +1224,10 @@ describe('helper preflight before a Codex refresh POST (SAN-252)', () => {
         record: (event) => events.push(event.kind),
         transport: (request) => sendCodexRefresh({ ...request, url: tokenUrl }),
       });
-      assert.equal(result.status, 'transient');
+      assert.equal(result.status, 'spend-held');
       assert.deepEqual(requests, ['POST /oauth/token']);
       assert.equal(checks, 1);
-      assert.deepEqual(events, ['transient']);
+      assert.deepEqual(events, []);
       assert.equal(codexFingerprint(h.slots.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(h.initial));
       assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
     } finally {

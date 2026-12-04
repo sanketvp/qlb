@@ -57,7 +57,8 @@ export type CodexActiveRefusalReason =
   | 'stash-unverifiable'
   | 'slot-split'
   | 'switch-in-flight'
-  | 'codex-stop-latched';
+  | 'codex-stop-latched'
+  | 'spend-held';
 
 export type CodexActiveAction = Extract<CodexPhaseAttribution['action'], 'noop' | 'adopt' | 'republish-slot'>;
 type CodexActiveExternalAction = CodexPhaseAttribution['action'];
@@ -603,6 +604,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
         case 'slot-malformed': return finish({ status: 'refused', reason: 'active-slot-malformed' });
         case 'slot-split': return finish({ status: 'refused', reason: 'slot-split' });
         case 'switch-in-flight': return finish({ status: 'refused', reason: 'switch-in-flight' });
+        case 'spend-held': return finish({ status: 'refused', reason: 'spend-held' });
         // Not retried: only an owner clear lifts the latch.
         case 'stop-latched':
           // A check that failed to run refused fail-closed; say so, since no stop was recorded.
