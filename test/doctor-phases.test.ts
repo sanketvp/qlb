@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { claudeLoginExpiryCheck } from '../src/checks/claude-login-expiry';
+import { claudeSlotsCheck } from '../src/checks/claude-slots';
 import { claudeUnclaimedCheck } from '../src/checks/claude-unclaimed';
 import { claudeUnpersistedTokenCheck } from '../src/checks/claude-unpersisted-token';
 import { strayTempDirectories, strayTempsCheck } from '../src/checks/fs-stray-temps';
@@ -61,6 +62,30 @@ function insertSlot(dbPath: string, accountId: string, archivedAt: number | null
   }
 }
 
+const HOUR_MS = 60 * 60 * 1_000;
+
+function recordUsageFetch(dbPath: string, accountId: string, fetchedAtMs: number, attemptedAtMs = fetchedAtMs): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    const fetchedAtS = Math.floor(fetchedAtMs / 1_000);
+    const attemptedAtS = Math.floor(attemptedAtMs / 1_000);
+    db.prepare(`INSERT INTO usage_polls (provider, account_id, last_fetch_at, last_attempt_at, last_status)
+      VALUES ('anthropic', ?, ?, ?, ?)`).run(accountId, fetchedAtS, attemptedAtS, attemptedAtS === fetchedAtS ? 'ok' : 'http-401');
+  } finally {
+    db.close();
+  }
+}
+
+function recordLineage(dbPath: string, accountId: string, ts: number, cause: string): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by)
+      VALUES (?, 'anthropic', ?, 'sha256:from', 'sha256:to', ?, 'qlb-cli')`).run(ts, accountId, cause);
+  } finally {
+    db.close();
+  }
+}
+
 function failingSecurity(failure: () => unknown): MacosKeychainBackend {
   return new MacosKeychainBackend({ execFileSync: markFakeExecutor(() => { throw failure(); }) });
 }
@@ -83,8 +108,8 @@ describe('claude:login-expiry doctor check', () => {
       refreshToken: 'refresh-token-value', accessToken: 'access-token-value',
     })]), NOW);
     assert.deepEqual(row, {
-      name: 'claude:login-expiry', level: 'FAIL',
-      message: 'expired Claude login: expired (2025-12-31T23:59:59Z)',
+      name: 'claude:login-expiry', level: 'WARN',
+      message: 'stored Claude sign-in date passed with no later working login on record: expired (2025-12-31T23:59:59Z)',
     });
     assert.doesNotMatch(JSON.stringify(row), /refresh-token-value|access-token-value/);
 
@@ -101,7 +126,7 @@ describe('claude:login-expiry doctor check', () => {
     });
     assert.deepEqual(claudeLoginExpiryCheck(dbPath, keychain(['slot', credentialWithRefreshTokenExpiry(NOW + 7 * 24 * 60 * 60 * 1_000)]), NOW), {
       name: 'claude:login-expiry', level: 'WARN',
-      message: 'Claude login expires within 7 days: slot (2026-01-08T00:00:00Z)',
+      message: 'stored Claude sign-in date is within 7 days: slot (2026-01-08T00:00:00Z)',
     });
     assert.deepEqual(claudeLoginExpiryCheck(dbPath, keychain(['slot', credentialWithRefreshTokenExpiry(NOW + 8 * 24 * 60 * 60 * 1_000)]), NOW), {
       name: 'claude:login-expiry', level: 'PASS', message: 'Claude login expiry is valid',
@@ -141,8 +166,68 @@ describe('claude:login-expiry doctor check', () => {
       ['expired', credentialWithRefreshTokenExpiry(NOW - 1)],
       ['expiring', credentialWithRefreshTokenExpiry(NOW + 7 * 24 * 60 * 60 * 1_000)],
     ), NOW), {
-      name: 'claude:login-expiry', level: 'FAIL',
-      message: 'expired Claude login: expired (2025-12-31T23:59:59Z); Claude credential removed for slot removed; log in to Claude Code as each account and run qlb claude add --replace <id>; Claude login expires within 7 days: expiring (2026-01-08T00:00:00Z)',
+      name: 'claude:login-expiry', level: 'WARN',
+      message: 'stored Claude sign-in date passed with no later working login on record: expired (2025-12-31T23:59:59Z); Claude credential removed for slot removed; log in to Claude Code as each account and run qlb claude add --replace <id>; stored Claude sign-in date is within 7 days: expiring (2026-01-08T00:00:00Z)',
+    });
+  });
+
+  it('passes a passed sign-in date when a usage poll or QLB refresh succeeded after it', () => {
+    const dbPath = fixture();
+    insertSlot(dbPath, 'polled');
+    insertSlot(dbPath, 'refreshed');
+    insertSlot(dbPath, 'stashed');
+    recordUsageFetch(dbPath, 'polled', NOW - HOUR_MS);
+    recordLineage(dbPath, 'refreshed', NOW - HOUR_MS, 'post');
+    recordLineage(dbPath, 'stashed', NOW - HOUR_MS, 'stash-adopt');
+    const stale = credentialWithRefreshTokenExpiry(NOW - 2 * HOUR_MS);
+    assert.deepEqual(claudeLoginExpiryCheck(dbPath, keychain(['polled', stale], ['refreshed', stale], ['stashed', stale]), NOW), {
+      name: 'claude:login-expiry', level: 'PASS',
+      message: 'Claude login expiry is valid; stored Claude sign-in date passed, login still in use: polled (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z), refreshed (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z), stashed (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z)',
+    });
+  });
+
+  it('warns, never fails, on a passed sign-in date without later evidence of a working login', () => {
+    const dbPath = fixture();
+    insertSlot(dbPath, 'before');
+    insertSlot(dbPath, 'at');
+    insertSlot(dbPath, 'readded');
+    insertSlot(dbPath, 'other');
+    insertSlot(dbPath, 'rejected');
+    recordUsageFetch(dbPath, 'rejected', NOW - HOUR_MS, NOW - HOUR_MS / 2);
+    recordUsageFetch(dbPath, 'before', NOW - 3 * HOUR_MS);
+    recordLineage(dbPath, 'before', NOW - 3 * HOUR_MS, 'post');
+    recordUsageFetch(dbPath, 'at', NOW - 2 * HOUR_MS);
+    recordLineage(dbPath, 'readded', NOW - HOUR_MS, 'add');
+    recordUsageFetch(dbPath, 'elsewhere', NOW - HOUR_MS);
+    recordLineage(dbPath, 'elsewhere', NOW - HOUR_MS, 'post');
+    const stale = credentialWithRefreshTokenExpiry(NOW - 2 * HOUR_MS);
+    const row = claudeLoginExpiryCheck(dbPath, keychain(['before', stale], ['at', stale], ['readded', stale], ['other', stale], ['rejected', stale]), NOW);
+    assert.deepEqual(row, {
+      name: 'claude:login-expiry', level: 'WARN',
+      message: 'stored Claude sign-in date passed with no later working login on record: at (2025-12-31T22:00:00Z), before (2025-12-31T22:00:00Z), other (2025-12-31T22:00:00Z), readded (2025-12-31T22:00:00Z), rejected (2025-12-31T22:00:00Z)',
+    });
+  });
+
+  it('counts a usage poll one second after the sign-in date', () => {
+    const dbPath = fixture();
+    insertSlot(dbPath, 'slot');
+    recordUsageFetch(dbPath, 'slot', NOW - 2 * HOUR_MS + 1_000);
+    assert.equal(claudeLoginExpiryCheck(dbPath, keychain(['slot', credentialWithRefreshTokenExpiry(NOW - 2 * HOUR_MS)]), NOW).level, 'PASS');
+  });
+
+  it('leaves a recorded invalid_grant strike to claude:slots, which fails it', () => {
+    const dbPath = fixture();
+    insertSlot(dbPath, 'struck', null, 1);
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare("UPDATE claude_slots SET dead_reason = 'invalid_grant', dead_at = ? WHERE account_id = 'struck'").run(NOW - HOUR_MS);
+    } finally {
+      db.close();
+    }
+    assert.notEqual(claudeLoginExpiryCheck(dbPath, keychain(['struck', credentialWithRefreshTokenExpiry(NOW - 2 * HOUR_MS)]), NOW).level, 'FAIL');
+    assert.deepEqual(claudeSlotsCheck(dbPath, 'cutover'), {
+      name: 'claude:slots', level: 'FAIL', message: '1 dead Claude slot(s) require re-login',
+      detail: [{ accountId: 'struck', reason: 'invalid_grant' }],
     });
   });
 
@@ -163,7 +248,7 @@ describe('claude:login-expiry doctor check', () => {
         command: () => '', hostCommand: () => '', now: () => NOW,
         keychain: keychain(['slot', credentialWithRefreshTokenExpiry(NOW - 1)]),
       });
-      assert.equal(report.checks.find((row) => row.name === 'claude:login-expiry')?.level, 'FAIL', state);
+      assert.equal(report.checks.find((row) => row.name === 'claude:login-expiry')?.level, 'WARN', state);
       assert.deepEqual(s64DoctorVerdict({
         checks: [{ name: 'claude:login-expiry', level: 'FAIL', message: 'expired Claude login: slot' }],
         providers: [],
