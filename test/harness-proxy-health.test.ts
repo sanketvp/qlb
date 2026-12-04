@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { after, describe, it } from 'node:test';
+import { LoopbackProxy } from '../src/proxy';
+import { openStore } from '../src/store';
 import { startCollecting, type ChildOutcome } from '../test-support/child-output';
 
 const ROOT = join(__dirname, '..', '..');
@@ -15,6 +17,7 @@ const WRAPPER = join(ROOT, 'harness', 'claude');
 const HERMES_TOKEN_HELPER = join(ROOT, 'harness', 'hermes', 'qlb-proxy-token');
 const PYTHON = '/usr/bin/python3';
 const TOKEN = 'fixture-proxy-token';
+const HEALTH_DEADLINE_MS = 2_000;
 const PROXY_ENV_VARS = ['http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'all_proxy', 'ALL_PROXY', 'no_proxy', 'NO_PROXY'];
 
 const temps: string[] = [];
@@ -93,15 +96,20 @@ import importlib.machinery, importlib.util, sys
 loader = importlib.machinery.SourceFileLoader("qlb_wrapper", sys.argv[1])
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader("qlb_wrapper", loader))
 loader.exec_module(module)
-print("HEALTHY=" + ("1" if module.health_ok(int(sys.argv[2]), sys.argv[3]) else "0"), flush=True)
+import time
+started = time.monotonic()
+healthy = module.health_ok(int(sys.argv[2]), sys.argv[3])
+print("HEALTHY=%d ELAPSED_MS=%d" % (healthy, (time.monotonic() - started) * 1000), flush=True)
 `;
 
-async function probe(port: number, env: NodeJS.ProcessEnv = cleanEnv()): Promise<{ healthy: boolean; out: ChildOutcome }> {
-  const out = await run(PYTHON, ['-c', PROBE, WRAPPER, String(port), TOKEN], env);
+type Probe = { healthy: boolean; elapsedMs: number; out: ChildOutcome };
+
+async function probe(port: number, env: NodeJS.ProcessEnv = cleanEnv(), token = TOKEN): Promise<Probe> {
+  const out = await run(PYTHON, ['-c', PROBE, WRAPPER, String(port), token], env);
   assert.equal(out.code, 0, `probe crashed: ${out.stderr}`);
-  const match = /^HEALTHY=([01])$/m.exec(out.stdout);
+  const match = /^HEALTHY=([01]) ELAPSED_MS=(\d+)$/m.exec(out.stdout);
   assert.ok(match, `no HEALTHY line in ${JSON.stringify(out.stdout)}`);
-  return { healthy: match[1] === '1', out };
+  return { healthy: match[1] === '1', elapsedMs: Number(match[2]), out };
 }
 
 function sentToken(seen: Seen[]): boolean {
@@ -185,6 +193,63 @@ describe('harness/claude health_ok', () => {
       assert.equal(healthy, false);
     });
   }
+
+  const stalling: Array<[string, string, string]> = [
+    ['endless 100 Continue responses', '', 'HTTP/1.1 100 Continue\r\n\r\n'],
+    ['a status line followed by headers that never end', 'HTTP/1.1 200 OK\r\n', 'X-Drip: 1\r\n'],
+    ['a 200 whose body drips and never completes', 'HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n', 'x'],
+  ];
+  for (const [label, head, drip] of stalling) {
+    it(`treats ${label} as unhealthy within the total deadline`, async () => {
+      const port = await rawListener((socket) => {
+        socket.once('data', () => {
+          socket.write(head);
+          const timer = setInterval(() => socket.write(drip), 100);
+          socket.on('close', () => clearInterval(timer));
+        });
+      });
+      const { healthy, elapsedMs } = await probe(port);
+      assert.equal(healthy, false);
+      assert.ok(elapsedMs < HEALTH_DEADLINE_MS + 500, `health_ok took ${elapsedMs} ms`);
+    });
+  }
+
+  it('treats a 200 with an oversize body as unhealthy', async () => {
+    const port = await rawListener((socket) => {
+      socket.once('data', () => socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${1 << 20}\r\n\r\n${'x'.repeat(1 << 20)}`));
+    });
+    const { healthy, elapsedMs } = await probe(port);
+    assert.equal(healthy, false);
+    assert.ok(elapsedMs < HEALTH_DEADLINE_MS + 500, `health_ok took ${elapsedMs} ms`);
+  });
+
+  for (const [label, token] of [['a newline', 'a\nb'], ['a non-latin-1 character', '\u20ac'], ['a CRLF header injection', 'a\r\nX-Injected: 1'], ['an empty value', '']]) {
+    it(`treats a token with ${label} as unhealthy, sends nothing and prints no traceback`, async () => {
+      const proxy = await httpListener((res) => res.writeHead(200).end());
+      const { healthy, out } = await probe(proxy.port, cleanEnv(), token);
+      assert.equal(healthy, false);
+      assert.equal(out.stderr, '');
+      assert.deepEqual(proxy.seen, []);
+    });
+  }
+});
+
+describe('harness/claude health_ok against the real proxy', () => {
+  it('is healthy with the proxy token well inside the deadline and unhealthy with another token', async () => {
+    const store = openStore(':memory:');
+    const proxy = new LoopbackProxy({ store, infoPath: join(tmp(), 'proxy.json'), getCredentialForAccount: async () => 'upstream-secret' });
+    try {
+      const info = await proxy.start();
+      const good = await probe(info.port, cleanEnv(), info.token);
+      assert.equal(good.healthy, true);
+      assert.ok(good.elapsedMs < HEALTH_DEADLINE_MS / 2, `health_ok took ${good.elapsedMs} ms`);
+      const bad = await probe(info.port, cleanEnv(), 'not-the-proxy-token');
+      assert.equal(bad.healthy, false);
+    } finally {
+      await proxy.stop();
+      store.close();
+    }
+  });
 });
 
 describe('harness/claude attach', () => {
@@ -296,14 +361,14 @@ describe('harness/claude native launch', { concurrency: true }, () => {
   }
 });
 
-function hermesEnv(dir: string, port: number, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+function hermesEnv(dir: string, port: number, extra: NodeJS.ProcessEnv = {}, recorded: object = { token: TOKEN, port }): NodeJS.ProcessEnv {
   const bin = join(dir, 'bin');
   mkdirSync(bin);
   const launchctl = join(bin, 'launchctl');
   writeFileSync(launchctl, `#!/bin/sh\necho "$@" >> "${join(dir, 'launchctl.log')}"\n`);
   chmodSync(launchctl, 0o755);
   const info = join(dir, 'proxy.json');
-  writeFileSync(info, JSON.stringify({ token: TOKEN }), { mode: 0o600 });
+  writeFileSync(info, JSON.stringify(recorded), { mode: 0o600 });
   const curlHome = join(dir, 'curl-home');
   mkdirSync(curlHome);
   return cleanEnv({
@@ -352,6 +417,22 @@ describe('harness/hermes/qlb-proxy-token', () => {
     assert.equal(out.code, 1, out.stdout);
     assert.deepEqual(other.seen, []);
   });
+
+  const unmatched: Array<[string, (port: number) => object]> = [
+    ['records another port', (port) => ({ token: TOKEN, port: port + 1 })],
+    ['records no port', () => ({ token: TOKEN })],
+    ['records a non-integer port', (port) => ({ token: TOKEN, port: String(port) })],
+  ];
+  for (const [label, recorded] of unmatched) {
+    it(`sends nothing to QLB_PROXY_PORT when proxy.json ${label}`, async () => {
+      const dir = tmp();
+      const proxy = await httpListener((res) => res.writeHead(200).end());
+      const out = await run(HERMES_TOKEN_HELPER, [], hermesEnv(dir, proxy.port, {}, recorded(proxy.port)));
+      assert.equal(out.code, 1, out.stdout);
+      assert.equal(out.stdout, '');
+      assert.deepEqual(proxy.seen, []);
+    });
+  }
 
   for (const name of ['http_proxy', 'ALL_PROXY']) {
     it(`ignores ${name} and never sends the bearer to that proxy`, async () => {
