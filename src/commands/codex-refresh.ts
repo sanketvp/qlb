@@ -114,6 +114,9 @@ export async function runCodexRefreshCommand(args: string[], deps: CodexRefreshC
   if (result.status === 'successor-unpersisted') {
     error('codex refresh failed: successor-unpersisted');
   }
+  if (result.status === 'spend-held') {
+    error(`codex refresh held: the refresh token of ${parsed.accountId} was already sent and may be spent, so QLB will not send it again; log in to that account again with qlb codex add --replace ${parsed.accountId}`);
+  }
   if (result.status === 'c9-unavailable' || result.status === 'active-slot') return 3;
   // S47's receipt exists only after the forced POST committed with its metadata.
   if (parsed.c9) return result.status === 'refreshed' ? 0 : 1;

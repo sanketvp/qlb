@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
+import { codexRefreshHoldCheck } from '../src/checks/codex-refresh-hold';
 import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
 import { readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
 import { consumeCodexSlot, sendCodexRefresh, type CodexConsumeOptions } from '../src/codex-consume';
@@ -127,8 +128,7 @@ async function within<T>(work: Promise<T>): Promise<T> {
 }
 
 function to(url: string, deadlineMs?: number): Transport {
-  const send = sendCodexRefresh as (request: RequestDescription, deadlineMs?: number) => ReturnType<typeof sendCodexRefresh>;
-  return (request) => send({ ...request, url }, deadlineMs);
+  return (request) => sendCodexRefresh({ ...request, url }, deadlineMs);
 }
 
 function harness() {
@@ -497,6 +497,5 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
 });
 
 function codexRefreshHold(h: ReturnType<typeof harness>): { level: string; message: string } {
-  const { codexRefreshHoldCheck } = require('../src/checks/codex-refresh-hold') as { codexRefreshHoldCheck: (dbPath: string, phase: string) => { level: string; message: string } };
   return codexRefreshHoldCheck(h.store.dbPath, 'cutover');
 }

@@ -87,6 +87,7 @@ import { claudeUnpersistedTokenCheck } from './checks/claude-unpersisted-token';
 import { claudeVersionDriftCheck } from './checks/version-drift';
 import type { ClaudeVersionRunner } from './claude-version';
 import { codexSlotsCheck } from './checks/codex-slots';
+import { codexRefreshHoldCheck } from './checks/codex-refresh-hold';
 import { codexFirstSwitchCheck } from './checks/codex-first-switch';
 import { codexStopLatchCheck } from './checks/codex-stop-latch';
 import { undoIncompleteCheck } from './checks/undo-incomplete';
@@ -976,6 +977,7 @@ export async function doctorQlb(
     ),
     claudeSlotsCheck(config.dbPath, phase),
     codexSlotsCheck(config.dbPath, phase),
+    codexRefreshHoldCheck(config.dbPath, phase),
     codexFirstSwitchCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
     codexStopLatchCheck(config.dbPath),
     undoIncompleteCheck(config.dbPath, lifecycle),

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { subscribe } from 'node:diagnostics_channel';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 
@@ -131,7 +132,9 @@ export type CodexConsumeStatus =
   | 'slot-split'
   | 'switch-in-flight'
   /** The Codex stop latch is set or cannot be read, and no refresh request was sent (KTD7). */
-  | 'stop-latched';
+  | 'stop-latched'
+  /** This refresh token was sent before and no answer proved it unspent, so it is not sent again. */
+  | 'spend-held';
 
 /** Why a consume returned `stop-latched`: a recorded stop, an unreadable stage log, or a check that failed to run. */
 export type CodexLatchCheck = 'set' | 'unknown' | 'check-failed';
@@ -142,8 +145,37 @@ export interface CodexRefreshResponse {
   body: string;
 }
 
-export async function sendCodexRefresh(request: RequestDescription): Promise<CodexRefreshResponse> {
-  const response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual' });
+/** Bounds the whole refresh exchange, headers and body, well inside the five-minute lock staleness. */
+export const CODEX_REFRESH_DEADLINE_MS = 60_000;
+
+/** The refresh request never left this machine: no connection to the token endpoint was made. */
+export class CodexRefreshNotSent extends Error {
+  constructor() {
+    super('Codex refresh request was not sent');
+    this.name = 'CodexRefreshNotSent';
+  }
+}
+
+// undici publishes every failure to open a connection (DNS, TCP, TLS) here, before any request byte is written.
+const connectFailures = new WeakSet<object>();
+subscribe('undici:client:connectError', (message) => {
+  const { error } = message as { error?: unknown };
+  if (typeof error === 'object' && error !== null) connectFailures.add(error);
+});
+
+function neverConnected(error: unknown): boolean {
+  const cause = error instanceof Error ? error.cause : undefined;
+  return typeof cause === 'object' && cause !== null && connectFailures.has(cause);
+}
+
+export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
+  const signal = AbortSignal.timeout(deadlineMs);
+  let response: Response;
+  try {
+    response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual', signal });
+  } catch (error) {
+    throw neverConnected(error) ? new CodexRefreshNotSent() : error;
+  }
   return { status: response.status, body: await response.text() };
 }
 
@@ -298,6 +330,52 @@ function recordInStore(options: CodexConsumeOptions, store: SqlStore, event: Cod
   } finally {
     closeDatabase(connection);
   }
+}
+
+/**
+ * Present once this lineage's refresh token has been sent, until an answer proves it unspent.
+ * A rotating grant never removes it: the token it names is spent.
+ */
+export function codexSpendKey(accountId: string, fingerprint: string): string {
+  return `codex.spend.${accountId}.${fingerprint}`;
+}
+
+/** Records the send before the POST, so a crash mid-POST still holds the token. False: already held. */
+function beginSpend(options: CodexConsumeOptions, fingerprint: string, now: number): boolean {
+  if (!options.store) return true;
+  const connection = openDatabase(options.store);
+  try {
+    return Number(connection.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
+      .run(codexSpendKey(options.accountId, fingerprint), String(now)).changes) === 1;
+  } finally {
+    closeDatabase(connection);
+  }
+}
+
+function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
+  if (!options.store) return;
+  try {
+    const connection = openDatabase(options.store);
+    try {
+      connection.db.prepare('DELETE FROM config WHERE key = ?').run(codexSpendKey(options.accountId, fingerprint));
+    } finally {
+      closeDatabase(connection);
+    }
+  } catch { /* a record left behind only holds the token, which qlb doctor reports */ }
+}
+
+/** A redirect or a 4xx: the token endpoint refused the request, so the token was not spent by it. */
+function refusedUnspent(status: number): boolean {
+  return status >= 300 && status < 500;
+}
+
+/** Live slots whose current refresh token is held. */
+export function codexSpendHeldSlots(db: DatabaseSync): string[] {
+  const slots = db.prepare(`SELECT account_id AS accountId, fingerprint FROM codex_slots
+    WHERE dead = 0 AND archived_at IS NULL AND fingerprint IS NOT NULL ORDER BY account_id`).all() as Array<{ accountId: string; fingerprint: string }>;
+  const spent = db.prepare('SELECT 1 FROM config WHERE key = ?');
+  return slots.filter(({ accountId, fingerprint }) => spent.get(codexSpendKey(accountId, fingerprint)) !== undefined)
+    .map(({ accountId }) => accountId);
 }
 
 function emit(options: CodexConsumeOptions, event: CodexConsumeEvent, now: number): boolean {
@@ -630,14 +708,29 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
     return { status: 'transient' };
   }
 
+  let recorded: boolean;
+  try { recorded = beginSpend(options, current.fingerprint, now); } catch {
+    emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: 'spend-record-failed' }, now);
+    return { status: 'transient' };
+  }
+  if (!recorded) return { status: 'spend-held' };
+
   let response: CodexRefreshResponse;
   try {
     response = await options.transport(buildRefreshRequest(refreshToken, refreshReasonFor(options.trigger)));
-  } catch {
+  } catch (error) {
+    // Only a request that provably never left may be sent again; any other failure may have spent the token.
+    if (!(error instanceof CodexRefreshNotSent)) return { status: 'spend-held' };
+    releaseSpend(options, current.fingerprint);
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint }, now);
     return { status: 'transient' };
   }
   const classified = classifyRefreshResponse(response.status, response.body);
+  if (classified.kind !== 'ok') {
+    // A 5xx (a gateway timeout among them) or an unusable 2xx may follow a rotation.
+    if (!refusedUnspent(response.status)) return { status: 'spend-held' };
+    releaseSpend(options, current.fingerprint);
+  }
   if (classified.kind === 'transient') {
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: classified.reason }, now);
     return { status: 'transient' };
