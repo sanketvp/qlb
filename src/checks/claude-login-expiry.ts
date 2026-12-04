@@ -19,7 +19,15 @@ interface ExpiryObservation {
 
 interface LiveSlot {
   accountId: string;
-  lastUsedAt: number;
+  rotatedAt: number | null;
+  polledAt: number | null;
+  attemptedAt: number | null;
+}
+
+function lastWorkingLoginAt({ rotatedAt, polledAt, attemptedAt }: LiveSlot): number {
+  const latestPollFailed = attemptedAt !== null && (polledAt === null || polledAt < attemptedAt);
+  if (latestPollFailed && attemptedAt >= (rotatedAt ?? 0)) return 0;
+  return Math.max(rotatedAt ?? 0, polledAt ?? 0);
 }
 
 export function claudeLoginExpiryCheck(
@@ -31,12 +39,11 @@ export function claudeLoginExpiryCheck(
     const db = openStoreConnection(dbPath, true);
     let slots: LiveSlot[];
     try {
-      slots = db.prepare(`SELECT s.account_id AS accountId, MAX(
-          COALESCE((SELECT p.last_fetch_at * 1000 FROM usage_polls p WHERE p.provider = 'anthropic' AND p.account_id = s.account_id
-            AND p.last_fetch_at >= p.last_attempt_at), 0),
-          COALESCE((SELECT MAX(l.ts) FROM lineage_log l WHERE l.provider = 'anthropic' AND l.account_id = s.account_id AND l.cause IN ('post', 'stash-adopt')), 0)
-        ) AS lastUsedAt
-        FROM claude_slots s WHERE s.dead = 0 AND s.archived_at IS NULL ORDER BY s.account_id`).all() as unknown as LiveSlot[];
+      slots = db.prepare(`SELECT s.account_id AS accountId,
+          (SELECT MAX(l.ts) FROM lineage_log l WHERE l.provider = 'anthropic' AND l.account_id = s.account_id AND l.cause = 'post') AS rotatedAt,
+          p.last_fetch_at * 1000 AS polledAt, p.last_attempt_at * 1000 AS attemptedAt
+        FROM claude_slots s LEFT JOIN usage_polls p ON p.provider = 'anthropic' AND p.account_id = s.account_id
+        WHERE s.dead = 0 AND s.archived_at IS NULL ORDER BY s.account_id`).all() as unknown as LiveSlot[];
     } finally {
       db.close();
     }
@@ -44,7 +51,8 @@ export function claudeLoginExpiryCheck(
       return { name: 'claude:login-expiry', level: 'PASS', message: 'no live Claude slots' };
     }
 
-    const observations = slots.map(({ accountId, lastUsedAt }): ExpiryObservation => {
+    const observations = slots.map((slot): ExpiryObservation => {
+      const { accountId } = slot;
       let credential: string;
       try {
         credential = keychain.getSync(qlbKeychainService('anthropic', accountId), QLB_KEYCHAIN_ACCOUNT);
@@ -58,6 +66,7 @@ export function claudeLoginExpiryCheck(
         if (expiry === null) return { accountId, kind: 'not-reported' };
         const expiresAt = new Date(expiry).getTime();
         if (expiresAt <= now) {
+          const lastUsedAt = lastWorkingLoginAt(slot);
           return lastUsedAt > expiresAt
             ? { accountId, kind: 'passed-in-use', expiresAt: expiry, lastUsedAt: new Date(lastUsedAt).toISOString().replace(/\.\d{3}Z$/, 'Z') }
             : { accountId, kind: 'passed-unused', expiresAt: expiry };
