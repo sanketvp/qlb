@@ -133,7 +133,6 @@ export type CodexConsumeStatus =
   | 'switch-in-flight'
   /** The Codex stop latch is set or cannot be read, and no refresh request was sent (KTD7). */
   | 'stop-latched'
-  /** This refresh token was sent before and no answer proved it unspent, so it is not sent again. */
   | 'spend-held';
 
 /** Why a consume returned `stop-latched`: a recorded stop, an unreadable stage log, or a check that failed to run. */
@@ -145,10 +144,8 @@ export interface CodexRefreshResponse {
   body: string;
 }
 
-/** Bounds the whole refresh exchange, headers and body, well inside the five-minute lock staleness. */
 export const CODEX_REFRESH_DEADLINE_MS = 60_000;
 
-/** The refresh request never left this machine: no connection to the token endpoint was made. */
 export class CodexRefreshNotSent extends Error {
   constructor() {
     super('Codex refresh request was not sent');
@@ -332,21 +329,23 @@ function recordInStore(options: CodexConsumeOptions, store: SqlStore, event: Cod
   }
 }
 
-/**
- * Present once this lineage's refresh token has been sent, until an answer proves it unspent.
- * A rotating grant never removes it: the token it names is spent.
- */
-export function codexSpendKey(accountId: string, fingerprint: string): string {
+function codexSpendKey(accountId: string, fingerprint: string): string {
   return `codex.spend.${accountId}.${fingerprint}`;
 }
 
-/** Records the send before the POST, so a crash mid-POST still holds the token. False: already held. */
-function beginSpend(options: CodexConsumeOptions, fingerprint: string, now: number): boolean {
-  if (!options.store) return true;
+export function codexSpendHeld(readConfig: (key: string) => unknown, accountId: string, fingerprint: string): boolean {
+  return readConfig(codexSpendKey(accountId, fingerprint)) != null;
+}
+
+type CodexSpendStart = 'recorded' | 'held';
+
+function beginSpend(options: CodexConsumeOptions, fingerprint: string, now: number): CodexSpendStart {
+  if (!options.store) return 'recorded';
   const connection = openDatabase(options.store);
   try {
-    return Number(connection.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
-      .run(codexSpendKey(options.accountId, fingerprint), String(now)).changes) === 1;
+    const inserted = connection.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING')
+      .run(codexSpendKey(options.accountId, fingerprint), String(now)).changes;
+    return Number(inserted) === 1 ? 'recorded' : 'held';
   } finally {
     closeDatabase(connection);
   }
@@ -361,20 +360,18 @@ function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
     } finally {
       closeDatabase(connection);
     }
-  } catch { /* a record left behind only holds the token, which qlb doctor reports */ }
+  } catch {}
 }
 
-/** A redirect or a 4xx: the token endpoint refused the request, so the token was not spent by it. */
 function refusedUnspent(status: number): boolean {
-  return status >= 300 && status < 500;
+  return status >= 400 && status < 500;
 }
 
-/** Live slots whose current refresh token is held. */
 export function codexSpendHeldSlots(db: DatabaseSync): string[] {
   const slots = db.prepare(`SELECT account_id AS accountId, fingerprint FROM codex_slots
     WHERE dead = 0 AND archived_at IS NULL AND fingerprint IS NOT NULL ORDER BY account_id`).all() as Array<{ accountId: string; fingerprint: string }>;
   const spent = db.prepare('SELECT 1 FROM config WHERE key = ?');
-  return slots.filter(({ accountId, fingerprint }) => spent.get(codexSpendKey(accountId, fingerprint)) !== undefined)
+  return slots.filter(({ accountId, fingerprint }) => codexSpendHeld((key) => spent.get(key), accountId, fingerprint))
     .map(({ accountId }) => accountId);
 }
 
@@ -708,18 +705,17 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
     return { status: 'transient' };
   }
 
-  let recorded: boolean;
-  try { recorded = beginSpend(options, current.fingerprint, now); } catch {
+  let start: CodexSpendStart;
+  try { start = beginSpend(options, current.fingerprint, now); } catch {
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint, reason: 'spend-record-failed' }, now);
     return { status: 'transient' };
   }
-  if (!recorded) return { status: 'spend-held' };
+  if (start === 'held') return { status: 'spend-held' };
 
   let response: CodexRefreshResponse;
   try {
     response = await options.transport(buildRefreshRequest(refreshToken, refreshReasonFor(options.trigger)));
   } catch (error) {
-    // Only a request that provably never left may be sent again; any other failure may have spent the token.
     if (!(error instanceof CodexRefreshNotSent)) return { status: 'spend-held' };
     releaseSpend(options, current.fingerprint);
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint }, now);
@@ -727,7 +723,7 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   }
   const classified = classifyRefreshResponse(response.status, response.body);
   if (classified.kind !== 'ok') {
-    // A 5xx (a gateway timeout among them) or an unusable 2xx may follow a rotation.
+    // Only a 4xx refusal proves the token unspent: a 303, a 5xx (a gateway timeout among them) or an unusable 2xx may follow a rotation.
     if (!refusedUnspent(response.status)) return { status: 'spend-held' };
     releaseSpend(options, current.fingerprint);
   }
@@ -754,13 +750,15 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
 
   const successor = applyRefresh(current.document as OAuthCodexAuthDocument, classified.tokens, now) as CodexAuthDocument;
   issuedSuccessor = successor;
+  const successorFp = codexFingerprint(successor);
+  if (successorFp === current.fingerprint) releaseSpend(options, current.fingerprint);
   let latest: CurrentSlot;
   try { latest = options.slots.readSlot(options.accountId, { fresh: true }); } catch (error) {
-    return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now,
+    return stashSuccessor(options, successor, current.fingerprint, successorFp, now,
       isCredentialNotFound(error) ? 'consume-gate-slot-removed' : 'consume-gate-store-unreadable');
   }
   if (!holdsAttempt(latest, current.document)) {
-    return stashSuccessor(options, successor, current.fingerprint, codexFingerprint(successor), now, 'consume-gate-cas-conflict');
+    return stashSuccessor(options, successor, current.fingerprint, successorFp, now, 'consume-gate-cas-conflict');
   }
 
   const persisted = await persistTransition(options, current, successor, now, 'post', options.allowHeld === true, false);

@@ -20,7 +20,7 @@ export function codexRefreshHoldCheck(dbPath: string, phase: string): HealthChec
       if (held.length === 0) return { name: NAME, level: 'PASS', message: 'no Codex refresh token is held' };
       return {
         name: NAME, level: 'WARN',
-        message: `Codex refresh held: ${held.join(', ')}; each stored refresh token was already sent and may be spent, so QLB will not send it again; log in to each account again with qlb codex add --replace <id>`,
+        message: `Codex refresh held: ${held.join(', ')}; each stored refresh token was already sent and may be spent, so QLB will not send it again; qlb codex refresh <id> --force adopts a stored successor if one is waiting, otherwise log in to the account again with qlb codex add --replace <id>`,
       };
     } finally {
       db.close();
