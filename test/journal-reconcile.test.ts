@@ -932,7 +932,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
 
   describe('forward with the target slot item gone', () => {
     const TARGET_SERVICE = qlbKeychainService('anthropic', 'b');
-    const FIX = 'Claude slot b: its stored login was removed. Run `qlb claude journal resolve --back`, then log in to Claude Code as this account and run `qlb claude add --replace b`';
+    const FIX = 'Claude slot b: its stored login was removed. Run `qlb claude journal resolve --back`; once it resolves, log in to Claude Code as this account and run `qlb claude add --replace b`';
 
     async function forwardSubject(scenario: SlotItemScenario, patch: (subject: Subject) => Partial<ClaudeSwitchJournal> = () => ({})) {
       const slot = scenario.make(TARGET_SERVICE);
@@ -993,6 +993,16 @@ describe('Claude switch journal reconciliation (G10)', () => {
         assert.equal((await subject.slots.readSlot('b', { fresh: true })).credential, relogin);
       });
     }
+
+    it('after Claude Code renewed the target login, --back refuses live-not-outgoing and keeps the journal', async () => {
+      const subject = await forwardSubject(removedSlotItem.find((scenario) => scenario.label.startsWith('the in-memory'))!);
+      const renewed = credential('b-renewed');
+      await subject.backend.set(subject.paths.keychainService, 'fixture-user', renewed);
+      assert.equal((await resolveClaudeSwitchJournal(subject.deps, 'forward')).reason, 'target-slot-removed');
+      assert.deepEqual(await resolveClaudeSwitchJournal(subject.deps, 'back'), { outcome: 'refused', reason: 'live-not-outgoing' });
+      assert.equal(journalExists(subject), true);
+      assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), renewed);
+    });
 
     it('qlb claude journal resolve --forward prints the removal and the fix on stderr and exits 3', async () => {
       const subject = await forwardSubject(removedSlotItem[0]!);

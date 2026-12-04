@@ -139,7 +139,7 @@ export async function resolveClaudeSwitchJournal(
     try { target = (await deps.slots.readSlot(journal.to, { fresh: true })).credential; }
     catch (error) {
       if (!isCredentialNotFound(error)) return { outcome: 'refused', reason: 'target-unreadable' };
-      deps.warn?.(`Claude slot ${journal.to}: its stored login was removed. Run \`qlb claude journal resolve --back\`, then log in to Claude Code as this account and run \`qlb claude add --replace ${journal.to}\``);
+      deps.warn?.(`Claude slot ${journal.to}: its stored login was removed. Run \`qlb claude journal resolve --back\`; once it resolves, log in to Claude Code as this account and run \`qlb claude add --replace ${journal.to}\``);
       return { outcome: 'refused', reason: 'target-slot-removed' };
     }
     if (!sameAccountCredential(target, live)) return { outcome: 'refused', reason: 'target-lineage-missing' };
