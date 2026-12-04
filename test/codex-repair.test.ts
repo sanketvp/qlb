@@ -419,14 +419,14 @@ describe('guidance for a missing or malformed managed-slot item', () => {
     }
   });
 
-  it('codex refresh reports slot-removed with the repair hint and exits 3 (T14r)', async () => {
+  it('codex refresh reports slot-removed or slot-malformed with the repair hint and exits 3 (T14r)', async () => {
     for (const [name, state, bytes] of [...damaged, ['own fingerprint, another identity', 'malformed', JSON.stringify(codexDocument('other', 'fresh'))]] as const) {
       const h = harness();
       try {
         h.sql('DELETE FROM active_login');
         if (bytes !== undefined) damage(h, bytes, platformKeychain);
         assert.equal(await refreshCommand.execute!([S, '--force'], h.ctx), 3, name);
-        assert.deepEqual(h.stdout, [`${S}: slot-removed`], name);
+        assert.deepEqual(h.stdout, [`${S}: ${state === 'missing' ? 'slot-removed' : 'slot-malformed'}`], name);
         assert.deepEqual(h.stderr, [hint(state)], name);
       } finally {
         try { platformKeychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT); } catch {}
@@ -440,5 +440,6 @@ describe('guidance for a missing or malformed managed-slot item', () => {
     assert.deepEqual(readRefreshSnapshot(throwing(new Error('keychain helper failed')), S, true), { ok: false, result: { status: 'transient' } });
     const notFound = new Error(`keychain get failed for service=${item()} account=${QLB_KEYCHAIN_ACCOUNT}: item not found`);
     assert.deepEqual(readRefreshSnapshot(throwing(notFound), S, false), { ok: false, result: { status: 'slot-removed' } });
+    assert.deepEqual(readRefreshSnapshot(throwing(new Error('stored Codex document is malformed')), S, false), { ok: false, result: { status: 'slot-malformed' } });
   });
 });

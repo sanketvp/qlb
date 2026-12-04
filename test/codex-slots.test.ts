@@ -926,12 +926,14 @@ describe('Codex stash file fallback durability', () => {
     {
       name: 'a new stash',
       stashId: 'new-stash',
+      keepsUnsynced: true,
       reserve: async (_root: string) => {},
       write: (slots: CodexSlots) => slots.stashUnclaimedDurably('new-stash', successor, successorFp, accountId),
     },
     {
       name: 'a reserved stash',
       stashId: 'reserved-stash-unknown',
+      keepsUnsynced: false,
       reserve: async (root: string) => {
         await recordStash(root, {
           provider: 'openai-codex', accountId, stashId: 'reserved-stash-unknown', consumedFp: successorFp,
@@ -945,6 +947,7 @@ describe('Codex stash file fallback durability', () => {
     ...fallbackWriters,
     {
       name: 'an emergency stash',
+      keepsUnsynced: true,
       reserve: async (_root: string) => {},
       write: (slots: CodexSlots) => slots.stashSuccessorEmergency(accountId, successor, successorFp, 2),
     },
@@ -955,8 +958,8 @@ describe('Codex stash file fallback durability', () => {
       name: 'body',
       inodes: (_home: string, root: string) => bodyFiles(root).map((name) => statSync(join(root, name)).ino),
     },
-    { name: 'stash directory', inodes: (_home: string, root: string) => [statSync(root).ino] },
-    { name: 'stash directory parent', inodes: (home: string, _root: string) => [statSync(home).ino] },
+    { name: 'stash directory', directory: true, inodes: (_home: string, root: string) => [statSync(root).ino] },
+    { name: 'stash directory parent', directory: true, inodes: (home: string, _root: string) => [statSync(home).ino] },
   ];
 
   async function withRefusingKeychain(
@@ -1060,6 +1063,22 @@ describe('Codex stash file fallback durability', () => {
     });
 
     for (const target of syncTargets) {
+      if (writer.keepsUnsynced && 'directory' in target) {
+        it(`${writer.name} whose ${target.name} sync fails is kept, not durably synced, and warns`, async (t) => {
+          await withRefusingKeychain(async ({ home, root, slots }) => {
+            await writer.reserve(root);
+            await beforeEachSync(t, (inode) => {
+              if (target.inodes(home, root).includes(inode)) throw new Error('fixture sync failed');
+            });
+            const warnings = t.mock.method(console, 'warn', () => {});
+
+            assert.notEqual((await writer.write(slots) as { sync?: string }).sync, 'synced');
+            assert.ok(warnings.mock.calls.some((call) => String(call.arguments[0]).includes('is kept')));
+            await assertOnlyReadableBody(root, slots);
+          });
+        });
+        continue;
+      }
       it(`${writer.name} whose ${target.name} sync fails is not reported stashed, but its only copy is kept`, async (t) => {
         await withRefusingKeychain(async ({ home, root, slots }) => {
           await writer.reserve(root);
@@ -1190,7 +1209,7 @@ describe('Codex stash file fallback durability', () => {
         await originalLink(...args);
       });
 
-      assert.deepEqual(await slots.stashUnclaimedDurably('in-flight', successor, successorFp, accountId), { stashId: 'in-flight', location: 'file' });
+      assert.deepEqual(await slots.stashUnclaimedDurably('in-flight', successor, successorFp, accountId), { stashId: 'in-flight', location: 'file', sync: 'synced' });
       assert.equal(await searched, 'unclaimed credential unavailable');
     });
   });
@@ -1304,7 +1323,7 @@ describe('Codex stash file fallback durability', () => {
   });
 
   for (const target of syncTargets) {
-    it(`a refreshed login left by a failed ${target.name} sync is not reported stashed by a later consume until that sync succeeds`, async (t) => {
+    it(`a refreshed login left by a failed ${target.name} sync is reported stashed, and a later consume adopts nothing until that sync succeeds`, async (t) => {
       await withRefusingKeychain(async ({ home, root, keychain, slots }) => {
         const { spent, consume } = refreshing(slots, keychain);
         let failing = true;
@@ -1315,7 +1334,7 @@ describe('Codex stash file fallback durability', () => {
           synced = true;
         });
 
-        assert.equal((await consume()).status, 'successor-unpersisted');
+        assert.equal((await consume()).status, target.name === 'body' ? 'successor-unpersisted' : 'stashed');
         assert.equal((await consume()).status, 'transient');
         failing = false;
         assert.equal((await consume()).status, 'stashed');
@@ -1415,7 +1434,7 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
       await failIndexDirectorySyncs(t, root);
       t.mock.method(console, 'warn', () => {});
 
-      assert.deepEqual(await slots.stashUnclaimedDurably('index-eio', successor, consumedFp, accountId), { stashId: 'index-eio', location: 'file' });
+      assert.deepEqual(await slots.stashUnclaimedDurably('index-eio', successor, consumedFp, accountId), { stashId: 'index-eio', location: 'file', sync: 'synced' });
       assert.equal(inKeychain(keychain, 'index-eio'), false);
       assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.location), ['file']);
       const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);

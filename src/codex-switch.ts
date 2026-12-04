@@ -1,10 +1,10 @@
 import { statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, writeCodexAuthAtomic, type CodexAuthDocument, type CodexAuthStableWithStatResult, type CodexIdentity } from './codex-auth';
+import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, isMalformedCodexSlot, writeCodexAuthAtomic, type CodexAuthDocument, type CodexAuthStableWithStatResult, type CodexIdentity } from './codex-auth';
 import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions } from './cc-locks';
-import { consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck } from './codex-consume';
+import { codexSlotReadFailure, consumeCodexSlot, hasCodexSlotIdentity, withCodexConsumeThenSwitchLocks, withCodexSwitchLock, type CodexConsumeOptions, type CodexConsumeResult, type CodexLatchCheck, type CodexSlotReadFailure } from './codex-consume';
 import { fsyncDirSync, publishTarget } from './fsutil';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { admitCodexAction, deriveLatch } from './codex-stage';
@@ -24,7 +24,7 @@ import {
 } from './codex-sessions';
 import { CODEX_SWITCH_JOURNAL_STALENESS_MS, type CodexSwitchJournal, type CodexSwitchJournalOptions, type HeldCodexSwitchJournalOwner, codexSwitchJournalOwnerLockPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, isCodexProcess, markCodexSwitchJournalAdoptingTarget, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from './codex-switch-journal';
 import type { CswapProcess } from './cswap-processes';
-import { CodexStashUnverifiable, isMalformedCodexSlot, type CodexSlots } from './codex-slots';
+import { CodexStashUnverifiable, type CodexSlots } from './codex-slots';
 import { isCredentialNotFound } from './credential-backends';
 import type { KeychainBackend } from './keychain';
 import type { CodexStageEvent, CodexWatchVerdict, Store } from './store';
@@ -830,10 +830,10 @@ export async function freshenCodexTarget(
   const configured = freshenDeps(deps);
   // Same adapter guard as codex refresh: an unreadable slot, or a document
   // that is not account `target`, is never spent.
-  const readTarget = (): CodexAuthDocument | 'slot-removed' | 'transient' => {
+  const readTarget = (): CodexAuthDocument | CodexSlotReadFailure => {
     let document: CodexAuthDocument;
-    try { document = configured.slots.readSlot(target, { fresh: true }).document; } catch (error) { return isCredentialNotFound(error) ? 'slot-removed' : 'transient'; }
-    return hasCodexSlotIdentity(document, target) ? document : 'slot-removed';
+    try { document = configured.slots.readSlot(target, { fresh: true }).document; } catch (error) { return codexSlotReadFailure(error); }
+    return hasCodexSlotIdentity(document, target) ? document : 'slot-malformed';
   };
   const initial = readTarget();
   if (typeof initial === 'string') return { kind: 'refused', reason: `target-freshen-${initial}` };
