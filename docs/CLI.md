@@ -140,7 +140,7 @@ On the verified Gate 5 host, `pi-pool` is `QLB_OWNED` and this loop is the Pi au
 
 Automatic switching and parking use only fresh, direct provider quota readings. Cached, imported, stale, or advisory rows remain available for display but cannot create a quota verdict; when the active provider measurement is unavailable or a transient usage poll fails, the loop holds rather than switching on a synthetic exhaustion result.
 
-When a Claude slot's stored login is gone, the usage poll records `slot-removed` for that account; any other failure to read the slot records `slot-unreadable`. Both are hard failures: the slot's last reading stops counting 180 seconds after it was fetched, and the slot is polled again at the normal interval. `qlb status --json` shows the status as `usageError`. The `qlb doctor` row `claude:login-expiry` names a removed slot with the fix: log in to Claude Code as that account and run `qlb claude add --replace <id>`.
+When a Claude slot's stored login is gone, the usage poll records `slot-removed` for that account; any other failure to read the slot records `slot-unreadable`. Both are hard failures for switching: the loop stops using the slot's last reading 180 seconds after it was fetched, and polls the slot again at the normal interval. `qlb status` keeps showing that reading until it is more than an hour old, then shows the status as `usageError`. The `qlb doctor` row `claude:login-expiry` names a removed slot with the fix: log in to Claude Code as that account and run `qlb claude add --replace <id>`.
 
 For an authorized fault-injection drill, set `QLB_FAULT_INJECTION=1` and run:
 
