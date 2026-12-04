@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { config } from '../config';
+import { fetchWithinOrigin } from '../credentialed-fetch';
 import { fetchAndCache } from '../single-flight';
 import { getStore } from '../store';
 import type { AccountSnapshot, Adapter, BucketReading, FetchOutcome } from '../types';
@@ -134,7 +135,9 @@ export const kimiAdapter: Adapter = {
         const fetchedAt = Date.now();
         let res: Response;
         try {
-          res = await fetch(USAGES_URL, {
+          res = await fetchWithinOrigin(fetch, {
+            url: USAGES_URL,
+            method: 'GET',
             headers: { Authorization: `Bearer ${key}` },
             signal: AbortSignal.timeout(TIMEOUT_MS),
           });

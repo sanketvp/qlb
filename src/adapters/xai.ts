@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { config } from '../config';
+import { fetchWithinOrigin } from '../credentialed-fetch';
 import { fetchAndCache } from '../single-flight';
 import { getStore } from '../store';
 import type { AccountSnapshot, Adapter, BucketReading, FetchOutcome } from '../types';
@@ -77,7 +78,8 @@ export const xaiAdapter: Adapter = {
       let probeOutcome: FetchOutcome | undefined;
       let probeDetail: string | undefined;
       const buckets = await fetchAndCache(snapshot.accountId, async () => {
-        const res = await fetch('https://api.x.ai/v1/chat/completions', {
+        const res = await fetchWithinOrigin(fetch, {
+          url: 'https://api.x.ai/v1/chat/completions',
           method: 'POST',
           headers: {
             Authorization: `Bearer ${grant.access}`,

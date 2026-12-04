@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import * as http from 'node:http';
 import { config, resolveCodexAuthPath } from './config';
+import { fetchWithinOrigin } from './credentialed-fetch';
 import { promisify } from 'node:util';
 
 import type { Store } from './store';
@@ -10,6 +11,7 @@ const execFileAsync = promisify(execFile);
 
 export const CODEX_GATE_CONFIG_KEY = 'codex_gate_result';
 export const CODEX_BACKEND_URL = 'https://chatgpt.com/backend-api/codex/responses';
+const CODEX_GATE_REQUEST_TIMEOUT_MS = 10_000;
 
 export type GateVerdict = 'GO' | 'NO-GO';
 export type GateStepId = 'G0' | 'G1' | 'G2' | 'G3' | 'G4';
@@ -441,7 +443,8 @@ export async function sendCodexRequestDefault(
   if (!auth) {
     throw new Error(`no valid Codex credentials in ${path} (read-only)`);
   }
-  const res = await fetch(CODEX_BACKEND_URL, {
+  const res = await fetchWithinOrigin(fetch, {
+    url: CODEX_BACKEND_URL,
     method: 'POST',
     headers: {
       authorization: `Bearer ${auth.accessToken}`,
@@ -451,6 +454,7 @@ export async function sendCodexRequestDefault(
       accept: 'text/event-stream',
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(CODEX_GATE_REQUEST_TIMEOUT_MS),
   });
   const headers: Record<string, string> = {};
   res.headers.forEach((v, k) => {

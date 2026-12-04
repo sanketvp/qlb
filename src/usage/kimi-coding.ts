@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
+import { fetchWithinOrigin } from '../credentialed-fetch';
 import type { KeychainBackend } from '../keychain';
 import { isPiPlaceholder } from '../pi-placeholder';
 import { resolve } from '../token/kimi-coding';
 
 export const KIMI_USAGE_URL = 'https://api.kimi.com/coding/v1/usages';
+const KIMI_USAGE_TIMEOUT_MS = 10_000;
 
 /** Which credential the probe sends: QLB's managed item (default) or Pi's own auth.json entry. */
 export type KimiCredentialSource = 'qlb' | 'pi-auth';
@@ -85,9 +87,11 @@ export async function probeKimiCodingUsage(deps: KimiCodingUsageProbeDeps = {}):
   }
 
   try {
-    const response = await (deps.fetchFn ?? fetch)(KIMI_USAGE_URL, {
+    const response = await fetchWithinOrigin(deps.fetchFn ?? fetch, {
+      url: KIMI_USAGE_URL,
       method: 'GET',
       headers: { Authorization: `Bearer ${access}` },
+      signal: AbortSignal.timeout(KIMI_USAGE_TIMEOUT_MS),
     });
     return { status: response.status, source: 'kimi-api', keys: objectKeys(await response.text()) };
   } catch {
