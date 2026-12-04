@@ -21,6 +21,7 @@ import {
 } from './anthropic-oauth';
 import { CLAUDE_LOCKED_POST_TIMEOUT_MS, withClaudeConsumeLock, withClaudeSwitchLock } from './cc-locks';
 import { ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
+import { isCredentialNotFound } from './credential-backends';
 
 export interface RefreshHttpResponse {
   status: number;
@@ -71,10 +72,6 @@ export interface ConsumeClaudeSlotInput {
   snapshot: string;
   beforePost?: (credential: string, consumedFp: string) => Promise<ConsumeGateResult | null>;
   postTimeoutMs?: number;
-}
-
-function slotMissing(error: unknown): boolean {
-  return error instanceof Error && /item not found|slot not found/i.test(error.message);
 }
 
 function refreshedCredential(current: string, response: Extract<ReturnType<typeof classifyRefreshResponse>, { kind: 'success' }>, now: number): string | null {
@@ -144,14 +141,14 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
             return null;
           } catch (error) {
             if (error instanceof Error && /unclaimed credential unavailable/.test(error.message)) return 'stash-unreadable' as const;
-            if (slotMissing(error)) return 'slot-removed' as const;
+            if (isCredentialNotFound(error)) return 'slot-removed' as const;
             return 'transient' as const;
           }
         });
         if (preAdopt) return { kind: preAdopt };
         const underLock = await switchLock(async () => {
           try { return await deps.slots.readSlot(input.accountId, { fresh: true }); } catch (error) {
-            return slotMissing(error) ? 'slot-removed' as const : 'transient' as const;
+            return isCredentialNotFound(error) ? 'slot-removed' as const : 'transient' as const;
           }
         });
         if (typeof underLock === 'string') return { kind: underLock };
@@ -254,7 +251,7 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
         return await switchLock(async () => {
           let current: ReadClaudeSlot;
           try { current = await deps.slots.readSlot(input.accountId, { fresh: true }); } catch (error) {
-            return slotMissing(error) ? stash('consume-gate-slot-removed') : stash('consume-gate-store-unreadable');
+            return isCredentialNotFound(error) ? stash('consume-gate-slot-removed') : stash('consume-gate-store-unreadable');
           }
           if (current.contentFingerprint !== consumedContentFingerprint) {
             // A content-only racer retained the refresh token just spent by
