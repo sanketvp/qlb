@@ -48,6 +48,7 @@ case "$FAKE_COLLECTIONS:\${10}:$6" in
       *) printf "(<[objectpath '/org/freedesktop/secrets/collection/login', '/org/freedesktop/secrets/collection/session']>,)\\n" ;;
     esac ;;
   locked:Locked:/org/freedesktop/secrets/collection/login) printf '(<true>,)\\n' ;;
+  lock-unreadable:Locked:/org/freedesktop/secrets/collection/login) printf "(<'unknown'>,)\\n" ;;
   *:Locked:/org/freedesktop/secrets/collection/*) printf '(<false>,)\\n' ;;
   *) exit 97 ;;
 esac
@@ -103,7 +104,7 @@ describe('Linux libsecret absent-item classification', { skip: process.platform 
       assert.deepEqual(commands, [operation.command, 'search', 'gdbus:Collections', 'gdbus:Locked', 'gdbus:Locked']);
     });
 
-    for (const collections of ['locked', 'none', 'error', 'garbage', 'hangs']) {
+    for (const collections of ['locked', 'lock-unreadable', 'none', 'error', 'garbage', 'hangs']) {
       it(`${operation.name}: an empty search with ${collections} collection evidence stays a read error`, () => {
         const { backend, commands } = fakeSecretTool('absent', collections);
         const error = thrownBy(() => operation.run(backend));

@@ -239,7 +239,7 @@ abstract class SyncCredentialBackend implements CredentialBackend {
 // --- macOS Keychain (`security` CLI) ---------------------------------------
 
 export const MACOS_SECURITY_BIN = '/usr/bin/security';
-const KEYCHAIN_CLIS: readonly string[] = [MACOS_SECURITY_BIN, 'secret-tool'];
+const KEYCHAIN_CLIS: readonly string[] = [MACOS_SECURITY_BIN, 'secret-tool', 'gdbus'];
 /** Bound every macOS Keychain spawn so a locked Keychain cannot hang the CLI. */
 export const MACOS_SECURITY_TIMEOUT_MS = 5_000;
 /** Location of the signed helper in both source and compiled executions. */
@@ -652,24 +652,40 @@ export class LinuxLibsecretBackend extends SyncCredentialBackend {
   }
 
   private failure(op: 'get' | 'delete', service: string, account: string, err: unknown): Error {
-    if (isSilentExitOne(err) && this.searchFindsNothing(service, account)) {
+    if (isSilentExitOne(err) && this.provesAbsent(service, account)) {
       return new Error(`keychain ${op} failed for service=${service} account=${account}: item not found`);
     }
     return wrapCredentialError(op, service, account, err);
   }
 
-  /** `search` without `--unlock` lists locked items too, so only an empty result proves absence. */
-  private searchFindsNothing(service: string, account: string): boolean {
+  /** KeePassXC leaves a locked collection's items out of a search, so an empty search proves absence only when no collection is locked. */
+  private provesAbsent(service: string, account: string): boolean {
     try {
-      return this.exec('secret-tool', linuxSecretToolSearchArgs(service, account), {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: LINUX_SECRET_TOOL_TIMEOUT_MS,
-      }).trim() === '';
+      if (this.probe('secret-tool', linuxSecretToolSearchArgs(service, account)).trim() !== '') return false;
+      const collections = parseObjectPaths(this.secretServiceProperty('/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', 'Collections'));
+      return collections.length > 0 && collections.every((path) =>
+        this.secretServiceProperty(path, 'org.freedesktop.Secret.Collection', 'Locked').trim() === '(<false>,)');
     } catch {
       return false;
     }
   }
+
+  private secretServiceProperty(objectPath: string, iface: string, property: string): string {
+    return this.probe('gdbus', [
+      'call', '--session', '--dest', 'org.freedesktop.secrets', '--object-path', objectPath,
+      '--method', 'org.freedesktop.DBus.Properties.Get', iface, property,
+    ]);
+  }
+
+  private probe(file: string, args: string[]): string {
+    return this.exec(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: LINUX_SECRET_TOOL_TIMEOUT_MS });
+  }
+}
+
+/** Parses gdbus's `(<[objectpath '/a', '/b']>,)`; anything else yields no paths. */
+function parseObjectPaths(reply: string): string[] {
+  const list = /^\(<\[objectpath ('[^']+'(?:, '[^']+')*)\]>,\)$/.exec(reply.trim());
+  return list ? [...list[1]!.matchAll(/'([^']+)'/g)].map((match) => match[1]!) : [];
 }
 
 // --- Linux encrypted-file fallback -----------------------------------------
