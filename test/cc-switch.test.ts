@@ -1575,3 +1575,42 @@ describe('a Claude switch to a slot whose stored login is gone', () => {
     });
   }
 });
+
+describe('a Claude self-switch whose stored login goes after the first read', () => {
+  const selfSwitch = { to: 'account-a', trigger: 'manual' as const };
+  const fixWarnings = (warnings: string[]) => warnings.filter((message) => message.includes('qlb claude add --replace account-a'));
+
+  async function subjectBrokenUnderLock(scenario: SlotItemScenario) {
+    const slot = scenario.make(qlbKeychainService('anthropic', 'account-a'));
+    const subject = await transactionFixture({ slotBackend: slot.backend });
+    subject.deps.locks = { switch: (async (fn: () => Promise<unknown>, options: unknown) => {
+      await slot.breakRead();
+      return withClaudeSwitchLock(fn, options as never);
+    }) as unknown as NonNullable<ClaudeSwitchDeps['locks']>['switch'] };
+    return subject;
+  }
+
+  for (const scenario of removedSlotItem) {
+    it(`fails target-slot-removed with exit 1 and names the fix instead of a noop (${scenario.label})`, async () => {
+      const subject = await subjectBrokenUnderLock(scenario);
+      const liveBefore = await subject.backend.get(subject.paths.keychainService, 'fixture-user');
+      const result = await switchClaude(subject.deps, selfSwitch);
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'failed', reason: 'target-slot-removed', exitCode: 1 });
+      assert.deepEqual(subject.rows.map((row) => [row.outcome, row.detail]), [['failed', 'target-slot-removed']]);
+      assert.equal(fixWarnings(subject.warnings).length, 1);
+      assert.equal(subject.committed, null);
+      assert.equal(subject.active, 'account-a');
+      assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), liveBefore);
+    });
+  }
+
+  for (const scenario of unreadableSlotItem) {
+    it(`keeps ${scenario.label} refused target-unreadable with exit 3, with no re-add advice`, async () => {
+      const subject = await subjectBrokenUnderLock(scenario);
+      const result = await switchClaude(subject.deps, selfSwitch);
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'refused', reason: 'target-unreadable', exitCode: 3 });
+      assert.equal(subject.rows.some((row) => row.outcome === 'noop'), false);
+      assert.deepEqual(fixWarnings(subject.warnings), []);
+    });
+  }
+});
