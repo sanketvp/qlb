@@ -9,9 +9,11 @@ import { describe, it } from 'node:test';
 import { ClaudeConfigFileError, mergeSharedCredentialFields, sharedCredentialFields } from '../src/cc-credentials';
 import { ClaudeCodeLockTimeout, ProperLockfileCompromised, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock } from '../src/cc-locks';
 import { deleteClaudeSwitchJournal, updateClaudeSwitchJournal, withClaudeSwitchJournalOwner } from '../src/cc-switch-journal';
-import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
-import { MockKeychain } from '../src/keychain';
+import { ClaudeSlots, InMemoryClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
+import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { claudePaths } from '../src/cc-paths';
+import { createSwitchAnthropicCommand } from '../src/commands/switch-anthropic';
+import { defaultConfig } from '../src/config';
 import {
   checkClaudeSwitchPreconditions,
   classifySwitchError,
@@ -22,6 +24,7 @@ import {
   type ClaudeSwitchDeps,
 } from '../src/cc-switch';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
+import { removedSlotItem, unreadableSlotItem, type SlotItemScenario } from '../test-support/security-read-keychain';
 
 const NOW = 1_000_000;
 const HOME = '/fixture/home';
@@ -355,14 +358,14 @@ describe('Claude switch Phase A (K5-4)', () => {
   });
 });
 
-async function transactionFixture(options: { live?: string; target?: string; targetConfig?: unknown } = {}) {
+async function transactionFixture(options: { live?: string; target?: string; targetConfig?: unknown; slotBackend?: ClaudeSlotBackend } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'qlb-cc-switch-'));
   const home = join(root, 'home');
   const env = { QLB_TEST_MODE: '1', HOME: home };
   const paths = claudePaths({ home, env });
   mkdirSync(paths.configHome, { recursive: true });
   const backend = new MockKeychain();
-  const slots = new ClaudeSlots({ backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(root, 'unclaimed'), now: () => NOW });
+  const slots = new ClaudeSlots({ backend: options.slotBackend ?? backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(root, 'unclaimed'), now: () => NOW });
   const outgoing = JSON.stringify({ claudeAiOauth: { accessToken: 'outgoing-access', refreshToken: 'outgoing-refresh', expiresAt: NOW + 60 * 60_000 }, mcpOAuth: { shared: 'live' } });
   const target = options.target ?? credential('b');
   await slots.createSlot({ accountId: 'account-a', credential: outgoing, email: 'a@example.test', orgUuid: 'org-a', configJson: JSON.stringify({ oauthAccount: { accountUuid: 'account-a' } }), source: 'cswap-import' });
@@ -1492,4 +1495,83 @@ describe('Claude switch transaction (K5-5)', () => {
     const serialised = JSON.stringify({ result, committed: subject.committed, refusals: subject.refusals });
     assert.equal(serialised.includes('outgoing-access'), false); assert.equal(serialised.includes('fixture-access-b'), false);
   });
+});
+
+describe('a Claude switch to a slot whose stored login is gone', () => {
+  const TARGET_SERVICE = qlbKeychainService('anthropic', 'account-b');
+  const fixWarnings = (warnings: string[]) => warnings.filter((message) => message.includes('qlb claude add --replace account-b'));
+
+  async function subjectFor(scenario: SlotItemScenario) {
+    const slot = scenario.make(TARGET_SERVICE);
+    const subject = await transactionFixture({ slotBackend: slot.backend });
+    return { subject, breakRead: slot.breakRead };
+  }
+
+  for (const scenario of removedSlotItem) {
+    it(`fails target-slot-removed with exit 1 and names the fix when it is gone at the start (${scenario.label})`, async () => {
+      const { subject, breakRead } = await subjectFor(scenario);
+      const liveBefore = await subject.backend.get(subject.paths.keychainService, 'fixture-user');
+      await breakRead();
+      const result = await switchClaude(subject.deps, manual);
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'failed', reason: 'target-slot-removed', exitCode: 1 });
+      assert.deepEqual(subject.rows.map((row) => [row.outcome, row.detail]), [['failed', 'target-slot-removed']]);
+      assert.equal(fixWarnings(subject.warnings).length, 1);
+      assert.equal(subject.committed, null);
+      assert.equal(subject.active, 'account-a');
+      assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), liveBefore);
+    });
+
+    it(`fails target-slot-removed at step 6 and names the fix when it goes under the locks (${scenario.label})`, async () => {
+      const { subject, breakRead } = await subjectFor(scenario);
+      subject.deps.locks = { switch: (async (fn: () => Promise<unknown>, options: unknown) => {
+        await breakRead();
+        return withClaudeSwitchLock(fn, options as never);
+      }) as unknown as NonNullable<ClaudeSwitchDeps['locks']>['switch'] };
+      const result = await switchClaude(subject.deps, manual);
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, failedStep: result.steps?.failedStep, exitCode: result.exitCode }, { outcome: 'failed', reason: 'target-slot-removed', failedStep: 6, exitCode: 1 });
+      assert.equal((subject.rows.at(-1) as { detail: string }).detail, 'target-slot-removed');
+      assert.equal(fixWarnings(subject.warnings).length, 1);
+    });
+  }
+
+  it('qlb switch anthropic prints the removal and the fix on stderr and exits 1', async () => {
+    const { subject, breakRead } = await subjectFor(removedSlotItem[0]);
+    await breakRead();
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const command = createSwitchAnthropicCommand({
+      openStore: () => ({ close: () => {} }) as never,
+      bootstrap: async () => {},
+      makeSwitchDeps: async (_ctx, _store, warn) => ({ ...subject.deps, warn }),
+    });
+    const exit = await command.execute!(['account-b'], {
+      stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+      env: subject.env, home: subject.home, config: defaultConfig(subject.home), loadConfig: () => defaultConfig(subject.home),
+      registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+    });
+    assert.equal(exit, 1);
+    assert.deepEqual(stderr, ['qlb switch anthropic: warning: Claude slot account-b: its stored login was removed. Log in to Claude Code as this account and run `qlb claude add --replace account-b`']);
+    assert.deepEqual(stdout, ['switched anthropic: account-a → account-b (failed)']);
+  });
+
+  for (const scenario of unreadableSlotItem) {
+    it(`keeps ${scenario.label} target-unreadable with exit 1 at the start, with no re-add advice`, async () => {
+      const { subject, breakRead } = await subjectFor(scenario);
+      await breakRead();
+      const result = await switchClaude(subject.deps, manual);
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'failed', reason: 'target-unreadable', exitCode: 1 });
+      assert.deepEqual(fixWarnings(subject.warnings), []);
+    });
+
+    it(`keeps ${scenario.label} target-unreadable at step 6, with no re-add advice`, async () => {
+      const { subject, breakRead } = await subjectFor(scenario);
+      subject.deps.locks = { switch: (async (fn: () => Promise<unknown>, options: unknown) => {
+        await breakRead();
+        return withClaudeSwitchLock(fn, options as never);
+      }) as unknown as NonNullable<ClaudeSwitchDeps['locks']>['switch'] };
+      const result = await switchClaude(subject.deps, manual);
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason, failedStep: result.steps?.failedStep }, { outcome: 'failed', reason: 'target-unreadable', failedStep: 6 });
+      assert.deepEqual(fixWarnings(subject.warnings), []);
+    });
+  }
 });

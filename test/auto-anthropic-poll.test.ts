@@ -13,25 +13,26 @@ import type { ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeCodeLockTimeout, claudeLockPaths } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { credentialLineage, ProbeVerdictMemo, type FetchActiveUsageDeps, type LiveIdentity } from '../src/cc-resync';
-import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
+import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
 import { qlbHomeDir } from '../src/home';
-import { MockKeychain } from '../src/keychain';
+import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { statusRowsForAccount } from '../src/dashboard';
 import { CANDIDATE_DEFAULT_INTERVAL_S, JITTER_FRAC, MIN_INTERVAL_S } from '../src/poll-policy';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
+import { removedSlotItem, unreadableSlotItem, type SlotItemScenario } from '../test-support/security-read-keychain';
 
 const NOW = 1_700_000_000;
 const credential = (tag: string, expiresAt = (NOW + 3600) * 1000) => claudeCredential(tag, { expiresAt });
 
-async function fixture(activeThreshold?: number) {
+async function fixture(activeThreshold?: number, slotBackend?: ClaudeSlotBackend) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-auto-anthropic-'));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
   const store = openStore(':memory:');
   const backend = new MockKeychain();
   let now = NOW;
   const repository = new InMemoryClaudeSlotRepository();
-  const slots = new ClaudeSlots({ backend, repository, stashDir: join(home, 'unclaimed'), now: () => now * 1000 });
+  const slots = new ClaudeSlots({ backend: slotBackend ?? backend, repository, stashDir: join(home, 'unclaimed'), now: () => now * 1000 });
   await slots.createSlot({ accountId: 'active', credential: credential('active'), email: 'active@example.test', orgUuid: 'active-org', slotNum: 1, threshold: activeThreshold, source: 'fixture' });
   await slots.createSlot({ accountId: 'inactive', credential: credential('inactive'), email: 'inactive@example.test', orgUuid: 'inactive-org', slotNum: 2, source: 'fixture' });
   store.setActiveLogin('anthropic', 'active', 'fixture', NOW);
@@ -1663,5 +1664,54 @@ describe('the five_hour window of a Claude usage response', () => {
       assert.equal(f.store.getAllSnapshots('active')['7d']?.usedPct, 30);
       assert.equal(current(f).fiveHour?.detail, 'no 5-hour limit reported by anthropic');
     });
+  }
+});
+
+describe('a Claude usage poll of a slot whose stored login is gone', () => {
+  const LATER = NOW + 200;
+
+  async function pollAfterReading(scenario: SlotItemScenario, accountId: 'active' | 'inactive') {
+    const slot = scenario.make(qlbKeychainService('anthropic', accountId));
+    const f = await fixture(undefined, slot.backend);
+    const other = accountId === 'active' ? 'inactive' : 'active';
+    f.store.writeUsagePollPlans('anthropic', { [other]: { nextDueAt: NOW + 10_000, pollIntervalS: 300 } });
+    await pollAnthropic(f.deps());
+    assert.equal(f.store.listUsagePolls('anthropic')[accountId]?.lastStatus, 'ok');
+    await slot.breakRead();
+    f.now(LATER);
+    f.store.writeUsagePollPlans('anthropic', {
+      [accountId]: { nextDueAt: LATER, pollIntervalS: 300 },
+      [other]: { nextDueAt: LATER + 10_000, pollIntervalS: 300 },
+    });
+    const accounts = await pollAnthropic(f.deps());
+    const poll = f.store.listUsagePolls('anthropic')[accountId];
+    return {
+      status: poll?.lastStatus,
+      nextDueAt: poll?.nextDueAt,
+      buckets: accounts.find((account) => account.accountId === accountId)?.buckets,
+      usageRequests: f.usageGets(`access-${accountId}`),
+    };
+  }
+
+  for (const accountId of ['active', 'inactive'] as const) {
+    for (const scenario of removedSlotItem) {
+      it(`records the ${accountId} slot as slot-removed, stops serving its reading and keeps the failure schedule (${scenario.label})`, async () => {
+        const removed = await pollAfterReading(scenario, accountId);
+        const unreadable = await pollAfterReading(unreadableSlotItem[0], accountId);
+        assert.equal(removed.status, 'slot-removed');
+        assert.deepEqual(removed.buckets, {});
+        assert.equal(removed.usageRequests, 1);
+        assert.equal(removed.nextDueAt, unreadable.nextDueAt);
+        assert.ok(removed.nextDueAt! > LATER);
+      });
+    }
+
+    for (const scenario of unreadableSlotItem) {
+      it(`keeps the ${accountId} slot slot-unreadable for ${scenario.label}`, async () => {
+        const unreadable = await pollAfterReading(scenario, accountId);
+        assert.equal(unreadable.status, 'slot-unreadable');
+        assert.deepEqual(unreadable.buckets, {});
+      });
+    }
   }
 });

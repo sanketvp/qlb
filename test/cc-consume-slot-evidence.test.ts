@@ -7,48 +7,18 @@ import { describe, it } from 'node:test';
 
 import { consumeClaudeSlot, consumeClaudeSlotOrStash, type ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
-import { MacosKeychainBackend, markFakeExecutor } from '../src/credential-backends';
-import { MockKeychain, qlbKeychainService } from '../src/keychain';
+import { qlbKeychainService } from '../src/keychain';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
+import { missingItem as missing, missingItemNoStderr as missingNoStderr, otherReadFailures as unrelated, MacosReadFailureKeychain } from '../test-support/security-read-keychain';
 
 const NOW = 1_000_000;
 const ACCOUNT = 'account-a';
 const SLOT_SERVICE = qlbKeychainService('anthropic', ACCOUNT);
 
-function securityFailure(status: number, stderr: string): () => Error {
-  return () => Object.assign(new Error(`Command failed: security find-generic-password\n${stderr}`), { status });
-}
-
-const missing = securityFailure(44, 'security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n');
-const missingNoStderr = securityFailure(44, '');
-
-const unrelated: ReadonlyArray<readonly [string, () => unknown]> = [
-  ['a locked Keychain (status 36)', securityFailure(36, 'security: SecKeychainSearchCopyNext: User interaction is not allowed.\n')],
-  ['a denied read (status 51)', securityFailure(51, 'security: SecKeychainSearchCopyNext: The user name or passphrase you entered is not correct.\n')],
-  ['a cancelled access prompt (status 128)', securityFailure(128, '')],
-  ['a timeout', () => Object.assign(new Error('spawnSync security ETIMEDOUT'), { code: 'ETIMEDOUT' })],
-  ['an I/O error', () => Object.assign(new Error('read EIO'), { code: 'EIO' })],
-];
-
 type FailingRead = 'stash adoption' | 'locked re-read' | 'read after the POST';
 
-class SecurityReadKeychain extends MockKeychain {
-  failure: (() => unknown) | null = null;
-  readsBeforeFailure = 0;
-
-  override async get(service: string, account: string): Promise<string> {
-    const failure = this.failure;
-    if (!failure || service !== SLOT_SERVICE) return super.get(service, account);
-    if (this.readsBeforeFailure > 0) {
-      this.readsBeforeFailure -= 1;
-      return super.get(service, account);
-    }
-    return new MacosKeychainBackend({ execFileSync: markFakeExecutor(() => { throw failure(); }) }).get(service, account);
-  }
-}
-
 async function fixture(failingRead: FailingRead, failure: () => unknown) {
-  const backend = new SecurityReadKeychain();
+  const backend = new MacosReadFailureKeychain(SLOT_SERVICE);
   const slots = new ClaudeSlots({
     backend,
     repository: new InMemoryClaudeSlotRepository(),
