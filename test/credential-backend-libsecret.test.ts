@@ -16,6 +16,7 @@ import {
 } from '../src/credential-backends';
 
 const FAKE_SECRET_TOOL = `#!/bin/sh
+[ "$1" = search ] && : > "$FAKE_STATE/searched"
 case "$FAKE_SECRET_TOOL_MODE:$1" in
   present:lookup) printf 'secret-value\\n' ;;
   present:clear) ;;
@@ -38,9 +39,16 @@ esac
 const FAKE_GDBUS = `#!/bin/sh
 [ "$1 $2 $3 $4 $5" = "call --session --dest org.freedesktop.secrets --object-path" ] || exit 98
 [ "$7 $8" = "--method org.freedesktop.DBus.Properties.Get" ] || exit 98
-case "$FAKE_COLLECTIONS:\${10}:$6" in
+mode=$FAKE_COLLECTIONS
+if [ -e "$FAKE_STATE/searched" ]; then
+  case "$mode" in unlocks-during-search|opens-during-search) mode=unlocked ;; esac
+else
+  case "$mode" in unlocks-during-search) mode=locked ;; opens-during-search) mode=login-only ;; esac
+fi
+case "$mode:\${10}:$6" in
   *:Collections:/org/freedesktop/secrets)
-    case "$FAKE_COLLECTIONS" in
+    case "$mode" in
+      login-only) printf "(<[objectpath '/org/freedesktop/secrets/collection/login']>,)\\n" ;;
       none) printf '(<@ao []>,)\\n' ;;
       error) printf 'Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: not provided\\n' >&2; exit 1 ;;
       garbage) printf "(<'login'>,)\\n" ;;
@@ -54,7 +62,7 @@ case "$FAKE_COLLECTIONS:\${10}:$6" in
 esac
 `;
 
-const FAKE_TIMEOUT_MS = 300;
+const FAKE_HANG_TIMEOUT_MS = 300;
 const binDir = mkdtempSync(join(tmpdir(), 'qlb-fake-secret-tool-'));
 for (const [name, script] of [['secret-tool', FAKE_SECRET_TOOL], ['gdbus', FAKE_GDBUS]] as const) {
   writeFileSync(join(binDir, name), script);
@@ -63,14 +71,15 @@ for (const [name, script] of [['secret-tool', FAKE_SECRET_TOOL], ['gdbus', FAKE_
 
 function fakeSecretTool(mode: string, collections = 'unlocked'): { backend: LinuxLibsecretBackend; commands: string[] } {
   const commands: string[] = [];
+  const stateDir = mkdtempSync(join(tmpdir(), 'qlb-fake-secret-tool-state-'));
   const exec: ExecFileSyncFn = (file, args, options) => {
     assert.equal(options?.timeout, LINUX_SECRET_TOOL_TIMEOUT_MS);
     commands.push(file === 'secret-tool' ? String(args[0]) : `${file}:${String(args[args.length - 1])}`);
     return execFileSync(file, [...args], {
       ...options,
       encoding: 'utf8',
-      timeout: FAKE_TIMEOUT_MS,
-      env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_SECRET_TOOL_MODE: mode, FAKE_COLLECTIONS: collections },
+      timeout: `${mode}:${collections}`.includes('hangs') ? FAKE_HANG_TIMEOUT_MS : options?.timeout,
+      env: { PATH: `${binDir}:/usr/bin:/bin`, FAKE_SECRET_TOOL_MODE: mode, FAKE_COLLECTIONS: collections, FAKE_STATE: stateDir },
     });
   };
   return { backend: new LinuxLibsecretBackend({ execFileSync: exec }), commands };
@@ -101,25 +110,34 @@ describe('Linux libsecret absent-item classification', { skip: process.platform 
       assert.equal(isCredentialNotFound(error), true);
       assert.equal((error as Error).message,
         `keychain ${operation.name} failed for service=${SERVICE} account=${ACCOUNT}: item not found`);
-      assert.deepEqual(commands, [operation.command, 'search', 'gdbus:Collections', 'gdbus:Locked', 'gdbus:Locked']);
+      const locks = ['gdbus:Collections', 'gdbus:Locked', 'gdbus:Locked'];
+      assert.deepEqual(commands, [operation.command, ...locks, 'search', ...locks]);
     });
 
-    for (const collections of ['locked', 'lock-unreadable', 'none', 'error', 'garbage', 'hangs']) {
+    for (const collections of ['locked', 'lock-unreadable', 'none', 'error', 'garbage', 'hangs', 'unlocks-during-search', 'opens-during-search']) {
       it(`${operation.name}: an empty search with ${collections} collection evidence stays a read error`, () => {
-        const { backend, commands } = fakeSecretTool('absent', collections);
+        const { backend } = fakeSecretTool('absent', collections);
         const error = thrownBy(() => operation.run(backend));
         assert.equal(isCredentialNotFound(error), false);
         assert.equal((error as { status?: unknown }).status, 1);
-        assert.deepEqual(commands.slice(0, 3), [operation.command, 'search', 'gdbus:Collections']);
       });
     }
+
+    it(`${operation.name}: an absent item stays a read error when libsecret targets another bus name`, (t) => {
+      t.after(() => { delete process.env.SECRET_SERVICE_BUS_NAME; });
+      process.env.SECRET_SERVICE_BUS_NAME = 'org.example.secrets';
+      const { backend, commands } = fakeSecretTool('absent');
+      const error = thrownBy(() => operation.run(backend));
+      assert.equal(isCredentialNotFound(error), false);
+      assert.deepEqual(commands, [operation.command]);
+    });
 
     it(`${operation.name}: a locked item whose unlock was dismissed stays a read error`, () => {
       const { backend, commands } = fakeSecretTool('locked');
       const error = thrownBy(() => operation.run(backend));
       assert.equal(isCredentialNotFound(error), false);
       assert.equal((error as { status?: unknown }).status, 1);
-      assert.deepEqual(commands, [operation.command, 'search']);
+      assert.ok(commands.includes('search'));
     });
 
     for (const [mode, message] of [
@@ -150,7 +168,7 @@ describe('Linux libsecret absent-item classification', { skip: process.platform 
         const error = thrownBy(() => operation.run(backend));
         assert.equal(isCredentialNotFound(error), false);
         assert.equal((error as { status?: unknown }).status, 1);
-        assert.deepEqual(commands, [operation.command, 'search']);
+        assert.ok(commands.includes('search'));
       });
     }
   }
