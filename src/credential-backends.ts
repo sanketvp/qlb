@@ -559,6 +559,7 @@ export class InMemoryCredentialBackend extends SyncCredentialBackend {
 //     password is read from stdin
 //   secret-tool lookup attribute value ...
 //   secret-tool clear attribute value ...
+//   secret-tool search attribute value ...
 
 /** Bound every Linux libsecret spawn so a hung keyring daemon cannot hang the CLI. */
 export const LINUX_SECRET_TOOL_TIMEOUT_MS = 5_000;
@@ -584,6 +585,17 @@ export function linuxSecretToolLookupArgs(service: string, account: string): str
 
 export function linuxSecretToolClearArgs(service: string, account: string): string[] {
   return ['clear', 'service', service, 'account', account];
+}
+
+function linuxSecretToolSearchArgs(service: string, account: string): string[] {
+  return ['search', 'service', service, 'account', account];
+}
+
+/** `lookup` and `clear` exit 1 with no message both for no match and for a dismissed unlock prompt. */
+function isSilentExitOne(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const { status, stderr } = err as { status?: unknown; stderr?: unknown };
+  return status === 1 && (typeof stderr === 'string' || Buffer.isBuffer(stderr)) && String(stderr).trim() === '';
 }
 
 export class LinuxLibsecretBackend extends SyncCredentialBackend {
@@ -621,7 +633,7 @@ export class LinuxLibsecretBackend extends SyncCredentialBackend {
       if (isLinuxSecretToolTimeout(err)) {
         throw wrapCredentialError('get', service, account, linuxSecretToolTimeoutError('lookup'));
       }
-      throw wrapCredentialError('get', service, account, err);
+      throw this.failure('get', service, account, err);
     }
   }
 
@@ -635,7 +647,27 @@ export class LinuxLibsecretBackend extends SyncCredentialBackend {
       if (isLinuxSecretToolTimeout(err)) {
         throw wrapCredentialError('delete', service, account, linuxSecretToolTimeoutError('clear'));
       }
-      throw wrapCredentialError('delete', service, account, err);
+      throw this.failure('delete', service, account, err);
+    }
+  }
+
+  private failure(op: 'get' | 'delete', service: string, account: string, err: unknown): Error {
+    if (isSilentExitOne(err) && this.searchFindsNothing(service, account)) {
+      return new Error(`keychain ${op} failed for service=${service} account=${account}: item not found`);
+    }
+    return wrapCredentialError(op, service, account, err);
+  }
+
+  /** `search` without `--unlock` lists locked items too, so only an empty result proves absence. */
+  private searchFindsNothing(service: string, account: string): boolean {
+    try {
+      return this.exec('secret-tool', linuxSecretToolSearchArgs(service, account), {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: LINUX_SECRET_TOOL_TIMEOUT_MS,
+      }).trim() === '';
+    } catch {
+      return false;
     }
   }
 }
