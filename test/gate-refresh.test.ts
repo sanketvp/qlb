@@ -8,14 +8,15 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { credential } from '../test-support/claude-fixtures';
+import { removedSlotItem, unreadableSlotItem, type SlotItemScenario } from '../test-support/security-read-keychain';
 
 import { createAnthropicGate, sendRefresh, type AnthropicGateDeps } from '../src/gate/anthropic';
 import { loadGate } from '../src/gate';
 import { InMemoryCredentialBackend } from '../src/cc-credentials';
 import { ClaudeCodeLockTimeout } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
-import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
-import { ANTHROPIC_OAUTH_TOKEN_URL, ANTHROPIC_USAGE_URL } from '../src/anthropic-oauth';
+import { ClaudeSlots, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
+import { accessTokenFingerprint, ANTHROPIC_OAUTH_TOKEN_URL, ANTHROPIC_USAGE_URL } from '../src/anthropic-oauth';
 import { credentialLineage, ProbeVerdictMemo, type RefreshOutcome } from '../src/cc-resync';
 import { qlbKeychainService } from '../src/keychain';
 import { runPiGate, type PiGateDeps } from '../src/pi-gate';
@@ -34,7 +35,7 @@ interface Fixture {
   identity: () => { accountId: string; email: string; orgUuid: string } | null;
 }
 
-async function fixture(expiresAt = NOW + 10 * 60_000): Promise<Fixture> {
+async function fixture(expiresAt = NOW + 10 * 60_000, slotBackend?: ClaudeSlotBackend): Promise<Fixture> {
   const home = mkdtempSync(join(tmpdir(), 'qlb-gate-refresh-'));
   const env = { QLB_TEST_MODE: '1', HOME: home, USER: 'fixture-user' };
   const backend = new InMemoryCredentialBackend();
@@ -45,7 +46,7 @@ async function fixture(expiresAt = NOW + 10 * 60_000): Promise<Fixture> {
   beginCutover(store);
   store.setActiveLogin('anthropic', 'account-a', 'fixture');
   const repository = SqliteClaudeSlotRepository.open(dbPath);
-  const slots = new ClaudeSlots({ backend, repository, stashDir: join(home, 'unclaimed'), now: () => NOW });
+  const slots = new ClaudeSlots({ backend: slotBackend ?? backend, repository, stashDir: join(home, 'unclaimed'), now: () => NOW });
   const initial = credential('slot', { expiresAt });
   await slots.createSlot({ accountId: 'account-a', credential: initial, email: 'a@example.test', orgUuid: 'org-a', source: 'cswap-import' });
   await backend.set(paths.keychainService, 'fixture-user', initial);
@@ -57,7 +58,7 @@ async function run(
   f: Fixture,
   outcome?: RefreshOutcome,
   overrides: Partial<AnthropicGateDeps> = {},
-  gateOverrides: Partial<Pick<PiGateDeps, 'open' | 'evidenceGap' | 'cswapProcesses'>> = {},
+  gateOverrides: Partial<Pick<PiGateDeps, 'open' | 'evidenceGap' | 'cswapProcesses' | 'retryAfter401Fp'>> = {},
   events: string[] = [],
 ): Promise<{ code: number; stdout: string[]; stderr: string[]; trace: string[]; events: string[] }> {
   const stdout: string[] = [];
@@ -546,4 +547,46 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
       f.store.close();
     }
   });
+});
+
+describe('Anthropic Pi gate with the active slot item gone', () => {
+  const SLOT_SERVICE = qlbKeychainService('anthropic', 'account-a');
+
+  async function brokenFixture(scenario: SlotItemScenario, expiresAt: number): Promise<Fixture> {
+    const slot = scenario.make(SLOT_SERVICE);
+    const f = await fixture(expiresAt, slot.backend);
+    await slot.breakRead();
+    return f;
+  }
+
+  async function gateRun(f: Fixture, retryAfter401Fp?: string) {
+    let posts = 0;
+    const result = await run(f, undefined, { postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } },
+      retryAfter401Fp === undefined ? {} : { retryAfter401Fp });
+    return { code: result.code, stdout: result.stdout, stderr: result.stderr, posts };
+  }
+
+  for (const scenario of removedSlotItem) {
+    it(`an expired live login fails closed with active-slot-removed, exit 1 and no POST (${scenario.label})`, async () => {
+      const f = await brokenFixture(scenario, NOW - 1);
+      assert.deepEqual(await gateRun(f), { code: 1, stdout: [], stderr: ['active-slot-removed'], posts: 0 });
+      f.store.close();
+    });
+
+    it(`a forced 401 retry fails closed with active-slot-removed and gives the claim back (${scenario.label})`, async () => {
+      const f = await brokenFixture(scenario, NOW + 60 * 60_000);
+      const live = await f.backend.get(f.live.paths.keychainService, f.live.account);
+      assert.deepEqual(await gateRun(f, accessTokenFingerprint(live)!), { code: 1, stdout: [], stderr: ['active-slot-removed'], posts: 0 });
+      assert.equal(f.store.getConfig('pi.anthropic.forced401'), null);
+      f.store.close();
+    });
+  }
+
+  for (const scenario of unreadableSlotItem) {
+    it(`${scenario.label} keeps refresh-deferred-unexpected with exit 1 and no POST`, async () => {
+      const f = await brokenFixture(scenario, NOW - 1);
+      assert.deepEqual(await gateRun(f), { code: 1, stdout: [], stderr: ['refresh-deferred-unexpected'], posts: 0 });
+      f.store.close();
+    });
+  }
 });

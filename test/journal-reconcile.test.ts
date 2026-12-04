@@ -8,10 +8,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { credential as claudeCredential } from '../test-support/claude-fixtures';
+import { removedSlotItem, unreadableSlotItem, type SlotItemScenario } from '../test-support/security-read-keychain';
 
+import { addClaudeLogin } from '../src/cc-add';
 import { defaultConfig } from '../src/config';
 import { claudePaths } from '../src/cc-paths';
-import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotRepository } from '../src/cc-slots';
+import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend, type ClaudeSlotRepository } from '../src/cc-slots';
 import {
   claudeSwitchJournalPath,
   createClaudeSwitchJournal,
@@ -24,7 +26,7 @@ import {
   writeStagedRollback,
   type ClaudeSwitchJournal,
 } from '../src/cc-switch-journal';
-import { MockKeychain } from '../src/keychain';
+import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { reconcileClaudeSwitch, resolveClaudeSwitchJournal } from '../src/journal';
 import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { createSwitchAnthropicCommand } from '../src/commands/switch-anthropic';
@@ -42,14 +44,14 @@ const credential = (tag: string) => claudeCredential(tag, { accessToken: `fixtur
 
 type Subject = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(repository: ClaudeSlotRepository = new InMemoryClaudeSlotRepository()) {
+async function fixture(repository: ClaudeSlotRepository = new InMemoryClaudeSlotRepository(), slotBackend?: ClaudeSlotBackend) {
   const root = mkdtempSync(join(tmpdir(), 'qlb-journal-reconcile-'));
   const home = join(root, 'home');
   const env = { QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: home };
   const paths = claudePaths({ home, env });
   mkdirSync(paths.configHome, { recursive: true });
   const backend = new MockKeychain();
-  const slots = new ClaudeSlots({ backend, repository, stashDir: join(root, 'unclaimed'), now: () => NOW });
+  const slots = new ClaudeSlots({ backend: slotBackend ?? backend, repository, stashDir: join(root, 'unclaimed'), now: () => NOW });
   const outgoing = credential('a');
   const target = credential('b');
   const configText = `${JSON.stringify({ oauthAccount: { accountUuid: 'a' }, retained: 'yes' })}\n`;
@@ -926,5 +928,88 @@ describe('Claude switch journal reconciliation (G10)', () => {
     assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
     assert.equal(journalExists(subject), true);
     assert.equal(await readStagedRollback(subject.backend, entry.stagedBlobService), subject.outgoing);
+  });
+
+  describe('forward with the target slot item gone', () => {
+    const TARGET_SERVICE = qlbKeychainService('anthropic', 'b');
+    const FIX = 'Claude slot b: its stored login was removed. Run `qlb claude journal resolve --back`, then log in to Claude Code as this account and run `qlb claude add --replace b`';
+
+    async function forwardSubject(scenario: SlotItemScenario, patch: (subject: Subject) => Partial<ClaudeSwitchJournal> = () => ({})) {
+      const slot = scenario.make(TARGET_SERVICE);
+      const subject = await fixture(new InMemoryClaudeSlotRepository(), slot.backend);
+      await install(subject, journal(subject, patch(subject)));
+      await subject.backend.set(subject.paths.keychainService, 'fixture-user', subject.target);
+      await slot.breakRead();
+      return subject;
+    }
+
+    async function assertUntouched(subject: Subject): Promise<void> {
+      assert.equal(journalExists(subject), true);
+      assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+      assert.equal(readFileSync(subject.paths.globalConfigPath, 'utf8'), subject.configText);
+      assert.deepEqual(subject.commits, []);
+      assert.equal(subject.active(), 'a');
+    }
+
+    for (const scenario of removedSlotItem) {
+      it(`refuses target-slot-removed and names the fix (${scenario.label})`, async () => {
+        const subject = await forwardSubject(scenario);
+        assert.deepEqual(await resolveClaudeSwitchJournal(subject.deps, 'forward'), { outcome: 'refused', reason: 'target-slot-removed' });
+        assert.deepEqual(subject.warnings, [FIX]);
+        await assertUntouched(subject);
+      });
+    }
+
+    for (const scenario of unreadableSlotItem) {
+      it(`${scenario.label} keeps target-unreadable with no re-add advice`, async () => {
+        const subject = await forwardSubject(scenario);
+        assert.deepEqual(await resolveClaudeSwitchJournal(subject.deps, 'forward'), { outcome: 'refused', reason: 'target-unreadable' });
+        assert.deepEqual(subject.warnings, []);
+        await assertUntouched(subject);
+      });
+    }
+
+    const plannedConfig = `${JSON.stringify({ oauthAccount: { accountUuid: 'b' }, retained: 'yes' })}\n`;
+    const followable: ReadonlyArray<readonly [string, (subject: Subject) => Partial<ClaudeSwitchJournal>]> = [
+      ['a step-7 journal', () => ({})],
+      ['a step-8 journal whose config write had not landed', (subject) => ({ step: 8, configWriteStarted: true, configText: subject.configText, configWrittenHash: digest(plannedConfig), fromOauthAccount: { accountUuid: 'a' } })],
+    ];
+    for (const [label, patch] of followable) {
+      it(`the named fix resolves ${label}: --back, a new Claude Code login as the target, then qlb claude add --replace`, async () => {
+        const subject = await forwardSubject(removedSlotItem.find((scenario) => scenario.label.startsWith('the in-memory'))!, patch);
+        assert.equal((await resolveClaudeSwitchJournal(subject.deps, 'forward')).reason, 'target-slot-removed');
+
+        assert.equal((await resolveClaudeSwitchJournal(subject.deps, 'back')).outcome, 'resolved');
+        assert.equal(journalExists(subject), false);
+        assert.equal(subject.active(), 'a');
+        assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.outgoing);
+        assert.equal(readFileSync(subject.paths.globalConfigPath, 'utf8'), subject.configText);
+
+        const relogin = credential('b-relogin');
+        await subject.backend.set(subject.paths.keychainService, 'fixture-user', relogin);
+        writeFileSync(subject.paths.globalConfigPath, `${JSON.stringify({ oauthAccount: { accountUuid: 'b', emailAddress: 'b@example.test', organizationUuid: 'org-b' } })}\n`);
+        const added = await addClaudeLogin({ credential: relogin, config: JSON.parse(readFileSync(subject.paths.globalConfigPath, 'utf8')), replace: 'b', slots: subject.slots });
+        assert.equal(added.accountId, 'b');
+        assert.equal((await subject.slots.readSlot('b', { fresh: true })).credential, relogin);
+      });
+    }
+
+    it('qlb claude journal resolve --forward prints the removal and the fix on stderr and exits 3', async () => {
+      const subject = await forwardSubject(removedSlotItem[0]!);
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const command = createClaudeJournalResolveCommand({
+        openStore: () => ({ close: () => {} }) as never,
+        assertAdmitted: () => ({ ok: true }),
+        makeSwitchDeps: async (_ctx, _store, warn) => ({ deps: { ...subject.deps, warn } }),
+      });
+      const ctx = { ...({} as CommandContext), stderr: (line: string) => stderr.push(line), stdout: (line: string) => stdout.push(line), env: subject.env, home: subject.home,
+        config: { ...defaultConfig(subject.root), dbPath: join(subject.root, 'unused.sqlite') } };
+
+      assert.equal(await command.execute!(['--forward'], ctx), 3);
+      assert.deepEqual(stderr, [`qlb claude journal resolve: warning: ${FIX}`, 'qlb claude journal resolve: refused: target-slot-removed']);
+      assert.deepEqual(stdout, []);
+      await assertUntouched(subject);
+    });
   });
 });
