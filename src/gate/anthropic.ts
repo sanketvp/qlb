@@ -197,6 +197,7 @@ export function startedPost(outcome: RefreshOutcome): boolean {
           return true;
         case 'refresh-not-sent':
         case 'foreign-credential':
+        case 'slot-removed':
           return false;
         default: {
           const exhaustive: never = outcome;
@@ -245,6 +246,7 @@ function mapRefreshOutcome(
         case 'refresh-failed': throw new GateFailure('refresh-failed');
         case 'invalid_client': throw new GateFailure('invalid-client');
         case 'foreign-credential': throw new GateFailure('foreign-credential');
+        case 'slot-removed': throw new GateFailure('active-slot-removed');
         default: {
           const exhaustive: never = outcome;
           return exhaustive;

@@ -19,6 +19,7 @@ import {
 } from './cc-switch-journal';
 import { checkClaudeCswapProcessPrecondition, restoreConfigFromJournal, restoreLiveFromStaged, sameAccountCredential, targetOauthAccount, type ClaudeSwitchDeps } from './cc-switch';
 import { stillTheSameProcess } from './codex-sessions';
+import { isCredentialNotFound } from './credential-backends';
 import { atomicWriteText } from './fsutil';
 
 function optionsFor(deps: ClaudeSwitchDeps): ClaudeSwitchJournalOptions {
@@ -136,7 +137,11 @@ export async function resolveClaudeSwitchJournal(
     try { live = await readLiveClaudeCredentials(deps.live); }
     catch { return { outcome: 'refused', reason: 'live-unreadable' }; }
     try { target = (await deps.slots.readSlot(journal.to, { fresh: true })).credential; }
-    catch { return { outcome: 'refused', reason: 'target-unreadable' }; }
+    catch (error) {
+      if (!isCredentialNotFound(error)) return { outcome: 'refused', reason: 'target-unreadable' };
+      deps.warn?.(`Claude slot ${journal.to}: its stored login was removed. Run \`qlb claude journal resolve --back\`; once it resolves, log in to Claude Code as this account and run \`qlb claude add --replace ${journal.to}\``);
+      return { outcome: 'refused', reason: 'target-slot-removed' };
+    }
     if (!sameAccountCredential(target, live)) return { outcome: 'refused', reason: 'target-lineage-missing' };
     const oauth = targetOauthAccount(deps.slots.getSlot(journal.to)?.configJson, journal.to);
     if (oauth === null) return { outcome: 'refused', reason: 'target-invalid' };

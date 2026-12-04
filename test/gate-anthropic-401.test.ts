@@ -252,6 +252,7 @@ describe('Anthropic gate 401 recovery (K6b)', () => {
       { outcome: { outcome: 'failed', reason: 'invalid_client' }, expected: true },
       { outcome: { outcome: 'failed', reason: 'refresh-not-sent' }, expected: false },
       { outcome: { outcome: 'failed', reason: 'foreign-credential' }, expected: false },
+      { outcome: { outcome: 'failed', reason: 'slot-removed' }, expected: false },
       { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: 'sha256:fixture' }, expected: true },
       { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: null }, expected: false },
       { outcome: { outcome: 'dead', reason: 'no_refresh_token', struckFp: 'sha256:fixture' }, expected: false },

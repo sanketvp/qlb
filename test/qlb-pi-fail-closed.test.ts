@@ -100,6 +100,7 @@ const AUDITED_GATE_REFUSAL_CODES = [
   'gate-context-unset',
   'active-login-unset',
   'active-slot-missing',
+  'active-slot-removed',
   'keychain-unavailable',
   'active-login-stale',
   'smoke-no-retry',

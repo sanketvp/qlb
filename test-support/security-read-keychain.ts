@@ -15,6 +15,7 @@ export const missingItemNoStderr = securityFailure(44, '');
 
 export const otherReadFailures: ReadonlyArray<readonly [string, () => unknown]> = [
   ['a locked Keychain (status 36)', securityFailure(36, 'security: SecKeychainSearchCopyNext: User interaction is not allowed.\n')],
+  ['a status-50 read failure', securityFailure(50, '')],
   ['a denied read (status 51)', securityFailure(51, 'security: SecKeychainSearchCopyNext: The user name or passphrase you entered is not correct.\n')],
   ['a cancelled access prompt (status 128)', securityFailure(128, '')],
   ['a timeout', () => Object.assign(new Error('spawnSync security ETIMEDOUT'), { code: 'ETIMEDOUT' })],
