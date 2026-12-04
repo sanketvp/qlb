@@ -971,7 +971,8 @@ Exit codes:
 | `live-unreadable` | both | Claude Code's live credential can't be read. |
 | `live-not-outgoing` | back | The live credential is neither the switch's written bytes, the staged copy, nor the outgoing account. |
 | `credentials-not-written` | forward | The journal does not record that the target credential write finished (the target may already be live), so only `--back` applies. |
-| `target-unreadable` | forward | The target slot's credential can't be read. |
+| `target-slot-removed` | forward | The target slot's stored login is gone. A warning names the fix: run `--back`, which does not read the target slot, then log in to Claude Code as that account and run `qlb claude add --replace <account_id>`. A new login before `--back` can leave a journal that refuses both directions. |
+| `target-unreadable` | forward | The target slot's credential can't be read for another reason, such as a locked Keychain, a denied or cancelled access prompt, or a timeout. |
 | `target-lineage-missing` | forward | The live credential no longer matches the target slot's credential, for example because Claude Code renewed it. |
 | `target-invalid` | forward | The target slot has no usable `oauthAccount`. |
 | `config-invalid` | forward | The Claude config can't be read or parsed. |
@@ -1127,6 +1128,8 @@ For a provider a v2 owner entry claims, other than OpenRouter, the gate also req
 | `migration-unfinished` | lacks the placeholder while a migration or rollback of the provider is part way | run `qlb doctor` |
 
 `qlb doctor` and `qlb pi repair` name the same code.
+
+For `anthropic`, when the live login needs a refresh and the active slot's stored login is gone, the gate exits `1` with `active-slot-removed`. Pi shows `QLB unavailable for anthropic — run qlb doctor (active-slot-removed)`, and the doctor row `claude:login-expiry` names the slot and the fix: log in to Claude Code as that account and run `qlb claude add --replace <id>`. A slot that cannot be read for any other reason still exits `1` with `refresh-deferred-unexpected`.
 
 A v1 owner claim has no placeholder; Pi keeps its own login. When that login is missing the gate refuses with `shadow-login-missing`: run `pi --no-extensions`, then `/login`.
 

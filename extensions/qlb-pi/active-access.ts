@@ -115,6 +115,7 @@ const FIXED_CAUSE_CODES = new Set([
   "owner-entry-missing",
   "active-login-unset",
   "active-slot-missing",
+  "active-slot-removed",
   "anthropic-pool-present",
   "credential-expiry-unusable",
   "credential-unavailable",

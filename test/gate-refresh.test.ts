@@ -526,6 +526,7 @@ describe('Anthropic Pi gate refresh mapping (K6-7)', () => {
       { outcome: { outcome: 'failed', reason: 'refresh-not-sent' }, code: 1, error: 'refresh-failed' },
       { outcome: { outcome: 'failed', reason: 'invalid_client' }, code: 1, error: 'invalid-client' },
       { outcome: { outcome: 'failed', reason: 'foreign-credential' }, code: 1, error: 'foreign-credential' },
+      { outcome: { outcome: 'failed', reason: 'slot-removed' }, code: 1, error: 'active-slot-removed' },
       { outcome: { outcome: 'dead', reason: 'invalid_grant', struckFp: null }, code: 1, error: 'relogin-needed' },
       { outcome: { outcome: 'deferred', deferReason: 'locks-held' }, code: 3, error: 'locks-held' },
       { outcome: { outcome: 'deferred', deferReason: 'identity-mismatch' }, code: 3, error: 'identity-mismatch' },

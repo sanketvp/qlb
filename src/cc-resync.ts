@@ -45,6 +45,7 @@ import {
 } from './cc-locks';
 import { defaultStashTimestamp, strikeRejectedLineage } from './cc-consume';
 import { ClaudeSlots, sameTokenCopyIsNewer, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
+import { isCredentialNotFound } from './credential-backends';
 import { listCswapProcesses, type CswapProcess } from './cswap-processes';
 import { externalLoginCheck, isSuccessor, lineageOrder, recordTransition, type HolderObservation } from './lineage-log';
 import { listReloginEvents, recordRelogin } from './relogin';
@@ -77,7 +78,7 @@ export type RefreshOutcome = (
   | { outcome: 'posted-slot-unwritten'; working: string }
   | { outcome: 'stashed'; working: string }
   | { outcome: 'unpersisted'; working: string; successorFailure: string }
-  | { outcome: 'failed'; reason: 'refresh-not-sent' | 'refresh-failed' | 'invalid_client' | 'foreign-credential' }
+  | { outcome: 'failed'; reason: 'refresh-not-sent' | 'refresh-failed' | 'invalid_client' | 'foreign-credential' | 'slot-removed' }
   | { outcome: 'dead'; reason: 'invalid_grant' | 'no_refresh_token'; struckFp: string | null }
   | { outcome: 'deferred'; deferReason: 'degraded-read' | 'unattributable' | 'live-read-error' | 'identity-mismatch' | 'live-unattributed-newer' | 'live-moved' | 'locks-held' | 'budget-exhausted' | 'slot-write-failed' | 'unexpected' }
   | { outcome: 'refused'; reason: 'cswap-process-alive' | 'cswap-process-check-failed' | 'store-unmirrored' | 'refresh-held' }
@@ -576,7 +577,11 @@ export async function refreshActiveLogin(
       // This is deliberately the sole slot input for all work beneath it.
       const row = deps.slots.getSlot(input.accountId);
       if (!row) throw new Error('Claude slot is absent');
-      const locked = await deps.slots.readSlot(input.accountId, { fresh: true });
+      let locked: ReadClaudeSlot;
+      try { locked = await deps.slots.readSlot(input.accountId, { fresh: true }); } catch (error) {
+        if (isCredentialNotFound(error)) return finish({ outcome: 'failed', reason: 'slot-removed' });
+        throw error;
+      }
       if (row.dead) return finish({ outcome: 'dead', reason: row.deadReason === 'no_refresh_token' ? 'no_refresh_token' : 'invalid_grant', struckFp: null });
 
       let live: string | null;

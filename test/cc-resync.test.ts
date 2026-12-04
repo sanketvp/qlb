@@ -629,6 +629,7 @@ describe('Claude active usage fetch (K6-4)', () => {
       [{ outcome: 'failed', reason: 'invalid_client' }, { error: 'invalid_client' }],
       [{ outcome: 'failed', reason: 'refresh-not-sent' }, { error: 'refresh-failed' }],
       [{ outcome: 'failed', reason: 'foreign-credential' }, { sentinel: 'foreign-credential' }],
+      [{ outcome: 'failed', reason: 'slot-removed' }, { error: 'slot-removed' }],
       [{ outcome: 'dead', reason: 'invalid_grant', struckFp: null }, { sentinel: 'relogin-needed', error: 'invalid_grant' }],
       [{ outcome: 'dead', reason: 'no_refresh_token', struckFp: null }, { sentinel: 'relogin-needed', error: 'no_refresh_token' }],
       [{ outcome: 'deferred', deferReason: 'degraded-read' }, { sentinel: 'keychain-unavailable' }],
