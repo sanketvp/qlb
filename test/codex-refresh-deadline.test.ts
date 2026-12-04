@@ -1,0 +1,502 @@
+import '../test-support/runtime-guard';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createServer as createNetServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, it } from 'node:test';
+
+import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
+import { readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
+import { consumeCodexSlot, sendCodexRefresh, type CodexConsumeOptions } from '../src/codex-consume';
+import type { RequestDescription } from '../src/codex-oauth';
+import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
+import { checkCodexSwitchPreconditions, freshenCodexTarget, type CodexSwitchDeps } from '../src/codex-switch';
+import { runCodexRefreshCommand } from '../src/commands/codex-refresh';
+import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
+import type { CommandContext } from '../src/registry';
+import { openStore } from '../src/store';
+import { FileKeychain } from '../test-support/file-keychain';
+
+const NOW = Date.parse('2026-11-01T12:00:00.000Z');
+const A = 'user-a:account-a';
+const UNANSWERED_DEADLINE_MS = 150;
+const BOUND_MS = 10_000;
+
+function jwt(payload: Record<string, unknown>): string {
+  return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+}
+
+function document(tag: string): CodexAuthDocument {
+  return {
+    tokens: {
+      id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: 'user-a', chatgpt_account_id: 'account-a' } }),
+      access_token: jwt({ exp: Math.floor((NOW + 60_000) / 1_000), tag }),
+      refresh_token: `fixture-refresh-${tag}`,
+      account_id: 'account-a',
+    },
+    last_refresh: '2026-11-01T11:00:00.000Z',
+  };
+}
+
+const GRANT = JSON.stringify({ refresh_token: 'fixture-refresh-a1', access_token: jwt({ exp: Math.floor((NOW + 3_600_000) / 1_000), tag: 'a1' }) });
+
+type Answer = 'silent' | 'stalled-body' | 'drop' | { status: number; body: string };
+
+type Transport = (request: RequestDescription) => ReturnType<typeof sendCodexRefresh>;
+
+interface TokenServer {
+  url: string;
+  transport: Transport;
+  posts: () => number;
+  close: () => Promise<void>;
+}
+
+function track(server: Server): () => Promise<void> {
+  const sockets = new Set<Socket>();
+  server.on('connection', (socket: Socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  return async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+}
+
+async function tokenServer(answer: Answer, onPost?: () => void): Promise<TokenServer> {
+  let posts = 0;
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      posts += 1;
+      onPost?.();
+      if (answer === 'silent') return;
+      if (answer === 'drop') {
+        request.socket.destroy();
+        return;
+      }
+      if (answer === 'stalled-body') {
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.write('{"access_token":');
+        return;
+      }
+      response.writeHead(answer.status, { 'Content-Type': 'application/json' }).end(answer.body);
+    });
+  });
+  const close = track(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`;
+  return { url, transport: to(url, typeof answer === 'string' ? UNANSWERED_DEADLINE_MS : undefined), posts: () => posts, close };
+}
+
+async function rawServer(onSocket: (socket: Socket) => void): Promise<{ url: (scheme: 'http' | 'https') => string; connections: () => number; close: () => Promise<void> }> {
+  let connections = 0;
+  const server = createNetServer((socket) => {
+    connections += 1;
+    socket.on('error', () => undefined);
+    onSocket(socket);
+  });
+  const close = track(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: (scheme) => `${scheme}://127.0.0.1:${port}/oauth/token`, connections: () => connections, close };
+}
+
+async function closedPortUrl(): Promise<string> {
+  const server = createNetServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return `http://127.0.0.1:${port}/oauth/token`;
+}
+
+async function within<T>(work: Promise<T>): Promise<T> {
+  work.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`refresh still pending after ${BOUND_MS} ms`)), BOUND_MS);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function to(url: string, deadlineMs?: number): Transport {
+  const send = sendCodexRefresh as (request: RequestDescription, deadlineMs?: number) => ReturnType<typeof sendCodexRefresh>;
+  return (request) => send({ ...request, url }, deadlineMs);
+}
+
+function harness() {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-codex-deadline-'));
+  const journalDir = join(root, 'journal');
+  mkdirSync(journalDir);
+  const keychainPath = join(root, 'keychain.json');
+  const keychain = new FileKeychain(keychainPath);
+  const store = openStore(join(root, 'qlb.db'));
+  const a0 = document('a0');
+  importActiveCodexSlot(a0, { store, keychain, now: () => NOW - 1 });
+  const stashDir = join(root, 'unclaimed');
+  const slots = new CodexSlots({ keychain, stashDir, now: () => NOW });
+  const slotDocument = () => slots.readSlot(A, { fresh: true }).document;
+  const consume = (transport: CodexConsumeOptions['transport']) => consumeCodexSlot({
+    accountId: A, snapshot: a0, trigger: 'force', force: true, slots, store: { dbPath: store.dbPath },
+    holders: async () => [], now: () => NOW, transport,
+  });
+  return {
+    root, journalDir, keychain, keychainPath, store, a0, stashDir, slots, slotDocument, consume,
+    relogin: (tag: string) => importActiveCodexSlot(document(tag), { store, keychain, now: () => NOW }),
+    close: () => { store.close(); rmSync(root, { recursive: true, force: true }); },
+  };
+}
+
+function slotRow(h: ReturnType<typeof harness>): { dead: number } {
+  const db = new DatabaseSync(h.store.dbPath, { readOnly: true });
+  try {
+    return db.prepare('SELECT dead FROM codex_slots WHERE account_id = ?').get(A) as { dead: number };
+  } finally {
+    db.close();
+  }
+}
+
+describe('Codex refresh deadline and unanswered-refresh hold', () => {
+  for (const answer of ['silent', 'stalled-body', 'drop'] as const) {
+    it(`a ${answer} token server ends in spend-held, keeps the old token, and is never sent again`, async () => {
+      const h = harness();
+      const server = await tokenServer(answer);
+      try {
+        const first = await within(h.consume(server.transport));
+        assert.equal(first.status, 'spend-held');
+        assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+        assert.equal(slotRow(h).dead, 0);
+        const second = await within(h.consume(server.transport));
+        assert.equal(second.status, 'spend-held');
+        assert.equal(server.posts(), 1);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+  }
+
+  it('a refused connection is transient and does not hold the token', async () => {
+    const h = harness();
+    const server = await tokenServer({ status: 200, body: GRANT });
+    try {
+      assert.equal((await within(h.consume(to(await closedPortUrl())))).status, 'transient');
+      assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+      assert.equal(server.posts(), 1);
+    } finally {
+      await server.close();
+      h.close();
+    }
+  });
+
+  for (const [label, answer, status] of [
+    ['a 200 grant', { status: 200, body: GRANT }, 'refreshed'],
+    ['a 400 invalid_grant', { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }, 'dead'],
+    ['a 401', { status: 401, body: '{}' }, 'dead'],
+  ] as const) {
+    it(`${label} keeps its outcome (${status}) and leaves no hold`, async () => {
+      const h = harness();
+      const server = await tokenServer(answer);
+      try {
+        assert.equal((await within(h.consume(server.transport))).status, status);
+        assert.equal(codexRefreshHold(h).level, 'PASS');
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+  }
+
+  for (const [label, answer] of [
+    ['a 503', { status: 503, body: '{}' }],
+    ['a 504 gateway timeout', { status: 504, body: '<html>gateway timeout</html>' }],
+    ['a 524 origin timeout', { status: 524, body: '' }],
+    ['a 200 with no usable grant', { status: 200, body: '<html>ok</html>' }],
+  ] as const) {
+    it(`${label} may follow a rotation, so the token is held and not sent again`, async () => {
+      const h = harness();
+      const server = await tokenServer(answer);
+      try {
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        assert.equal(server.posts(), 1);
+        assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+  }
+
+  it('a 429 refused the request unspent, so it stays transient and is sent again', async () => {
+    const h = harness();
+    const server = await tokenServer({ status: 429, body: '{}' });
+    try {
+      assert.equal((await within(h.consume(server.transport))).status, 'transient');
+      assert.equal((await within(h.consume(server.transport))).status, 'transient');
+      assert.equal(server.posts(), 2);
+    } finally {
+      await server.close();
+      h.close();
+    }
+  });
+
+  it('a 200 whose successor cannot be saved keeps the spent token held', async () => {
+    const h = harness();
+    const server = await tokenServer({ status: 200, body: GRANT });
+    try {
+      const unsaved = {
+        readSlot: h.slots.readSlot.bind(h.slots),
+        writeSlot: () => { throw new Error('fixture keychain write failed'); },
+        stashUnclaimed: () => { throw new Error('fixture stash write failed'); },
+      };
+      const first = await within(consumeCodexSlot({
+        accountId: A, snapshot: h.a0, trigger: 'force', force: true, slots: unsaved,
+        store: { dbPath: h.store.dbPath }, holders: async () => [], now: () => NOW, transport: server.transport,
+      }));
+      assert.equal(first.status, 'successor-unpersisted');
+      assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+      assert.equal(server.posts(), 1);
+    } finally {
+      await server.close();
+      h.close();
+    }
+  });
+
+  it('a process killed while its POST is unanswered leaves the token held', async () => {
+    const h = harness();
+    let child: ReturnType<typeof spawn> | undefined;
+    const silent = await tokenServer('silent', () => child?.kill('SIGKILL'));
+    const granting = await tokenServer({ status: 200, body: GRANT });
+    try {
+      child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'codex-refresh-child.js'),
+        h.store.dbPath, h.keychainPath, h.stashDir, silent.url, A], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr?.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      const exit = await new Promise<NodeJS.Signals | null>((resolve) => child?.on('close', (_code, signal) => resolve(signal)));
+      assert.equal(exit, 'SIGKILL', stderr);
+      assert.equal(silent.posts(), 1);
+      assert.equal((await within(h.consume(granting.transport))).status, 'spend-held');
+      assert.equal(granting.posts(), 0);
+      assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+    } finally {
+      child?.kill('SIGKILL');
+      await silent.close();
+      await granting.close();
+      h.close();
+    }
+  });
+
+  it('a new login for the held account releases the hold', async () => {
+    const h = harness();
+    const silent = await tokenServer('silent');
+    const granting = await tokenServer({ status: 200, body: GRANT });
+    try {
+      assert.equal((await within(h.consume(silent.transport))).status, 'spend-held');
+      h.relogin('a-relogin');
+      const result = await within(consumeCodexSlot({
+        accountId: A, snapshot: h.slotDocument(), trigger: 'force', force: true, slots: h.slots,
+        store: { dbPath: h.store.dbPath }, holders: async () => [], now: () => NOW, transport: granting.transport,
+      }));
+      assert.equal(result.status, 'refreshed');
+      assert.equal(granting.posts(), 1);
+    } finally {
+      await silent.close();
+      await granting.close();
+      h.close();
+    }
+  });
+
+  describe('a transport failure is held unless the connection provably never opened', () => {
+    for (const [label, onSocket] of [
+      ['a reset as the connection opens', (socket: Socket) => socket.resetAndDestroy()],
+      ['a reset after the TLS ClientHello', (socket: Socket) => { socket.once('data', () => socket.resetAndDestroy()); }],
+      ['a close before the TLS handshake ends', (socket: Socket) => { socket.once('data', () => socket.end()); }],
+    ] as const) {
+      it(`${label} is transient and the token is sent again`, async () => {
+        const h = harness();
+        const broken = await rawServer(onSocket);
+        const granting = await tokenServer({ status: 200, body: GRANT });
+        try {
+          assert.equal((await within(h.consume(to(broken.url('https'))))).status, 'transient');
+          assert.equal((await within(h.consume(granting.transport))).status, 'refreshed');
+          assert.equal(granting.posts(), 1);
+        } finally {
+          await broken.close();
+          await granting.close();
+          h.close();
+        }
+      });
+    }
+
+    it('a plain HTTP server on the TLS port is transient and the token is sent again', async () => {
+      const h = harness();
+      const server = await tokenServer({ status: 200, body: GRANT });
+      try {
+        assert.equal((await within(h.consume(to(server.url.replace('http:', 'https:'))))).status, 'transient');
+        assert.equal(server.posts(), 0);
+        assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('every address of localhost refusing is transient', async () => {
+      const h = harness();
+      try {
+        assert.equal((await within(h.consume(to((await closedPortUrl()).replace('127.0.0.1', 'localhost'))))).status, 'transient');
+      } finally {
+        h.close();
+      }
+    });
+
+    it('a reset after the request was written is spend-held and not sent again', async () => {
+      const h = harness();
+      const server = await rawServer((socket) => { socket.once('data', () => socket.resetAndDestroy()); });
+      try {
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal(server.connections(), 1);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    for (const [label, thrown] of [['a plain Error', new Error('fixture transport failure')], ['a non-Error value', 'fixture']] as const) {
+      it(`an injected transport throwing ${label} is spend-held`, async () => {
+        const h = harness();
+        try {
+          assert.equal((await within(h.consume(async () => { throw thrown; }))).status, 'spend-held');
+          assert.equal((await within(h.consume(async () => { throw new Error('a held token must not be sent'); }))).status, 'spend-held');
+        } finally {
+          h.close();
+        }
+      });
+    }
+  });
+
+  describe('callers', () => {
+    it('qlb codex refresh reports spend-held with the way out, exit 1', async () => {
+      const h = harness();
+      const server = await tokenServer('silent');
+      const out: string[] = [];
+      const err: string[] = [];
+      try {
+        const code = await within(runCodexRefreshCommand([A, '--force'], {
+          getConfig: () => null, write: (line) => out.push(line), error: (line) => err.push(line),
+          consume: () => h.consume(server.transport),
+        }));
+        assert.equal(code, 1);
+        assert.deepEqual(out, [`${A}: spend-held`]);
+        assert.equal(err.length, 1);
+        assert.match(err[0]!, /already sent and may be spent/);
+        assert.match(err[0]!, new RegExp(`qlb codex add --replace ${A}`));
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('a switch target freshen refuses target-freshen-spend-held and sends nothing the second time', async () => {
+      const h = harness();
+      const server = await tokenServer('silent');
+      try {
+        h.store.setActiveLogin('openai-codex', 'user-z:account-z', 'import', NOW);
+        const deps = {
+          store: h.store, dbPath: h.store.dbPath, journalDir: h.journalDir, slots: h.slots,
+          list: async () => [], transport: server.transport, now: () => NOW,
+        } as unknown as CodexSwitchDeps;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          assert.deepEqual(await within(freshenCodexTarget(deps, { target: A, now: NOW, trigger: 'manual' })),
+            { kind: 'refused', reason: 'target-freshen-spend-held' });
+        }
+        assert.equal(server.posts(), 1);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('a switch refuses a held target before publishing its token', async () => {
+      const h = harness();
+      const server = await tokenServer('silent');
+      try {
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        h.store.setActiveLogin('openai-codex', 'user-z:account-z', 'import', NOW);
+        const deps = { store: h.store, cswapProcesses: () => [], now: () => NOW, attempt: 'deadline-fixture' } as unknown as CodexSwitchDeps;
+        assert.deepEqual(checkCodexSwitchPreconditions(deps, { target: A, trigger: 'manual' }), { kind: 'refused', reason: 'target-spend-held' });
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('the switch command prints the target-freshen-spend-held reason', async () => {
+      const out: string[] = [];
+      const command = createSwitchOpenAiCodexCommand({
+        enabled: true,
+        openStore: (() => ({ close: () => undefined })) as never,
+        makeSwitchDeps: () => ({}) as never,
+        switchCodex: async () => ({ outcome: 'refused', from: 'user-z:account-z', reason: 'target-freshen-spend-held' }),
+      });
+      const ctx = { stdout: (line: string) => out.push(line), stderr: (line: string) => out.push(line), env: {}, config: { dbPath: ':memory:' } };
+      assert.equal(await command.execute!([A], ctx as unknown as CommandContext), 3);
+      assert.deepEqual(out, [`Codex switch user-z:account-z → ${A}: refused: target-freshen-spend-held`]);
+    });
+
+    it('the active-login refresh is refused spend-held and sends nothing the second time', async () => {
+      const h = harness();
+      const server = await tokenServer('silent');
+      try {
+        h.store.setActiveLogin('openai-codex', A, 'import', NOW);
+        const authPath = join(h.root, 'auth.json');
+        writeFileSync(authPath, JSON.stringify(h.a0));
+        const deps: CodexActiveDeps = {
+          store: h.store, dbPath: h.store.dbPath, journalDir: h.journalDir, authPath, keychain: h.keychain, slots: h.slots as never,
+          readLive: () => readCodexAuthStableWithStat(authPath, { delayMs: 0 }),
+          cswapProcesses: () => [], now: () => NOW, attempt: 'deadline-fixture', list: async () => [],
+          transport: server.transport,
+          withLocks: async (_accountId, fn) => fn(() => undefined),
+        };
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          assert.deepEqual(await within(refreshActiveCodexLogin(deps, { trigger: 'scheduled' })), { status: 'refused', reason: 'spend-held' });
+        }
+        assert.equal(server.posts(), 1);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('qlb doctor names a held Codex slot until a new login replaces it', async () => {
+      const h = harness();
+      const server = await tokenServer('silent');
+      try {
+        assert.equal(codexRefreshHold(h).level, 'PASS');
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        const held = codexRefreshHold(h);
+        assert.equal(held.level, 'WARN');
+        assert.match(held.message, new RegExp(A));
+        h.relogin('a-relogin');
+        assert.equal(codexRefreshHold(h).level, 'PASS');
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+  });
+});
+
+function codexRefreshHold(h: ReturnType<typeof harness>): { level: string; message: string } {
+  const { codexRefreshHoldCheck } = require('../src/checks/codex-refresh-hold') as { codexRefreshHoldCheck: (dbPath: string, phase: string) => { level: string; message: string } };
+  return codexRefreshHoldCheck(h.store.dbPath, 'cutover');
+}
