@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 
 export interface CodexSessionLogProfile {
   refusalRowsLogged: boolean;
-  rowsTiedToProcess: boolean;
+  rowsTiedToPaneGrant: boolean;
   retainedThroughRehearsal: boolean;
   idleSessionLogsRefusal: boolean;
   readableByQlb: boolean;
@@ -18,7 +18,7 @@ export type CodexSessionEvidence = { status: 'unavailable'; gaps: CodexSessionEv
 
 const FACT_GAPS: ReadonlyArray<readonly [keyof CodexSessionLogProfile, CodexSessionEvidenceGap]> = [
   ['refusalRowsLogged', 'refusal-rows-unconfirmed'],
-  ['rowsTiedToProcess', 'rows-untied'],
+  ['rowsTiedToPaneGrant', 'rows-untied'],
   ['retainedThroughRehearsal', 'retention-unproven'],
   ['idleSessionLogsRefusal', 'idle-refusal-unproven'],
   ['readableByQlb', 'log-unreadable'],
@@ -27,11 +27,13 @@ const FACT_GAPS: ReadonlyArray<readonly [keyof CodexSessionLogProfile, CodexSess
 
 /** D33's findings per Codex CLI version, from its package read on disk (`2026-12-05-codex-session-refusal-evidence.md`). */
 export const CODEX_SESSION_LOG_PROFILES: Readonly<Record<string, CodexSessionLogProfile>> = {
-  // `codex_login::auth::manager` logs the skipped refresh at INFO into `logs_2.sqlite`, but its writer drops rows when
-  // its queue is full, so no read covers a cutoff.
+  // `codex_login::auth::manager` logs "Skipping token refresh because auth changed after guarded reload." only when the
+  // reload finds the same account; a reload that finds another account (a switch to B) takes the `Skipped` branch, and
+  // no row for it is shown. Rows carry `pid:<pid>:<uuid>`, which names the logging process, not pane 1's grant. The
+  // writer drops rows when its queue is full, so no read covers a cutoff.
   '0.174.0': {
-    refusalRowsLogged: true,
-    rowsTiedToProcess: false,
+    refusalRowsLogged: false,
+    rowsTiedToPaneGrant: false,
     retainedThroughRehearsal: false,
     idleSessionLogsRefusal: false,
     readableByQlb: false,
