@@ -138,15 +138,10 @@ export function parseCodexAuth(text: string): CodexAuthParseResult {
   };
 }
 
-function identityPart(value: unknown): value is string {
+function isWhitespaceFreeId(value: unknown): value is string {
   return typeof value === 'string' && /^\S+$/.test(value);
 }
 
-/**
- * Reads the S29 identity from a token's auth claims. A blank or non-string
- * stored account id defers to the claim; a part containing whitespace is no
- * identity, so two ids that differ only by whitespace never match.
- */
 function identityFromClaims(token: string, storedAccountId: unknown): CodexIdentity | null {
   const payload = decodeJwtPayload(token);
   const authClaims = payload ? payload[OPENAI_AUTH_CLAIM] : undefined;
@@ -154,16 +149,14 @@ function identityFromClaims(token: string, storedAccountId: unknown): CodexIdent
 
   const chatgptUserId = authClaims.chatgpt_user_id;
   const accountId = nonEmptyString(storedAccountId) ? storedAccountId : authClaims.chatgpt_account_id;
-  if (!identityPart(chatgptUserId) || !identityPart(accountId)) return null;
+  if (!isWhitespaceFreeId(chatgptUserId) || !isWhitespaceFreeId(accountId)) return null;
   return { chatgpt_user_id: chatgptUserId, account_id: accountId };
 }
 
-/** Returns the S29 identity parts of a document; email is deliberately not an identity field. */
 export function codexDocumentIdentity(doc: CodexAuthDocument): CodexIdentity | null {
   return identityFromClaims(doc.tokens.id_token, doc.tokens.account_id);
 }
 
-/** Returns the S29 composite Codex identity key. */
 export function codexIdentity(doc: CodexAuthDocument): string | null {
   const identity = codexDocumentIdentity(doc);
   return identity && codexIdentityKey(identity);
@@ -193,7 +186,6 @@ export function needsRefresh(doc: CodexAuthDocument, now: number): boolean {
   return lastRefresh === null || lastRefresh > now || lastRefresh <= now - REFRESH_AGE_MS;
 }
 
-/** Parses an ISO-8601 timestamp, or returns null for one naming a date or time that does not exist. */
 function parseIsoTimestamp(text: string): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(text);
   if (!match) return null;
