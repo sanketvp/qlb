@@ -727,6 +727,23 @@ describe('undo cswap: a qlb-add hand-back touches only its own C-swap data (T5b,
     } finally { close(f); }
   });
 
+  it('a qlb-add member replaced while its credential is read back refuses with the conflict and the resume step, finalizing nothing', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      const readBack: UndoDependencies['readBack'] = async (slot) => {
+        if (slot.accountNumber === Q.number) writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; });
+        return f.keychain.get('claude-swap', slot.item);
+      };
+      assert.equal(await undo(f, { readBack }), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), lateConflict(f));
+      assert.equal(lifecycleState(f), 'undoing');
+
+      writeSequence(f, (s) => { s.accounts['2'] = Q_MEMBER; });
+      assert.equal(await resume(f), 0, f.output.join('\n'));
+      await assertHandedBack(f);
+    } finally { close(f); }
+  });
+
   it('a fallback named with the email in another case is deleted exactly when C-swap would open it for this account', async () => {
     const f = fixture({ active: 'imported' });
     try {
