@@ -503,6 +503,13 @@ export async function installRelease(options: ReleaseInstallOptions): Promise<Re
   }
 }
 
+/** QLB's release tree: `$QLB_HOME/app` in test mode, else `~/.qlb/app`. */
+export function releaseAppDir(env: NodeJS.ProcessEnv, home: string): string {
+  // Test mode deliberately redirects the release tree into the disposable QLB root.
+  if (env.QLB_TEST_MODE === '1' && env.QLB_HOME) return join(env.QLB_HOME, 'app');
+  return join(home, '.qlb', 'app');
+}
+
 /** Extracts the installed release name without resolving outside `app/`. */
 export function currentReleaseSha(appDir: string): string | null {
   const currentPath = join(appDir, 'current');
