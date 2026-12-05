@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   credentialFingerprint,
+  expiredClaudeLogin,
   needsFreshenBeforeSwitch,
   parseCredentialBlob,
   type JsonObject,
@@ -56,6 +57,7 @@ import { injectionDetail } from './fault-injection';
 import { isSuccessor, lineageOrder } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
+import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
 import { CLAUDE_WIPED_EPISODE_KEY, type Store } from './store';
 
 export type ClaudeSwitchPreconditionReason =
@@ -64,11 +66,11 @@ export type ClaudeSwitchPreconditionReason =
   | 'republish-not-active' | 'republish-live-not-own' | 'journal-identity-invalid';
 
 export type ClaudeSwitchPhaseAReason = ClaudeSwitchPreconditionReason | 'claude:config-file'
-  | 'live-credential-empty' | 'live-credential-unreadable' | 'target-unreadable' | 'target-slot-removed' | `freshen-${string}`;
+  | 'live-credential-empty' | 'live-credential-unreadable' | 'target-unreadable' | 'target-slot-removed' | 'target-login-expired' | `freshen-${string}`;
 
 type ClaudeSwitchStore = Pick<Store, 'getActiveLogin' | 'getConfig' | 'setActiveLogin' | 'recordSwitch'
   | 'recordRelogin' | 'commitClaudeSwitch' | 'recordClaudeSwitchRefusal' | 'findCommittedSwitchByAttempt'
-  | 'listLineageTransitions' | 'getSlotLineage'>;
+  | 'listLineageTransitions' | 'getSlotLineage' | 'latestClaudeRefreshAt'>;
 
 export interface ClaudeSwitchDeps {
   store: ClaudeSwitchStore;
@@ -205,6 +207,13 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   let liveCredential: string; try { liveCredential = await readLiveClaudeCredentials(live); } catch (error) { return isCredentialNotFound(error) ? { kind: 'refused', reason: 'live-credential-empty' } : { kind: 'refused', reason: 'live-credential-unreadable' }; }
   if (!liveCredential) return { kind: 'refused', reason: 'live-credential-empty' };
   let targetCredential: string; try { targetCredential = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) { return { kind: 'failed', reason: targetReadFailure(deps, input.to, error) }; }
+  if (!input.republish && active !== input.to) {
+    const expiredAt = expiredClaudeLogin(targetCredential, deps.now(), () => deps.store.latestClaudeRefreshAt(input.to));
+    if (expiredAt !== null) {
+      warn(deps, `Claude slot ${input.to}: its stored login expired ${expiredAt} with no refresh after it; ${CLAUDE_RELOGIN_STEP} ${input.to}`);
+      return { kind: 'refused', reason: 'target-login-expired' };
+    }
+  }
   const outgoingRead = await readSlotState(deps, active);
   const classifiedSlots: ClassifyClaudeSlot[] = [{ accountId: outgoingSlot.accountId, email: outgoingSlot.email ?? null, orgUuid: outgoingSlot.orgUuid ?? null, credential: outgoingRead.readable ? outgoingRead.credential : null }];
   for (const slot of deps.slots.listSlots()) {

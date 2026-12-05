@@ -143,6 +143,20 @@ export function loginExpiryField(blob: CredentialBlob | null): LoginExpiryField 
   return { field, iso: date.toISOString().replace(/\.\d{3}Z$/, 'Z') };
 }
 
+/**
+ * The stored login date when it has passed with no refresh after it, else null.
+ * An unreported or unreadable date is not proof of expiry.
+ */
+export function expiredClaudeLogin(credential: string, nowMs: number, latestRefreshAt: () => number | null): string | null {
+  let iso: string | null;
+  try { iso = loginExpiryField(parseCredentialBlob(credential)).iso; } catch { return null; }
+  if (iso === null) return null;
+  const expiresAt = Date.parse(iso);
+  if (expiresAt > nowMs) return null;
+  const refreshedAt = latestRefreshAt();
+  return refreshedAt !== null && refreshedAt > expiresAt ? null : iso;
+}
+
 /** C-swap v0.28.0 `oauth.py` lines 73–92: stored-login expiry as second-precision UTC. */
 export function loginExpiresAtIso(credentials: string): string | null {
   return loginExpiryField(parseCredentialBlob(credentials)).iso;
