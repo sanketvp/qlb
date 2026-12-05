@@ -348,6 +348,40 @@ export async function processLstart(pid: number, options: CodexSessionsOptions =
   }
 }
 
+/** What `ps` shows for one pid now. */
+export type ProcessSighting = { state: 'running'; lstart: string } | { state: 'exited' } | { state: 'unknown' };
+
+const SIGHTING_LINE = /^(\S+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})$/;
+
+/**
+ * The state and start time of `pid` from one `ps` call. Exited when no process has that pid (`ps -p` exits 1) or it is a
+ * zombie (`Z`, or Linux `X`): `ps` still shows an exited, unreaped process with its start time. Running for any other
+ * state `ps` documents, and unknown when `ps` fails otherwise or prints anything else.
+ */
+export async function sightProcess(pid: number, options: CodexSessionsOptions = {}): Promise<ProcessSighting> {
+  const runPs = options.runPs ?? runPsDefault;
+  let output: string;
+  try {
+    output = await runPs('ps', ['-p', String(pid), '-o', 'stat=,lstart='], { env: PS_ENV });
+  } catch (error) {
+    return typeof error === 'object' && error !== null && 'code' in error && error.code === 1 ? { state: 'exited' } : { state: 'unknown' };
+  }
+  const match = SIGHTING_LINE.exec(output.trim());
+  const lstart = match?.[2].replace(/\s+/g, ' ');
+  if (match === null || lstart === undefined || startTime(lstart) === null) return { state: 'unknown' };
+  if (/^[ZX][A-Za-z<>+]*$/.test(match[1])) return { state: 'exited' };
+  return /^[DIRSTUW][A-Za-z<>+]*$/.test(match[1]) ? { state: 'running', lstart } : { state: 'unknown' };
+}
+
+/** Whether a process recorded by its pid and start time still runs. */
+export type Liveness = 'alive' | 'exited' | 'unknown';
+
+/** The process recorded with start time `lstart`, as one sighting of its pid shows it: a pid now running with another start time is another process. */
+export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness {
+  if (sighting.state !== 'running') return sighting.state;
+  return sighting.lstart === lstart ? 'alive' : 'exited';
+}
+
 type ProcessLiveness = 'alive' | 'dead' | 'unknown';
 
 export function startTime(lstart: string): number | null {
@@ -798,10 +832,16 @@ export interface CodexPaneLaunch {
   endedAt: number | null;
 }
 
-/** A pid and its `ps` start time as read now; null when no process has that pid. */
-export interface ObservedProcess {
-  pid: number;
-  lstart: string | null;
+/** Pane 1 and the `qlb` that launched it, each sighted now against the pid and start time its launch row records. */
+export interface LaunchSighting {
+  pane: Liveness;
+  supervisor: Liveness;
+}
+
+/** Exited when either process is confirmed gone, alive when both run, else unknown: a process `ps` could not read neither binds nor ends a launch. */
+export function launchLiveness(seen: LaunchSighting): Liveness {
+  if (seen.pane === 'exited' || seen.supervisor === 'exited') return 'exited';
+  return seen.pane === 'alive' && seen.supervisor === 'alive' ? 'alive' : 'unknown';
 }
 
 /** The device and inode of a directory, or null when it cannot be read. */
@@ -815,18 +855,18 @@ export function codexHomeIdentity(path: string): string | null {
 }
 
 /**
- * The Codex home QLB launched `process` with, or null unless the open launch row names it, the `qlb` that launched it
- * (`parent`, observed now) still runs, and that home is still the watched one. A child whose parent is gone is unsupervised:
+ * The Codex home QLB launched `process` with, or null unless the open launch row names it, `seen` shows both pane 1 and
+ * the `qlb` that launched it alive, and that home is still the watched one. A child whose parent is gone is unsupervised:
  * its row can no longer be closed, and a later process given its pid in the same `ps` second would match it.
  */
 export function launchedHome(
   launch: CodexPaneLaunch | null,
   process: Pick<CodexProcess, 'pid' | 'lstart'>,
   watchedHome: string | null,
-  parent: ObservedProcess | null,
+  seen: LaunchSighting | null,
 ): string | null {
   if (launch === null || launch.endedAt !== null || launch.pid !== process.pid || launch.lstart !== process.lstart) return null;
-  if (parent === null || parent.pid !== launch.parentPid || parent.lstart !== launch.parentLstart) return null;
+  if (seen === null || launchLiveness(seen) !== 'alive') return null;
   return watchedHome !== null && launch.codexHome === watchedHome && codexHomeIdentity(watchedHome) === launch.homeId ? watchedHome : null;
 }
 
@@ -836,10 +876,12 @@ export function launchedHome(
  * (rust-v0.174.0) prefers `CODEX_API_KEY` and then `CODEX_ACCESS_TOKEN` over the stored login (`load_auth`,
  * codex-rs/login/src/auth/manager.rs), installs workload-identity auth from `OPENAI_*` and `SPIFFE_ENDPOINT_SOCKET`
  * (codex-rs/login/src/auth/workload_identity.rs), reads `OPENAI_API_KEY`, and redirects its home, database, token
- * endpoints and remote auth through `CODEX_*` variables; every `CODEX_*` and `OPENAI_*` variable is dropped.
+ * endpoints and remote auth through `CODEX_*` variables; every `CODEX_*` and `OPENAI_*` variable is dropped except
+ * `CODEX_CA_CERTIFICATE`, which only names the CA bundle Codex trusts for TLS (codex-rs/http-client/src/custom_ca.rs).
  */
 export function codexPaneEnv(env: NodeJS.ProcessEnv, home: string): NodeJS.ProcessEnv {
-  const kept = Object.entries(env).filter(([key]) => !/^(CODEX|OPENAI)_/.test(key) && key !== 'SPIFFE_ENDPOINT_SOCKET');
+  const kept = Object.entries(env)
+    .filter(([key]) => key === 'CODEX_CA_CERTIFICATE' || (!/^(CODEX|OPENAI)_/.test(key) && key !== 'SPIFFE_ENDPOINT_SOCKET'));
   return { ...Object.fromEntries(kept), CODEX_HOME: home };
 }
 

@@ -582,10 +582,15 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     assert.match(stderrOf(r), /refused: a-session-stale/);
   }));
 
-  it('--begin refuses a-session-stale for an unparseable lstart', async () => withRig(async (r) => {
+  it('--begin refuses a-session-stale for an unparseable lstart, and pane-unreadable when that pane is the launched one', async () => withRig(async (r) => {
     r.panes[0] = { pid: PANE, lstart: 'not a start time', host: 'codex' };
     assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: pane-unreadable$/);
+    r.err.length = 0;
+    r.setLaunch(null);
+    assert.equal(await r.run(['--begin']), 3);
     assert.match(stderrOf(r), /refused: a-session-stale/);
+    assert.deepEqual(r.l13Keys(), {});
   }));
 
   it('--begin refuses pi-shares-a when Pi\'s grant is in A\'s chain', async () => withRig(async (r) => {
