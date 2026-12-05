@@ -82,19 +82,44 @@ function readAuth(path: string): JsonObject { return existsSync(path) ? asObject
 export class PiOwnerLegacyError extends Error {
   readonly code = 'owner-file-legacy-v1';
   readonly exitCode = 3;
-  constructor(otherProviders: readonly string[] = []) {
-    super(otherProviders.length > 0
-      ? `owner-file-legacy-v1: legacy owner document also claims ${otherProviders.join(', ')}; remove the other providers' entries before retrying`
-      : 'owner-file-legacy-v1: run `qlb migrate resume --provider anthropic` to convert it');
+  private constructor(detail: string) {
+    super(`owner-file-legacy-v1: ${detail}`);
     this.name = 'PiOwnerLegacyError';
   }
+
+  static whereV2Expected(): PiOwnerLegacyError {
+    return new PiOwnerLegacyError('the Pi owner file is a pre-v2 QLB owner document; roll back the Anthropic pool migration that wrote it, then retry');
+  }
+
+  static claimingOthers(otherProviders: readonly string[]): PiOwnerLegacyError {
+    return new PiOwnerLegacyError(`legacy owner document also claims ${otherProviders.join(', ')}; remove the other providers' entries before retrying`);
+  }
+
+  static namingNoProvider(path: string): PiOwnerLegacyError {
+    return new PiOwnerLegacyError(`${path} has an entry that names no provider; fix or remove that entry, then run the same command again`);
+  }
+}
+export type LegacyOwnerAccounts =
+  | { readonly kind: 'v1'; readonly providers: readonly string[] }
+  | { readonly kind: 'not-v1' }
+  | { readonly kind: 'names-no-provider' };
+
+export function legacyOwnerAccounts(owner: JsonObject): LegacyOwnerAccounts {
+  if (owner.owner !== 'qlb' || !Array.isArray(owner.accounts)) return { kind: 'not-v1' };
+  const providers: string[] = [];
+  for (const account of owner.accounts) {
+    const provider: unknown = account && typeof account === 'object' && !Array.isArray(account) ? (account as JsonObject).provider : undefined;
+    if (typeof provider !== 'string') return { kind: 'names-no-provider' };
+    providers.push(provider);
+  }
+  return { kind: 'v1', providers };
 }
 /** Read only the canonical v2 provider map; v1 documents must be converted by the Anthropic path. */
 export function readPiOwnerProviders(path: string): JsonObject {
   if (!lstatPresent(path)) return {};
   const owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
   if (Object.prototype.hasOwnProperty.call(owner, 'providers') && owner.providers && typeof owner.providers === 'object' && !Array.isArray(owner.providers)) return owner.providers as JsonObject;
-  if (!Object.prototype.hasOwnProperty.call(owner, 'providers') && (Object.prototype.hasOwnProperty.call(owner, 'owner') || Object.prototype.hasOwnProperty.call(owner, 'accounts'))) throw new PiOwnerLegacyError();
+  if (!Object.prototype.hasOwnProperty.call(owner, 'providers') && (Object.prototype.hasOwnProperty.call(owner, 'owner') || Object.prototype.hasOwnProperty.call(owner, 'accounts'))) throw PiOwnerLegacyError.whereV2Expected();
   throw new Error('Pi owner file is malformed');
 }
 /** Whether a v1 owner record claims this provider. */
@@ -114,18 +139,34 @@ export interface WritePiOwnerEntryOptions {
   beforeLegacyUnlink?: () => void;
 }
 
-function legacyDocumentChangedDuringConversion(): Error {
-  return refusal('owner-file-orphan', 'legacy owner document changed during conversion; re-stage');
+export function ownerFileUnreadableAdvice(path: string): string {
+  return `owner-file-unreadable: QLB cannot read ${path} as an owner document; fix or remove it`;
 }
 
-function assertLegacyDocumentClaimsOnly(path: string, provider: string): void {
-  const owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
-  if (Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
-  const accounts = owner.accounts;
-  if (owner.owner !== 'qlb' || !Array.isArray(accounts) || accounts.some((account) => !account || typeof account !== 'object'
-    || Array.isArray(account) || (account as JsonObject).provider !== provider)) {
-    throw new PiOwnerLegacyError();
+export function ownerFileUnreadableError(path: string, cause?: unknown): Error {
+  return Object.assign(new Error(`${ownerFileUnreadableAdvice(path)}, then run the same command again`, { cause }), { code: 'owner-file-unreadable', exitCode: 3 });
+}
+
+function legacyDocumentChangedDuringConversion(): Error {
+  return Object.assign(refusal('owner-file-orphan', 'legacy owner document changed during conversion; roll back'), { next: 'rollback' });
+}
+
+function assertLegacyDocumentClaimsOnly(path: string, provider: string, v2: 'unwritten' | 'written'): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (cause) {
+    if (v2 === 'written' && cause instanceof SyntaxError) throw legacyDocumentChangedDuringConversion();
+    throw ownerFileUnreadableError(path, cause);
   }
+  const owner = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as JsonObject : null;
+  if (owner && Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
+  const accounts: LegacyOwnerAccounts = owner ? legacyOwnerAccounts(owner) : { kind: 'not-v1' };
+  if (accounts.kind !== 'v1' && v2 === 'written') throw legacyDocumentChangedDuringConversion();
+  if (accounts.kind === 'names-no-provider') throw PiOwnerLegacyError.namingNoProvider(path);
+  if (accounts.kind === 'not-v1') throw ownerFileUnreadableError(path);
+  const others = [...new Set(accounts.providers.filter((name) => name !== provider))];
+  if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
 }
 
 /** Atomic, caller-lock-protected mutation of the canonical v2 owner map. */
@@ -137,14 +178,14 @@ export function writePiOwnerEntry(
 ): void {
   const legacyPath = options.legacyDocumentPath ?? path;
   if (options.replaceLegacyDocument && lstatPresent(legacyPath)) {
-    assertLegacyDocumentClaimsOnly(legacyPath, provider);
+    assertLegacyDocumentClaimsOnly(legacyPath, provider, 'unwritten');
   }
   let current: JsonObject;
   try {
     current = readPiOwnerProviders(path);
   } catch (error) {
     if (!(error instanceof PiOwnerLegacyError) || !options.replaceLegacyDocument) throw error;
-    assertLegacyDocumentClaimsOnly(path, provider);
+    assertLegacyDocumentClaimsOnly(path, provider, 'unwritten');
     current = {};
   }
   const providers = { ...current };
@@ -157,7 +198,7 @@ export function writePiOwnerEntry(
     // The custom document may be outside the canonical-map lock. Re-read it
     // under the caller's auth lock so a concurrently published shared v2 map
     // is never mistaken for the v1 document selected before locking.
-    assertLegacyDocumentClaimsOnly(legacyPath, provider);
+    assertLegacyDocumentClaimsOnly(legacyPath, provider, 'written');
     // Accepted stable-namespace limit: Node has no descriptor-relative unlinkat.
     unlinkSync(legacyPath);
   }

@@ -429,8 +429,9 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       const nativeAfterCrash = readFileSync(h.authPath);
       const backupAfterCrash = readFileSync(piAuthBackupPath(h.authPath, 'xai'));
       const resumed = createSingleGrantMigration(h.store, h.kc, 'xai', h.authPath, h.ownerPath);
-      assert.throws(() => resumed.resume(), (error: Error & { exitCode?: unknown }) => {
-        assert.match(error.message, /native entry changed since stage; re-run stage/);
+      assert.throws(() => resumed.resume(), (error: Error & { exitCode?: unknown; next?: unknown }) => {
+        assert.equal(error.message, 'native entry changed since stage; roll back', 'TB-C7: names only the step that works once the claim exists');
+        assert.equal(error.next, 'rollback');
         assert.equal(error.exitCode, undefined, 'resume retains the commit refusal exit code');
         return true;
       });
@@ -451,10 +452,12 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       changed.xai = { ...changed.xai, refresh: 'xai-refreshed-after-stage-fake' };
       writeFileSync(h.authPath, JSON.stringify(changed, null, 2) + '\n');
       const authBefore = readFileSync(h.authPath);
-      assert.throws(() => h.mig.commit(), /native entry changed since stage/);
+      assert.throws(() => h.mig.commit(), (error: Error & { next?: unknown }) => error.message === 'native entry changed since stage; roll back' && error.next === 'rollback');
       assert.deepEqual(readFileSync(h.authPath), authBefore);
       assert.equal(existsSync(join(h.dir, 'qlb-owner.json')), false);
       assert.equal(keychainHas(h.kc, 'xai'), true);
+      assert.equal(h.mig.rollback().state, 'NATIVE', 'TB-C7: the advised rollback succeeds');
+      assert.deepEqual(readFileSync(h.authPath), authBefore, 'and keeps the refreshed Pi login');
     } finally { h.cleanup(); }
   });
 
@@ -481,7 +484,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       const row = h.store.getMigration('pi-xai')!;
       h.store.upsertMigration('pi-xai', 'VALIDATED', JSON.stringify({ ...JSON.parse(row.detail_json), commitGeneration: 0 }));
       writeFileSync(join(h.dir, 'qlb-owner.json'), JSON.stringify({ providers: { xai: { mode: 'qlb', since: 1 } } }) + '\n');
-      assert.notEqual(h.mig.status().resumeAction, 'invalid published owner; run `qlb migrate rollback`');
+      assert.notEqual(h.mig.status().resumeAction, 'invalid published owner; roll back');
       assert.equal(h.mig.commit().state, 'QLB_OWNED');
       assert.equal(isPiPlaceholder(JSON.parse(readFileSync(h.authPath, 'utf8')).xai), true);
       assert.equal(h.mig.resume().state, 'QLB_OWNED');
@@ -498,9 +501,13 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       native.xai = { ...FAKE_GRANTS.xai, refresh: 'xai-native-relogin-fake' };
       writeFileSync(h.authPath, JSON.stringify(native, null, 2) + '\n');
       const before = readFileSync(h.authPath);
-      assert.equal(h.mig.status().resumeAction, 'stale native writer: auth.json[xai] is not the placeholder; rollback or re-stage');
+      const status = h.mig.status();
+      assert.equal(status.resumeAction, 'stale native writer: auth.json[xai] is not the placeholder; roll back');
+      assert.equal(status.next, 'rollback');
       assert.equal(h.mig.resume().state, 'QLB_OWNED');
       assert.deepEqual(readFileSync(h.authPath), before);
+      assert.equal(h.mig.rollback().state, 'NATIVE', 'TB-C7: the advised rollback succeeds');
+      assert.deepEqual(readFileSync(h.authPath), before, 'and keeps the native re-login');
     } finally { h.cleanup(); }
   });
 
@@ -4321,7 +4328,8 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
 
       const status = h.mig.status();
 
-      assert.equal(status.resumeAction, 'hand-back complete, cleanup pending — run `qlb migrate resume`');
+      assert.equal(status.resumeAction, 'hand-back complete, cleanup pending; resume');
+      assert.equal(status.next, 'resume');
       assert.deepEqual(status.detail.handback, marker, 'status keeps the durable marker fields intact');
       assert.deepEqual(status.handback, {
         ...marker,

@@ -489,7 +489,7 @@ describe('pre-commit rollback keeps the staged copy when Pi no longer holds a lo
     await stageAndRehearse(f.migration('xai'));
     writeAuthEntry(f, 'xai', nativeGrant('xai', 'relogin'));
 
-    assert.match(refusal(() => f.migration('xai').commit()).message, /^native entry changed since stage; re-run stage$/);
+    assert.match(refusal(() => f.migration('xai').commit()).message, /^native entry changed since stage; roll back$/);
     assert.equal(f.migration('xai').rollback().state, 'NATIVE');
     assert.equal(readItem(destination('xai')), undefined);
   });
