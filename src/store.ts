@@ -6,6 +6,7 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { LATEST_CLAUDE_REFRESH_SQL } from './claude-login-expiry';
 import { assertStoredReloginFields, isReloginEvidenceClass, reloginDetailFingerprint, reloginDetailValue } from './relogin-fields';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -3644,6 +3645,11 @@ export class Store {
       row.evidence == null ? null : redactSecrets(row.evidence, []),
     );
     return Number(result.lastInsertRowid);
+  }
+
+  latestClaudeRefreshAt(accountId: string): number | null {
+    const row = this.db.prepare(LATEST_CLAUDE_REFRESH_SQL).get(accountId) as { ts: number | null } | undefined;
+    return row?.ts ?? null;
   }
 
   /** Read the immutable per-slot graph used by lineage-log.ts to prove successor order (S46). */

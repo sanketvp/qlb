@@ -1,6 +1,7 @@
 // Read-only Anthropic usage projection shared by auto, status, and doctor.
 
 import { DatabaseSync } from 'node:sqlite';
+import { CLAUDE_LOGIN_EXPIRED_KEY, CLAUDE_RELOGIN_STEP, type ExpiredClaudeLogin } from './claude-login-expiry';
 import { redactSecrets } from './redact';
 import { currentProviderObservation, failedProviderAttemptAfterReadings, PROVIDER_READING_MAX_AGE_MS } from './routing-authority';
 import type { AccountSnapshot, BucketReading, Confidence } from './types';
@@ -18,6 +19,8 @@ export interface AnthropicUsageSlot {
   threshold?: number | null;
   dead?: boolean;
   archivedAt?: number | null;
+  /** Set when `qlb auto` last excluded this slot's current credential for a passed login date. */
+  loginExpiredAt?: string;
 }
 
 export interface AnthropicStatusSnapshot extends AccountSnapshot {
@@ -219,6 +222,10 @@ export function anthropicStoreSnapshots(
           nowS,
         );
       }
+      if (slot.loginExpiredAt !== undefined) {
+        const error = `login expired ${slot.loginExpiredAt}; ${CLAUDE_RELOGIN_STEP} ${slot.accountId}`;
+        return statusSnapshot(slot, { accountId: slot.accountId, provider: 'anthropic', label, buckets: {}, error }, row, nowS);
+      }
       const stored = store.getAllSnapshots(slot.accountId);
       const observed = currentProviderObservation(stored);
       const buckets = projectAnthropicUsageReadings(observed, row, nowS);
@@ -262,6 +269,27 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === 'number' ? value : null;
 }
 
+/** The excluded logins `qlb auto` recorded; malformed entries are ignored. */
+function expiredLogins(db: DatabaseSync): Map<string, ExpiredClaudeLogin> {
+  const raw = (db.prepare('SELECT value FROM config WHERE key = ?').get(CLAUDE_LOGIN_EXPIRED_KEY) as { value?: unknown } | undefined)?.value;
+  const entries = new Map<string, ExpiredClaudeLogin>();
+  if (typeof raw !== 'string' || raw === '') return entries;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return entries; }
+  if (!Array.isArray(parsed)) return entries;
+  for (const item of parsed as Array<Record<string, unknown>>) {
+    if (typeof item?.accountId !== 'string' || typeof item.expiresAt !== 'string') continue;
+    if (item.fingerprint !== null && typeof item.fingerprint !== 'string') continue;
+    entries.set(item.accountId, { accountId: item.accountId, fingerprint: item.fingerprint, expiresAt: item.expiresAt });
+  }
+  return entries;
+}
+
+function loginExpiredAt(entries: Map<string, ExpiredClaudeLogin>, accountId: string, fingerprint: string | null): { loginExpiredAt?: string } {
+  const entry = entries.get(accountId);
+  return entry !== undefined && entry.fingerprint === fingerprint ? { loginExpiredAt: entry.expiresAt } : {};
+}
+
 function readOnlyStoreData(dbPath: string): {
   slots: AnthropicUsageSlot[];
   polls: Record<string, AnthropicUsagePollRow>;
@@ -286,8 +314,9 @@ function readOnlyStoreData(dbPath: string): {
         backoffUntil: numberOrNull(row.backoff_until), last429At: numberOrNull(row.last_429_at), heldUntil: numberOrNull(row.held_until),
       };
     }
-    const slots = db.prepare(`SELECT account_id, email, threshold, dead, archived_at
+    const slots = db.prepare(`SELECT account_id, email, threshold, dead, archived_at, fingerprint
       FROM claude_slots`).all() as Array<Record<string, unknown>>;
+    const loginExpired = expiredLogins(db);
     const snapshots = new Map<string, Record<string, BucketReading>>();
     const snapshotRows = db.prepare(`SELECT account_id, bucket, used_pct, used, limit_val, remaining,
       reset_at, fetched_at, source, confidence FROM snapshots`).all() as Array<Record<string, unknown>>;
@@ -315,6 +344,7 @@ function readOnlyStoreData(dbPath: string): {
         threshold: numberOrNull(row.threshold),
         dead: Number(row.dead) !== 0,
         archivedAt: numberOrNull(row.archived_at),
+        ...loginExpiredAt(loginExpired, String(row.account_id), typeof row.fingerprint === 'string' ? row.fingerprint : null),
       })),
       polls,
       snapshots,

@@ -8,6 +8,7 @@ import {
   type ParsedUsageResponse,
 } from '../anthropic-oauth';
 import { isWipedOauthBlob } from '../cc-classify';
+import { CLAUDE_LOGIN_EXPIRED_KEY, expiredClaudeLogin, type ExpiredClaudeLogin } from '../claude-login-expiry';
 import { consumeClaudeSlotOrStash, type ConsumeGateDeps, type StashAdoption } from '../cc-consume';
 import {
   cacheProfileVerdict,
@@ -432,6 +433,8 @@ export interface AnthropicTickDeps {
 export interface AnthropicTickResult {
   decision: AutoswitchDecision;
   switchResult?: ClaudeSwitchResult;
+  /** Inactive accounts this decision excluded because their stored login date passed. */
+  loginExpired?: Array<Pick<ExpiredClaudeLogin, 'accountId' | 'expiresAt'>>;
 }
 
 /** A credential-free breaker drill: its rows affect this decision only. */
@@ -478,7 +481,21 @@ function setOrDelete(store: Store, key: string, value: number | string | undefin
   store.setConfig(key, value === undefined ? '' : String(value));
 }
 
-function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
+/** Inactive live slots whose stored login date passed with no refresh after it. An unreadable slot is not proof. */
+async function expiredInactiveLogins(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now'>): Promise<ExpiredClaudeLogin[]> {
+  const activeId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
+  const expired: ExpiredClaudeLogin[] = [];
+  for (const slot of deps.slots.listSlots()) {
+    if (slot.dead || slot.archivedAt != null || slot.accountId === activeId) continue;
+    let credential: string;
+    try { credential = (await deps.slots.readSlot(slot.accountId, { cached: true })).credential; } catch { continue; }
+    const expiresAt = expiredClaudeLogin(credential, deps.now(), () => deps.store.latestClaudeRefreshAt(slot.accountId));
+    if (expiresAt !== null) expired.push({ accountId: slot.accountId, fingerprint: slot.fingerprint, expiresAt });
+  }
+  return expired;
+}
+
+function decisionInput(deps: AnthropicTickDeps, excluded: ReadonlySet<string> = new Set()): AutoswitchInput {
   const nowMs = deps.now();
   const nowS = Math.floor(nowMs / 1000);
   const settings = deps.store.getAutoswitchSettings();
@@ -494,7 +511,8 @@ function decisionInput(deps: AnthropicTickDeps): AutoswitchInput {
     && healthTickAt !== undefined
     && nowMs - healthTickAt >= 0
     && nowMs - healthTickAt <= 60 * 60_000;
-  const accounts = deps.accounts ?? freshAnthropicAccounts(slots, deps.store, polls, nowS, deps.models ?? []);
+  const accounts = (deps.accounts ?? freshAnthropicAccounts(slots, deps.store, polls, nowS, deps.models ?? []))
+    .map((account) => excluded.has(account.accountId) ? { ...account, dead: true } : account);
   // The switch journal's committed row is authoritative. The config value is
   // retained only for legacy/test rows that predate this reader.
   const lastSwitchAtMs = deps.store.latestCommittedAnthropicAutoswitchAt()
@@ -577,13 +595,17 @@ function persistTickState(store: Store, input: AutoswitchInput, decision: Autosw
  * by G8/G11; this function consumes only its supplied or stored readings.
  */
 export async function anthropicTick(deps: AnthropicTickDeps): Promise<AnthropicTickResult> {
-  const input = decisionInput(deps);
+  const expired = await expiredInactiveLogins(deps);
+  const input = decisionInput(deps, new Set(expired.map((item) => item.accountId)));
   const decision = decideAutoswitch(input);
-  if (deps.dryRun) return { decision };
+  const explained = expired.length === 0 ? {} : { loginExpired: expired.map(({ accountId, expiresAt }) => ({ accountId, expiresAt })) };
+  if (deps.dryRun) return { decision, ...explained };
 
+  const persisted = expired.length === 0 ? '' : JSON.stringify(expired);
+  if ((deps.store.getConfig(CLAUDE_LOGIN_EXPIRED_KEY) ?? '') !== persisted) deps.store.setConfig(CLAUDE_LOGIN_EXPIRED_KEY, persisted);
   if (decision.kind !== 'switch') {
     persistTickState(deps.store, input, decision, false);
-    return { decision };
+    return { decision, ...explained };
   }
 
   if (!deps.makeSwitchDeps) throw new Error('anthropic tick requires a fresh switch-dependency factory to execute a switch');
@@ -611,5 +633,5 @@ export async function anthropicTick(deps: AnthropicTickDeps): Promise<AnthropicT
   const switched = result.outcome === 'ok';
   persistTickState(deps.store, input, decision, switched,
     switched && result.switchId !== undefined ? deps.store.committedAnthropicSwitchAt(result.switchId) : undefined);
-  return { decision, switchResult: result };
+  return { decision, switchResult: result, ...explained };
 }

@@ -7,6 +7,7 @@ import { AGENT_TICK_KEY, agentTickValue } from './auto-agent-control';
 import { anthropicBreakerRowsDrill, anthropicTick, pollAnthropic, type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult } from './auto/anthropic';
 import { injectionDetail, type BreakerRowsInjection, type UsageInjection } from './fault-injection';
 import { claudePaths } from './cc-paths';
+import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
 import { claudeSwitchJournalPath } from './cc-switch-journal';
 import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
@@ -92,7 +93,13 @@ function redactedLog(log: (line: string) => void, line: string): void {
 }
 
 function decisionText(result: AnthropicTickResult): string {
-  const { decision, switchResult } = result;
+  const expired = result.loginExpired?.length
+    ? `; login expired: ${result.loginExpired.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ')}; ${CLAUDE_RELOGIN_STEP} <id>`
+    : '';
+  return `${tickDecisionText(result)}${expired}`;
+}
+
+function tickDecisionText({ decision, switchResult }: AnthropicTickResult): string {
   switch (decision.kind) {
     case 'switch':
       return switchResult && switchResult.outcome !== 'ok'

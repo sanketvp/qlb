@@ -15,6 +15,7 @@ import { defaultConfig } from '../src/config';
 import { platformKeychain } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { openStore, openStoreConnection } from '../src/store';
+import { DEFAULT_WHY_MODEL, explainWhy } from '../src/why';
 import { credential } from '../test-support/claude-fixtures';
 
 const NOW = 1_700_000_000_000;
@@ -183,6 +184,8 @@ describe('qlb auto and an inactive Claude login whose stored date has passed', (
       const row = () => readAnthropicStoreSnapshots(dbPath, NOW / 1000)?.snapshots.find((snap) => snap.accountId === 'expiry-expired');
       assert.match(row()?.error ?? '', /login expired 2023-11-14T\d\d:\d\d:\d\dZ/);
       assert.match(row()?.error ?? '', RELOGIN);
+      const why = explainWhy({ model: DEFAULT_WHY_MODEL, snapshots: readAnthropicStoreSnapshots(dbPath, NOW / 1000)!.snapshots });
+      assert.match(why.losers.find((loser) => loser.accountId === 'expiry-expired')?.detail ?? '', /login expired .*qlb claude add --replace expiry-expired/);
 
       await slots.writeSlot('expiry-expired', credential('expiry-expired-relogin', { expiresAt: NOW + 2 * HOUR }), { cause: 'fixture-relogin' });
       assert.equal(row()?.error, undefined);
