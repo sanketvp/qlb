@@ -64,6 +64,10 @@ export function sharedSingleGrantCoords(provider: SingleGrantKeychainProvider): 
   return { service: `qlb:${provider}:default`, account: 'qlb' };
 }
 
+export function keptCopyStashService(provider: SingleGrantKeychainProvider, cleanedAt: number): string {
+  return qlbKeychainService(provider, `kept:${new Date(cleanedAt).toISOString()}`);
+}
+
 /**
  * Resolves a durable single-grant journal account to its Keychain item.
  * Legacy accounts omit `keychain` and resolve as today's journal readers do

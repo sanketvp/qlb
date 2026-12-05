@@ -14,7 +14,7 @@ import { isNativeOpenRouterKeyNotFound, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService
 import { qlbHomeDir } from './home';
 import { isValidEntry } from './pi-handback-source';
 import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
-import { genericHoldsSharedItem, resolveSingleGrantKeychain, sharedSingleGrantCoords, singleJournalAccount } from './single-grant-ownership';
+import { genericHoldsSharedItem, keptCopyStashService, resolveSingleGrantKeychain, sharedSingleGrantCoords, singleJournalAccount } from './single-grant-ownership';
 import type { Store } from './store';
 
 export const PI_SINGLE_PROVIDERS = ['xai', 'kimi-coding', 'openrouter'] as const;
@@ -528,7 +528,7 @@ function stashKeptGenericCopy(
   if (typeof rollback.cleanedAt !== 'number' || !Number.isFinite(rollback.cleanedAt)) {
     throw new Error('generic migration lastRollback cleanedAt is invalid');
   }
-  const stashService = qlbKeychainService(provider, `kept:${new Date(rollback.cleanedAt).toISOString()}`);
+  const stashService = keptCopyStashService(provider, rollback.cleanedAt);
   if (readKeychainItem(deps, stashService, QLB_KEYCHAIN_ACCOUNT) !== undefined) return;
   const kept = readKeychainItem(deps, shared.service, shared.account);
   if (kept === undefined) return;

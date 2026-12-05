@@ -255,14 +255,14 @@ describe('TB-A2: Pi provider rollback drill', () => {
     assertAnthropicUntouched();
   });
 
-  it('(j) stage overwrites an occupied QLB item and pre-commit rollback deletes it', async () => {
+  it('(j) stage refuses an occupied QLB item and leaves it unchanged', () => {
     const service = qlbKeychainService('xai', 'default');
-    platformKeychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ unrelated: 'pre-existing' }));
-    const migration = fx.migration('xai');
-    migration.stage();
-    assert.doesNotMatch(platformKeychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), /pre-existing/, 'stage overwrote it');
-    migration.rollback();
-    assert.throws(() => platformKeychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), 'pre-commit rollback deleted it');
+    const foreign = JSON.stringify({ unrelated: 'pre-existing' });
+    platformKeychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, foreign);
+    const refused = refusal(() => fx.migration('xai').stage());
+    assert.match(refused.message, /^destination-occupied: /);
+    assert.equal(refused.exitCode, 3);
+    assert.equal(platformKeychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), foreign, 'stage left it unchanged');
     assert.equal(existsSync(piAuthBackupPath(fx.authJsonPath, 'xai')), false);
     assertAnthropicUntouched();
   });

@@ -79,9 +79,19 @@ export function codexAuthPathSetting(env: NodeJS.ProcessEnv): string {
   return env.CODEX_HOME ? 'CODEX_HOME' : CONFIG_ENV_VARS.codexAuthJsonPath;
 }
 
+function isPathField(field: ConfigField): boolean {
+  return field.endsWith('Path') || field.endsWith('File') || field.endsWith('Dir');
+}
+
+const PATH_FLAGS = new Set(['--config', ...Object.entries(FIELD_META).filter(([field]) => isPathField(field as ConfigField)).map(([, meta]) => meta.flag)]);
+
+function homeRelative(value: string): boolean {
+  return value === '~' || value.startsWith('~/') || value.startsWith('~\\');
+}
+
 function expandPath(value: string, home: string): string {
   if (value === '~') return home;
-  if (value.startsWith('~/') || value.startsWith('~\\')) {
+  if (homeRelative(value)) {
     return join(home, value.slice(2));
   }
   return isAbsolute(value) ? value : resolve(value);
@@ -147,8 +157,8 @@ export function resolveConfig(options: ResolveConfigOptions = {}): QlbConfig {
       result[field] = raw;
       continue;
     }
-    const isPath = field.endsWith('Path') || field.endsWith('File') || field.endsWith('Dir');
-    if (isPath && raw !== '~' && !raw.startsWith('~/') && !raw.startsWith('~\\') && !isAbsolute(raw)) {
+    const isPath = isPathField(field);
+    if (isPath && !homeRelative(raw) && !isAbsolute(raw)) {
       // Resolved against this process's cwd; qlb-pi and other launchers may sit elsewhere.
       warn(`qlb: ${meta.env}/${meta.flag}/${field} '${raw}' is relative and resolves to ${resolve(raw)}; use an absolute path`);
     }
@@ -167,17 +177,29 @@ export function resolveConfig(options: ResolveConfigOptions = {}): QlbConfig {
   return result;
 }
 
-export function stripConfigArgs(argv: string[]): string[] {
+function partitionConfigArgs(argv: string[]): { configFlags: string[]; rest: string[] } {
   const flags = new Set(['--config', ...Object.values(FIELD_META).map((meta) => meta.flag)]);
-  const out = argv.slice(0, 2);
+  const configFlags: string[] = [];
+  const rest = argv.slice(0, 2);
   for (let i = 2; i < argv.length; i++) {
     if (flags.has(argv[i])) {
+      configFlags.push(...argv.slice(i, i + 2));
       i += 1;
       continue;
     }
-    out.push(argv[i]);
+    rest.push(argv[i]);
   }
-  return out;
+  return { configFlags, rest };
+}
+
+export function stripConfigArgs(argv: string[]): string[] {
+  return partitionConfigArgs(argv).rest;
+}
+
+export function configArgs(argv: string[]): string[] {
+  return partitionConfigArgs(argv).configFlags.map((word, i, flags) => (
+    i % 2 === 1 && PATH_FLAGS.has(flags[i - 1]) && !homeRelative(word) ? resolve(word) : word
+  ));
 }
 
 export const config = resolveConfig();
