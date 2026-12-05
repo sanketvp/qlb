@@ -17,7 +17,9 @@ import { codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { applyL13Step, readL13Launch, readL13StatusFacts, recordL13Launch } from '../src/codex-l13-store';
 import * as codexSessions from '../src/codex-sessions';
-import { codexHomeIdentity, installedCodexBinary, processLstart, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts } from '../src/codex-sessions';
+import {
+  codexHomeIdentity, installedCodexBinary, processLstart, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
+} from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { withCodexSwitchLocks } from '../src/codex-switch';
 import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
@@ -302,6 +304,9 @@ function codexDoc(user: string, account: string, times: DocTimes = {}): CodexAut
   };
 }
 
+/** A `ps` lookup that failed for a reason other than an absent pid, such as a fork that hit its process limit. */
+const psFailure = (): Error => Object.assign(new Error('ps: fork: Resource temporarily unavailable'), { code: 'EAGAIN' });
+
 function lstartOf(ms: number): string {
   const [weekday, day, month, year, time] = new Date(ms).toUTCString().replace(',', '').split(' ');
   return `${weekday} ${month} ${Number(day)} ${time} ${year}`;
@@ -326,6 +331,8 @@ interface Rig {
   launch: CodexPaneLaunch;
   /** Processes `ps` knows that are not Codex, such as the `qlb` that launched pane 1. */
   supervisors: Array<{ pid: number; lstart: string }>;
+  /** What `ps -p <pid> -o stat=,lstart=` answers instead of `S` and the start time: another state (`Z`), or a failure. */
+  ps: Map<number, string | Error>;
   setLaunch(launch: CodexPaneLaunch | null): void;
   launchRow(): CodexPaneLaunch | null;
   run(args: string[], overrides?: Partial<VerifyL13Deps>): Promise<number>;
@@ -378,6 +385,15 @@ function rig(at = T): Rig {
     pid: PANE, lstart: panes[0]!.lstart, exe: CODEX_BIN, codexHome, homeId: codexHomeIdentity(codexHome)!,
     parentPid: QLB_PARENT, parentLstart: supervisors[0]!.lstart, launchedAt: at - 10 * MIN, endedAt: null,
   };
+  const ps = new Map<number, string | Error>();
+  const runPs: PsRunner = async (_command, args) => {
+    const pid = Number(args[1]);
+    const answer = ps.get(pid);
+    if (answer instanceof Error) throw answer;
+    const known = [...panes, ...supervisors].find((process) => process.pid === pid);
+    if (known === undefined) throw Object.assign(new Error('ps: no such process'), { code: 1 });
+    return `${answer ?? 'S'}    ${known.lstart}\n`;
+  };
   const setLaunch = (row: CodexPaneLaunch | null): void => {
     if (row === null) sql("DELETE FROM config WHERE key = 'codex.l13Launch'");
     else recordL13Launch(config.dbPath, () => {}, row);
@@ -390,7 +406,7 @@ function rig(at = T): Rig {
     try { return (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null; } finally { db.close(); }
   };
   return {
-    root, dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql, launch, setLaunch, supervisors,
+    root, dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql, launch, setLaunch, supervisors, ps,
     config: readConfig,
     launchRow: () => {
       const db = openStoreConnection(config.dbPath, true);
@@ -409,7 +425,7 @@ function rig(at = T): Rig {
       newAttemptId: () => ids.shift() ?? randomBytes(16).toString('hex'),
       journalDir,
       listProcesses: async () => panes,
-      processLstart: async (pid) => [...panes, ...supervisors].find((known) => known.pid === pid)?.lstart ?? null,
+      sightProcess: (pid) => sightProcess(pid, { runPs }),
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
@@ -605,6 +621,8 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     ['when the launched Codex home was replaced by another directory', replaceHome],
     ['when the qlb that launched pane 1 is gone, so pane 1 runs unsupervised', (r: Rig) => { r.supervisors.length = 0; }],
     ['when the launching qlb\'s pid now names another process', (r: Rig) => { r.supervisors[0] = { pid: QLB_PARENT, lstart: lstartOf(T - MIN) }; }],
+    ['when the qlb that launched pane 1 exited and only its unreaped zombie remains', (r: Rig) => { r.ps.set(QLB_PARENT, 'Z'); }],
+    ['when pane 1 exited and only its unreaped zombie remains', (r: Rig) => { r.ps.set(PANE, 'Z'); }],
     ['when QLB now watches another Codex home', (r: Rig) => {
       const moved = `${r.codexHome}-moved`;
       mkdirSync(moved);
@@ -616,6 +634,15 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
       change(r);
       assert.equal(await r.run(['--begin']), 3);
       assert.match(stderrOf(r), /refused: a-session-unbound/);
+      assert.deepEqual(r.l13Keys(), {});
+    }));
+  }
+
+  for (const [who, pid, code] of [['the qlb that launched pane 1', QLB_PARENT, 'supervisor-unreadable'], ['pane 1', PANE, 'pane-unreadable']] as const) {
+    it(`--begin refuses ${code} and records nothing when ps cannot read ${who}`, async () => withRig(async (r) => {
+      r.ps.set(pid, psFailure());
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), new RegExp(`--begin refused: ${code}$`));
       assert.deepEqual(r.l13Keys(), {});
     }));
   }
@@ -787,6 +814,9 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
     ['the launched Codex home was replaced after --begin', replaceHome],
     ['a later launch row names another pane', (r: Rig) => r.setLaunch({ ...r.launch, pid: PANE + 1 })],
     ['the qlb that launched pane 1 is gone', (r: Rig) => { r.supervisors.length = 0; }],
+    ['the qlb that launched pane 1 exited and only its unreaped zombie remains', (r: Rig) => { r.ps.set(QLB_PARENT, 'Z'); }],
+    ['pane 1 exited and only its unreaped zombie remains', (r: Rig) => { r.ps.set(PANE, 'Z'); }],
+    ['pane 1 is gone, even while ps cannot read the qlb that launched it', (r: Rig) => { r.panes.length = 0; r.ps.set(QLB_PARENT, psFailure()); }],
   ] as const) {
     it(`--mark-message closes a-session-gone when ${name}`, async () => withRig(async (r) => {
       await begunAndSwitched(r);
@@ -795,6 +825,24 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
       assert.equal(await r.run(['--mark-message']), 1);
       assert.equal(r.out.at(-1), 'PROOF-GAP a-session-gone');
       assert.equal(r.config('codex.l13.lastClose'), `proof-gap:a-session-gone:${T + 31 * MIN}`);
+    }));
+  }
+
+  for (const [who, pid, code] of [['the qlb that launched pane 1', QLB_PARENT, 'supervisor-unreadable'], ['pane 1', PANE, 'pane-unreadable']] as const) {
+    it(`--mark-message refuses ${code}, keeps the attempt open and closes nothing when ps cannot read ${who}`, async () => withRig(async (r) => {
+      await begunAndSwitched(r);
+      r.ps.set(pid, psFailure());
+      r.clock.now = T + 31 * MIN;
+      const before = r.l13Keys();
+      r.out.length = 0;
+      assert.equal(await r.run(['--mark-message']), 3);
+      assert.match(stderrOf(r), new RegExp(`--mark-message refused: ${code}$`));
+      assert.deepEqual(r.out, [], 'no PROOF-GAP');
+      assert.deepEqual(r.l13Keys(), before);
+      assert.equal((await statusJson(r)).binding, 'unknown');
+      r.ps.delete(pid);
+      assert.equal(await r.run(['--mark-message']), 0, `${stderrOf(r)} (a retry once ps answers marks the message)`);
+      assert.equal(r.config('codex.l13.state'), 'message-marked');
     }));
   }
 
@@ -894,7 +942,15 @@ describe('CX7 qlb codex verify-l13 --status', () => {
     assert.deepEqual(report.session, { observation: 'unobserved', evidence: { status: 'unavailable', gaps: ['version-unpinned'] } });
   }));
 
-  it('--status names the pane binding launch-required, bound or gone, and writes nothing', async () => {
+  it('--status steps say to check again, not to launch, while the pane binding is unknown', async () => withRig(async (r) => {
+    r.ps.set(QLB_PARENT, psFailure());
+    const report = await statusJson(r);
+    assert.equal(report.binding, 'unknown');
+    assert.match(report.procedure.steps, /^ps could not read pane 1 or the qlb that launched it; run --status again/);
+    assert.doesNotMatch(report.procedure.steps, /--launch/);
+  }));
+
+  it('--status names the pane binding launch-required, bound, gone or unknown, and writes nothing', async () => {
     const launchedAt = new Date(T - 10 * MIN).toISOString();
     for (const [name, change, binding, endedAt] of [
       ['no launch row', (r: Rig) => r.setLaunch(null), 'launch-required', null],
@@ -904,6 +960,11 @@ describe('CX7 qlb codex verify-l13 --status', () => {
       ['pane 1\'s pid is gone', (r: Rig) => { r.panes.length = 0; }, 'gone', null],
       ['the launched Codex home was replaced', replaceHome, 'gone', null],
       ['the qlb that launched pane 1 is gone', (r: Rig) => { r.supervisors.length = 0; }, 'gone', null],
+      ['the qlb that launched pane 1 is an unreaped zombie', (r: Rig) => { r.ps.set(QLB_PARENT, 'Z'); }, 'gone', null],
+      ['pane 1 is an unreaped zombie', (r: Rig) => { r.ps.set(PANE, 'Z'); }, 'gone', null],
+      ['ps cannot read the qlb that launched pane 1', (r: Rig) => { r.ps.set(QLB_PARENT, psFailure()); }, 'unknown', null],
+      ['ps cannot read pane 1', (r: Rig) => { r.ps.set(PANE, psFailure()); }, 'unknown', null],
+      ['ps prints a state it cannot parse for pane 1', (r: Rig) => { r.ps.set(PANE, '?'); }, 'unknown', null],
       ['a launch row written before rows named their launching qlb', (r: Rig) => {
         const { parentPid: _pid, parentLstart: _lstart, ...older } = r.launch;
         r.sql("UPDATE config SET value = ? WHERE key = 'codex.l13Launch'", JSON.stringify(older));
@@ -1212,7 +1273,7 @@ async function withLaunchRig(body: (r: Rig, fake: FakeCodex, deps: Partial<Verif
     r.panes.length = 0;
     r.setLaunch(null);
     const fake = fakeCodex(r.root);
-    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), processLstart: (pid) => processLstart(pid) });
+    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), sightProcess: (pid) => sightProcess(pid) });
   }, at);
 }
 
@@ -1435,7 +1496,7 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
         setImmediate(() => pane.emit('spawn'));
         return pane as unknown as ChildProcess;
       },
-      processLstart: async (pid) => (pid === pane.pid ? null : processLstart(pid)),
+      sightProcess: async (pid) => (pid === pane.pid ? { state: 'unknown' } : sightProcess(pid)),
     });
     assert.equal(exit, 3);
     assert.match(stderrOf(r), new RegExp(`--launch refused: launch-failed \\(pid ${pane.pid} did not exit within 200 ms of SIGKILL\\)`));
@@ -1453,10 +1514,10 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
     const exit = await r.run(['--launch'], {
       ...deps,
       spawnPane: (binary, args, env) => (child = spawn(binary, [...args], { env, stdio: 'ignore' })),
-      processLstart: async (pid) => {
-        if (pid === process.pid) return processLstart(pid);
+      sightProcess: async (pid) => {
+        if (pid === process.pid) return sightProcess(pid);
         if (child!.exitCode === null && child!.signalCode === null) await once(child!, 'exit');
-        return lstartOf(T);
+        return { state: 'running', lstart: lstartOf(T) };
       },
     });
     assert.equal(exit, 3);

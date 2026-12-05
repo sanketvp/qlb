@@ -17,8 +17,13 @@ import {
   inspectCodexProcess,
   installedCodexBinary,
   launchedHome,
+  launchLiveness,
+  livenessOf,
   list,
   provenLiveness,
+  sightProcess,
+  type LaunchSighting,
+  type Liveness,
   readCodexSessionBinding,
   trustedCodexBinary,
   codexPaneEnv,
@@ -1051,37 +1056,111 @@ describe('launchedHome', () => {
         homeId: codexHomeIdentity(home)!, parentPid: 4141, parentLstart: 'Wed Mar 5 11:49:00 2031', launchedAt: 1, endedAt: null,
       };
       const pane = { pid: 4242, lstart: launch.lstart };
-      const parent = { pid: 4141, lstart: launch.parentLstart };
-      assert.equal(launchedHome(launch, pane, home, parent), home);
-      assert.equal(launchedHome(null, pane, home, parent), null, 'no launch row');
-      assert.equal(launchedHome(launch, { ...pane, pid: 4243 }, home, parent), null, 'another pid');
-      assert.equal(launchedHome(launch, { ...pane, lstart: 'Wed Mar 5 11:55:00 2031' }, home, parent), null, 'the pid was reused');
-      assert.equal(launchedHome({ ...launch, endedAt: 2 }, pane, home, parent), null, 'the launched child exited');
-      assert.equal(launchedHome(launch, pane, join(root, 'other'), parent), null, 'QLB now watches another home');
-      assert.equal(launchedHome(launch, pane, home, null), null, 'the launching qlb was not observed');
-      assert.equal(launchedHome(launch, pane, home, { ...parent, lstart: null }), null, 'the qlb that launched pane 1 is gone');
-      assert.equal(launchedHome(launch, pane, home, { ...parent, lstart: 'Wed Mar 5 11:58:00 2031' }), null, 'its pid now names another process');
-      assert.equal(launchedHome(launch, pane, home, { ...parent, pid: 4140 }), null, 'another process was observed');
+      const alive: LaunchSighting = { pane: 'alive', supervisor: 'alive' };
+      assert.equal(launchedHome(launch, pane, home, alive), home);
+      assert.equal(launchedHome(null, pane, home, alive), null, 'no launch row');
+      assert.equal(launchedHome(launch, { ...pane, pid: 4243 }, home, alive), null, 'another pid');
+      assert.equal(launchedHome(launch, { ...pane, lstart: 'Wed Mar 5 11:55:00 2031' }, home, alive), null, 'the pid was reused');
+      assert.equal(launchedHome({ ...launch, endedAt: 2 }, pane, home, alive), null, 'the launched child exited');
+      assert.equal(launchedHome(launch, pane, join(root, 'other'), alive), null, 'QLB now watches another home');
+      assert.equal(launchedHome(launch, pane, home, null), null, 'pane 1 and the qlb that launched it were not sighted');
+      for (const seen of [
+        { pane: 'alive', supervisor: 'exited' }, { pane: 'alive', supervisor: 'unknown' },
+        { pane: 'exited', supervisor: 'alive' }, { pane: 'unknown', supervisor: 'alive' },
+      ] as const) assert.equal(launchedHome(launch, pane, home, seen), null, `pane ${seen.pane}, launching qlb ${seen.supervisor}`);
       renameSync(home, join(root, 'old-watched'));
       mkdirSync(home);
-      assert.equal(launchedHome(launch, pane, home, parent), null, 'the home directory was replaced');
+      assert.equal(launchedHome(launch, pane, home, alive), null, 'the home directory was replaced');
       rmSync(home, { recursive: true });
-      assert.equal(launchedHome(launch, pane, home, parent), null, 'the home is gone');
+      assert.equal(launchedHome(launch, pane, home, alive), null, 'the home is gone');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 });
 
+describe('sightProcess', () => {
+  const fakePs = (answer: string | Error, calls: string[][] = []): PsRunner => async (command, args) => {
+    calls.push([command, ...args]);
+    if (answer instanceof Error) throw answer;
+    return answer;
+  };
+  const failed = (code: unknown): Error => Object.assign(new Error(`ps failed: ${String(code)}`), { code });
+
+  it('reads the state and start time of one pid in one ps call', async () => {
+    const calls: string[][] = [];
+    assert.deepEqual(await sightProcess(4242, { runPs: fakePs('Ss   Wed Mar  5 11:50:00 2031    \n', calls) }), { state: 'running', lstart: 'Wed Mar 5 11:50:00 2031' });
+    assert.deepEqual(calls, [['ps', '-p', '4242', '-o', 'stat=,lstart=']]);
+    for (const stat of ['R', 'S+', 'I', 'T', 'U', 'D', 'Ss<']) {
+      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'running', lstart: 'Wed Mar 5 11:50:00 2031' }, stat);
+    }
+  });
+
+  it('reads a zombie, which ps still shows with its start time, and an absent pid as exited', async () => {
+    for (const stat of ['Z', 'Z+', 'Zs']) {
+      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'exited' }, stat);
+    }
+    assert.deepEqual(await sightProcess(4242, { runPs: fakePs(failed(1)) }), { state: 'exited' }, 'ps -p exits 1 exactly when the pid is absent');
+  });
+
+  it('reads a failed lookup or output it cannot parse as unknown', async () => {
+    for (const error of [failed('EAGAIN'), failed(2), failed(undefined)]) {
+      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(error) }), { state: 'unknown' }, String((error as { code?: unknown }).code));
+    }
+    for (const output of ['', '\n', 'Ss\n', 'Wed Mar  5 11:50:00 2031\n', 'Q    Wed Mar  5 11:50:00 2031\n', '?    Wed Mar  5 11:50:00 2031\n',
+      'Ss   tomorrow\n', 'Ss   Wed Mar  5 11:50:00 2031\nSs   Wed Mar  5 11:50:00 2031\n', 'Ss   Thu Feb 30 11:50:00 2031\n']) {
+      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(output) }), { state: 'unknown' }, JSON.stringify(output));
+    }
+  });
+
+  it('reads a real child that exited unreaped as exited', async () => {
+    const holder = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const [chunk] = await once(holder.stdout, 'data') as [Buffer];
+      const zombie = Number(String(chunk).trim());
+      const deadline = Date.now() + 4_000;
+      let seen = await sightProcess(zombie);
+      while (seen.state === 'running' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        seen = await sightProcess(zombie);
+      }
+      assert.match(spawnSync('ps', ['-p', String(zombie), '-o', 'stat='], { encoding: 'utf8', env: { LC_ALL: 'C', PATH: '/usr/bin:/bin' } }).stdout, /^\s*Z/,
+        'ps still lists the child, as a zombie');
+      assert.deepEqual(seen, { state: 'exited' });
+    } finally {
+      holder.kill('SIGKILL');
+    }
+  });
+});
+
+describe('livenessOf and launchLiveness', () => {
+  it('names a recorded process alive only while ps shows that pid running with the recorded start time', () => {
+    const lstart = 'Wed Mar 5 11:50:00 2031';
+    assert.equal(livenessOf({ state: 'running', lstart }, lstart), 'alive');
+    assert.equal(livenessOf({ state: 'running', lstart: 'Wed Mar 5 11:51:00 2031' }, lstart), 'exited', 'the pid now names another process');
+    assert.equal(livenessOf({ state: 'exited' }, lstart), 'exited');
+    assert.equal(livenessOf({ state: 'unknown' }, lstart), 'unknown');
+  });
+
+  it('calls a launch exited when either process is confirmed gone, and unknown when neither is gone but one is unread', () => {
+    const cases: Array<[Liveness, Liveness, Liveness]> = [
+      ['alive', 'alive', 'alive'],
+      ['exited', 'alive', 'exited'], ['alive', 'exited', 'exited'], ['exited', 'unknown', 'exited'], ['unknown', 'exited', 'exited'],
+      ['alive', 'unknown', 'unknown'], ['unknown', 'alive', 'unknown'], ['unknown', 'unknown', 'unknown'],
+    ];
+    for (const [pane, supervisor, expected] of cases) assert.equal(launchLiveness({ pane, supervisor }), expected, `pane ${pane}, launching qlb ${supervisor}`);
+  });
+});
+
 describe('codexPaneEnv', () => {
-  it('drops every CODEX_, OPENAI_ and SPIFFE_ENDPOINT_SOCKET variable, keeps the rest, sets CODEX_HOME and leaves its input alone', () => {
+  it('drops every CODEX_, OPENAI_ and SPIFFE_ENDPOINT_SOCKET variable but the CA bundle, keeps the rest, sets CODEX_HOME and leaves its input alone', () => {
     const env = {
       PATH: '/fixture/bin', HOME: '/fixture/home', TERM: 'xterm-256color', CODEX_HOME: '/fixture/elsewhere', CODEX_ACCESS_TOKEN: 'fixture-token',
       CODEX_API_KEY: 'fixture-key', CODEX_SQLITE_HOME: '/fixture/sqlite', OPENAI_API_KEY: 'fixture-openai', OPENAI_SPIFFE_ID: 'fixture-spiffe',
-      SPIFFE_ENDPOINT_SOCKET: 'unix:///fixture.sock',
+      SPIFFE_ENDPOINT_SOCKET: 'unix:///fixture.sock', CODEX_CA_CERTIFICATE: '/fixture/ca.pem', CODEX_CA_CERTIFICATE_EXTRA: '/fixture/other.pem',
     };
     assert.deepEqual(codexPaneEnv(env, '/fixture/watched'), {
-      PATH: '/fixture/bin', HOME: '/fixture/home', TERM: 'xterm-256color', CODEX_HOME: '/fixture/watched',
+      PATH: '/fixture/bin', HOME: '/fixture/home', TERM: 'xterm-256color', CODEX_CA_CERTIFICATE: '/fixture/ca.pem', CODEX_HOME: '/fixture/watched',
     });
     assert.equal(env.CODEX_ACCESS_TOKEN, 'fixture-token');
   });
