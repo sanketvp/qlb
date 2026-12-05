@@ -3,7 +3,8 @@ import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
-import { text } from 'node:stream/consumers';
+import { buffer } from 'node:stream/consumers';
+import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync, type ZlibOptions } from 'node:zlib';
 
 import {
   ProperLockfileCompromised,
@@ -157,6 +158,31 @@ export class CodexRefreshNotSent extends Error {
 
 const REFRESH_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node' };
 
+const MAX_DECODED_REFRESH_BYTES = 1024 * 1024;
+
+function zlibWrapped(body: Buffer): boolean {
+  return body.length >= 2 && (body[0] & 0x0f) === 8 && ((body[0] << 8) | body[1]) % 31 === 0;
+}
+
+const DECODERS = new Map<string, (body: Buffer, options: ZlibOptions) => Buffer>([
+  ['gzip', gunzipSync],
+  ['x-gzip', gunzipSync],
+  ['deflate', (body, options) => (zlibWrapped(body) ? inflateSync : inflateRawSync)(body, options)],
+  ['br', brotliDecompressSync],
+]);
+
+/** A server may compress despite `accept-encoding: identity`; an unknown coding, a corrupt stream or an oversized result throws, so the spend stays held. */
+function decodedBody(raw: Buffer, contentEncoding: string | undefined): string {
+  const codings = (contentEncoding ?? '').split(',').map((coding) => coding.trim().toLowerCase()).filter((coding) => coding !== '' && coding !== 'identity');
+  let body = raw;
+  for (const coding of codings.reverse()) {
+    const decode = DECODERS.get(coding);
+    if (!decode) throw new Error('Codex refresh response has an unsupported Content-Encoding');
+    body = decode(body, { maxOutputLength: MAX_DECODED_REFRESH_BYTES });
+  }
+  return new TextDecoder().decode(body);
+}
+
 export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
   const url = new URL(request.url);
   const secure = url.protocol === 'https:';
@@ -170,7 +196,7 @@ export async function sendCodexRefresh(request: RequestDescription, deadlineMs =
       signal: AbortSignal.timeout(deadlineMs),
     }, (incoming) => {
       response = incoming;
-      text(incoming).then((body) => resolve({ status: incoming.statusCode ?? 0, body }), reject);
+      buffer(incoming).then((raw) => ({ status: incoming.statusCode ?? 0, body: decodedBody(raw, incoming.headers['content-encoding']) })).then(resolve, reject);
     });
     const fail = (error: unknown) => { if (!response?.complete) reject(connected ? error : new CodexRefreshNotSent()); };
     outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
