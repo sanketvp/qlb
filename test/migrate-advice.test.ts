@@ -63,7 +63,7 @@ async function refusedCli(argv: string[]): Promise<{ opts: MigrateOpts; message:
 }
 
 function migrateArgv(f: DrillFixture, sub: string, provider: OAuthProvider): string[] {
-  return ['migrate', sub, '--provider', provider, '--auth-json', f.authJsonPath, '--owner-file', f.ownerPath, '--db', f.dbPath];
+  return ['migrate', sub, '--provider', provider, '--pool-file', join(f.agentDir, 'anthropic-pool.json'), '--auth-json', f.authJsonPath, '--owner-file', f.ownerPath, '--db', f.dbPath];
 }
 
 const DELETION = /security\s+delete|delete-generic-password|\bdelete it\b|\brm\s/i;

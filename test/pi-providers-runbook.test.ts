@@ -759,7 +759,7 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
     const causes = [...routing.matchAll(/`([a-z]+(?:-[a-z]+)+)`/g)].map((match) => match[1]!);
     for (const expected of ['no-restore-source', 'native-entry-missing', 'native-entry-invalid', 'pi-auth-locked', 'keychain-unavailable', ...Object.keys(STAGE_GUARD_ROUTES)]) assert.ok(causes.includes(expected), expected);
     const source = ['migration.ts', 'pi-migrate.ts'].map((file) => readFileSync(join(__dirname, '..', '..', 'src', file), 'utf8')).join('\n');
-    for (const cause of causes) assert.match(source, new RegExp(`(?:new Error|stageRefusal)\\(\\s*['\`]${cause}['\`:]`), `${cause} is not a cause the code throws`);
+    for (const cause of causes) assert.match(source, new RegExp(`(?:new Error|stageRefusal|refusalWithNext)\\(\\s*['\`]${cause}['\`:]`), `${cause} is not a cause the code throws`);
   });
 
   it('keeps shell commands macOS-safe and value-free', () => {

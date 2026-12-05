@@ -441,16 +441,16 @@ describe('pre-commit rollback keeps the staged copy when Pi no longer holds a lo
         writeAuthEntry(f, provider, entry(f));
 
         const commit = refusal(() => f.migration(provider).commit());
-        assert.match(commit.message, new RegExp(`^native entry missing since stage: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
-        assert.ok(commit.message.includes(`then \`qlb migrate rollback --provider ${provider}\` or stage again`), commit.message);
+        assert.match(commit.message, new RegExp(`^pi-login-missing: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
+        assert.match(commit.message, /Nothing was changed\. .*then roll back$/, commit.message);
+        assert.equal(commit.exitCode, 3);
 
         const rollback = refusal(() => f.migration(provider).rollback());
         assert.match(rollback.message, new RegExp(`^pi-login-missing: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
         assert.ok(rollback.message.includes(`${destination(provider)} (account qlb)`), rollback.message);
         assert.equal(rollback.exitCode, 3);
         const resume = refusal(() => f.migration(provider).resume());
-        assert.match(resume.message, /^native entry missing since stage: /, 'resume of a staged VALIDATED migration goes forward to commit');
-        assert.ok(resume.message.includes(`then \`qlb migrate rollback --provider ${provider}\` or stage again`), resume.message);
+        assert.deepEqual(resume, commit, 'resume of a staged VALIDATED migration goes forward to commit and refuses the same way');
         assert.equal(readItem(destination(provider)), staged, 'the staged copy is kept');
         assert.equal(statusJson(f.migration(provider)).state, 'VALIDATED');
 

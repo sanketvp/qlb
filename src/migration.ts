@@ -541,6 +541,13 @@ function stageRefusal(message: string, cause?: unknown): Error {
   return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { exitCode: 3 });
 }
 
+/** The `qlb migrate` subcommand a refusal names; the CLI appends it with the caller's own flags. */
+export type MigrateNextStep = 'rollback' | 'resume';
+
+function refusalWithNext(message: string, next: MigrateNextStep, fields: { exitCode?: 3; code?: string } = {}): Error {
+  return Object.assign(new Error(message), fields, { next });
+}
+
 function parseDetail(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
   try {
@@ -1018,10 +1025,7 @@ export class Migration {
     // C1 must precede C2: otherwise a generic command could mistake its own
     // durable ownership evidence for a plain P7a-owned provider.
     if (committed || rollbackInProgress || handbackPending) {
-      throw Object.assign(
-        new Error(`dual-ownership: run \`qlb pi rollback ${this.provider}\` first, then \`qlb migrate rollback --provider ${this.provider}\``),
-        { exitCode: 3 },
-      );
+      throw refusalWithNext(`dual-ownership: run \`qlb pi rollback ${this.provider}\` first, then roll back`, 'rollback', { exitCode: 3 });
     }
     throw Object.assign(
       new Error(`owned-by-pi-migrate: run \`qlb pi rollback ${this.provider}\``),
@@ -1146,13 +1150,13 @@ export class Migration {
       }
     }
     if (isObjectRecord(detail.handback) && detail.handback.phase === 'cleanup-pending') {
-      throw new Error('handback-cleanup-pending: run `qlb migrate resume`');
+      throw refusalWithNext('handback-cleanup-pending: resume this migration', 'resume');
     }
     if (detail.intent === 'pre-commit-rollback') {
-      throw Object.assign(new Error('rollback-in-progress: run `qlb migrate resume`'), { exitCode: 3 });
+      throw refusalWithNext('rollback-in-progress: resume this migration', 'resume', { exitCode: 3 });
     }
     if (detail.intent === 'rollback' || Object.prototype.hasOwnProperty.call(detail, 'rollbackDecision')) {
-      throw Object.assign(new Error('rollback-in-progress: run `qlb migrate resume`'), { exitCode: 3 });
+      throw refusalWithNext('rollback-in-progress: resume this migration', 'resume', { exitCode: 3 });
     }
   }
 
@@ -1398,10 +1402,7 @@ export class Migration {
   }
 
   private poolNativeEntryChangedSinceStageError(): Error {
-    return Object.assign(
-      new Error('native entry changed since stage; run qlb migrate rollback --provider anthropic or re-stage'),
-      { exitCode: 3 },
-    );
+    return refusalWithNext('native entry changed since stage; re-stage, or roll back', 'rollback', { exitCode: 3 });
   }
 
   private poolProofUnavailable(): Error {
@@ -2365,7 +2366,7 @@ export class Migration {
     const native = auth[authKey];
     const gap = piLoginGap(native);
     if (gap !== null) {
-      throw new Error(`native entry missing since stage: Pi's auth.json has no usable ${authKey} login (${gap}). QLB's staged copy is now the only copy of that grant. Log in to Pi natively (pi --no-extensions, then /login), then \`qlb migrate rollback --provider ${this.provider}\` or stage again`);
+      throw this.piLoginMissing(authKey, gap, "QLB's staged copy");
     }
     if (!isObjectRecord(native) || typeof native.refresh !== 'string' || !stagedFingerprint
       || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
@@ -2775,17 +2776,11 @@ export class Migration {
   }
 
   private invalidStagingError(path: string): Error {
-    return Object.assign(
-      new Error(`cannot commit: invalid staging ${path}; run \`qlb migrate rollback\``),
-      { exitCode: 3 },
-    );
+    return refusalWithNext(`cannot commit: invalid staging ${path}; roll back`, 'rollback', { exitCode: 3 });
   }
 
   private invalidPublishedOwnerError(): Error {
-    return Object.assign(
-      new Error(`cannot commit: invalid published owner ${this.ownerFilePath}; run \`qlb migrate rollback\``),
-      { exitCode: 3 },
-    );
+    return refusalWithNext(`cannot commit: invalid published owner ${this.ownerFilePath}; roll back`, 'rollback', { exitCode: 3 });
   }
 
   /** C5 retries must re-check the post-rename destination before hygiene. */
@@ -3193,7 +3188,7 @@ export class Migration {
       const stash = this.keptCopyStash();
       if (stash === null) {
         throw stageRefusal(
-          `destination-occupied: the Keychain item ${coords.service} (account ${coords.account}) holds a credential this migration did not stage, and stage would overwrite it. Nothing was changed. Find out what wrote it; if it is not needed, delete it (macOS: \`security delete-generic-password -s ${coords.service} -a ${coords.account}\`), then run stage again.`,
+          `destination-occupied: the Keychain item ${coords.service} (account ${coords.account}) holds a credential this migration did not stage, and stage would overwrite it. Nothing was changed, and the item is kept. Do not delete the item: it can hold the only copy of a login. Stop and bring this message to the owner, who finds out what wrote it.`,
         );
       }
       this.stashKeptCopy(stash, existing, coords.service);
@@ -3383,11 +3378,15 @@ export class Migration {
   private assertPiStillHoldsLogin(authKey: string, staged: { coords: SingleGrantKeychainCoords; fingerprint: unknown }): void {
     const gap = piLoginGap(this.readSingleGrantAuth()[authKey]);
     if (gap === null) return;
-    const { service, account } = staged.coords;
-    const item = this.readStageItem(service, account);
+    const item = this.readStageItem(staged.coords.service, staged.coords.account);
     if (item === undefined || !holdsStagedCopy(item, staged.fingerprint, this.kind)) return;
-    throw Object.assign(
-      new Error(`pi-login-missing: Pi's auth.json has no usable ${authKey} login (${gap}), so the staged copy in ${service} (account ${account}) is the only copy of that grant. Nothing was changed. Log in to Pi natively (pi --no-extensions, then /login), then run rollback again.`),
+    throw this.piLoginMissing(authKey, gap, `the staged copy in ${staged.coords.service} (account ${staged.coords.account})`);
+  }
+
+  private piLoginMissing(authKey: string, gap: string, stagedCopy: string): Error {
+    return refusalWithNext(
+      `pi-login-missing: Pi's auth.json has no usable ${authKey} login (${gap}), so ${stagedCopy} is the only copy of that grant. Nothing was changed. Log in to Pi natively (pi --no-extensions, then /login), then roll back`,
+      'rollback',
       { exitCode: 3, code: 'pi-login-missing' },
     );
   }
@@ -3608,8 +3607,9 @@ export class Migration {
         });
       } catch (error) {
         if (error instanceof NoSingleGrantRestoreSourceError) {
-          throw Object.assign(
-            new Error('no-restore-source: log in to Pi natively (pi --no-extensions, then /login with a subscription; an API key is not enough), then resume this migration'),
+          throw refusalWithNext(
+            'no-restore-source: log in to Pi natively (pi --no-extensions, then /login with a subscription; an API key is not enough), then resume this migration',
+            'resume',
             { exitCode: 3, code: 'no-restore-source' },
           );
         }
