@@ -3130,6 +3130,8 @@ export class Store {
     via: 'switch' | 'journal';
     openSessionsJson: string;
     publishedAt: number | null;
+    /** The fingerprint of the grant this attempt put into auth.json; null when it published nothing. */
+    publishedFp: string | null;
     committedAt: number;
     detail?: string | null;
     outgoing: string;
@@ -3163,7 +3165,7 @@ export class Store {
         toAccount: input.toAccount,
         trigger: input.trigger,
         outcome: input.outcome,
-        stepsJson: JSON.stringify({ attempt: input.attempt, via: input.via }),
+        stepsJson: JSON.stringify({ attempt: input.attempt, via: input.via, publishedFp: input.publishedFp }),
         openSessionsJson: input.openSessionsJson,
         publishedAt: input.publishedAt,
         committedAt: input.committedAt,

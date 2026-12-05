@@ -1236,7 +1236,8 @@ export async function reconcileCodexRecoveryLocked(
     const setBy = liveSlot || effect.outcome === 'reverted-by-codex' ? 'adopt' : 'journal';
     deps.store.commitCodexSwitch({ now: deps.now(), accountId, setBy, fromAccount: journal.from, toAccount: journal.to,
       trigger: journal.trigger, outcome, attempt: journal.attemptId, via: 'journal', openSessionsJson: openSessionsJson(deps, journal.openSessions),
-      publishedAt: detail === 'not-published' ? null : journal.publishedAt, committedAt: deps.now(), detail,
+      publishedAt: detail === 'not-published' ? null : journal.publishedAt,
+      publishedFp: detail === 'not-published' ? null : journal.target.fingerprint, committedAt: deps.now(), detail,
       outgoing: journal.from, target: journal.to,
       observation: live ? { identity: liveIdentity, lineageFp: codexFingerprint(live) } : { identity: null, lineageFp: null },
       decision: { leftHeadroom: journal.decision?.leftHeadroom ?? null, leftRecoveryAt: journal.decision?.leftRecoveryAtMs ?? null,
@@ -1771,7 +1772,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
             assertHeld(); const now = deps.now();
             const id = deps.store.commitCodexSwitch({ now, accountId: input.target, setBy: input.trigger === 'manual' ? 'manual' : 'auto',
               fromAccount: input.target, toAccount: input.target, trigger: input.trigger, outcome: 'noop', attempt: deps.attempt,
-              via: 'switch', openSessionsJson: '[]', publishedAt: null, committedAt: now, outgoing: input.target, target: input.target,
+              via: 'switch', openSessionsJson: '[]', publishedAt: null, publishedFp: null, committedAt: now, outgoing: input.target, target: input.target,
               observation: { identity: input.target, lineageFp: codexFingerprint(outgoing.document) },
               decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null } });
             committed = withRecordedFrom({ outcome: 'noop', switchId: id, attemptId: deps.attempt }, input.target);
@@ -1894,7 +1895,8 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                 id = deps.store.commitCodexSwitch({ now, accountId, setBy, fromAccount: journal.from, toAccount: input.target,
                   trigger: input.trigger, outcome, attempt: deps.attempt, via: 'switch', openSessionsJson: openSessionsJson(deps, sessions),
                   // I11: a not-landed row is the Q1 marker, so it never carries a publish time.
-                  publishedAt: detail === 'not-published' ? null : publishedAt, committedAt: now, detail,
+                  publishedAt: detail === 'not-published' ? null : publishedAt,
+                  publishedFp: detail === 'not-published' ? null : journal.target.fingerprint, committedAt: now, detail,
                   outgoing: journal.from, target: input.target,
                   // The observation describes the document actually read: a not-landed
                   // row keeps C6-18's outgoing observation, and a wiped read is null/null
