@@ -10,11 +10,12 @@ import { runExecutingCommand } from '../src/app';
 import { runAuto } from '../src/auto';
 import { agentTickValue, drillLockPath, type LaunchctlExec } from '../src/auto-agent-control';
 import { anthropicBreakerRowsDrill, anthropicTick } from '../src/auto/anthropic';
+import { withClaudeSwitchLock } from '../src/cc-locks';
 import { SqliteClaudeSlotRepository, type ClaudeSlot, type ClaudeSlots } from '../src/cc-slots';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import lifecycleCommand, { createLifecycleCommand } from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
-import { RETIREMENT_IN_PROGRESS, beginCutover, markDrillBegan, phase, transition } from '../src/lifecycle';
+import { RETIREMENT_IN_PROGRESS, abortDrill, beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
 
@@ -206,6 +207,7 @@ function fixture(): Fixture {
     beginCutover(store, WALL0 - 2 * DAY);
     assert.equal(transition(store, 'cutover', WALL0 - DAY).ok, true);
   } finally { store.close(); }
+  sql(config.dbPath, 'UPDATE lifecycle SET cutover_at = ?, window_end = ?', WALL0 - DAY, WALL0 + 6 * DAY);
   const machine = new Machine(home, config.dbPath);
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -1223,6 +1225,101 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       assert.deepEqual(out.agent, { state: 'unloaded' });
       assert.equal(f.machine.count('bootstrap'), 0);
       assert.equal(row(f).drillBeganAt, began);
+    } finally { f.cleanup(); }
+  });
+});
+
+describe('T3: drill-begin marks its attempt under the Claude switch lock', () => {
+  const FAIL_STEP_8_STEPS = JSON.stringify({ failedStep: 8, started: [4, 5, 6, 7, 8], reversed: ['config', 7], notLanded: [], restoreFailures: [], cleanup: [] });
+
+  function recordFailStep8(f: Fixture, ts: number): number {
+    const store = openStore(f.dbPath);
+    try {
+      return store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', error: 'injected', stepsJson: FAIL_STEP_8_STEPS });
+    } finally { store.close(); }
+  }
+
+  function inStore<R>(f: Fixture, fn: (store: Store) => R): R {
+    const store = openStore(f.dbPath);
+    try { return fn(store); } finally { store.close(); }
+  }
+
+  function storedTs(f: Fixture, id: number): number {
+    const db = new DatabaseSync(f.dbPath, { readOnly: true });
+    try { return (db.prepare('SELECT ts FROM switch_log WHERE id = ?').get(id) as { ts: number }).ts; } finally { db.close(); }
+  }
+
+  function signal(): { promise: Promise<void>; resolve: () => void } {
+    let resolve!: () => void;
+    return { promise: new Promise<void>((settle) => { resolve = settle; }), resolve };
+  }
+
+  it('test 10: a fail-step-8 switch holding the lock across A\'s abort writes its row before B begins, and the row is not B\'s', async () => {
+    const f = fresh();
+    try {
+      inStore(f, (store) => assert.equal(markDrillBegan(store, f.machine.wall).ok, true));
+      const holding = signal();
+      const finish = signal();
+      let rowId = 0;
+      const switching = withClaudeSwitchLock(async () => {
+        holding.resolve();
+        await finish.promise;
+        rowId = recordFailStep8(f, f.machine.wall);
+        f.machine.wall += SECOND;
+      }, { home: f.home });
+      await holding.promise;
+      inStore(f, (store) => assert.equal(abortDrill(store, 'A', f.machine.wall).aborted, true));
+      const waiting = signal();
+      const withSwitchLock: typeof withClaudeSwitchLock = (fn, options) => {
+        waiting.resolve();
+        return withClaudeSwitchLock(fn, options);
+      };
+      const beginB = runAutoCommand(['drill-begin', '--json'], f.ctx, Object.assign(f.deps(), { withSwitchLock }));
+      await Promise.race([waiting.promise, beginB]);
+      f.machine.wall += 5 * SECOND;
+      finish.resolve();
+      await switching;
+      assert.equal(await beginB, 0, f.stderr.join('\n'));
+      assert.ok(row(f).drillBeganAt! > storedTs(f, rowId), 'beganAt is read after the switch lock is acquired');
+      assert.ok(inStore(f, (store) => markDrillDone(store, f.machine.wall).missing ?? []).includes('fail-step-8'));
+    } finally { f.cleanup(); }
+  });
+
+  it('test 12: a switch lock held past its timeout refuses switch-lock-held through recovery, with one bootstrap', async () => {
+    const f = fresh();
+    try {
+      const holding = signal();
+      const finish = signal();
+      const held = withClaudeSwitchLock(async () => {
+        holding.resolve();
+        await finish.promise;
+      }, { home: f.home });
+      await holding.promise;
+      const withSwitchLock: typeof withClaudeSwitchLock = (fn, options) => withClaudeSwitchLock(fn, { ...options, timeoutMs: 300 });
+      try {
+        assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, Object.assign(f.deps(), { withSwitchLock })), 3, f.stderr.join('\n'));
+      } finally {
+        finish.resolve();
+        await held;
+      }
+      const out = lastJson(f);
+      assert.deepEqual([out.code, out.agent.state], ['switch-lock-held', 'ready']);
+      assert.equal(f.machine.count('bootstrap'), 1);
+      assert.equal(row(f).drillBeganAt, null);
+      assert.equal(config(f, 'drill.attempt'), null);
+    } finally { f.cleanup(); }
+  });
+
+  it('test 13: with the clock held at T, A\'s rollback row written at T before B begins at T is not B\'s', async () => {
+    const f = fresh();
+    try {
+      const T = f.machine.wall;
+      inStore(f, (store) => assert.equal(markDrillBegan(store, T).ok, true));
+      await withClaudeSwitchLock(() => { recordFailStep8(f, T); }, { home: f.home });
+      inStore(f, (store) => assert.equal(abortDrill(store, 'A', T).aborted, true));
+      assert.equal(await begin(f), 0, f.stderr.join('\n'));
+      assert.equal(row(f).drillBeganAt, T);
+      assert.ok(inStore(f, (store) => markDrillDone(store, T).missing ?? []).includes('fail-step-8'));
     } finally { f.cleanup(); }
   });
 });
