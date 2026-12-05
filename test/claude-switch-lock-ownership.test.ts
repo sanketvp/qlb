@@ -535,6 +535,49 @@ describe('Claude switch lock ownership (L1)', () => {
     }
   });
 
+  it('a stash rescue whose lock is reclaimed during the re-read after adopting the identity stash records no spend hold and sends no second refresh', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-rescue-reread-lock-'));
+    const home = join(root, 'home');
+    const slots = new ClaudeSlots({ backend: new MockKeychain(), repository: new InMemoryClaudeSlotRepository(), stashDir: join(root, 'unclaimed'), now: () => NOW });
+    const spent = credential('spent', NOW - 1);
+    const identity = credential('identity', NOW - 1);
+    await slots.createSlot({ accountId: 'account-a', credential: spent, source: 'cswap-import' });
+    await slots.stashUnclaimed('fixture-stash', identity, undefined, 'account-a');
+    let adopted = false;
+    let successor: { release: () => Promise<void> } | undefined;
+    const adoptIdentityStash = slots.adoptIdentityStash.bind(slots);
+    slots.adoptIdentityStash = async (...args) => { await adoptIdentityStash(...args); adopted = true; };
+    const readSlot = slots.readSlot.bind(slots);
+    slots.readSlot = async (accountId, options) => {
+      if (adopted && successor === undefined) successor = await takeOverSwitchLock(home);
+      return readSlot(accountId, options);
+    };
+    let posts = 0;
+    try {
+      const result = await consumeClaudeSlotOrStash({
+        slots, now: () => NOW, stashTimestamp: () => 'fixture-stash-issued',
+        withConsumeLock: async (fn) => fn(),
+        withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home }),
+        postRefresh: async () => {
+          posts += 1;
+          return posts === 1
+            ? { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }
+            : { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+        },
+        loginExpired: () => false,
+        stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
+        withCredentialLocks: (fn) => fn(),
+      }, { accountId: 'account-a', snapshot: spent });
+      assert.equal(successor !== undefined, true, 'the takeover ran during the re-read under the rescue\'s switch lock');
+      assert.equal(result.kind, 'transient');
+      assert.equal(posts, 1, 'no refresh is sent after the lock is lost');
+      assert.equal((await slots.beginSpend('account-a', credentialLineage(identity)!, NOW)).kind, 'recorded', 'no spend hold was recorded under the lost lock');
+      assert.equal(existsSync(switchLockDir(home)), true);
+    } finally {
+      await successor?.release();
+    }
+  });
+
   it('an active-login refresh that loses the switch lock during a POST the server answers with the same refresh token leaves no spend hold', async () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-refresh-hold-lock-'));
     const env: NodeJS.ProcessEnv = { QLB_TEST_MODE: '1', HOME: home };
