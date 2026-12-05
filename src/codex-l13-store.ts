@@ -197,13 +197,16 @@ const WATCH_VERDICTS = new Set<CodexWatchVerdict | null>([
 
 function switchRowsSince(db: DatabaseSync, since: number): L13SwitchRow[] {
   const rows = db.prepare(`SELECT s.id, s.ts, s.published_at AS publishedAt, s.committed_at AS committedAt, s.trigger, s.outcome,
-      s.from_account AS "from", s.to_account AS "to", v.verdict
+      s.from_account AS "from", s.to_account AS "to", v.verdict,
+      CASE WHEN json_valid(s.steps_json) AND json_type(s.steps_json, '$.publishedFp') = 'text'
+        THEN json_extract(s.steps_json, '$.publishedFp') END AS publishedFp,
+      CASE WHEN json_valid(s.steps_json) AND json_type(s.steps_json, '$.adoptedExternal') = 'true' THEN 1 ELSE 0 END AS adoptedExternal
     FROM switch_log s LEFT JOIN codex_watch_verdicts v ON v.switch_id = s.id
     WHERE s.provider = 'openai-codex' AND (s.ts >= ? OR s.published_at >= ? OR s.committed_at >= ?)
-    ORDER BY s.id`).all(since, since, since) as Array<Omit<L13SwitchRow, 'publishedFp' | 'verdict'> & { verdict: string | null }>;
-  return rows.map(({ verdict, ...row }) => ({
+    ORDER BY s.id`).all(since, since, since) as Array<Omit<L13SwitchRow, 'verdict' | 'adoptedExternal'> & { verdict: string | null; adoptedExternal: number }>;
+  return rows.map(({ verdict, adoptedExternal, ...row }) => ({
     ...row,
-    publishedFp: null,
+    adoptedExternal: adoptedExternal === 1,
     verdict: WATCH_VERDICTS.has(verdict as CodexWatchVerdict) ? verdict as CodexWatchVerdict : null,
   }));
 }

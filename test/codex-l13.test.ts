@@ -37,16 +37,16 @@ const NOW = 1_085_000;
 
 const rowAB: L13SwitchRow = {
   id: 21, ts: 995_000, publishedAt: 994_000, committedAt: 995_000, trigger: 'manual', outcome: 'ok',
-  from: A, to: B, publishedFp: 'fp-b', verdict: 'confirmed',
+  from: A, to: B, publishedFp: 'fp-b', adoptedExternal: false, verdict: 'confirmed',
 };
 const rowBA: L13SwitchRow = {
   id: 22, ts: 1_076_000, publishedAt: 1_075_000, committedAt: 1_076_000, trigger: 'manual', outcome: 'ok',
-  from: B, to: A, publishedFp: FP_NEXT, verdict: 'confirmed',
+  from: B, to: A, publishedFp: FP_NEXT, adoptedExternal: false, verdict: 'confirmed',
 };
 const fenceCopy: L13SwitchRow = { ...rowAB, id: 23, ts: 1_035_000, committedAt: null, verdict: null };
 const revertRow = (ts: number): L13SwitchRow => ({
   id: 23, ts, publishedAt: null, committedAt: null, trigger: 'watch', outcome: 'reverted-by-codex',
-  from: B, to: A, publishedFp: null, verdict: null,
+  from: B, to: A, publishedFp: null, adoptedExternal: false, verdict: null,
 });
 
 const sample = (readStart: number, identity: string | null = B, valid = true): L13Sample => ({ readStart, readEnd: readStart + 500, valid, identity });
@@ -139,6 +139,7 @@ const receiptRows: [string, L13Attempt | null, L13Evidence, L13Outcome][] = [
   ['A\'s forced rotation after rowAB is not a rotation before the switch', refreshed(), evidence({ aLineageTs: [1_066_000] }), verified],
   ['proof-gap forced-refresh-not-rotated: no successor recorded', refreshed({ successorFp: null }), evidence(), gap('forced-refresh-not-rotated')],
   ['proof-gap forced-refresh-not-rotated: the successor is the predecessor', refreshed({ successorFp: FP_A }), evidence({ switches: [rowAB, { ...rowBA, publishedFp: FP_A }] }), gap('forced-refresh-not-rotated')],
+  ['proof-gap published-adopted-external: rowBA landed a Codex rewrite QLB adopted', refreshed(), evidence({ switches: [rowAB, { ...rowBA, adoptedExternal: true }] }), gap('published-adopted-external')],
   ['proof-gap published-not-successor: rowBA published another grant', refreshed(), evidence({ switches: [rowAB, { ...rowBA, publishedFp: 'fp-other' }] }), gap('published-not-successor')],
   ['proof-gap published-not-successor: rowBA recorded no fingerprint', refreshed(), evidence({ switches: [rowAB, { ...rowBA, publishedFp: null }] }), gap('published-not-successor')],
   ['proof-gap identity-unexpected: a sample inside I reads C', refreshed(), evidence({ samples: [...watched, sample(1_035_000, C)] }), gap('identity-unexpected')],

@@ -50,6 +50,8 @@ export interface L13SwitchRow {
   from: string | null;
   to: string;
   publishedFp: string | null;
+  /** The landed grant is a Codex rewrite QLB adopted, not the grant it journaled (CX3). */
+  adoptedExternal: boolean;
   verdict: CodexWatchVerdict | null;
 }
 
@@ -95,7 +97,7 @@ type L13DeadCode = 'invalid_grant' | 'http_401' | 'refresh_token_expired' | 'no_
 export type L13ProofGap =
   | 'interval-broken' | 'verdict-not-quiet' | `stop-evidence-${StopRule}` | 'order-violated'
   | 'a-session-stale' | 'a-session-unbound' | 'session-refusal-unobserved' | 'a-rotated-before-switch'
-  | 'forced-refresh-not-rotated' | 'published-not-successor' | 'identity-unexpected' | 'watcher-gap'
+  | 'forced-refresh-not-rotated' | 'published-adopted-external' | 'published-not-successor' | 'identity-unexpected' | 'watcher-gap'
   | 'pi-shares-grant' | `forced-refresh-dead-${L13DeadCode}` | 'a-spend-held' | 'a-lineage-changed'
   | 'successor-not-persisted' | 'a-slot-removed' | 'a-slot-malformed' | 'a-slot-split' | 'a-session-gone';
 
@@ -296,6 +298,7 @@ function receiptGap(attempt: RefreshedAttempt, evidence: L13Evidence, rowAB: L13
     && seen.grantFp === attempt.aLineageFp && attempt.aJwtExp < seen.at && seen.at < attempt.sentAt)) return 'session-refusal-unobserved';
   if (evidence.aLineageTs.some((ts) => attempt.beginAt <= ts && ts <= from)) return 'a-rotated-before-switch';
   if (attempt.successorFp === null || attempt.successorFp === attempt.aLineageFp) return 'forced-refresh-not-rotated';
+  if (ba.adoptedExternal) return 'published-adopted-external';
   if (ba.publishedFp !== attempt.successorFp) return 'published-not-successor';
   if (validInside(evidence.samples, from, to).some((sample) => sample.identity !== attempt.aSlot && sample.identity !== ab.to)) return 'identity-unexpected';
   if (!coverageOk(evidence.samples, from, to)) return 'watcher-gap';

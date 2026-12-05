@@ -1091,6 +1091,21 @@ function switchRefusal(deps: CodexSwitchDeps, input: SwitchCodexInput, reason: s
     stepsJson: JSON.stringify({ attempt: deps.attempt, via: 'switch' }), publishedAt: null });
   return switchResult(from, reason);
 }
+/**
+ * CX3: the grant an ok commit leaves live, read under the switch lock. An ok verdict already ties the target's
+ * SQLite head to auth.json (resolveRecoveryVerdict); the grant counts only when a fresh Keychain read holds it too.
+ */
+function landedTarget(
+  slots: Pick<CodexSlots, 'readSlot'>,
+  journal: Pick<CodexSwitchJournal, 'to' | 'target'>,
+  live: CodexAuthDocument | undefined,
+): { fp: string; adoptedExternal: boolean } | null {
+  if (!live) return null;
+  const fp = codexFingerprint(live);
+  let keychainFp: string | null;
+  try { keychainFp = codexFingerprint(slots.readSlot(journal.to, { fresh: true }).document); } catch { keychainFp = null; }
+  return keychainFp === fp ? { fp, adoptedExternal: fp !== journal.target.fingerprint } : null;
+}
 function openSessionsJson(deps: CodexSwitchDeps, sessions: CodexProcess[]): string {
   if (!deps.dbPath) return JSON.stringify(sessions);
   const history = readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir });
@@ -1236,7 +1251,8 @@ export async function reconcileCodexRecoveryLocked(
     const setBy = liveSlot || effect.outcome === 'reverted-by-codex' ? 'adopt' : 'journal';
     deps.store.commitCodexSwitch({ now: deps.now(), accountId, setBy, fromAccount: journal.from, toAccount: journal.to,
       trigger: journal.trigger, outcome, attempt: journal.attemptId, via: 'journal', openSessionsJson: openSessionsJson(deps, journal.openSessions),
-      publishedAt: detail === 'not-published' ? null : journal.publishedAt, committedAt: deps.now(), detail,
+      publishedAt: detail === 'not-published' ? null : journal.publishedAt,
+      published: outcome === 'ok' ? landedTarget(slots, journal, live) : null, committedAt: deps.now(), detail,
       outgoing: journal.from, target: journal.to,
       observation: live ? { identity: liveIdentity, lineageFp: codexFingerprint(live) } : { identity: null, lineageFp: null },
       decision: { leftHeadroom: journal.decision?.leftHeadroom ?? null, leftRecoveryAt: journal.decision?.leftRecoveryAtMs ?? null,
@@ -1771,7 +1787,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
             assertHeld(); const now = deps.now();
             const id = deps.store.commitCodexSwitch({ now, accountId: input.target, setBy: input.trigger === 'manual' ? 'manual' : 'auto',
               fromAccount: input.target, toAccount: input.target, trigger: input.trigger, outcome: 'noop', attempt: deps.attempt,
-              via: 'switch', openSessionsJson: '[]', publishedAt: null, committedAt: now, outgoing: input.target, target: input.target,
+              via: 'switch', openSessionsJson: '[]', publishedAt: null, published: null, committedAt: now, outgoing: input.target, target: input.target,
               observation: { identity: input.target, lineageFp: codexFingerprint(outgoing.document) },
               decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null } });
             committed = withRecordedFrom({ outcome: 'noop', switchId: id, attemptId: deps.attempt }, input.target);
@@ -1894,7 +1910,8 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                 id = deps.store.commitCodexSwitch({ now, accountId, setBy, fromAccount: journal.from, toAccount: input.target,
                   trigger: input.trigger, outcome, attempt: deps.attempt, via: 'switch', openSessionsJson: openSessionsJson(deps, sessions),
                   // I11: a not-landed row is the Q1 marker, so it never carries a publish time.
-                  publishedAt: detail === 'not-published' ? null : publishedAt, committedAt: now, detail,
+                  publishedAt: detail === 'not-published' ? null : publishedAt,
+                  published: outcome === 'ok' ? landedTarget(deps.slots!, journal, liveDocument) : null, committedAt: now, detail,
                   outgoing: journal.from, target: input.target,
                   // The observation describes the document actually read: a not-landed
                   // row keeps C6-18's outgoing observation, and a wiped read is null/null

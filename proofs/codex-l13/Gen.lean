@@ -26,7 +26,7 @@ private def rowJson (r : Row) : String := obj [
   ("trigger", q (if r.manual then "manual" else "proactive")),
   ("outcome", q (match r.outcome with | .ok => "ok" | .revertedByCodex => "reverted-by-codex" | .other => "failed")),
   ("from", opt num r.src), ("to", num r.dst), ("publishedFp", opt num r.publishedFp),
-  ("verdict", opt (q ∘ verdictName) r.verdict)]
+  ("adoptedExternal", jbool r.adoptedExternal), ("verdict", opt (q ∘ verdictName) r.verdict)]
 
 private def sampleJson (s : Sample) : String := obj [
   ("readStart", num s.readStart), ("readEnd", num s.readEnd), ("valid", jbool s.valid), ("identity", opt num s.identity)]
@@ -103,6 +103,7 @@ private def gapName : Gap → String
   | .sessionRefusalUnobserved => "session-refusal-unobserved"
   | .aRotatedBeforeSwitch => "a-rotated-before-switch"
   | .forcedRefreshNotRotated => "forced-refresh-not-rotated"
+  | .publishedAdoptedExternal => "published-adopted-external"
   | .publishedNotSuccessor => "published-not-successor"
   | .identityUnexpected => "identity-unexpected"
   | .watcherGap => "watcher-gap"
@@ -396,6 +397,7 @@ private def decideCases : List (String × Option Attempt × Evidence × Nat) :=
     ("successor is the predecessor", some (withRefresh markAt sendAt refreshAt (some fpA)), full, completeAt),
     ("rowBA published nothing recorded", a, withBA full { rowBA with publishedFp := none }, completeAt),
     ("rowBA published another grant", a, withBA full { rowBA with publishedFp := some 12 }, completeAt),
+    ("rowBA landed an adopted Codex rewrite", a, withBA full { rowBA with adoptedExternal := true }, completeAt),
     ("C sample inside I", a, { full with samples := full.samples ++ [sample 1035000 slotC] }, completeAt),
     ("identity-less sample inside I", a, { full with samples := full.samples ++ [{ sample 1035000 with identity := none }] }, completeAt),
     ("samples exactly 10 s apart", a, { full with samples := tenSecond }, completeAt),

@@ -3130,6 +3130,11 @@ export class Store {
     via: 'switch' | 'journal';
     openSessionsJson: string;
     publishedAt: number | null;
+    /**
+     * The grant proven live in auth.json and both copies of the target slot when an ok row commits, and
+     * whether it is a Codex rewrite QLB adopted instead of the grant it journaled. Null on every other row.
+     */
+    published: { fp: string; adoptedExternal: boolean } | null;
     committedAt: number;
     detail?: string | null;
     outgoing: string;
@@ -3163,7 +3168,8 @@ export class Store {
         toAccount: input.toAccount,
         trigger: input.trigger,
         outcome: input.outcome,
-        stepsJson: JSON.stringify({ attempt: input.attempt, via: input.via }),
+        stepsJson: JSON.stringify({ attempt: input.attempt, via: input.via, publishedFp: input.published?.fp ?? null,
+          ...(input.published?.adoptedExternal ? { adoptedExternal: true } : {}) }),
         openSessionsJson: input.openSessionsJson,
         publishedAt: input.publishedAt,
         committedAt: input.committedAt,

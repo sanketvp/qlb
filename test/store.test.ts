@@ -330,6 +330,7 @@ describe('Codex switch commit primitive', () => {
       via: 'switch' as const,
       openSessionsJson: '[{"pid":44}]',
       publishedAt: 900,
+      published: { fp: 'sha256:published-to', adoptedExternal: false } as { fp: string; adoptedExternal: boolean } | null,
       committedAt: 1_000,
       detail: 'verified',
       outgoing: 'from:account',
@@ -369,7 +370,7 @@ describe('Codex switch commit primitive', () => {
         { ...(commitDb(store).prepare('SELECT provider, from_account, to_account, trigger, outcome, steps_json, open_sessions_json, published_at, committed_at, detail FROM switch_log').get() as object) },
         {
           provider: 'openai-codex', from_account: 'from:account', to_account: 'to:account', trigger: 'proactive', outcome: 'ok',
-          steps_json: '{"attempt":"attempt-1","via":"switch"}', open_sessions_json: '[{"pid":44}]',
+          steps_json: '{"attempt":"attempt-1","via":"switch","publishedFp":"sha256:published-to"}', open_sessions_json: '[{"pid":44}]',
           published_at: 900, committed_at: 1_000, detail: 'verified',
         },
       );
@@ -511,7 +512,7 @@ describe('Codex switch commit primitive', () => {
       assert.deepEqual(store.findCommittedSwitchByAttempt('openai-codex', 'attempt-1'), {
         id, ts: 1_000, provider: 'openai-codex', fromAccount: 'from:account', toAccount: 'to:account',
         trigger: 'proactive', outcome: 'ok', detail: 'verified',
-        stepsJson: '{"attempt":"attempt-1","via":"switch"}', openSessionsJson: '[{"pid":44}]',
+        stepsJson: '{"attempt":"attempt-1","via":"switch","publishedFp":"sha256:published-to"}', openSessionsJson: '[{"pid":44}]',
         publishedAt: 900, committedAt: 1_000,
       });
       assert.equal(store.findCommittedSwitchByAttempt('openai-codex', 'missing'), null);
@@ -572,7 +573,7 @@ describe('Codex recovery fence resolution — C6-20', () => {
   function fenceFor(store: ReturnType<typeof openStore>) {
     const id = store.commitCodexSwitch({ now: 100, accountId: 'to:account', setBy: 'manual', fromAccount: 'from:account',
       toAccount: 'to:account', trigger: 'manual', outcome: 'ok', attempt: 'switch-attempt', via: 'switch', openSessionsJson: '[]',
-      publishedAt: 90, committedAt: 100, outgoing: 'from:account', target: 'to:account',
+      publishedAt: 90, published: { fp: 'to-fp', adoptedExternal: false }, committedAt: 100, outgoing: 'from:account', target: 'to:account',
       observation: { identity: 'to:account', lineageFp: 'to-fp' }, decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null } });
     return { v: 1 as const, switchId: id, attempt: 'fence-attempt', from: 'from:account', to: 'to:account', publishedAt: 90,
       reason: 'slot-split', involvedAccounts: ['from:account', 'to:account'], since: 101 };
