@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 
+import { applyBackupPrune, formatBytes, planBackupPrune, totalBytes } from '../backups';
 import { CodesignIncompleteError } from '../helper-signing';
+import { redactError } from '../redact';
 import { installRelease, ReleaseIntegrityError, releaseSourceDir } from '../release';
 import type { CommandContext, CommandDefinition } from '../registry';
 
@@ -9,6 +11,20 @@ export interface ReleaseCommandDeps {
   sourceDir: string;
   install: typeof installRelease;
   shaForSource: (sourceDir: string) => string;
+  prune?: (dbPath: string, ctx: CommandContext) => void;
+}
+
+export function pruneBackupsAfterInstall(dbPath: string, ctx: CommandContext, now: number = Date.now()): void {
+  const plan = planBackupPrune(dbPath, now);
+  if (plan.state === 'refused') {
+    ctx.stderr(`qlb release: installed, but backups were not pruned: ${plan.code}: ${plan.message}`);
+    return;
+  }
+  const { pruned, failed } = applyBackupPrune(plan);
+  if (pruned.length > 0) {
+    ctx.stdout(`pruned ${pruned.length} old database backups (${formatBytes(totalBytes(pruned))}) from ${plan.dir}`);
+  }
+  for (const { group, reason } of failed) ctx.stderr(`qlb release: backup ${group.name} was not pruned: ${reason}`);
 }
 
 function defaultShaForSource(sourceDir: string): string {
@@ -63,15 +79,15 @@ export async function runReleaseCommand(
     ctx.stderr('qlb release: expected install [--sha <sha>]');
     return 2;
   }
+  const dbPath = releaseDbPath(ctx);
   try {
     const result = await deps.install({
       sourceDir: deps.sourceDir,
       appDir: releaseAppDir(ctx),
       sha,
-      dbPath: releaseDbPath(ctx),
+      dbPath,
     });
     ctx.stdout(`installed ${sha} at ${result.releaseDir}`);
-    return 0;
   } catch (err) {
     if (err instanceof ReleaseIntegrityError || err instanceof CodesignIncompleteError) {
       ctx.stderr(`qlb release: ${err.message}`);
@@ -79,6 +95,12 @@ export async function runReleaseCommand(
     }
     throw err;
   }
+  try {
+    (deps.prune ?? pruneBackupsAfterInstall)(dbPath, ctx);
+  } catch (error) {
+    ctx.stderr(`qlb release: installed, but backups were not pruned: ${redactError(error, [])}`);
+  }
+  return 0;
 }
 
 const command: CommandDefinition = {

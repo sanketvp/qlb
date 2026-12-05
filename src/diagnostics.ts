@@ -104,6 +104,7 @@ import { claudeConfigPathCheck } from './checks/claude-config-path';
 import { claudeConfigFileCheck } from './checks/claude-config-file';
 import { claudeLocksCheck } from './checks/claude-locks';
 import { strayTempDirectories, strayTempsCheck } from './checks/fs-stray-temps';
+import { backupsCheck } from './checks/fs-backups';
 import { libsecretStashChecks } from './checks/stash-libsecret';
 import { stashRootFor } from './single-stash';
 import { appendHealthLog } from './health-log';
@@ -964,6 +965,7 @@ export async function doctorQlb(
       ],
       stashRoot: stashRootFor(qlbHomeDir()),
     }),
+    backupsCheck(config.dbPath, options.now?.() ?? Date.now()),
     autoBreakerCheck(config.dbPath, 'anthropic', lifecycle),
     autoParkedCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
     autoAgentCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
