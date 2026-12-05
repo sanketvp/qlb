@@ -445,6 +445,18 @@ const stderrOf = (r: Rig): string => r.err.join('\n');
 
 const nullFence = (r: Rig): void => r.sql("INSERT INTO config (key, value) VALUES ('codex.recoveryFence', NULL)");
 
+async function statusJson(r: Rig): Promise<Record<string, any>> {
+  r.out.length = 0;
+  assert.equal(await r.run(['--status', '--json']), 0, stderrOf(r));
+  return JSON.parse(r.out.at(-1)!) as Record<string, any>;
+}
+
+const replaceHome = (r: Rig): void => {
+  renameSync(r.codexHome, `${r.codexHome}.old`);
+  mkdirSync(r.codexHome);
+  writeFileSync(r.authPath, JSON.stringify(r.aDoc));
+};
+
 describe('CX7 qlb codex verify-l13 --begin', () => {
   it('--begin refuses flag-off', async () => withRig(async (r) => {
     assert.equal(await r.run(['--begin'], { flagEnabled: false }), 3);
@@ -823,18 +835,6 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
     assert.deepEqual(r.l13Keys(), before);
   }));
 });
-
-async function statusJson(r: Rig): Promise<Record<string, any>> {
-  r.out.length = 0;
-  assert.equal(await r.run(['--status', '--json']), 0, stderrOf(r));
-  return JSON.parse(r.out.at(-1)!) as Record<string, any>;
-}
-
-const replaceHome = (r: Rig): void => {
-  renameSync(r.codexHome, `${r.codexHome}.old`);
-  mkdirSync(r.codexHome);
-  writeFileSync(r.authPath, JSON.stringify(r.aDoc));
-};
 
 describe('CX7 qlb codex verify-l13 --status', () => {
   it('--status writes nothing', async () => withRig(async (r) => {

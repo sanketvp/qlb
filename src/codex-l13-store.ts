@@ -6,7 +6,7 @@ import {
   type L13SwitchRow, type L13Transport,
 } from './codex-l13';
 import { codexSpendHeld } from './codex-consume';
-import { startTime } from './codex-sessions';
+import { startTime, type CodexPaneLaunch } from './codex-sessions';
 import { codexStopStoreOn, readCodexLatch } from './codex-stop';
 import { codexRecoveryFenceState } from './codex-switch';
 import { codexSlotLineageChainsFrom } from './commands/codex-pi-sharing';
@@ -209,6 +209,7 @@ function switchRowsSince(db: DatabaseSync, since: number): L13SwitchRow[] {
 }
 
 export interface L13BeginStoreFacts {
+  launch: CodexPaneLaunch | null;
   activeLogin: string | null;
   aSlotFp: string | null;
   watchOpen: boolean;
@@ -251,6 +252,7 @@ function beginFacts(db: DatabaseSync, dbPath: string, journalDir: string): L13Be
   const aSlotFp = slotFingerprint(db, activeLogin);
   const read = reader(db);
   return {
+    launch: readL13Launch(db),
     activeLogin,
     aSlotFp,
     watchOpen: db.prepare('SELECT 1 FROM codex_watch LIMIT 1').get() !== undefined,
@@ -302,6 +304,7 @@ export function withL13Transaction<T>(
 
 export interface L13StatusStoreFacts {
   stored: L13Stored;
+  launch: CodexPaneLaunch | null;
   a: string | null;
   aSpendHeld: boolean;
   liveIdentity: string | null;
@@ -317,6 +320,7 @@ export function readL13StatusFacts(db: DatabaseSync, liveIdentity: string | null
     const aFp = slotFingerprint(db, a);
     return {
       stored,
+      launch: readL13Launch(db),
       a,
       aSpendHeld: a !== null && aFp !== null && codexSpendHeld(reader(db), a, aFp),
       liveIdentity,
@@ -326,5 +330,61 @@ export function readL13StatusFacts(db: DatabaseSync, liveIdentity: string | null
     };
   } finally {
     db.exec('ROLLBACK');
+  }
+}
+
+/** Outside `codex.l13.*`, which a new attempt clears: pane 1 outlives the attempts begun on it. */
+const LAUNCH_KEY = 'codex.l13Launch';
+
+function parseLaunch(value: string): CodexPaneLaunch | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (raw === null || typeof raw !== 'object') return null;
+  const { pid, lstart, exe, codexHome, homeId, launchedAt, endedAt } = raw as Record<keyof CodexPaneLaunch, unknown>;
+  const text = (field: unknown): field is string => typeof field === 'string' && field.length > 0;
+  const count = (field: unknown): field is number => Number.isSafeInteger(field) && (field as number) > 0;
+  return count(pid) && text(lstart) && text(exe) && text(codexHome) && text(homeId) && count(launchedAt) && (endedAt === null || count(endedAt))
+    ? { pid, lstart, exe, codexHome, homeId, launchedAt, endedAt }
+    : null;
+}
+
+/** The launch row; a malformed one binds nothing and reads as no launch, which a new `--launch` replaces. */
+export function readL13Launch(db: DatabaseSync): CodexPaneLaunch | null {
+  const value = reader(db)(LAUNCH_KEY);
+  return value === null ? null : parseLaunch(value);
+}
+
+/** Replaces the launch row while the caller holds the Codex switch lock. */
+export function recordL13Launch(dbPath: string, assertHeld: () => void, launch: CodexPaneLaunch): void {
+  const db = openStoreConnection(dbPath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+        .run(LAUNCH_KEY, JSON.stringify(launch));
+      assertHeld();
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/** Closes `launch` when its row is still the current one; a later launch's row is left alone. */
+export function closeL13Launch(dbPath: string, launch: CodexPaneLaunch, endedAt: number): boolean {
+  const db = openStoreConnection(dbPath);
+  try {
+    const closed = db.prepare('UPDATE config SET value = ? WHERE key = ? AND value = ?')
+      .run(JSON.stringify({ ...launch, endedAt }), LAUNCH_KEY, JSON.stringify(launch));
+    return closed.changes === 1;
+  } finally {
+    db.close();
   }
 }

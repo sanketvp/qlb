@@ -26,7 +26,7 @@ import {
   renewers,
   stillTheSameProcess,
   type CodexProcess,
-  type CodexProcessFacts,
+  type CodexSessionFacts,
   type CodexSwitchLogRow,
   type PsRunner,
 } from '../src/codex-sessions';
@@ -897,7 +897,7 @@ describe('Codex session process list and holder eras', () => {
 
 describe('Codex session binding (C9 pane 1)', () => {
   const expected = { codexBinary: '/install/codex/bin/codex', codexHome: '/home/watched/.codex' };
-  const bound: CodexProcessFacts = { exe: '/install/codex/bin/codex', args: ['--no-daemon'], codexHome: '/home/watched/.codex' };
+  const bound: CodexSessionFacts = { exe: '/install/codex/bin/codex', args: ['--no-daemon'], codexHome: '/home/watched/.codex' };
 
   it('is bound only when the binary, --no-daemon and the Codex home all match', () => {
     assert.equal(readCodexSessionBinding(bound, expected), 'bound');
