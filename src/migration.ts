@@ -2115,7 +2115,7 @@ export class Migration {
       && this.kind !== 'static-key'
       && state === 'VALIDATED'
       && !(this.kind === 'pool' && poolV2Owner)
-      && !this.revalidateAndSecureCommittedOwnerFile()
+      && !this.revalidateCommittedOwnerFile('validate-only')
     ) {
       resumeAction = 'invalid published owner; roll back';
       next = 'rollback';
@@ -3021,14 +3021,17 @@ export class Migration {
     if (
       this.kind !== 'static-key'
       && this.journalState() === 'VALIDATED'
-      && !this.revalidateAndSecureCommittedOwnerFile()
+      && !this.revalidateCommittedOwnerFile('harden')
     ) {
       throw this.invalidPublishedOwnerError();
     }
   }
 
-  /** Validate the durable claim actually published by this migration. */
-  private revalidateAndSecureCommittedOwnerFile(): boolean {
+  /**
+   * Validate the durable claim actually published by this migration. Only
+   * commit and resume harden it; `status` must stay read-only (P7g-5).
+   */
+  private revalidateCommittedOwnerFile(mode: 'validate-only' | 'harden'): boolean {
     if (this.ownerEntryPresentAt(this.ownerMapPath)) {
       // v2's durable claim is providers[provider], not a legacy sidecar.
       // writePiOwnerEntry already publishes this map atomically at mode 0600.
@@ -3040,11 +3043,11 @@ export class Migration {
         ? this.legacySidecarPath()
         : this.ownerFilePath;
     if (!legacyPath) return false;
-    return this.revalidateAndSecureLegacyOwnerFile(legacyPath);
+    return this.revalidateLegacyOwnerFile(legacyPath, mode);
   }
 
   /** Re-open a legacy v1 owner document by descriptor before hardening it. */
-  private revalidateAndSecureLegacyOwnerFile(path: string): boolean {
+  private revalidateLegacyOwnerFile(path: string, mode: 'validate-only' | 'harden'): boolean {
     try {
       // lstat distinguishes a symlink before open; O_NOFOLLOW closes the
       // remaining gap before fchmod operates on this descriptor.
@@ -3054,6 +3057,7 @@ export class Migration {
         if (!fstatSync(fd).isFile()) return false;
         const owner = validatedMigrationOwnerFile(JSON.parse(readFileSync(fd, 'utf8')) as unknown);
         if (!owner || !this.ownerFileMatchesJournal(owner)) return false;
+        if (mode === 'validate-only') return true;
         try {
           fchmodSync(fd, 0o600);
         } catch {
