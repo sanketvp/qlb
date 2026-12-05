@@ -73,6 +73,20 @@ function rows(store: ReturnType<typeof openStore>) {
 }
 
 describe('codex add', () => {
+  it('codex add --replace with a slot id containing whitespace exits 2 before the store opens', async () => {
+    for (const replace of [' a:b', 'a:b ', 'a: b', 'a:\tb']) {
+      const output: string[] = [];
+      const ctx = {
+        stdout: (line: string) => output.push(line), stderr: (line: string) => output.push(`stderr:${line}`),
+      } as unknown as CommandContext;
+      const unused = () => { throw new Error('dependency used'); };
+      assert.equal(await runCodexAddCommand(['--replace', replace], ctx, {
+        openStore: unused, add: unused, productionDeps: unused,
+      }), 2, JSON.stringify(replace));
+      assert.deepEqual(output, ['stderr:usage: qlb codex add [--replace <id>]']);
+    }
+  });
+
   it('codex add prints the rekey suffix', async () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-codex-add-command-'));
     const nativeAuthPath = join(home, 'native-auth.json');
