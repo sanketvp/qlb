@@ -2365,7 +2365,7 @@ export class Migration {
     const native = auth[authKey];
     const gap = piLoginGap(native);
     if (gap !== null) {
-      throw new Error(`native entry missing since stage: Pi's auth.json has no usable ${authKey} login (${gap}). QLB's staged copy is now the only copy of that grant. Log in to Pi natively (pi --no-extensions, then /login), then re-run stage`);
+      throw new Error(`native entry missing since stage: Pi's auth.json has no usable ${authKey} login (${gap}). QLB's staged copy is now the only copy of that grant. Log in to Pi natively (pi --no-extensions, then /login), then \`qlb migrate rollback --provider ${this.provider}\` or stage again`);
     }
     if (!isObjectRecord(native) || typeof native.refresh !== 'string' || !stagedFingerprint
       || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
@@ -2621,6 +2621,13 @@ export class Migration {
       throw new Error(`auth.json not found: ${this.poolFilePath}`);
     }
 
+    const gap = piLoginGap(this.readSingleGrantAuth()[keyName]);
+    if (gap !== null) {
+      throw Object.assign(
+        stageRefusal(`pi-login-missing: Pi's auth.json has no usable ${keyName} login (${gap}), so stage has nothing to copy. Nothing was changed. Log in to Pi natively (pi --no-extensions, then /login), then run stage again, or rollback to drop a copy staged earlier.`),
+        { code: 'pi-login-missing' },
+      );
+    }
     const raw = readFileSync(this.poolFilePath, 'utf8');
     const parsed = parseAuthJsonGrant(raw, keyName);
     const mtime = statSync(this.poolFilePath).mtimeMs;

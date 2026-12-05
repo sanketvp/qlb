@@ -1026,8 +1026,8 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       const legacy = legacyKmCoords(provider);
       const invalidAuthJson: Array<[string, string, RegExp]> = [
         ['not a JSON object', JSON.stringify('not an object'), /auth\.json is not a JSON object/],
-        ['no importable grant', '{}', /missing importable OAuth grant under key/],
-        ['no access and refresh', JSON.stringify({ [provider]: { type: 'oauth' } }), /is missing access\/refresh/],
+        ['no importable grant', '{}', /pi-login-missing: .*\(entry missing\)/],
+        ['no access and refresh', JSON.stringify({ [provider]: { type: 'oauth' } }), /pi-login-missing: .*\(refresh missing or empty\)/],
       ];
       for (const [name, authJson, expected] of invalidAuthJson) {
         const kc = new DeleteTrackingKeychain();
