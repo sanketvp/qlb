@@ -5112,6 +5112,18 @@ describe('a waiting stash and a held spend at switch time — CX16a (SAN-309)', 
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('a held target the freshen passes without a consume is refused target-spend-held under the lock', async () => {
+    const { h, run, posts } = heldTargetHarness('none');
+    try {
+      // The freshen returns go for the active login without consuming; only the check under the lock stands between it and a publish.
+      h.store.setActiveLogin('openai-codex', 'b:account', 'import', 1_700_000_000_000);
+      const result = await run();
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason }, { outcome: 'refused', reason: 'target-spend-held' });
+      assert.equal(posts(), 0);
+      assert.equal(codexIdentity(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument), 'a:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('a held target with no stashed successor is still refused spend-held, sends nothing and publishes nothing', async () => {
     const { h, run, posts } = heldTargetHarness('none');
     try {

@@ -1296,6 +1296,31 @@ describe('Codex stash ordering (Q32) and spend-row retention — CX16a', () => {
     });
   }
 
+  it('a kept answer issued before a later unanswered send does not release that send\'s spend row', async () => {
+    const h = managedFixture();
+    const account = h.plan.slotId;
+    let posts = 0;
+    const consumeAt = (minute: number, transport: Parameters<typeof consumeCodexSlot>[0]['transport']) => consumeCodexSlot({
+      accountId: account, snapshot: h.slots.readSlot(account, { fresh: true }).document, trigger: 'force', force: true,
+      slots: h.slots, store: h.store, holders: async () => [], now: () => issued(minute), transport,
+    });
+    try {
+      const unanswered = await consumeAt(1, async () => { posts += 1; throw new Error('connection reset after the send'); });
+      assert.equal(unanswered.status, 'spend-held');
+      // An overlapping consumer's kept answer to an earlier send lands only now.
+      await h.slots.stashUnclaimedDurably('earlier-kept-answer',
+        withLastRefresh(document('refresh-a', 'access-kept'), new Date(issued(0)).toISOString()), codexFingerprint(h.initial), account);
+
+      const adopted = await consumeAt(2, async () => { posts += 1; return rotated(); });
+      const after = await consumeAt(3, async () => { posts += 1; return rotated(); });
+
+      assert.deepEqual([adopted.status, after.status, posts], ['fresh', 'spend-held', 1]);
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
   it('prunes a spend row only once its token rotated and committed, keeping the predecessor and every unresolved spend', async () => {
     const h = managedFixture();
     const db = new DatabaseSync(h.store.dbPath);
