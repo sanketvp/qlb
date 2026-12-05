@@ -180,7 +180,7 @@ launchctl bootout gui/<uid>/com.modus.qlb-auto
 qlb migrate rollback --provider anthropic --confirm-real-cutover
 ```
 
-`launchctl bootout gui/<uid>/com.modus.qlb-auto` is the command in `src/commands/auto.ts` and `src/commands/undo-cswap.ts`. A job that is already gone makes `launchctl` exit 3; `qlb auto drill-begin` treats that status as stopped.
+`launchctl bootout gui/<uid>/com.modus.qlb-auto` is the command in `src/auto-agent-control.ts` and `src/commands/undo-cswap.ts`. A job that is already gone makes `launchctl` exit 3; `qlb auto drill-begin` treats that status as stopped.
 
 `qlb migrate rollback` on the live `~/.pi/agent/` files needs `--confirm-real-cutover` (exit 2 without it). `status` and `rollback` still run while consume is enabled. `stage`, `rehearse`, `commit`, and `resume` do not.
 

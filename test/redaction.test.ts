@@ -7,12 +7,13 @@ import {
   AC41_BODY, AC41_FIXTURES, leakedFixtures, runAutoThrownTick, runDoctorClaudeActive, runDoctorJournalInProgress, runDoctorSwitchJournal,
   runDoctorUndoIncomplete, runDoctorUndoLineage, runDoctorUnpersistedToken, runPoll4xx, runReportCutover, runStatusHistory, runSwitchStep7,
   AC41_STASH_ID, runDoctorAutoParked, runDoctorLoginExpiry, runDoctorStrayTemps, runDoctorUnclaimed, runDoctorVersionDrift,
-  runAutoResumeDrillBegin, runImportReconcile, runJournalResolve, runLifecycleDrillDone, runSentinelsRecord, runSwitchJournalFields,
+  runAutoDrillAbortBeginFailure, runAutoResumeDrillBegin, runImportReconcile, runJournalResolve, runLifecycleDrillDone, runSentinelsRecord, runSwitchJournalFields,
   runUndoRecordDrill,
   type DoctorArtifacts,
 } from './ac41-writer-scenarios';
 
 const REDACTED = '[redacted]';
+const AC41_INVENTORY_ROWS = 24;
 
 function fingerprint(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -519,8 +520,6 @@ describe('AC41 writer sweep', () => {
   });
 
   it('sweep: no fixture secret survives in any writer', async (t) => {
-    // Every inventory row runs as one named subtest; the parent checks at the end
-    // that all 23 AC41 inventory rows ran (HP-H3-12D completeness).
     const covered: number[] = [];
     const sweepRow = async (title: string, fn: () => Promise<void>): Promise<void> => {
       covered.push(Number(/^row (\d+) /.exec(title)?.[1]));
@@ -724,6 +723,22 @@ describe('AC41 writer sweep', () => {
       assertClean(artifacts);
     });
 
+    await sweepRow('row 24 auto drill-abort and drill-begin failure output (redaction proof)', async () => {
+      const artifacts = await runAutoDrillAbortBeginFailure();
+      assert.equal(artifacts.abortTextCode, '1');
+      assert.match(artifacts.abortTextStderr ?? '', /agent-not-ready/);
+      assert.equal(artifacts.abortJsonCode, '1');
+      const abort = JSON.parse(artifacts.abortJsonStdout ?? '') as { code: string; aborted: boolean; agent: { state: string } };
+      assert.deepEqual([abort.code, abort.aborted, abort.agent.state], ['agent-not-ready', false, 'probe-failed']);
+      assert.equal(JSON.parse(artifacts.storedAttempts ?? '[]').length, 1);
+      assert.equal(artifacts.beginJsonCode, '1');
+      const begin = JSON.parse(artifacts.beginJsonStdout ?? '') as { code: string; error: string; agent: { state: string } };
+      assert.deepEqual([begin.code, begin.agent.state], ['agent-not-ready', 'unloaded']);
+      assert.match(begin.error, /ac41-failure-pad/);
+      assert.equal(artifacts.storedDrillBeganAt, 'null');
+      assertClean(artifacts);
+    });
+
     await sweepRow('row 20 undo C-swap --dry-run --record-drill output (redaction proof)', async () => {
       const artifacts = await runUndoRecordDrill();
       assert.equal(artifacts.textCode, '0');
@@ -763,7 +778,7 @@ describe('AC41 writer sweep', () => {
       assertClean(artifacts);
     });
 
-    assert.deepEqual([...covered].sort((left, right) => left - right), Array.from({ length: 23 }, (_, index) => index + 1));
+    assert.deepEqual([...covered].sort((left, right) => left - right), Array.from({ length: AC41_INVENTORY_ROWS }, (_, index) => index + 1));
   });
 });
 

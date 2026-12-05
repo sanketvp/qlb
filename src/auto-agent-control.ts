@@ -1,6 +1,9 @@
-import { lstatSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
+import type { CswapLockRelease } from './cswap-agent';
 import { openStoreConnection, readConfig } from './store';
 
 export const AGENT_TICK_KEY = 'auto.agentTick';
@@ -70,9 +73,7 @@ export function probeAutoService(exec: LaunchctlExec, uid: number | undefined): 
   if (uid === undefined || uid === ROOT_UID) return { state: 'probe-failed' };
   let output: string | void;
   try {
-    output = exec('/bin/launchctl', ['print', `gui/${uid}/${AUTO_AGENT_LABEL}`], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
-    });
+    output = runLaunchctl(exec, ['print', `gui/${uid}/${AUTO_AGENT_LABEL}`]);
   } catch (error) {
     return (error as { status?: unknown } | null)?.status === NO_SUCH_SERVICE ? { state: 'unloaded' } : { state: 'probe-failed' };
   }
@@ -136,4 +137,113 @@ export function readAgentTick(dbPath: string): string | null {
   }
   const db = openStoreConnection(dbPath, true);
   try { return readConfig(db, AGENT_TICK_KEY); } finally { db.close(); }
+}
+
+export type AcquireFlock = (lockPath: string) => Promise<CswapLockRelease | null>;
+
+export interface AgentControlDeps {
+  exec?: LaunchctlExec;
+  now?: () => number;
+  monotonicNow?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface AgentClock {
+  now(): number;
+  monotonicNow(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+export function agentClock(deps: AgentControlDeps): AgentClock {
+  return {
+    now: deps.now ?? Date.now,
+    monotonicNow: deps.monotonicNow ?? (() => performance.now()),
+    sleep: deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
+  };
+}
+
+export function launchctlExec(env: NodeJS.ProcessEnv, exec: LaunchctlExec | undefined): LaunchctlExec | undefined {
+  return exec ?? (env.QLB_TEST_MODE === '1' ? undefined : execFileSync);
+}
+
+function runLaunchctl(exec: LaunchctlExec, args: string[]): string | void {
+  return exec('/bin/launchctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 });
+}
+
+function launchctlUid(): number {
+  return process.getuid?.() ?? ROOT_UID;
+}
+
+export function autoAgentPlistPath(env: NodeJS.ProcessEnv, home: string): string {
+  const base = env.QLB_TEST_MODE === '1' && env.QLB_HOME ? env.QLB_HOME : home;
+  return join(base, 'Library', 'LaunchAgents', `${AUTO_AGENT_LABEL}.plist`);
+}
+
+export function autoLockPath(home: string): string {
+  return join(home, '.qlb', 'locks', 'auto.lock');
+}
+
+export function drillLockPath(home: string): string {
+  return join(home, '.qlb', 'locks', 'drill.lock');
+}
+
+export async function tryAcquireDrillLock(home: string, acquireFlock: AcquireFlock): Promise<CswapLockRelease | null> {
+  const path = drillLockPath(home);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  return acquireFlock(path);
+}
+
+export type BootoutResult = { ok: true } | { ok: false; code: string };
+
+export function bootoutAutoAgent(exec: LaunchctlExec): BootoutResult {
+  try {
+    runLaunchctl(exec, ['bootout', `gui/${launchctlUid()}/${AUTO_AGENT_LABEL}`]);
+    return { ok: true };
+  } catch (error) {
+    const record = error as { code?: unknown; status?: unknown } | undefined;
+    const code = typeof record?.code === 'string' ? record.code : 'bootout-failed';
+    // execFileSync reports launchctl's status separately from its OS error
+    // code. A missing job is therefore status 3, not an ENOENT spawn failure.
+    if (code === 'ESRCH' || record?.status === 3) return { ok: true };
+    if (code === 'ETIMEDOUT') return { ok: false, code: 'bootout-timeout' };
+    return { ok: false, code };
+  }
+}
+
+/** Its exit status is not evidence either way (D25): an already-loaded service fails it, and readiness decides. */
+export function bootstrapAutoAgent(exec: LaunchctlExec, plistPath: string): void {
+  try { runLaunchctl(exec, ['bootstrap', `gui/${launchctlUid()}`, plistPath]); } catch {}
+}
+
+export function agentObserver(exec: LaunchctlExec, dbPath: string, clock: AgentClock): ObserveDeps & AgentClock {
+  return { probe: () => probeAutoService(exec, process.getuid?.()), readTick: () => readAgentTick(dbPath), ...clock };
+}
+
+export async function bootstrapAndObserve(exec: LaunchctlExec, plistPath: string, dbPath: string, clock: AgentClock): Promise<AgentState> {
+  const observer = agentObserver(exec, dbPath, clock);
+  const recordBeforeBootstrap = readStartRecord(observer.readTick);
+  bootstrapAutoAgent(exec, plistPath);
+  try {
+    return await waitForAgentReady(recordBeforeBootstrap, observer);
+  } catch {
+    return { state: 'probe-failed' };
+  }
+}
+
+export function observeAgentOnce(exec: LaunchctlExec, dbPath: string, clock: AgentClock): AgentState {
+  const observer = agentObserver(exec, dbPath, clock);
+  const record = readStartRecord(observer.readTick);
+  if (record.kind === 'unknown') return { state: 'probe-failed', reason: record.reason };
+  try {
+    return observeAgent(record.kind === 'tick' ? record.tick : null, observer);
+  } catch {
+    return { state: 'probe-failed' };
+  }
+}
+
+export function describeAgent(agent: AgentState): string {
+  if (agent.state === 'ready') return `agent ready: pid ${agent.pid}, ticked at ${new Date(agent.tickAt).toISOString()}`;
+  if (agent.state === 'loaded-unconfirmed' && agent.pid !== null) return `agent not ready: loaded-unconfirmed (pid ${agent.pid})`;
+  if (agent.state === 'probe-failed' && agent.reason !== undefined) return `agent not ready: probe-failed (${agent.reason})`;
+  return `agent not ready: ${agent.state}`;
 }

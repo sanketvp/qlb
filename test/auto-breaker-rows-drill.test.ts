@@ -9,7 +9,7 @@ import { runAuto, AutoAdmissionRefused } from '../src/auto';
 import { anthropicBreakerRowsDrill, anthropicTick } from '../src/auto/anthropic';
 import { SqliteClaudeSlotRepository, type ClaudeSlot } from '../src/cc-slots';
 import { defaultConfig } from '../src/config';
-import { beginCutover, transition } from '../src/lifecycle';
+import { beginCutover, drillAttemptId, phase, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
 
 const NOW = 1_700_000_000_000;
@@ -47,7 +47,7 @@ describe('auto breaker-rows fault drill', () => {
   it('commits only the three seed rows, one refusal, and one suspension in an immediate transaction', () => {
     const { root, store, slots } = fixture();
     try {
-      const result = anthropicBreakerRowsDrill({ store, slots, now: () => NOW });
+      const result = anthropicBreakerRowsDrill({ store, slots, now: () => NOW, drillAdmittedUnder: drillAttemptId(phase(store)) });
       assert.deepEqual(result.decision, {
         kind: 'stay', reason: 'breaker', unhealthyTicks: 3, suspendedUntilMs: NOW + 3_600_000,
       });
@@ -115,7 +115,7 @@ describe('auto breaker-rows fault drill', () => {
   it('excludes synthetic seeds from later normal breaker and cooldown clocks', async () => {
     const { root, store, slots } = fixture();
     try {
-      const drill = anthropicBreakerRowsDrill({ store, slots, now: () => NOW });
+      const drill = anthropicBreakerRowsDrill({ store, slots, now: () => NOW, drillAdmittedUnder: drillAttemptId(phase(store)) });
       assert.equal(drill.decision.kind, 'stay');
       assert.equal(drill.decision.reason, 'breaker');
       assert.equal(store.latestCommittedAnthropicAutoswitchAt(), undefined);
@@ -137,7 +137,7 @@ describe('auto breaker-rows fault drill', () => {
     const { root, config, store, slots } = fixture();
     let closed = false;
     try {
-      const drill = anthropicBreakerRowsDrill({ store, slots, now: () => NOW });
+      const drill = anthropicBreakerRowsDrill({ store, slots, now: () => NOW, drillAdmittedUnder: drillAttemptId(phase(store)) });
       assert.equal(drill.decision.kind, 'stay');
       assert.equal(drill.decision.reason, 'breaker');
       store.setConfig('auto.anthropic.suspendedUntil', '');

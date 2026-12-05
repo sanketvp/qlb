@@ -4,7 +4,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
 import { AGENT_TICK_KEY, agentTickValue } from './auto-agent-control';
-import { anthropicBreakerRowsDrill, anthropicTick, pollAnthropic, type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult } from './auto/anthropic';
+import {
+  anthropicBreakerRowsDrill, anthropicTick, pollAnthropic,
+  type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult, type BreakerRowsDrillResult,
+} from './auto/anthropic';
 import { injectionDetail, type BreakerRowsInjection, type UsageInjection } from './fault-injection';
 import { claudePaths } from './cc-paths';
 import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
@@ -18,7 +21,7 @@ import type { CswapProcess } from './cswap-processes';
 import { qlbHomeDir } from './home';
 import { reconcileClaudeSwitch } from './journal';
 import { platformKeychain } from './keychain';
-import { assertAdmitted, assertAdmittedInConnection, drillActive, type LifecycleResult } from './lifecycle';
+import { assertAdmitted, assertAdmittedInConnection, drillActive, drillAttemptId, type LifecycleResult } from './lifecycle';
 import { isInstanceOf, redactError, redactSecrets } from './redact';
 import {
   listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
@@ -57,8 +60,8 @@ export type LiveBinding = {
   reconcile(): Promise<void>;
   poll(inject?: UsageInjection): Promise<Awaited<ReturnType<typeof pollAnthropic>>>;
   tick(accounts: Awaited<ReturnType<typeof pollAnthropic>>, inject?: UsageInjection): Promise<AnthropicTickResult>;
-  /** Credential-free, no-poll breaker drill. */
-  breakerRowsDrill?(): Promise<AnthropicTickResult>;
+  /** Credential-free, no-poll breaker drill, admitted under the drill attempt `drillAdmittedUnder` (null outside a drill). */
+  breakerRowsDrill?(drillAdmittedUnder: string | null): Promise<BreakerRowsDrillResult>;
 };
 
 export type DryBinding = {
@@ -207,7 +210,9 @@ function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'ho
         injectionDetail: inject === undefined ? undefined : injectionDetail(inject),
       });
     },
-    breakerRowsDrill: async () => anthropicBreakerRowsDrill({ store, slots, now: deps.now, models: anthropicModelScope(store) }),
+    breakerRowsDrill: async (drillAdmittedUnder) => anthropicBreakerRowsDrill({
+      store, slots, now: deps.now, models: anthropicModelScope(store), drillAdmittedUnder,
+    }),
   };
 }
 
@@ -345,7 +350,8 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
           // and heartbeat writes. A journal means reconciliation might mutate.
           if (cswapAlive) throw new AutoAdmissionRefused('cswap-alive');
           if (!binding.breakerRowsDrill) throw new Error('breaker drill binding unavailable');
-          const tick = await binding.breakerRowsDrill();
+          const tick = await binding.breakerRowsDrill(drillAttemptId(admission.row));
+          if (tick.drillChanged) throw new AutoAdmissionRefused('drill-changed');
           if (tick.decision.kind !== 'stay' || tick.decision.reason !== 'breaker') {
             throw new AutoAdmissionRefused('drill-breaker-not-reached');
           }

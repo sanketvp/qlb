@@ -20,6 +20,9 @@ import {
   commitCutover,
   extendWindowInConnection,
   lifecycleCheck,
+  abortDrill,
+  admitBreakerRowsWrite,
+  drillAttemptId,
   markDrillBegan,
   markDrillDone,
   phase,
@@ -366,7 +369,10 @@ describe('lifecycle (AC49)', () => {
       for (const operation of ['gate', 'switch:manual', 'switch:auto', 'auto', 'report-cutover', 'claude-add', 'doctor', 'status', 'retire-cswap:resume'] as const) {
         assert.equal(assertAdmitted(store, operation).ok, true, operation);
       }
-      for (const operation of ['undo-cswap', 'undo-cswap:resume', 'pi-rollback', 'retire-cswap', 'pi-inventory-record', 'lifecycle-close'] as const) {
+      for (const operation of [
+        'undo-cswap', 'undo-cswap:resume', 'pi-rollback', 'retire-cswap', 'pi-inventory-record', 'lifecycle-close',
+        'auto:drill-begin', 'auto:drill-abort', 'lifecycle-drill-done',
+      ] as const) {
         assert.equal(assertAdmitted(store, operation).code, RETIREMENT_IN_PROGRESS, operation);
       }
     } finally { store.close(); }
@@ -880,6 +886,7 @@ describe('lifecycle (AC49)', () => {
       assert.equal(extendWindowInConnection(db, phase(store), initial).ok, true);
       assert.equal(phase(store).windowEnd, 1 + 14 * 24 * 60 * 60 * 1000);
       assert.equal(extendWindowInConnection(db, phase(store), initial).code, 'window-already-extended');
+      assert.equal(markDrillBegan(store, initial - 1).ok, true);
       store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
       store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
       store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
@@ -921,6 +928,7 @@ describe('lifecycle (AC49)', () => {
     try {
       beginCutover(store, 10);
       assert.equal(transition(store, 'cutover', 20).ok, true);
+      assert.equal(markDrillBegan(store, 25).ok, true);
       const before = phase(store);
       assert.deepEqual(markDrillDone(store, 30), {
         ok: false, code: 'drill-rows-missing', missing: ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'], row: before,
@@ -973,6 +981,166 @@ describe('lifecycle (AC49)', () => {
       const result = drillRowsPresent((store as unknown as { db: DatabaseSync }).db, 40, 60);
       assert.ok(!result.missing.includes('fail-step-8'));
       assert.ok(!result.missing.includes('breaker-rows'));
+    } finally { store.close(); }
+  });
+
+  it('auto:drill-abort is admitted only in cutover', () => {
+    for (const [state, rules] of Object.entries(PHASE_RULES)) {
+      assert.equal(rules.has('auto:drill-abort'), state === 'cutover', state);
+    }
+  });
+
+  function drillStore() {
+    const store = fixtureStore();
+    beginCutover(store, 10);
+    assert.equal(transition(store, 'cutover', 20).ok, true);
+    return store;
+  }
+
+  /** What the breaker-rows injection does during a drill: admit the write under the active drill, then write. */
+  function injectDrillSuspension(store: ReturnType<typeof openStore>, suspendedUntil: number): void {
+    assert.equal(admitBreakerRowsWrite(store, drillAttemptId(phase(store)), suspendedUntil), true);
+    store.setConfig('auto.anthropic.suspendedUntil', String(suspendedUntil));
+  }
+
+  function configRow(store: ReturnType<typeof openStore>, key: string): string | null {
+    return (store as unknown as { db: DatabaseSync }).db.prepare('SELECT value FROM config WHERE key = ?').get(key) === undefined
+      ? null : store.getConfig(key);
+  }
+
+  it('D26: markDrillBegan refuses drill-already-done and keeps the done drill', () => {
+    const store = drillStore();
+    try {
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
+      store.setConfig('drill.undoDryRunAt', '50');
+      assert.equal(markDrillDone(store, 60).ok, true);
+      const result = markDrillBegan(store, 70);
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'drill-already-done');
+      assert.equal(phase(store).drillBeganAt, 40);
+      assert.equal(phase(store).drillDoneAt, 60);
+    } finally { store.close(); }
+  });
+
+  it('D8: markDrillBegan records the breaker suspension and last resume as they were, absent included', () => {
+    const store = drillStore();
+    try {
+      store.setConfig('auto.anthropic.suspendedUntil', '');
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      assert.equal(store.getConfig('drill.preSuspendedUntil'), '""');
+      assert.equal(store.getConfig('drill.preLastResumeAt'), 'null');
+    } finally { store.close(); }
+  });
+
+  it('D8: abortDrill ends the attempt, restores both breaker keys and appends one aborted attempt', () => {
+    const store = drillStore();
+    try {
+      store.setConfig('auto.anthropic.suspendedUntil', '123');
+      store.setConfig('auto.anthropic.lastResumeAt', '456');
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      injectDrillSuspension(store, 999);
+      store.setConfig('auto.anthropic.lastResumeAt', '998');
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
+      const result = abortDrill(store, 'why', 60);
+      assert.equal(result.ok, true);
+      assert.equal(result.aborted, true);
+      assert.equal(phase(store).drillBeganAt, null);
+      assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), '123');
+      assert.equal(store.getConfig('auto.anthropic.lastResumeAt'), '456');
+      assert.equal(configRow(store, 'drill.preSuspendedUntil'), null);
+      assert.equal(configRow(store, 'drill.preLastResumeAt'), null);
+      assert.deepEqual(JSON.parse(store.getConfig('drill.attempts')!), [{
+        lifecycleId: phase(store).id, generation: 0, beganAt: 40, endedAt: 60, outcome: 'aborted', note: 'why', factsPresent: ['usage-5xx'],
+      }]);
+      const again = abortDrill(store, 'again', 70);
+      assert.equal(again.ok, true);
+      assert.equal(again.aborted, false);
+      assert.equal(JSON.parse(store.getConfig('drill.attempts')!).length, 1);
+    } finally { store.close(); }
+  });
+
+  it('D8: a pre-drill key that was absent is deleted on restore; an uncaptured one is left alone', () => {
+    const store = drillStore();
+    try {
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      injectDrillSuspension(store, 999);
+      store.setConfig('auto.anthropic.lastResumeAt', '998');
+      assert.equal(abortDrill(store, 'why', 60).ok, true);
+      assert.equal(configRow(store, 'auto.anthropic.suspendedUntil'), null);
+      assert.equal(configRow(store, 'auto.anthropic.lastResumeAt'), null);
+
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      db.prepare('UPDATE lifecycle SET drill_began_at = 80').run();
+      store.setConfig('auto.anthropic.suspendedUntil', '777');
+      store.setConfig('drill.preLastResumeAt', '{not json');
+      store.setConfig('auto.anthropic.lastResumeAt', '776');
+      assert.equal(abortDrill(store, 'old binary', 90).aborted, true);
+      assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), '777');
+      assert.equal(store.getConfig('auto.anthropic.lastResumeAt'), '776');
+    } finally { store.close(); }
+  });
+
+  it('D8: markDrillDone appends a done attempt and restores both breaker keys in its transaction', () => {
+    const store = drillStore();
+    try {
+      store.setConfig('auto.anthropic.lastResumeAt', '456');
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      injectDrillSuspension(store, 999);
+      store.setConfig('auto.anthropic.lastResumeAt', '998');
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
+      store.setConfig('drill.undoDryRunAt', '50');
+      assert.equal(markDrillDone(store, 60).ok, true);
+      assert.equal(configRow(store, 'auto.anthropic.suspendedUntil'), null);
+      assert.equal(store.getConfig('auto.anthropic.lastResumeAt'), '456');
+      assert.deepEqual(JSON.parse(store.getConfig('drill.attempts')!).map((attempt: { outcome: string; endedAt: number; note: unknown }) => [attempt.outcome, attempt.endedAt, attempt.note]), [['done', 60, null]]);
+    } finally { store.close(); }
+  });
+
+  it('markDrillDone with no active drill refuses drill-not-active and writes nothing', () => {
+    const store = drillStore();
+    try {
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
+      store.setConfig('drill.undoDryRunAt', '50');
+      assert.equal(markDrillDone(store, 60).ok, true);
+      store.setConfig('auto.anthropic.suspendedUntil', '999');
+      assert.equal(markDrillDone(store, 70).code, 'drill-not-active');
+      assert.equal(phase(store).drillDoneAt, 60);
+      assert.equal(JSON.parse(store.getConfig('drill.attempts')!).length, 1);
+      assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), '999');
+    } finally { store.close(); }
+  });
+
+  it('an unreadable drill.attempts is kept aside and the drill still ends', () => {
+    const store = drillStore();
+    try {
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      store.setConfig('drill.attempts', '{"not":"a list"}');
+      const result = abortDrill(store, 'why', 60);
+      assert.equal(result.aborted, true);
+      assert.equal(phase(store).drillBeganAt, null);
+      assert.equal(store.getConfig('drill.attempts.unreadable'), '{"not":"a list"}');
+      assert.deepEqual(JSON.parse(store.getConfig('drill.attempts')!).map((attempt: { outcome: string }) => attempt.outcome), ['aborted']);
+    } finally { store.close(); }
+  });
+
+  it('abortDrill outside cutover refuses and writes nothing', () => {
+    const store = drillStore();
+    try {
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      assert.equal(transition(store, 'undoing', 50).ok, true);
+      const result = abortDrill(store, 'why', 60);
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'undo-in-progress');
+      assert.equal(phase(store).drillBeganAt, 40);
+      assert.equal(configRow(store, 'drill.attempts'), null);
     } finally { store.close(); }
   });
 });

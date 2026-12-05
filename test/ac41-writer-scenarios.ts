@@ -25,9 +25,9 @@ import { createReportCutoverCommand, type ReportCutoverCommandDeps } from '../sr
 import { runAutoCommand } from '../src/commands/auto';
 import { createClaudeJournalResolveCommand } from '../src/commands/claude-journal-resolve';
 import importCswapCommand from '../src/commands/import-cswap';
-import lifecycleCommand from '../src/commands/lifecycle';
+import lifecycleCommand, { createLifecycleCommand } from '../src/commands/lifecycle';
 import { runUndoCswapCommand } from '../src/commands/undo-cswap';
-import { beginCutover, transition } from '../src/lifecycle';
+import { beginCutover, markDrillBegan, transition } from '../src/lifecycle';
 import { defaultConfig } from '../src/config';
 import { doctorQlb } from '../src/diagnostics';
 import { MockKeychain } from '../src/keychain';
@@ -512,7 +512,7 @@ export async function runAutoResumeDrillBegin(): Promise<ScenarioArtifacts> {
     const deps = {
       runAuto: async () => { throw new Error('not used'); },
       acquireFlock: async () => async () => {},
-      exec: () => { throw Object.assign(new Error(AC41_BODY), { status: 3 }); },
+      exec: (_file: string, args: string[]) => { throw Object.assign(new Error(AC41_BODY), { status: args[0] === 'print' ? 113 : 3 }); },
       now: () => 30,
     };
     mark();
@@ -536,12 +536,54 @@ export async function runLifecycleDrillDone(): Promise<ScenarioArtifacts> {
     const dbPath = join(home, 'qlb.db');
     const store = cutoverStore(dbPath);
     try {
+      if (!markDrillBegan(store, 22).ok) throw new Error('drill-begin refused in the row 19 fixture');
       store.recordSwitch({ ts: 25, provider: 'anthropic', toAccount: 'ac41', trigger: 'failover', outcome: 'refused', injected: true, detail: AC41_BODY, error: AC41_BODY });
     } finally { store.close(); }
     const { ctx, take } = commandContext(home, dbPath);
-    const text = take(await runExecutingCommand({ command: lifecycleCommand, args: ['drill-done'] }, ctx));
-    const json = take(await runExecutingCommand({ command: lifecycleCommand, args: ['drill-done', '--json'] }, ctx));
+    const command = createLifecycleCommand({
+      exec: () => { throw Object.assign(new Error(AC41_BODY), { status: 5 }); },
+      acquireFlock: async () => async () => {},
+    });
+    const text = take(await runExecutingCommand({ command, args: ['drill-done'] }, ctx));
+    const json = take(await runExecutingCommand({ command, args: ['drill-done', '--json'] }, ctx));
     return flatten({ text, json });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+export async function runAutoDrillAbortBeginFailure(): Promise<ScenarioArtifacts> {
+  const home = root('drill-abort');
+  try {
+    const dbPath = join(home, 'qlb.db');
+    const store = cutoverStore(dbPath);
+    try { markDrillBegan(store, 25); } finally { store.close(); }
+    const { ctx, take } = commandContext(home, dbPath);
+    let mono = 0;
+    let printStatus = 1;
+    const deps = {
+      runAuto: async () => { throw new Error('not used'); },
+      acquireFlock: async () => async () => {},
+      exec: (_file: string, args: string[]) => {
+        const status = args[0] === 'print' ? printStatus : args[0] === 'bootout' ? 3 : 5;
+        throw Object.assign(new Error(AC41_BODY), { status });
+      },
+      now: () => 30 + mono,
+      monotonicNow: () => mono,
+      sleep: async (ms: number) => { mono += ms; },
+    };
+    const abortText = take(await runAutoCommand(['drill-abort', '--note', 'ac41'], ctx, deps));
+    const abortJson = take(await runAutoCommand(['drill-abort', '--note', 'ac41', '--json'], ctx, deps));
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec(`CREATE TRIGGER ac41_drill BEFORE UPDATE OF drill_began_at ON lifecycle BEGIN SELECT RAISE(ABORT, '${AC41_BODY}'); END`);
+    } finally { writer.close(); }
+    printStatus = 113;
+    const beginJson = take(await runAutoCommand(['drill-begin', '--json'], ctx, deps));
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const attempts = (db.prepare("SELECT value FROM config WHERE key = 'drill.attempts'").get() as { value: string } | undefined)?.value ?? null;
+      const drillBeganAt = (db.prepare('SELECT drill_began_at AS value FROM lifecycle').get() as { value: number | null }).value;
+      return { ...flatten({ abortText, abortJson, beginJson }), storedAttempts: attempts, storedDrillBeganAt: String(drillBeganAt) };
+    } finally { db.close(); }
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 

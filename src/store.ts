@@ -3045,9 +3045,13 @@ export class Store {
     });
   }
 
-  /** Persist the breaker drill's synthetic evidence without touching credential state. */
-  recordAnthropicBreakerRowsDrill(input: { now: number; activeAccountId: string; suspendedUntil: number }): void {
-    this.runImmediate(() => {
+  /**
+   * Persist the breaker drill's synthetic evidence without touching credential state. `admit` runs first inside the
+   * same write transaction; when it returns false nothing is written and this returns false.
+   */
+  recordAnthropicBreakerRowsDrill(input: { now: number; activeAccountId: string; suspendedUntil: number }, admit: () => boolean): boolean {
+    return this.runImmediate(() => {
+      if (!admit()) return false;
       for (let offset = 3; offset > 0; offset -= 1) {
         const at = input.now - offset;
         this.recordSwitch({
@@ -3062,6 +3066,7 @@ export class Store {
         detail: 'fault-injection:breaker-rows',
       });
       this.setConfig('auto.anthropic.suspendedUntil', String(input.suspendedUntil));
+      return true;
     });
   }
 
