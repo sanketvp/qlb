@@ -1,13 +1,15 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type RequestListener } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { createServer as createNetServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
+import { createServer as createTlsServer } from 'node:tls';
 
 import { codexRefreshHoldCheck } from '../src/checks/codex-refresh-hold';
 import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
@@ -68,13 +70,19 @@ function track(server: Server): () => Promise<void> {
   };
 }
 
-async function tokenServer(answer: Answer, onPost?: () => void): Promise<TokenServer> {
+interface TlsFixture {
+  key: Buffer;
+  cert: Buffer;
+}
+
+async function tokenServer(answers: Answer | ((post: number) => Answer), onPost?: (listener: Server) => void, tls?: TlsFixture): Promise<TokenServer> {
   let posts = 0;
-  const server = createServer((request, response) => {
+  const handler: RequestListener = (request, response) => {
     request.resume();
     request.on('end', () => {
       posts += 1;
-      onPost?.();
+      onPost?.(server);
+      const answer = typeof answers === 'function' ? answers(posts) : answers;
       if (answer === 'silent') return;
       if (answer === 'drop') {
         request.socket.destroy();
@@ -87,11 +95,32 @@ async function tokenServer(answer: Answer, onPost?: () => void): Promise<TokenSe
       }
       response.writeHead(answer.status, { 'Content-Type': 'application/json' }).end(answer.body);
     });
-  });
+  };
+  const server = tls ? createHttpsServer(tls, handler) : createServer(handler);
   const close = track(server);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`;
-  return { url, transport: to(url, typeof answer === 'string' ? UNANSWERED_DEADLINE_MS : undefined), posts: () => posts, close };
+  const url = `${tls ? 'https' : 'http'}://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`;
+  return { url, transport: to(url, typeof answers === 'string' ? UNANSWERED_DEADLINE_MS : undefined), posts: () => posts, close };
+}
+
+function selfSignedCertificate(): TlsFixture {
+  const dir = mkdtempSync(join(tmpdir(), 'qlb-codex-tls-'));
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+      '-subj', '/CN=localhost', '-days', '1', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+    return { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withoutCertificateCheck<T>(work: () => Promise<T>): Promise<T> {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
+    return await work();
+  } finally {
+    delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  }
 }
 
 async function rawServer(onSocket: (socket: Socket) => void): Promise<{ url: (scheme: 'http' | 'https') => string; connections: () => number; close: () => Promise<void> }> {
@@ -428,6 +457,140 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
         }
       });
     }
+  });
+
+  describe('a refresh puts one POST on the wire', () => {
+    for (const [label, onPost] of [
+      ['the listener then stops accepting', (listener: Server) => { listener.close(); }],
+      ['a new connection would be granted', undefined],
+    ] as const) {
+      it(`a 421 is held and never sent again when ${label}`, async () => {
+        const h = harness();
+        const server = await tokenServer((post) => post === 1 ? { status: 421, body: '{}' } : { status: 200, body: GRANT }, onPost);
+        try {
+          assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+          assert.equal(server.posts(), 1);
+          assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+          assert.equal(server.posts(), 1);
+          assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    it('a listener that accepts and closes before reading is spend-held: the request bytes may have reached it', async () => {
+      const h = harness();
+      const server = await rawServer((socket) => socket.destroy());
+      try {
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal(server.connections(), 1);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('a TLS handshake still unfinished at the deadline is transient and the token is sent again', async () => {
+      const h = harness();
+      const stalled = await rawServer(() => undefined);
+      const granting = await tokenServer({ status: 200, body: GRANT });
+      try {
+        assert.equal((await within(h.consume(to(stalled.url('https'), UNANSWERED_DEADLINE_MS)))).status, 'transient');
+        assert.equal((await within(h.consume(granting.transport))).status, 'refreshed');
+        assert.equal(granting.posts(), 1);
+      } finally {
+        await stalled.close();
+        await granting.close();
+        h.close();
+      }
+    });
+
+    for (const [label, after] of [['keeps the connection open', () => undefined], ['closes the connection', (socket: Socket) => socket.end()]] as const) {
+      it(`a 101 answer that ${label} is spend-held by the deadline`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: fixture\r\n\r\n');
+            after(socket);
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+          assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+          assert.equal(server.connections(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    it('a later refresh in the same process opens its own connection, so a drop after its request is spend-held', async () => {
+      const h = harness();
+      const server = await tokenServer((post) => post === 1 ? { status: 200, body: GRANT } : 'drop');
+      try {
+        assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        assert.equal(server.posts(), 2);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    describe('over TLS', () => {
+      const certificate = selfSignedCertificate();
+
+      it('a 200 is refreshed with one POST', async () => {
+        const h = harness();
+        const server = await tokenServer({ status: 200, body: GRANT }, undefined, certificate);
+        try {
+          assert.equal((await withoutCertificateCheck(() => within(h.consume(server.transport)))).status, 'refreshed');
+          assert.equal(server.posts(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+
+      it('a connection dropped after the request is spend-held and not sent again', async () => {
+        const h = harness();
+        const server = await tokenServer('drop', undefined, certificate);
+        try {
+          await withoutCertificateCheck(async () => {
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+          });
+          assert.equal(server.posts(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+
+      it('a rejected certificate is transient and the listener receives no request byte', async () => {
+        const h = harness();
+        let received = 0;
+        const listener = createTlsServer(certificate, (socket) => {
+          socket.on('error', () => undefined);
+          socket.on('data', (chunk: Buffer) => { received += chunk.length; });
+        });
+        const close = track(listener);
+        await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+        try {
+          const url = `https://127.0.0.1:${(listener.address() as AddressInfo).port}/oauth/token`;
+          assert.equal((await within(h.consume(to(url)))).status, 'transient');
+          assert.equal(received, 0);
+        } finally {
+          await close();
+          h.close();
+        }
+      });
+    });
   });
 
   describe('callers', () => {
