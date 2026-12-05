@@ -1279,7 +1279,7 @@ test('T4b: the text header prints the generation and its start', async () => {
 test('T4b-6/7: a history the lifecycle row does not support refuses window-state-invalid and publishes nothing', async () => {
   const cases: Array<[string, unknown, number?, (number | null)?]> = [
     ['a generation out of order', [{ ...REPLACED_GEN0, generation: 1 }]],
-    ['a generation-0 start that is not cutover_at', [{ ...REPLACED_GEN0, start: CUTOVER_AT + 1 }]],
+    ['a generation-0 start that is not cutover_at', [{ ...REPLACED_GEN0, start: CUTOVER_AT - 3 * DAY, end: CUTOVER_AT + 4 * DAY, replacedAt: CUTOVER_AT + 4 * DAY + 1 }], CUTOVER_AT + 11 * DAY + 1],
     ['an end before its start', [{ ...REPLACED_GEN0, end: CUTOVER_AT - 1 }]],
     ['a replacement before the end', [{ ...REPLACED_GEN0, replacedAt: WINDOW_END - 1 }], WINDOW_END - 1 + 7 * DAY],
     ['two entries', [REPLACED_GEN0, { ...REPLACED_GEN0, generation: 1, start: GEN1_START, end: GEN1_END, replacedAt: GEN1_END + 1 }], GEN1_END + 1 + 7 * DAY],
