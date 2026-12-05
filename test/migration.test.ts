@@ -1665,3 +1665,52 @@ describe('TB-C7: each pool refusal names one step that works, and status names t
     }
   });
 });
+
+describe('TB-C8: a pool rolled back to NATIVE never reads as a stale native writer', () => {
+  const NATIVE = { type: 'oauth', access: 'native-c8-access', refresh: 'native-c8-refresh', expires: Date.now() + 3_600_000 };
+  const ROTATED = { type: 'oauth', access: 'rotated-c8-access', refresh: 'rotated-c8-refresh', expires: Date.now() + 7_200_000 };
+
+  function writeAuth(h: Harness, anthropic: unknown): void {
+    writeFileSync(h.authPath, JSON.stringify({ anthropic }, null, 2) + '\n', { mode: 0o600 });
+  }
+
+  function assertQuietNative(h: Harness): void {
+    const status = h.mig.status();
+    assert.equal(status.state, 'NATIVE');
+    assert.equal(status.resumeAction, 'noop', 'Pi owns its login again; there is nothing to roll back');
+    assert.equal(status.next, undefined);
+  }
+
+  it('after the advised rollback of a newer login that crashed a commit', () => {
+    const h = setup();
+    try {
+      installHistory(h, ANTHROPIC_POOL_HISTORY.backupCrash);
+      writeAuth(h, ROTATED);
+      assert.equal(h.mig.rollback().state, 'NATIVE');
+      assertQuietNative(h);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('when Pi rotates its login after a pre-commit rollback that followed a written backup', async () => {
+    const h = setup();
+    try {
+      writeAuth(h, NATIVE);
+      h.mig.stage();
+      await h.mig.rehearse(mockRehearse([]));
+      const crash = new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, {
+        authJsonPath: h.authPath,
+        afterWrite: (point) => { if (point === 'backup') throw new Error('fixture crash'); },
+      } as MigrationConfig);
+      assert.throws(() => crash.commit(), /fixture crash/);
+      assert.equal(h.mig.rollback().state, 'NATIVE');
+      assertQuietNative(h);
+
+      writeAuth(h, ROTATED);
+      assertQuietNative(h);
+    } finally {
+      h.cleanup();
+    }
+  });
+});
