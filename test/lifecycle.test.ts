@@ -21,6 +21,8 @@ import {
   extendWindowInConnection,
   lifecycleCheck,
   abortDrill,
+  admitBreakerRowsWrite,
+  drillAttemptId,
   markDrillBegan,
   markDrillDone,
   phase,
@@ -995,6 +997,12 @@ describe('lifecycle (AC49)', () => {
     return store;
   }
 
+  /** What the breaker-rows injection does during a drill: admit the write under the active drill, then write. */
+  function injectDrillSuspension(store: ReturnType<typeof openStore>, suspendedUntil: number): void {
+    assert.equal(admitBreakerRowsWrite(store, drillAttemptId(phase(store)), suspendedUntil), true);
+    store.setConfig('auto.anthropic.suspendedUntil', String(suspendedUntil));
+  }
+
   function configRow(store: ReturnType<typeof openStore>, key: string): string | null {
     return (store as unknown as { db: DatabaseSync }).db.prepare('SELECT value FROM config WHERE key = ?').get(key) === undefined
       ? null : store.getConfig(key);
@@ -1033,7 +1041,7 @@ describe('lifecycle (AC49)', () => {
       store.setConfig('auto.anthropic.suspendedUntil', '123');
       store.setConfig('auto.anthropic.lastResumeAt', '456');
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.setConfig('auto.anthropic.suspendedUntil', '999');
+      injectDrillSuspension(store, 999);
       store.setConfig('auto.anthropic.lastResumeAt', '998');
       store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
       const result = abortDrill(store, 'why', 60);
@@ -1058,7 +1066,7 @@ describe('lifecycle (AC49)', () => {
     const store = drillStore();
     try {
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.setConfig('auto.anthropic.suspendedUntil', '999');
+      injectDrillSuspension(store, 999);
       store.setConfig('auto.anthropic.lastResumeAt', '998');
       assert.equal(abortDrill(store, 'why', 60).ok, true);
       assert.equal(configRow(store, 'auto.anthropic.suspendedUntil'), null);
@@ -1080,7 +1088,7 @@ describe('lifecycle (AC49)', () => {
     try {
       store.setConfig('auto.anthropic.lastResumeAt', '456');
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.setConfig('auto.anthropic.suspendedUntil', '999');
+      injectDrillSuspension(store, 999);
       store.setConfig('auto.anthropic.lastResumeAt', '998');
       store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
       store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });

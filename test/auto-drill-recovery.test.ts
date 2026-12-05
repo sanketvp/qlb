@@ -488,6 +488,7 @@ describe('T2b drill commands end in an observed agent state', () => {
   const inForce = String(WALL0 + 3 * 60 * MINUTE);
   for (const [label, before, after] of [
     ['absent', null, null], ['empty', '', null], ['expired', '1700000000000', null], ['in force', inForce, inForce],
+    ['non-numeric, which qlb switch reads as breaker-open', 'corrupt', 'corrupt'],
   ] as const) {
     it(`test 6: abort removes the suspension the drill's breaker injection tripped and puts back only a pre-drill suspension still in force (${label})`, async () => {
       const f = fresh();
@@ -1115,6 +1116,30 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       f.cleanup();
     }
   });
+
+  for (const finish of ['abort', 'done'] as const) {
+    it(`P2d: a genuine suspension a later breaker injection echoes survives ${finish}`, async () => {
+      const f = fresh();
+      const store = openStore(f.dbPath);
+      try {
+        const slots = seedAccounts(f, store, WALL0);
+        await begun(f);
+        await f.machine.sleep(MINUTE);
+        const genuine = await tripGenuineSuspension(store, slots, f.machine.wall);
+        await f.machine.sleep(MINUTE);
+        freshReadings(store, f.machine.wall);
+        assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
+        assert.equal(suspension(store), genuine);
+        if (finish === 'done') recordDrillFacts(f, f.machine.wall);
+        assert.equal(await (finish === 'done' ? done(f) : abort(f)), 0, f.stderr.join('\n'));
+        assert.equal(suspension(store), genuine);
+        assert.equal(await breakerHolds(store, slots, f.machine.wall + 10 * MINUTE), true);
+      } finally {
+        store.close();
+        f.cleanup();
+      }
+    });
+  }
 
   it('P2c: a pre-drill suspension still in force never shortens a later one genuine failovers tripped during the drill', async () => {
     const f = fresh();
