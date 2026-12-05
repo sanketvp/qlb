@@ -21,6 +21,7 @@ import {
   provenLiveness,
   readCodexSessionBinding,
   trustedCodexBinary,
+  codexPaneEnv,
   type CodexPaneLaunch,
   readCodexSwitchHistory,
   renewers,
@@ -1047,23 +1048,42 @@ describe('launchedHome', () => {
       mkdirSync(home);
       const launch: CodexPaneLaunch = {
         pid: 4242, lstart: 'Wed Mar 5 11:50:00 2031', exe: '/install/codex/bin/codex', codexHome: home,
-        homeId: codexHomeIdentity(home)!, launchedAt: 1, endedAt: null,
+        homeId: codexHomeIdentity(home)!, parentPid: 4141, parentLstart: 'Wed Mar 5 11:49:00 2031', launchedAt: 1, endedAt: null,
       };
       const pane = { pid: 4242, lstart: launch.lstart };
-      assert.equal(launchedHome(launch, pane, home), home);
-      assert.equal(launchedHome(null, pane, home), null, 'no launch row');
-      assert.equal(launchedHome(launch, { ...pane, pid: 4243 }, home), null, 'another pid');
-      assert.equal(launchedHome(launch, { ...pane, lstart: 'Wed Mar 5 11:55:00 2031' }, home), null, 'the pid was reused');
-      assert.equal(launchedHome({ ...launch, endedAt: 2 }, pane, home), null, 'the launched child exited');
-      assert.equal(launchedHome(launch, pane, join(root, 'other')), null, 'QLB now watches another home');
+      const parent = { pid: 4141, lstart: launch.parentLstart };
+      assert.equal(launchedHome(launch, pane, home, parent), home);
+      assert.equal(launchedHome(null, pane, home, parent), null, 'no launch row');
+      assert.equal(launchedHome(launch, { ...pane, pid: 4243 }, home, parent), null, 'another pid');
+      assert.equal(launchedHome(launch, { ...pane, lstart: 'Wed Mar 5 11:55:00 2031' }, home, parent), null, 'the pid was reused');
+      assert.equal(launchedHome({ ...launch, endedAt: 2 }, pane, home, parent), null, 'the launched child exited');
+      assert.equal(launchedHome(launch, pane, join(root, 'other'), parent), null, 'QLB now watches another home');
+      assert.equal(launchedHome(launch, pane, home, null), null, 'the launching qlb was not observed');
+      assert.equal(launchedHome(launch, pane, home, { ...parent, lstart: null }), null, 'the qlb that launched pane 1 is gone');
+      assert.equal(launchedHome(launch, pane, home, { ...parent, lstart: 'Wed Mar 5 11:58:00 2031' }), null, 'its pid now names another process');
+      assert.equal(launchedHome(launch, pane, home, { ...parent, pid: 4140 }), null, 'another process was observed');
       renameSync(home, join(root, 'old-watched'));
       mkdirSync(home);
-      assert.equal(launchedHome(launch, pane, home), null, 'the home directory was replaced');
+      assert.equal(launchedHome(launch, pane, home, parent), null, 'the home directory was replaced');
       rmSync(home, { recursive: true });
-      assert.equal(launchedHome(launch, pane, home), null, 'the home is gone');
+      assert.equal(launchedHome(launch, pane, home, parent), null, 'the home is gone');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('codexPaneEnv', () => {
+  it('drops every CODEX_, OPENAI_ and SPIFFE_ENDPOINT_SOCKET variable, keeps the rest, sets CODEX_HOME and leaves its input alone', () => {
+    const env = {
+      PATH: '/fixture/bin', HOME: '/fixture/home', TERM: 'xterm-256color', CODEX_HOME: '/fixture/elsewhere', CODEX_ACCESS_TOKEN: 'fixture-token',
+      CODEX_API_KEY: 'fixture-key', CODEX_SQLITE_HOME: '/fixture/sqlite', OPENAI_API_KEY: 'fixture-openai', OPENAI_SPIFFE_ID: 'fixture-spiffe',
+      SPIFFE_ENDPOINT_SOCKET: 'unix:///fixture.sock',
+    };
+    assert.deepEqual(codexPaneEnv(env, '/fixture/watched'), {
+      PATH: '/fixture/bin', HOME: '/fixture/home', TERM: 'xterm-256color', CODEX_HOME: '/fixture/watched',
+    });
+    assert.equal(env.CODEX_ACCESS_TOKEN, 'fixture-token');
   });
 });
 

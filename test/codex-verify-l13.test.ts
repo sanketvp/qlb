@@ -2,7 +2,7 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -280,6 +280,8 @@ const A = 'user-a:account-a';
 const B = 'user-b:account-b';
 const CODEX_BIN = '/fixture/codex/bin/codex';
 const PANE = 4242;
+/** The `qlb codex verify-l13 --launch` process that started pane 1 and still waits on it. */
+const QLB_PARENT = 4141;
 
 function unsignedJwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
@@ -322,6 +324,8 @@ interface Rig {
   root: string;
   /** The launch row the rig seeds for pane 1, as `--launch` would have recorded it. */
   launch: CodexPaneLaunch;
+  /** Processes `ps` knows that are not Codex, such as the `qlb` that launched pane 1. */
+  supervisors: Array<{ pid: number; lstart: string }>;
   setLaunch(launch: CodexPaneLaunch | null): void;
   launchRow(): CodexPaneLaunch | null;
   run(args: string[], overrides?: Partial<VerifyL13Deps>): Promise<number>;
@@ -369,8 +373,10 @@ function rig(at = T): Rig {
   writeFileSync(authPath, JSON.stringify(aDoc));
   const panes: CodexProcess[] = [{ pid: PANE, lstart: lstartOf(at - 10 * MIN), host: 'codex' }];
   const facts = new Map<number, CodexProcessFacts>([[PANE, { exe: CODEX_BIN, args: ['--no-daemon'] }]]);
+  const supervisors = [{ pid: QLB_PARENT, lstart: lstartOf(at - 11 * MIN) }];
   const launch: CodexPaneLaunch = {
-    pid: PANE, lstart: panes[0]!.lstart, exe: CODEX_BIN, codexHome, homeId: codexHomeIdentity(codexHome)!, launchedAt: at - 10 * MIN, endedAt: null,
+    pid: PANE, lstart: panes[0]!.lstart, exe: CODEX_BIN, codexHome, homeId: codexHomeIdentity(codexHome)!,
+    parentPid: QLB_PARENT, parentLstart: supervisors[0]!.lstart, launchedAt: at - 10 * MIN, endedAt: null,
   };
   const setLaunch = (row: CodexPaneLaunch | null): void => {
     if (row === null) sql("DELETE FROM config WHERE key = 'codex.l13Launch'");
@@ -384,7 +390,7 @@ function rig(at = T): Rig {
     try { return (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null; } finally { db.close(); }
   };
   return {
-    root, dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql, launch, setLaunch,
+    root, dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql, launch, setLaunch, supervisors,
     config: readConfig,
     launchRow: () => {
       const db = openStoreConnection(config.dbPath, true);
@@ -403,7 +409,7 @@ function rig(at = T): Rig {
       newAttemptId: () => ids.shift() ?? randomBytes(16).toString('hex'),
       journalDir,
       listProcesses: async () => panes,
-      processLstart: async (pid) => panes.find((pane) => pane.pid === pid)?.lstart ?? null,
+      processLstart: async (pid) => [...panes, ...supervisors].find((known) => known.pid === pid)?.lstart ?? null,
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
@@ -597,6 +603,8 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     ['when pane 1\'s pid was reused by another process', (r: Rig) => { r.panes[0] = { ...r.panes[0]!, lstart: lstartOf(T - 5 * MIN) }; }],
     ['when the launch row names another Codex home', (r: Rig) => r.setLaunch({ ...r.launch, codexHome: join(r.codexHome, 'elsewhere') })],
     ['when the launched Codex home was replaced by another directory', replaceHome],
+    ['when the qlb that launched pane 1 is gone, so pane 1 runs unsupervised', (r: Rig) => { r.supervisors.length = 0; }],
+    ['when the launching qlb\'s pid now names another process', (r: Rig) => { r.supervisors[0] = { pid: QLB_PARENT, lstart: lstartOf(T - MIN) }; }],
     ['when QLB now watches another Codex home', (r: Rig) => {
       const moved = `${r.codexHome}-moved`;
       mkdirSync(moved);
@@ -778,6 +786,7 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
     ['the launched child has exited, even while ps still shows its pid and start time', (r: Rig) => r.setLaunch({ ...r.launch, endedAt: T + 2 * MIN })],
     ['the launched Codex home was replaced after --begin', replaceHome],
     ['a later launch row names another pane', (r: Rig) => r.setLaunch({ ...r.launch, pid: PANE + 1 })],
+    ['the qlb that launched pane 1 is gone', (r: Rig) => { r.supervisors.length = 0; }],
   ] as const) {
     it(`--mark-message closes a-session-gone when ${name}`, async () => withRig(async (r) => {
       await begunAndSwitched(r);
@@ -894,6 +903,11 @@ describe('CX7 qlb codex verify-l13 --status', () => {
       ['pane 1\'s pid was reused', (r: Rig) => { r.panes[0] = { ...r.panes[0]!, lstart: lstartOf(T - 5 * MIN) }; }, 'gone', null],
       ['pane 1\'s pid is gone', (r: Rig) => { r.panes.length = 0; }, 'gone', null],
       ['the launched Codex home was replaced', replaceHome, 'gone', null],
+      ['the qlb that launched pane 1 is gone', (r: Rig) => { r.supervisors.length = 0; }, 'gone', null],
+      ['a launch row written before rows named their launching qlb', (r: Rig) => {
+        const { parentPid: _pid, parentLstart: _lstart, ...older } = r.launch;
+        r.sql("UPDATE config SET value = ? WHERE key = 'codex.l13Launch'", JSON.stringify(older));
+      }, 'launch-required', null],
     ] as const) {
       await withRig(async (r) => {
         change(r);
@@ -1141,10 +1155,56 @@ async function waitFor<T>(read: () => T | null, what: string): Promise<T> {
   }
 }
 
-const markerOf = (r: Rig): { pid: number; argv: string[] } | null => {
-  const path = join(r.codexHome, 'fake-codex-launched.json');
+const markerIn = (home: string): { pid: number; argv: string[] } | null => {
+  const path = join(home, 'fake-codex-launched.json');
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as { pid: number; argv: string[] } : null;
 };
+
+const markerOf = (r: Rig): { pid: number; argv: string[] } | null => markerIn(r.codexHome);
+
+/** Points `link` at `target`, replacing any earlier link in one rename. */
+function pointHome(link: string, target: string): void {
+  const next = `${link}.next`;
+  rmSync(next, { force: true });
+  symlinkSync(target, next);
+  renameSync(next, link);
+}
+
+/** A second Codex home holding B's login, with the watched auth path going through a symlink that starts at `initial`. */
+function linkedHomes(r: Rig, initial: 'a' | 'b'): { link: string; bHome: string } {
+  const bHome = join(r.root, 'codex-b');
+  mkdirSync(bHome);
+  writeFileSync(join(bHome, 'auth.json'), JSON.stringify(codexDoc('user-b', 'account-b')));
+  const link = join(r.root, 'codex-link');
+  pointHome(link, initial === 'a' ? r.codexHome : bHome);
+  r.ctx.config.codexAuthJsonPath = join(link, 'auth.json');
+  return { link, bHome };
+}
+
+/** Calls `onLine` after each line `--launch` prints, as the operator's terminal would show it. */
+function onPrint(r: Rig, onLine: (line: string) => void): void {
+  const print = r.ctx.stdout;
+  r.ctx.stdout = (line) => {
+    print(line);
+    onLine(line);
+  };
+}
+
+/** A spawned pane that outlives SIGKILL past the stop bound, as a child stuck in the kernel would. */
+class StuckPane extends EventEmitter {
+  readonly pid = 99_999;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  readonly signals: string[] = [];
+  unrefed = false;
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.signals.push(String(signal));
+    return true;
+  }
+  unref(): void {
+    this.unrefed = true;
+  }
+}
 
 /** A rig with no Codex process and no launch row, so `--launch` is admitted. */
 async function withLaunchRig(body: (r: Rig, fake: FakeCodex, deps: Partial<VerifyL13Deps>) => Promise<void>, at = T): Promise<void> {
@@ -1174,10 +1234,13 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
       assert.equal(launched.exe, realpathSync(fake.binary));
       assert.equal(launched.codexHome, r.codexHome);
       assert.equal(launched.homeId, codexHomeIdentity(r.codexHome));
+      assert.equal(launched.parentPid, process.pid, 'the row names the qlb that launched pane 1');
+      assert.equal(launched.parentLstart, await processLstart(process.pid));
       assert.equal(launched.endedAt, null);
       assert.ok(r.out.some((line) => line.startsWith('launching pane 1:')), r.out.join('\n'));
 
       r.panes.push({ pid: launched.pid, lstart: launched.lstart, host: 'codex' });
+      r.supervisors.push({ pid: launched.parentPid, lstart: launched.parentLstart });
       r.facts.set(launched.pid, { exe: launched.exe, args: ['--no-daemon'] });
       assert.equal((await statusJson(r)).binding, 'bound');
       assert.equal(await r.run(['--begin'], deps), 0, stderrOf(r));
@@ -1281,13 +1344,117 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
     assert.equal(process.listenerCount('SIGINT'), interruptListeners, 'and removed once Codex exits');
   }));
 
+  it('--launch resolves the watched home inside the locks, so a home retargeted while it waits is the one it both checks and starts', async () => withLaunchRig(async (r, _fake, deps) => {
+    const { link, bHome } = linkedHomes(r, 'b');
+    const launching = r.run(['--launch'], {
+      ...deps,
+      withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: r.ctx.env } }, (assertHeld) => {
+        pointHome(link, r.codexHome);
+        return fn(assertHeld);
+      }),
+    });
+    const launched = await waitFor(() => r.launchRow(), 'the launch row');
+    await waitFor(() => markerIn(r.codexHome) ?? markerIn(bHome), 'the fake Codex marker');
+    for (const home of [r.codexHome, bHome]) writeFileSync(join(home, 'fake-codex-exit'), '');
+    assert.equal(await launching, 0, stderrOf(r));
+    assert.equal(launched.codexHome, r.codexHome, 'the row names the home whose auth.json admitted A');
+    assert.notEqual(markerIn(r.codexHome), null, 'Codex started in that home');
+    assert.equal(markerIn(bHome), null, 'and not in the home the path named before the locks');
+  }));
+
+  it('--launch reads A\'s grant from the home it resolved, not through the configured path a second time', async () => withLaunchRig(async (r, _fake, deps) => {
+    const { link, bHome } = linkedHomes(r, 'b');
+    for (const home of [r.codexHome, bHome]) writeFileSync(join(home, 'fake-codex-exit'), '');
+    const retargetAfterResolving = async (): Promise<CodexProcess[]> => {
+      pointHome(link, r.codexHome);
+      return r.panes;
+    };
+    assert.equal(await r.run(['--launch'], { ...deps, listProcesses: retargetAfterResolving }), 3);
+    assert.match(stderrOf(r), /--launch refused: a-not-live/);
+    assert.equal(markerIn(r.codexHome) ?? markerIn(bHome), null, 'no Codex was started');
+    assert.equal(r.launchRow(), null);
+  }));
+
+  it('--launch refuses codex-home-changed, starting nothing, when the watched home is replaced after its checks', async () => withLaunchRig(async (r, _fake, deps) => {
+    onPrint(r, (line) => {
+      if (!line.startsWith('launching pane 1')) return;
+      replaceHome(r);
+      writeFileSync(join(r.codexHome, 'fake-codex-exit'), '');
+    });
+    assert.equal(await r.run(['--launch'], deps), 3);
+    assert.match(stderrOf(r), /--launch refused: codex-home-changed/);
+    launchedNothing(r);
+  }));
+
+  it('--launch starts Codex in the home it resolved even when the configured path is retargeted just before the spawn', async () => withLaunchRig(async (r, _fake, deps) => {
+    const { link, bHome } = linkedHomes(r, 'a');
+    onPrint(r, (line) => {
+      if (line.startsWith('launching pane 1')) pointHome(link, bHome);
+    });
+    const launching = r.run(['--launch'], deps);
+    const launched = await waitFor(() => r.launchRow(), 'the launch row');
+    await waitFor(() => markerIn(r.codexHome) ?? markerIn(bHome), 'the fake Codex marker');
+    for (const home of [r.codexHome, bHome]) writeFileSync(join(home, 'fake-codex-exit'), '');
+    assert.equal(await launching, 0, stderrOf(r));
+    assert.equal(launched.codexHome, r.codexHome);
+    assert.notEqual(markerIn(r.codexHome), null);
+    assert.equal(markerIn(bHome), null);
+  }));
+
+  it('--launch starts Codex with no variable through which Codex 0.174.0 takes its login, home or auth endpoints from the environment', async () => withLaunchRig(async (r, _fake, deps) => {
+    Object.assign(r.ctx.env, {
+      CODEX_ACCESS_TOKEN: 'fixture-access-token', CODEX_API_KEY: 'fixture-api-key', CODEX_SQLITE_HOME: join(r.root, 'sqlite'),
+      CODEX_REFRESH_TOKEN_URL_OVERRIDE: 'http://127.0.0.1:9/token', CODEX_REMOTE_AUTH_TOKEN: 'fixture-remote-token',
+      OPENAI_API_KEY: 'fixture-openai-key', OPENAI_FEDERATION_RULE_ID: 'fixture-rule', OPENAI_IDENTITY_TOKEN_FILE: join(r.root, 'identity-token'),
+      SPIFFE_ENDPOINT_SOCKET: 'unix:///fixture.sock', QLB_FIXTURE_KEPT: 'kept',
+    });
+    let given: NodeJS.ProcessEnv | undefined;
+    const launching = r.run(['--launch'], {
+      ...deps,
+      spawnPane: (binary, args, env) => {
+        given = env;
+        return spawn(binary, [...args], { env, stdio: 'ignore' });
+      },
+    });
+    await waitFor(() => r.launchRow(), 'the launch row');
+    writeFileSync(join(r.codexHome, 'fake-codex-exit'), '');
+    assert.equal(await launching, 0, stderrOf(r));
+    assert.deepEqual(Object.keys(given!).filter((key) => /^(CODEX|OPENAI)_/.test(key) || key === 'SPIFFE_ENDPOINT_SOCKET'), ['CODEX_HOME']);
+    assert.equal(given!.CODEX_HOME, r.codexHome);
+    assert.equal(given!.QLB_FIXTURE_KEPT, 'kept');
+    assert.equal(r.ctx.env.CODEX_ACCESS_TOKEN, 'fixture-access-token', 'QLB\'s own environment is left alone');
+  }));
+
+  it('--launch leaves the locks within the stop bound and refuses launch-failed with the pid when pane 1 outlives SIGKILL', { timeout: 20_000 }, async () => withLaunchRig(async (r, _fake, deps) => {
+    const pane = new StuckPane();
+    const started = performance.now();
+    const exit = await r.run(['--launch'], {
+      ...deps,
+      paneStopWaitMs: 200,
+      spawnPane: () => {
+        setImmediate(() => pane.emit('spawn'));
+        return pane as unknown as ChildProcess;
+      },
+      processLstart: async (pid) => (pid === pane.pid ? null : processLstart(pid)),
+    });
+    assert.equal(exit, 3);
+    assert.match(stderrOf(r), new RegExp(`--launch refused: launch-failed \\(pid ${pane.pid} did not exit within 200 ms of SIGKILL\\)`));
+    assert.ok(performance.now() - started < 5_000, 'it stopped waiting at the bound');
+    assert.deepEqual(pane.signals, ['SIGKILL']);
+    assert.ok(pane.unrefed, 'QLB can exit while the stuck pane lingers');
+    assert.equal(r.launchRow(), null, 'nothing binds the stuck pane');
+    const free = await withCodexSwitchLocks({ dbPath: r.dbPath, authLockOptions: { env: r.ctx.env } }, async () => 'free');
+    assert.equal(free, 'free', 'both locks were released');
+  }));
+
   it('--launch records nothing when the child was reaped before its start time was read, since its pid may be reused', async () => withLaunchRig(async (r, _fake, deps) => {
     writeFileSync(join(r.codexHome, 'fake-codex-exit'), '');
     let child: ChildProcess | undefined;
     const exit = await r.run(['--launch'], {
       ...deps,
       spawnPane: (binary, args, env) => (child = spawn(binary, [...args], { env, stdio: 'ignore' })),
-      processLstart: async () => {
+      processLstart: async (pid) => {
+        if (pid === process.pid) return processLstart(pid);
         if (child!.exitCode === null && child!.signalCode === null) await once(child!, 'exit');
         return lstartOf(T);
       },
