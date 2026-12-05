@@ -15,7 +15,7 @@ import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, rea
 import { repairCodexSlot } from '../src/codex-repair';
 import { CodexStashUnverifiable, importActiveCodexSlot } from '../src/codex-slots';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { holderSets, readCodexSwitchHistory, stillTheSameProcess, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
+import { holderSets, processLstart, readCodexSwitchHistory, startTime, stillTheSameProcess, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
 import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
 import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
@@ -41,6 +41,14 @@ function fixture() {
     ...overrides,
   });
   return { root, stashDir, store, db, deps };
+}
+
+const psReportsLstart = (lstart: string) => (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) =>
+  stillTheSameProcess(recorded, { runPs: async () => `${lstart}\n` });
+
+function lstartShiftedBy(lstart: string, ms: number): string {
+  const [, weekday, day, month, year, time] = /^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\S+) GMT$/.exec(new Date(startTime(lstart)! + ms).toUTCString())!;
+  return `${weekday} ${month} ${Number(day)} ${time} ${year}`;
 }
 
 /** KTD17: an automatic switch is admitted only while a Stage 2 run is open. */
@@ -2008,6 +2016,19 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('an unparseable lstart is recorded as holding every identity', async () => {
+    const h = switchHarness();
+    try {
+      const earlier = 1_699_990_000_000;
+      h.store.recordSwitch({ ts: earlier, provider: 'openai-codex', fromAccount: 'c:account', toAccount: 'a:account', trigger: 'manual',
+        outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'earlier', via: 'switch' }), publishedAt: earlier, committedAt: earlier });
+      const undated = { pid: 9903, lstart: 'not a ps lstart', host: 'codex' };
+      assert.equal((await h.runWith({ list: async () => [undated] })).outcome, 'ok');
+      const sessions = JSON.parse((h.db.prepare('SELECT open_sessions_json FROM switch_log ORDER BY id DESC').get() as { open_sessions_json: string }).open_sessions_json) as Array<CodexProcess & { holderSet: string[] }>;
+      assert.deepEqual(sessions, [{ ...undated, holderSet: ['a:account', 'b:account', 'c:account'] }]);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('a Codex write between the first read and the pre-rename read restarts at step 2 and never loses the new bytes', async () => {
     const h = switchHarness();
     const a1 = observedDocument('a', 'switch-a1');
@@ -2807,6 +2828,22 @@ describe('reconcileCodexRecovery — C6-20', () => {
     assert.deepEqual(unrecorded.relogins, [{ kind: 'external-login', detail: 'unattributed-rotation' }]);
   });
 
+  it('recovery still treats an unparseable-lstart session as ambiguous', async () => {
+    const h = switchHarness();
+    try {
+      const j = recoveryJournal(h);
+      j.openSessions = [{ pid: 45, lstart: 'not a ps lstart', host: 'codex' }];
+      install(h, j);
+      writeFileSync(h.authPath, JSON.stringify(observedDocument('a', 'undated-holder')));
+      assert.deepEqual(await h.recover({ list: async () => [] }), { state: 'clear' });
+      assert.equal((lastRow(h) as { outcome: string }).outcome, 'reverted-by-codex');
+      const row = h.db.prepare('SELECT open_sessions_json FROM switch_log ORDER BY id DESC LIMIT 1').get() as { open_sessions_json: string };
+      assert.deepEqual((JSON.parse(row.open_sessions_json) as Array<{ pid: number; holderSet: string[] }>).map(({ pid, holderSet }) => ({ pid, holderSet })),
+        [{ pid: 45, holderSet: ['a:account', 'b:account'] }]);
+      assert.equal((h.db.prepare("SELECT evidence FROM lineage_log WHERE cause = 'adopt' AND account_id = 'a:account'").get() as { evidence: string }).evidence, 'holder');
+    } finally { close(h); }
+  });
+
   it('a target replaced after a crashed publish is not reconciled as ok and the journal is kept', async () => {
     const h = switchHarness();
     try {
@@ -2940,7 +2977,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       importActiveCodexSlot(observedDocument('b', 'b-head'), { store: h.store, keychain: h.keychain, now: () => 2 });
       h.store.setActiveLogin('openai-codex', 'a:account', 'import', 3);
       // The long-lived owner is still running: its pid and lstart match.
-      const stillRunning = { journalOptions: { sameProcess: async () => true } };
+      const stillRunning = { sameProcess: async () => true };
       // Codex writes B's older lineage right after the rename: target-ancestor, unresolved.
       const returned = await h.runWith({ ...stillRunning, hooks: { afterRename: () => { codexWrites(h, h.b); } } });
       assert.deepEqual(returned, { outcome: 'failed', reason: 'target-ancestor', message: recoveryMessage('target-ancestor'), attemptId: 'switch-attempt' });
@@ -3166,13 +3203,32 @@ describe('reconcileCodexRecovery — C6-20', () => {
       j.owner = { pid: 4101, lstart: 'Tue Oct 28 10:00:00 2026', state: 'active' };
       install(h, j);
       // A live, active owner: the switch is still running.
-      assert.deepEqual(await h.runWith({ journalOptions: { sameProcess: async () => true } }),
+      assert.deepEqual(await h.runWith({ sameProcess: async () => true }),
         { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress') });
       // A dead owner whose owner lock is still fresh: it goes stale on its own.
       mkdirSync(codexSwitchJournalOwnerLockPath({ journalDir: journalDir(h) }), { recursive: true });
-      assert.deepEqual(await h.runWith({ journalOptions: { sameProcess: async () => false, ownerLockTimeoutMs: 20 } }),
+      assert.deepEqual(await h.runWith({ sameProcess: async () => false, journalOptions: { ownerLockTimeoutMs: 20 } }),
         { outcome: 'refused', reason: 'journal-owner-lock-not-yet-stale', message: inFlightMessage('journal-owner-lock-not-yet-stale') });
       assert.deepEqual(switchRows(h.db), []);
+    } finally { executingCodexAttempts.clear(); close(h); }
+  });
+
+  it('one sameProcess seam drives journal and session checks', async () => {
+    const h = switchHarness();
+    try {
+      const lstart = 'Tue Oct 28 10:00:00 2026';
+      const j = recoveryJournal(h);
+      j.owner = { pid: 4101, lstart, state: 'active' };
+      install(h, j);
+      const sameProcess = psReportsLstart(lstart);
+      assert.deepEqual(await h.runWith({ sameProcess }),
+        { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress') });
+      const revertedAt = Date.parse(`${lstart} UTC`) + 60_000;
+      h.store.recordSwitch({ ts: revertedAt, provider: 'openai-codex', fromAccount: 'a:account', toAccount: 'b:account',
+        trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: revertedAt });
+      const sessions = await listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: journalDir(h),
+        list: async () => [{ pid: 4101, lstart, host: 'codex' }], sameProcess }), { from: 'a:account' });
+      assert.deepEqual(sessions.map(({ pid }) => pid), [4101]);
     } finally { executingCodexAttempts.clear(); close(h); }
   });
 
@@ -4730,7 +4786,7 @@ describe('Codex old-account sessions — C6-23', () => {
     ts: switchedAt, provider: 'openai-codex', fromAccount: old, toAccount: current,
     trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: switchedAt,
   });
-  const find = (h: ReturnType<typeof fixture>, processes: CodexProcess[], sameProcess = async () => true) =>
+  const find = (h: ReturnType<typeof fixture>, processes: CodexProcess[], sameProcess: CodexSwitchDeps['sameProcess'] = async () => true) =>
     listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'),
       list: async () => processes, sameProcess }), { from: old });
 
@@ -4744,11 +4800,28 @@ describe('Codex old-account sessions — C6-23', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  it('a pid whose lstart changed is not reported', async () => {
+  it('an lstart change is detected from two different lstart values', async () => {
     const h = fixture();
     try {
       addRevert(h);
-      assert.deepEqual(await find(h, [{ pid: 4401, lstart: 'Mon Nov 13 10:00:00 2023', host: 'Orca' }], async () => false), []);
+      const holder = { pid: 4401, lstart: 'Mon Nov 13 10:00:00 2023', host: 'Orca' };
+      assert.deepEqual(await find(h, [holder], psReportsLstart('Mon Nov 13 10:00:00 2023')),
+        [{ pid: 4401, host: 'Orca', identities: [old], ambiguous: false }]);
+      assert.deepEqual(await find(h, [holder], psReportsLstart('Mon Nov 13 10:00:01 2023')), []);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('the production seam compares this process\'s real ps lstart', async () => {
+    const h = fixture();
+    try {
+      h.store.recordSwitch({ ts: Date.now() + 86_400_000, provider: 'openai-codex', fromAccount: old, toAccount: current,
+        trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: Date.now() + 86_400_000 });
+      const lstart = await processLstart(process.pid);
+      assert.ok(lstart !== null && startTime(lstart) !== null, `unparseable ps lstart: ${lstart}`);
+      const listed = (at: string) => listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'),
+        list: async () => [{ pid: process.pid, lstart: at, host: 'node' }] }), { from: old });
+      assert.deepEqual((await listed(lstart)).map(({ pid }) => pid), [process.pid]);
+      assert.deepEqual(await listed(lstartShiftedBy(lstart, -1_000)), []);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 

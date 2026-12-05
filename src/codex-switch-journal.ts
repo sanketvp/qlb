@@ -27,7 +27,6 @@ export type CodexSwitchJournalRead = SwitchJournalRead<CodexSwitchJournal>;
 
 export interface CodexSwitchJournalOptions extends SwitchJournalOptions {
   now?: () => number;
-  sameProcess?: (owner: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<boolean>;
 }
 
 export type HeldCodexSwitchJournalOwner = HeldSwitchJournalOwner<'openai-codex'>;
