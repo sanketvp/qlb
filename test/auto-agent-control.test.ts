@@ -78,16 +78,32 @@ describe('probeAutoService', () => {
 describe('observeAgent', () => {
   const loaded = () => ({ state: 'loaded' as const, pid: P });
 
+  const tick = (pid: number, seq: number, at: number) => JSON.stringify({ pid, seq, at });
+
   it('never reads an empty, malformed or partial tick record as ready', () => {
     for (const raw of [null, '', 'not json', String(START + 1), 'null', '[]', '{}',
-      JSON.stringify({ pid: String(P), at: START + 1 }), JSON.stringify({ pid: P, at: String(START + 1) }), JSON.stringify({ pid: P })]) {
-      assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'loaded-unconfirmed', pid: P }, String(raw));
+      JSON.stringify({ pid: String(P), seq: 1, at: START + 1 }), JSON.stringify({ pid: P, seq: '1', at: START + 1 }),
+      JSON.stringify({ pid: P, seq: 1, at: String(START + 1) }), JSON.stringify({ pid: P, at: START + 1 }), JSON.stringify({ pid: P, seq: 1 })]) {
+      assert.deepEqual(observeAgent(null, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'loaded-unconfirmed', pid: P }, String(raw));
     }
   });
 
-  it('accepts a tick record carrying more fields than pid and at', () => {
-    const raw = JSON.stringify({ pid: P, at: START + 1, buildSha: 'fixture', lstart: 'fixture' });
-    assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'ready', pid: P, tickAt: START + 1 });
+  it('accepts a tick record carrying more fields than pid, seq and at', () => {
+    const raw = JSON.stringify({ pid: P, seq: 1, at: START + 1, buildSha: 'fixture', lstart: 'fixture' });
+    assert.deepEqual(observeAgent(null, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'ready', pid: P, tickAt: START + 1 });
+  });
+
+  it('accepts only a record written after the start record, whatever its date: another pid, or a higher seq from the same pid', () => {
+    const observe = (before: string | null, raw: string) => observeAgent(before, { probe: loaded, readTick: () => raw, now: () => START }).state;
+    const before = tick(P, 7, START);
+    assert.equal(observe(before, before), 'loaded-unconfirmed');
+    assert.equal(observe(before, tick(P, 7, START + 30_000)), 'loaded-unconfirmed');
+    assert.equal(observe(before, tick(P, 6, START + 30_000)), 'loaded-unconfirmed');
+    assert.equal(observe(before, tick(P, 8, START - 600_000)), 'ready');
+    assert.equal(observe(tick(Q, 50, START), tick(P, 1, START - 600_000)), 'ready');
+    assert.equal(observe('not json', tick(P, 1, START - 600_000)), 'ready');
+    assert.equal(observe(before, tick(P, 8, START + 60_001)), 'loaded-unconfirmed');
+    assert.equal(observe(before, tick(P, 8, START + 60_000)), 'ready');
   });
 });
 
@@ -226,7 +242,7 @@ describe('qlb auto ready (T2a)', () => {
     } finally { store.close(); h.close(); }
   });
 
-  it('6: a tick from the registered pid dated at or before the command started is not ready, and gives up at 180 s', async () => {
+  it('6: the registered pid\'s tick from before the command started is not ready, and gives up at 180 s', async () => {
     const h = harness();
     const store = openStore(h.config.dbPath);
     try {
@@ -257,20 +273,33 @@ describe('qlb auto ready (T2a)', () => {
     } finally { store.close(); h.close(); }
   });
 
-  it('6: a tick from the registered pid dated more than 60 s ahead of the clock is not ready until the agent ticks again', async () => {
+  it('6: a new tick from the registered pid dated more than 60 s ahead of the clock is rejected until the agent ticks again', async () => {
     const h = harness();
     const store = openStore(h.config.dbPath);
     try {
-      await agentLoopTick(store, P, START + 600_000);
-      const stuck = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
-      assert.equal(stuck.code, 1);
-      assert.deepEqual(stuck.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+      await agentLoopTick(store, P, START - 30_000);
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (now) => {
+        if (now === START + 2_000) await agentLoopTick(store, P, now + 600_000);
+        if (now === START + 4_000) await agentLoopTick(store, P, now);
+      });
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 4_000 }]);
+      assert.equal(run.elapsedMs, 4_000);
+    } finally { store.close(); h.close(); }
+  });
 
-      const healthy = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (now) => {
+  it('6: a restarted agent is ready on its first tick, though its seq is lower than the old pid\'s last one', async () => {
+    const h = harness();
+    const store = openStore(h.config.dbPath);
+    const oldSeq = 1_000_000;
+    try {
+      store.setConfig('auto.agentTick', JSON.stringify({ pid: Q, seq: oldSeq, at: START - 30_000 }));
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (now) => {
         if (now === START + 2_000) await agentLoopTick(store, P, now);
       });
-      assert.equal(healthy.code, 0);
-      assert.deepEqual(healthy.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 2_000 }]);
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 2_000 }]);
+      assert.equal(JSON.parse(store.getConfig('auto.agentTick')!).seq < oldSeq, true, 'the new process counts its own ticks');
     } finally { store.close(); h.close(); }
   });
 

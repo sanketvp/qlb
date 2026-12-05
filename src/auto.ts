@@ -25,6 +25,8 @@ import {
 } from './store';
 
 const INTERVAL_MS = 60_000;
+/** This process's agent ticks, so a reader can tell a new tick from one it already read. */
+let agentTicksWritten = 0;
 export const AUTO_BINDINGS = ['anthropic'] as const;
 
 export interface RunAutoOptions {
@@ -308,7 +310,9 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
   const recordTick = (): void => {
     const at = now();
     binding.store.setConfig('auto.heartbeatAt', String(at));
-    if (!options.once) binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, at));
+    if (options.once) return;
+    agentTicksWritten += 1;
+    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at));
   };
   const signals = dependencies.signals ?? process;
   signals.on('SIGTERM', onTerm);

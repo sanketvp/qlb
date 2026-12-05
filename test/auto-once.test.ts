@@ -291,7 +291,7 @@ describe('qlb auto --once (G12)', () => {
     }
   });
 
-  it('only the agent loop writes auto.agentTick with its pid, after each tick in the normal and C-swap-alive branches (T2a)', async () => {
+  it('only the agent loop writes auto.agentTick with its pid and a per-process sequence, after each tick in the normal and C-swap-alive branches (T2a)', async () => {
     const run = async (options: { once?: boolean }, cswapAliveFrom: number, pid?: number) => {
       const writes: Array<[string, unknown]> = [];
       const signals = new EventEmitter();
@@ -317,14 +317,16 @@ describe('qlb auto --once (G12)', () => {
       return writes;
     };
 
-    assert.deepEqual(await run({}, 1, 4242), [
-      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, at: 1_000 }],
-      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, at: 61_000 }],
+    const normal = await run({}, 1, 4242);
+    const seq = (normal[1]![1] as { seq: number }).seq;
+    assert.deepEqual(normal, [
+      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, seq, at: 1_000 }],
+      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, seq: seq + 1, at: 61_000 }],
     ]);
     assert.deepEqual(await run({}, 0, 4242), [
-      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, at: 1_000 }],
-      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, at: 61_000 }],
-    ]);
+      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, seq: seq + 2, at: 1_000 }],
+      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, seq: seq + 3, at: 61_000 }],
+    ], 'the sequence counts every tick this process writes, so it never repeats');
     assert.deepEqual((await run({}, 1)).filter(([key]) => key === 'auto.agentTick').map(([, value]) => (value as { pid: number }).pid), [process.pid, process.pid]);
     assert.deepEqual(await run({ once: true }, 1, 4242), [['auto.heartbeatAt', '1000']]);
     assert.deepEqual(await run({ once: true }, 0, 4242), [['auto.heartbeatAt', '1000']]);

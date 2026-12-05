@@ -25,19 +25,26 @@ export type AgentState =
   | { state: 'unloaded' }
   | { state: 'probe-failed' };
 
-export function agentTickValue(pid: number, at: number): string {
-  return JSON.stringify({ pid, at });
+interface AgentTick { pid: number; seq: number; at: number }
+
+export function agentTickValue(pid: number, seq: number, at: number): string {
+  return JSON.stringify({ pid, seq, at });
 }
 
-function parseAgentTick(raw: string | null): { pid: number; at: number } | null {
+const isSafeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);
+
+function parseAgentTick(raw: string | null): AgentTick | null {
   if (raw === null) return null;
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return null; }
   if (typeof value !== 'object' || value === null) return null;
-  const { pid, at } = value as Record<string, unknown>;
-  return typeof pid === 'number' && Number.isSafeInteger(pid) && typeof at === 'number' && Number.isSafeInteger(at)
-    ? { pid, at }
-    : null;
+  const { pid, seq, at } = value as Record<string, unknown>;
+  return isSafeInteger(pid) && isSafeInteger(seq) && isSafeInteger(at) ? { pid, seq, at } : null;
+}
+
+/** Only a write after `before` was read can change the record, and one process never repeats a seq. */
+function writtenSince(tick: AgentTick, before: AgentTick | null): boolean {
+  return before === null || tick.pid !== before.pid || tick.seq > before.seq;
 }
 
 export function probeAutoService(exec: LaunchctlExec, uid: number | undefined): ServiceProbe {
@@ -61,23 +68,25 @@ export interface ObserveDeps {
   now(): number;
 }
 
-export function observeAgent(since: number, deps: ObserveDeps): AgentState {
+/** `before` is the raw `auto.agentTick` the caller read when it started waiting. */
+export function observeAgent(before: string | null, deps: ObserveDeps): AgentState {
   const service = deps.probe();
   if (service.state !== 'loaded') return service;
   const tick = service.pid === null ? null : parseAgentTick(deps.readTick());
-  if (tick === null || tick.pid !== service.pid || tick.at <= since || tick.at > deps.now() + AUTO_HEARTBEAT_FUTURE_SKEW_MS) {
+  if (tick === null || tick.pid !== service.pid || !writtenSince(tick, parseAgentTick(before))
+    || tick.at > deps.now() + AUTO_HEARTBEAT_FUTURE_SKEW_MS) {
     return { state: 'loaded-unconfirmed', pid: service.pid };
   }
   return { state: 'ready', pid: tick.pid, tickAt: tick.at };
 }
 
 export async function waitForAgentReady(
-  since: number,
+  before: string | null,
   deps: ObserveDeps & { monotonicNow(): number; sleep(ms: number): Promise<void> },
 ): Promise<AgentState> {
   const deadline = deps.monotonicNow() + READY_TIMEOUT_MS;
   for (;;) {
-    const observed = observeAgent(since, deps);
+    const observed = observeAgent(before, deps);
     const remaining = deadline - deps.monotonicNow();
     if (observed.state === 'ready' || remaining <= 0) return observed;
     await deps.sleep(Math.min(READY_POLL_MS, remaining));
