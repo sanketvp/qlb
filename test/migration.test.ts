@@ -1832,3 +1832,107 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
     }
   });
 });
+
+describe('TB-C11: a pool command whose auth.json directory is missing refuses exit 3 before any write', () => {
+  const NATIVE = { type: 'oauth', access: 'native-c11-access', refresh: 'native-c11-refresh', expires: Date.now() + 3_600_000 };
+
+  function missingAuthMigration(h: Harness, extra: Partial<MigrationConfig> = {}): { migration: Migration; dir: string } {
+    const dir = join(h.dir, 'missing-agent');
+    const migration = new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, { authJsonPath: join(dir, 'auth.json'), ...extra } as MigrationConfig);
+    return { migration, dir };
+  }
+
+  function crashed(h: Harness, run: (migration: Migration) => unknown, config: Partial<MigrationConfig>): void {
+    const migration = new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, { authJsonPath: h.authPath, ...config } as MigrationConfig);
+    assert.throws(() => run(migration), /fixture crash/);
+  }
+
+  async function staged(h: Harness): Promise<void> {
+    writeFileSync(h.authPath, JSON.stringify({ anthropic: NATIVE }, null, 2) + '\n', { mode: 0o600 });
+    h.mig.stage();
+    await h.mig.rehearse(mockRehearse([]));
+  }
+
+  async function committed(h: Harness): Promise<void> {
+    await staged(h);
+    assert.equal(h.mig.commit().state, 'QLB_OWNED');
+  }
+
+  function world(h: Harness, dir: string): Record<string, unknown> {
+    const read = (path: string) => (existsSync(path) ? readFileSync(path, 'utf8') : null);
+    return {
+      pool: read(h.poolPath),
+      prePool: read(preQlbPath(h.poolPath)),
+      owner: read(h.ownerPath),
+      staging: read(stagingOwnerPath(h.ownerPath)),
+      auth: read(h.authPath),
+      backup: read(piAuthBackupPath(h.authPath, 'anthropic')),
+      row: h.store.getMigration(PI_POOL_STORE),
+      missingDir: existsSync(dir),
+    };
+  }
+
+  function assertRefusesDirMissing(h: Harness, command: 'commit' | 'rollback' | 'resume', migration: Migration, dir: string): void {
+    const before = world(h, dir);
+    assert.throws(() => migration[command](), (error: Error & { exitCode?: unknown; code?: unknown }) => {
+      assert.equal(error.message, `pi-auth-dir-missing: Pi's auth.json directory ${dir} does not exist, so QLB cannot take Pi's auth.json lock. Nothing was changed. Check --auth-json, or restore that directory, then run the same command again`);
+      assert.doesNotMatch(error.message, /ENOENT/);
+      assert.equal(error.exitCode, 3);
+      assert.equal(error.code, 'pi-auth-dir-missing');
+      return true;
+    });
+    assert.deepEqual(world(h, dir), before, `${command}: nothing changed`);
+    assert.equal(before.missingDir, false);
+  }
+
+  it('commit', async () => {
+    const h = setup();
+    try {
+      await staged(h);
+      const { migration, dir } = missingAuthMigration(h);
+      assertRefusesDirMissing(h, 'commit', migration, dir);
+      assert.equal(h.mig.commit().state, 'QLB_OWNED', 'with the right --auth-json the same command works');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('rollback after a commit', async () => {
+    const h = setup();
+    try {
+      await committed(h);
+      const { migration, dir } = missingAuthMigration(h);
+      assertRefusesDirMissing(h, 'rollback', migration, dir);
+      assert.equal(h.mig.rollback().state, 'VALIDATED');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('resume of a rollback that crashed after journaling its intent', async () => {
+    const h = setup();
+    try {
+      await committed(h);
+      crashed(h, (migration) => migration.rollback(), { afterStep: (point) => { if (point === 'S1') throw new Error('fixture crash'); } });
+      const { migration, dir } = missingAuthMigration(h);
+      assertRefusesDirMissing(h, 'resume', migration, dir);
+      assertRefusesDirMissing(h, 'rollback', migration, dir);
+      assert.equal(h.mig.resume().state, 'VALIDATED');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('resume of a commit that crashed after publishing the owner entry', async () => {
+    const h = setup();
+    try {
+      await staged(h);
+      crashed(h, (migration) => migration.commit(), { afterWrite: (point) => { if (point === 'owner-entry') throw new Error('fixture crash'); } });
+      const { migration, dir } = missingAuthMigration(h);
+      assertRefusesDirMissing(h, 'resume', migration, dir);
+      assert.equal(h.mig.resume().state, 'QLB_OWNED');
+    } finally {
+      h.cleanup();
+    }
+  });
+});
