@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { subscribe } from 'node:diagnostics_channel';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
+import { text } from 'node:stream/consumers';
 
 import {
   ProperLockfileCompromised,
@@ -153,27 +155,29 @@ export class CodexRefreshNotSent extends Error {
   }
 }
 
-// undici publishes every failure to open a connection (DNS, TCP, TLS) here, before any request byte is written.
-const connectFailures = new WeakSet<object>();
-subscribe('undici:client:connectError', (message) => {
-  const { error } = message as { error?: unknown };
-  if (typeof error === 'object' && error !== null) connectFailures.add(error);
-});
-
-function neverConnected(error: unknown): boolean {
-  const cause = error instanceof Error ? error.cause : undefined;
-  return typeof cause === 'object' && cause !== null && connectFailures.has(cause);
-}
+const FETCH_DEFAULT_HEADERS = { accept: '*/*', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node' };
 
 export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
-  const signal = AbortSignal.timeout(deadlineMs);
-  let response: Response;
-  try {
-    response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual', signal });
-  } catch (error) {
-    throw neverConnected(error) ? new CodexRefreshNotSent() : error;
-  }
-  return { status: response.status, body: await response.text() };
+  const url = new URL(request.url);
+  const secure = url.protocol === 'https:';
+  return new Promise((resolve, reject) => {
+    let connected = false;
+    let answered = false;
+    const outgoing = (secure ? httpsRequest : httpRequest)(url, {
+      method: request.method,
+      headers: { ...FETCH_DEFAULT_HEADERS, ...request.headers },
+      agent: false,
+      signal: AbortSignal.timeout(deadlineMs),
+    }, (response) => {
+      answered = true;
+      text(response).then((body) => resolve({ status: response.statusCode ?? 0, body }), reject);
+    });
+    const fail = (error: unknown) => reject(connected ? error : new CodexRefreshNotSent());
+    outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
+    outgoing.on('error', fail);
+    outgoing.once('close', () => { if (!answered) fail(new Error('Codex refresh closed without a response')); });
+    outgoing.end(request.body);
+  });
 }
 
 export interface CodexConsumeEvent {
@@ -364,7 +368,7 @@ function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
 }
 
 function refusedUnspent(status: number): boolean {
-  return status >= 400 && status < 500;
+  return status >= 400 && status < 500 && status !== 421;
 }
 
 export function codexSpendHeldSlots(db: DatabaseSync): string[] {
