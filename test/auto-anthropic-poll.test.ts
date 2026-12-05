@@ -1768,6 +1768,14 @@ describe('a wiped live Claude login seen by the active poll (T6, S69)', () => {
     ]);
   });
 
+  it('keeps a wiped episode open across polls that could not read the live login', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    await pollActiveAt(f, NOW + 300, null);
+    await pollActiveAt(f, NOW + 600, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [NOW * 1000]);
+  });
+
   for (const [name, live] of [['missing', null], ['unreadable', 'throw']] as const) {
     it(`records nothing and keeps the slot fallback when the live login is ${name}`, async () => {
       const f = await fixture();

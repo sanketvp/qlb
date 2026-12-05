@@ -7,6 +7,7 @@ import {
   parseUsageResponse,
   type ParsedUsageResponse,
 } from '../anthropic-oauth';
+import { isWipedOauthBlob } from '../cc-classify';
 import { consumeClaudeSlotOrStash, type ConsumeGateDeps, type StashAdoption } from '../cc-consume';
 import {
   cacheProfileVerdict,
@@ -297,6 +298,13 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       } catch {
         // The slot is only a degraded fallback; do not run the resync hook on it.
         degraded = true;
+      }
+      if (!degraded) {
+        try {
+          deps.store.observeClaudeLiveLogin({ accountId: active.accountId, wiped: isWipedOauthBlob(creds), ts: nowS * 1000 });
+        } catch {
+          // An unrecorded wipe leaves its episode open, so the next poll records it.
+        }
       }
       const result = await fetchActiveUsage({
         ...deps.fetchActiveDeps, slots: deps.slots, store: deps.store, getUsage: deps.getUsage,
