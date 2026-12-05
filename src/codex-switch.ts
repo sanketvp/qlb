@@ -308,8 +308,8 @@ export async function observeLiveCodex(
     ? readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir })
     : { rows: [], observations: [] };
   const holderObservation = liveIdentity === null ? undefined : {
-    aliveBefore: renewers(codexIdentityParts(liveIdentity), p0, history.rows, history.observations).length > 0,
-    aliveAfter: renewers(codexIdentityParts(liveIdentity), p1, history.rows, history.observations).length > 0,
+    aliveBefore: renewers(liveIdentity, p0, history.rows, history.observations).length > 0,
+    aliveAfter: renewers(liveIdentity, p1, history.rows, history.observations).length > 0,
   };
 
   assertHeld();
@@ -555,7 +555,7 @@ async function attributeAndStash(
     ? recordedOpenSessions(history.rows.find((row) => row.id === recordedSessions.switchId)?.open_sessions_json)
     : recordedSessions;
   const renewed = (sessions: CodexProcess[]) => liveIdentity !== null
-    && renewers(codexIdentityParts(liveIdentity), sessions, history.rows, history.observations).length > 0;
+    && renewers(liveIdentity, sessions, history.rows, history.observations).length > 0;
   const attribution = await attributeForPhase({ assertHeld }, input.phase, {
     store: deps.store, keychain, slot: input.target, activeSlotId: input.activeSlotId, activeSetBy: 'adopt', live: input.live,
     holderObservation: { aliveBefore: renewed(recorded), aliveAfter: renewed(current) },
@@ -847,7 +847,7 @@ export async function freshenCodexTarget(
     const identity = codexIdentity(document);
     if (!identity) throw new Error('Codex slot identity is invalid');
     const history = readCodexSwitchHistory(configured.dbPath, { journalDir: configured.journalDir });
-    return renewers(codexIdentityParts(identity), await configured.list(), history.rows, history.observations);
+    return renewers(identity, await configured.list(), history.rows, history.observations);
   };
   // The 5-minute holder rule is judged against the document it was checked on.
   const holderResult = (document: CodexAuthDocument, pids: readonly number[]): CodexTargetFreshenResult =>
