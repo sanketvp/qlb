@@ -530,6 +530,13 @@ function holdsStagedCopy(raw: string, fingerprint: unknown, kind: MigrationKind)
   return (kind === 'static-key' ? fingerprintApiKey(secret) : fingerprintRefresh(secret)) === fingerprint;
 }
 
+function piLoginGap(entry: unknown): string | null {
+  if (!isObjectRecord(entry)) return 'entry missing';
+  if (isPiPlaceholder(entry)) return 'QLB placeholder';
+  if (typeof entry.refresh !== 'string' || entry.refresh === '') return 'refresh missing or empty';
+  return null;
+}
+
 function stageRefusal(message: string, cause?: unknown): Error {
   return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { exitCode: 3 });
 }
@@ -2356,6 +2363,10 @@ export class Migration {
       : null;
     const auth = this.readSingleGrantAuth();
     const native = auth[authKey];
+    const gap = piLoginGap(native);
+    if (gap !== null) {
+      throw new Error(`native entry missing since stage: Pi's auth.json has no usable ${authKey} login (${gap}). QLB's staged copy is now the only copy of that grant. Log in to Pi natively (pi --no-extensions, then /login), then re-run stage`);
+    }
     if (!isObjectRecord(native) || typeof native.refresh !== 'string' || !stagedFingerprint
       || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
       throw this.nativeEntryChangedSinceStage();
@@ -3303,7 +3314,7 @@ export class Migration {
     const journaledSingleGrant = this.kind === 'single-grant' && (this.provider === 'xai' || this.provider === 'kimi-coding');
     // Validate the delete authority before removing the staging evidence.
     // `pre-commit-rollback` makes a crash after that removal resumable.
-    if (journaledSingleGrant) this.journalStagedKeychain(this.provider);
+    if (journaledSingleGrant) this.assertPiStillHoldsLogin(this.singleGrantAuthKey(), this.journalStagedKeychain(this.provider));
     const stagedAccounts = journaledSingleGrant ? undefined : this.readOwnerPayload()?.accounts;
     const staging = this.stagingPath();
     const rollbackStaging = `${staging}.rollback`;
@@ -3360,6 +3371,18 @@ export class Migration {
       rolledBackFrom: 'pre-commit',
     });
     return this.status();
+  }
+
+  private assertPiStillHoldsLogin(authKey: string, staged: { coords: SingleGrantKeychainCoords; fingerprint: unknown }): void {
+    const gap = piLoginGap(this.readSingleGrantAuth()[authKey]);
+    if (gap === null) return;
+    const { service, account } = staged.coords;
+    const item = this.readStageItem(service, account);
+    if (item === undefined || !holdsStagedCopy(item, staged.fingerprint, this.kind)) return;
+    throw Object.assign(
+      new Error(`pi-login-missing: Pi's auth.json has no usable ${authKey} login (${gap}), so the staged copy in ${service} (account ${account}) is the only copy of that grant. Nothing was changed. Log in to Pi natively (pi --no-extensions, then /login), then run rollback again.`),
+      { exitCode: 3, code: 'pi-login-missing' },
+    );
   }
 
   private postCommitRollback(): MigrationStatus {

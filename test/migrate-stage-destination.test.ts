@@ -472,6 +472,15 @@ describe('pre-commit rollback keeps the staged copy when Pi no longer holds a lo
     assert.equal(statusJson(f.migration('kimi-coding')).state, 'MIRRORED');
   });
 
+  it('with no staged copy left to lose, a missing Pi login does not block rollback', async () => {
+    const f = fixture();
+    await stageAndRehearse(f.migration('xai'));
+    writeAuthEntry(f, 'xai', undefined);
+    platformKeychain.deleteSync(destination('xai'), QLB_KEYCHAIN_ACCOUNT);
+
+    assert.equal(f.migration('xai').rollback().state, 'NATIVE');
+  });
+
   it('a changed but usable Pi login still reads as changed, and rollback deletes the staged copy', async () => {
     const f = fixture();
     await stageAndRehearse(f.migration('xai'));
