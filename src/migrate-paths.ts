@@ -327,6 +327,30 @@ export function isInsideProtectedRoot(resolved: ResolvedMigratePath, root: Prote
   }
 }
 
+/** A file path a mutating migrate run executes: the validated spelling it was given and where that resolved. */
+export type PlannedMigratePath = ResolvedMigratePath & {
+  flag: string;
+  supplied: string;
+  entryLeaf: boolean;
+};
+
+/** Resolved once before the store opens; the migration reads, writes and locks only these physical paths. */
+export type MigratePathPlan = {
+  owner: PlannedMigratePath;
+  /** The pool file (anthropic) or auth.json (single-grant); static-key has none. */
+  native?: PlannedMigratePath;
+  /** Pi's auth.json for the anthropic pool. */
+  auth?: PlannedMigratePath;
+};
+
+export function planMigratePath(
+  supplied: string,
+  options: { flag: string; entryLeaf?: boolean; fs?: MigratePathFs; platform?: string },
+): PlannedMigratePath {
+  const { flag, entryLeaf = false } = options;
+  return { ...resolveMigratePath(supplied, { ...options, kind: 'file', entryLeaf }), flag, supplied, entryLeaf };
+}
+
 /** Migration path protection intentionally supports only POSIX filesystem semantics. */
 export function assertSupportedPlatform(platform = process.platform): void {
   if (platform === 'win32') pathError('platform', 'Windows is not supported for migrate path validation');

@@ -120,6 +120,7 @@ import {
   mkdirSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -157,7 +158,8 @@ import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import type { KeychainBackend } from './keychain';
 import { openRouterMissingKeyMessage, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey } from './keychain';
-import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, restorePiAuthEntryLocked, writePiAuthBackup, type PiAuthBackup } from './pi-auth-backup';
+import { MigratePathError, type MigratePathPlan } from './migrate-paths';
+import { legacyPiAuthBackupPath, piAuthBackupPath, piAuthBackupRoot, readPiAuthBackup, restorePiAuthEntryLocked, writePiAuthBackup, type PiAuthBackup } from './pi-auth-backup';
 import { canonicalDigest, fencedGeneration, handbackVerdict, isValidEntry, keychainDigest, NoSingleGrantRestoreSourceError, rankSingleGrantSource, restoreRecordFor } from './pi-handback-source';
 import {
   JournalKeychainInvalidError,
@@ -347,6 +349,11 @@ export interface MigrationConfig {
   authJsonKey?: string;
   /** Anthropic pool rollback's Pi auth.json path; defaults to Pi's canonical path. */
   authJsonPath?: string;
+  /**
+   * The CLI's prepared path plan. When present, every mutating command first
+   * refuses a migration whose recorded path identity differs from it.
+   */
+  pathPlan?: MigratePathPlan;
   /** S2 test seam; defaults to a real synchronous wall-clock sleep. */
   sleepSync?: (ms: number) => void;
   /** S2 test seam for lease liveness and its bounded wait clock; defaults to Date.now. */
@@ -554,6 +561,10 @@ function providersBesideAnthropic(providers: readonly string[]): string[] {
 
 function refusalWithNext(message: string, next: MigrateNextStep, fields: { exitCode?: 3; code?: string } = {}): Error {
   return Object.assign(new Error(message), fields, { next });
+}
+
+function pathIdentityDiffers(detail: string): MigratePathError {
+  return new MigratePathError('', `recorded migration path identity differs; explicit recovery required: ${detail}. Nothing was changed. If a directory or link moved, put it back and run the same command again`);
 }
 
 function lockLostRefusal(command: MigrateNextStep, wrote: boolean, cause: unknown): Error {
@@ -971,6 +982,7 @@ export class Migration {
   readonly provider: string | undefined;
   readonly authJsonKey: string | undefined;
   private readonly authJsonPath: string;
+  private readonly pathPlan: MigratePathPlan | undefined;
   private readonly readNativeKey: (() => string) | undefined;
   private readonly beforePoolCommitLock: (() => void) | undefined;
   private readonly beforeFinalPublicationAdmission: (() => void) | undefined;
@@ -1011,6 +1023,7 @@ export class Migration {
     this.provider = config.provider;
     this.authJsonKey = config.authJsonKey ?? config.provider;
     this.authJsonPath = config.authJsonPath ?? DEFAULT_AUTH_JSON;
+    this.pathPlan = config.pathPlan;
     this.readNativeKey = config.readNativeKey;
     this.beforePoolCommitLock = config.beforePoolCommitLock;
     this.beforeFinalPublicationAdmission = config.beforeFinalPublicationAdmission;
@@ -1028,6 +1041,65 @@ export class Migration {
     this.authLockTiming = config.authLockTiming;
     this.fsyncDirectory = config.fsyncDirectory ?? fsyncDirSync;
     this.piMigrateJournalDir = config.piMigrateJournalDir ?? join(qlbHomeDir(), '.qlb', 'journal');
+  }
+
+  /**
+   * P7g-4: a migration continues only on the path identity its first run
+   * recorded. A prepared plan naming other physical paths (a moved link, or a
+   * spelling recorded before path plans) refuses before any lock or write.
+   */
+  private assertRecordedPathIdentity(): void {
+    if (this.pathPlan === undefined) return;
+    const row = this.store.getMigration(this.storeName);
+    if (!row) return;
+    const detail = parseDetail(row.detail_json);
+    const recorded: Array<[string, unknown, string]> = [['owner file', detail.ownerFilePath, this.ownerFilePath]];
+    if (this.kind !== 'static-key') {
+      recorded.push([this.kind === 'pool' ? 'pool file' : 'auth.json', detail.poolFilePath, this.poolFilePath]);
+    }
+    for (const [what, was, now] of recorded) {
+      if (typeof was === 'string' && was !== now) {
+        throw pathIdentityDiffers(`the ${what} was recorded as ${was}, but this run resolves it to ${now}`);
+      }
+    }
+    const backup = this.cycleBackupElsewhere(detail.authBackupCycle);
+    if (backup !== null) {
+      throw pathIdentityDiffers(`this migration's Pi auth backup is ${backup.found}, but this run would read ${backup.expected}`);
+    }
+  }
+
+  /** The current cycle's auth backup, when it sits under another auth path's hash than this run's. */
+  private cycleBackupElsewhere(cycle: unknown): { found: string; expected: string } | null {
+    if (typeof cycle !== 'string' || this.kind === 'static-key') return null;
+    const key = this.kind === 'pool' ? 'anthropic' : this.singleGrantAuthKey();
+    const expected = piAuthBackupPath(this.kind === 'pool' ? this.authJsonPath : this.poolFilePath, key);
+    const root = piAuthBackupRoot();
+    let hashes: string[];
+    try {
+      hashes = readdirSync(root);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    for (const hash of hashes) {
+      const found = join(root, hash, `${key}.json`);
+      if (found === expected) continue;
+      let text: string;
+      try {
+        text = readFileSync(found, 'utf8');
+      } catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) continue;
+        throw error;
+      }
+      let recordedCycle: unknown;
+      try {
+        recordedCycle = (JSON.parse(text) as { cycleId?: unknown }).cycleId;
+      } catch {
+        continue;
+      }
+      if (recordedCycle === cycle) return { found, expected };
+    }
+    return null;
   }
 
   private assertNotP7aOwned(): void {
@@ -2084,6 +2156,8 @@ export class Migration {
    * Static-key (OpenRouter): 1 API key from native Keychain (read-only).
    */
   stage(): MigrationStatus {
+    // A stage from NATIVE starts a migration and records this run's paths.
+    if (this.journalState() !== 'NATIVE') this.assertRecordedPathIdentity();
     return this.stopOnLostLock('stage', () => {
       // D-B68 / OD-10: stage's P7a ownership check and first write share
       // Pi's auth.json lock with `qlb pi migrate`'s started journal write.
@@ -2186,6 +2260,7 @@ export class Migration {
     poolTransport?: AnthropicPoolTransport,
     initialActive?: string,
   ): Promise<MigrationStatus> {
+    this.assertRecordedPathIdentity();
     if (this.kind === 'pool') {
       return this.rehearseAnthropicPool(poolTransport, initialActive ?? this.initialActiveAlias);
     }
@@ -2376,6 +2451,7 @@ export class Migration {
   }
 
   commit(): MigrationStatus {
+    this.assertRecordedPathIdentity();
     return this.stopOnLostLock('commit', () => (this.kind === 'single-grant'
       ? withPiAuthLock(resolve(this.poolFilePath), (refresh) => this.holdingLock(refresh, () => this.commitUnlocked()))
       : this.commitUnlocked()));
@@ -2512,6 +2588,7 @@ export class Migration {
   }
 
   rollback(): MigrationStatus {
+    this.assertRecordedPathIdentity();
     return this.stopOnLostLock('rollback', () => this.withPiAuthLockWhenTakeable(() => this.rollbackUnlocked()));
   }
 
@@ -2571,6 +2648,7 @@ export class Migration {
    *   - MIRRORED / staging leftovers         → preCommitRollback
    */
   resume(): MigrationStatus {
+    this.assertRecordedPathIdentity();
     return this.stopOnLostLock('resume', () => this.withPiAuthLockWhenTakeable(() => this.resumeUnlocked()));
   }
 
@@ -4108,6 +4186,7 @@ export function createStaticKeyMigration(
   provider: StaticKeyProvider,
   ownerFilePath: string,
   readNativeKey: () => string,
+  config: Pick<MigrationConfig, 'pathPlan'> = {},
 ): Migration {
   return new Migration(
     store,
@@ -4115,6 +4194,6 @@ export function createStaticKeyMigration(
     '',
     ownerFilePath,
     migrationStoreNameFor(provider),
-    { kind: 'static-key', provider, readNativeKey },
+    { ...config, kind: 'static-key', provider, readNativeKey },
   );
 }

@@ -2,7 +2,7 @@
 // TB-A3 reuses these scenarios to run the cutover runbook's `jq` filters on
 // the real `status()` objects each rollback branch returns.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -86,7 +86,8 @@ export function createDrillFixture(rootPrefix = 'qlb-tb-drill-'): DrillFixture {
   if (process.env.QLB_TEST_MODE !== '1' || !process.env.QLB_HOME) {
     throw new Error('the drill must run with QLB_TEST_MODE=1 and QLB_HOME set');
   }
-  const root = mkdtempSync(join(tmpdir(), rootPrefix));
+  // Physical, so programmatic runs and `qlb migrate` path plans record one spelling.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), rootPrefix)));
   const agentDir = join(root, '.pi', 'agent');
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   const authJsonPath = join(agentDir, 'auth.json');

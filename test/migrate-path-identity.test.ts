@@ -95,8 +95,8 @@ describe('TB-C12 (P7g-4): a changed durable path identity refuses before any wri
     for (const sub of ['rollback', 'resume', 'commit']) {
       const error = await cliRefusal(a.f, ['migrate', sub, '--provider', 'xai', '--auth-json', a.auth, '--owner-file', a.owner]);
       assert.match(error.message, IDENTITY_REFUSAL, sub);
-      assert.ok(error.message.includes(a.auth), `${sub}: names the recorded spelling: ${error.message}`);
-      assert.ok(error.message.includes(join(realpathSync(a.f.agentDir), 'auth.json')), `${sub}: names the prepared path: ${error.message}`);
+      assert.ok(error.message.includes(a.owner), `${sub}: names the recorded spelling: ${error.message}`);
+      assert.ok(error.message.includes(join(realpathSync(a.f.agentDir), 'qlb-owner.json')), `${sub}: names the prepared path: ${error.message}`);
       assert.equal(exitCodeForError(error), 2, sub);
       assert.deepEqual(world(a), before, `${sub}: journal, backup, owner, auth.json, accounts and Keychain are unchanged`);
     }

@@ -65,10 +65,11 @@ import {
   MigratePathError,
   assertSupportedPlatform,
   isInsideProtectedRoot,
-  resolveMigratePath,
+  planMigratePath,
   resolveProtectedRoot,
   validateRawMigratePath,
   type MigratePathKind,
+  type MigratePathPlan,
 } from './migrate-paths';
 import { resolveFromSnapshots, providerForModel, snapshotsFromStore } from './resolve';
 import { isStrategy, STRATEGIES, type Strategy } from './scoring';
@@ -1163,9 +1164,7 @@ export function parseArgs(argv: string[]): Opts {
 
 type MigratePathAdmission = {
   protectedRoot: ReturnType<typeof resolveProtectedRoot>;
-  native: ReturnType<typeof resolveMigratePath>;
-  owner: ReturnType<typeof resolveMigratePath>;
-  auth?: ReturnType<typeof resolveMigratePath>;
+  plan: MigratePathPlan;
 };
 
 /**
@@ -1179,30 +1178,23 @@ function prepareMigratePathAdmission(opts: MigrateOpts): MigratePathAdmission | 
   const protectedRoot = resolveProtectedRoot(opts.protectedPiAuthJsonPath, {
     flag: 'QLB_PI_AUTH_JSON_PATH', cwd,
   });
-  const owner = resolveMigratePath(opts.ownerFile, {
-    flag: '--owner-file', kind: 'file', entryLeaf: true,
-  });
+  const owner = planMigratePath(opts.ownerFile, { flag: '--owner-file', entryLeaf: true });
   if (opts.provider === 'anthropic') {
-    const pool = resolveMigratePath(opts.poolFile, {
-      flag: '--pool-file', kind: 'file', entryLeaf: true,
-    });
-    const auth = resolveMigratePath(opts.authJson, { flag: '--auth-json', kind: 'file' });
-    return { protectedRoot, native: pool, owner, auth };
+    const native = planMigratePath(opts.poolFile, { flag: '--pool-file', entryLeaf: true });
+    const auth = planMigratePath(opts.authJson, { flag: '--auth-json' });
+    return { protectedRoot, plan: { owner, native, auth } };
   }
   if (isSingleGrantProvider(opts.provider)) {
-    const auth = resolveMigratePath(opts.authJson, { flag: '--auth-json', kind: 'file' });
-    return { protectedRoot, native: auth, owner };
+    return { protectedRoot, plan: { owner, native: planMigratePath(opts.authJson, { flag: '--auth-json' }) } };
   }
-  return { protectedRoot, native: owner, owner };
+  return { protectedRoot, plan: { owner } };
 }
 
 /** Keep the cswap ownership refusal ahead of the explicit real-cutover policy. */
 function assertNoUnconfirmedRealCutover(opts: MigrateOpts, paths: MigratePathAdmission | undefined): void {
   if (paths === undefined) return;
-  const real =
-    isInsideProtectedRoot(paths.native, paths.protectedRoot)
-    || isInsideProtectedRoot(paths.owner, paths.protectedRoot)
-    || (paths.auth !== undefined && isInsideProtectedRoot(paths.auth, paths.protectedRoot));
+  const { owner, native, auth } = paths.plan;
+  const real = [owner, native, auth].some((path) => path !== undefined && isInsideProtectedRoot(path, paths.protectedRoot));
   if (real && !opts.confirmRealCutover) {
     console.error(
       'REFUSED: resolved native / owner path is inside ~/.pi/agent/.\n' +
@@ -1780,25 +1772,33 @@ export async function runMigrate(opts: MigrateOpts): Promise<number> {
       console.log(formatAnthropicReceipt(receipt, opts.json));
       return receipt.disposition === 'success' ? 0 : 1;
     }
+    // Mutating subcommands execute the prepared plan; status keeps its
+    // admission exemption and reads the spellings it was given.
+    const pathPlan = paths?.plan;
+    const ownerFile = pathPlan?.owner.physical ?? opts.ownerFile;
     const mig = isStaticKeyProvider(opts.provider)
       ? createStaticKeyMigration(
           store,
           platformKeychain,
           opts.provider,
-          opts.ownerFile,
+          ownerFile,
           readOpenRouterNativeKey,
+          { pathPlan },
         )
       : isSingleGrantProvider(opts.provider)
         ? createSingleGrantMigration(
             store,
             platformKeychain,
             opts.provider,
-            opts.authJson,
-            opts.ownerFile,
+            pathPlan?.native?.physical ?? opts.authJson,
+            ownerFile,
+            opts.provider,
+            { pathPlan },
           )
-        : new Migration(store, platformKeychain, opts.poolFile, opts.ownerFile, undefined, {
-          authJsonPath: opts.authJson,
+        : new Migration(store, platformKeychain, pathPlan?.native?.physical ?? opts.poolFile, ownerFile, undefined, {
+          authJsonPath: pathPlan?.auth?.physical ?? opts.authJson,
           allowPoolLegacyConversion: opts.provider === 'anthropic' && opts.providerExplicit,
+          pathPlan,
         });
     const status = await withNextStepAdvice(opts, () => {
       switch (opts.sub) {
