@@ -562,7 +562,20 @@ export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRo
   return { ok: true, row: phaseForConnection(db) };
 }
 
+/** The window a cutover row is measured over. Every cutover row is generation 0 until a remeasure exists. */
+type CutoverWindow =
+  | { ok: true; generation: number; start: number; end: number }
+  | { ok: false; code: 'window-state-invalid' };
+type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
+
+function cutoverWindow(row: LifecycleRow): CutoverWindow {
+  if (row.cutoverAt == null || row.windowEnd == null || row.windowEnd < row.cutoverAt) return { ok: false, code: 'window-state-invalid' };
+  return { ok: true, generation: 0, start: row.cutoverAt, end: row.windowEnd };
+}
+
 const DRILL_FACTS = ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'] as const;
+const DRILL_ATTEMPT_KEY = 'drill.attempt';
+const DRILL_UNDO_MARKER_KEY = 'drill.undoDryRunAt';
 const SUSPENDED_UNTIL = { live: 'auto.anthropic.suspendedUntil', atBegin: 'drill.preSuspendedUntil' } as const;
 const LAST_RESUME_AT = { live: 'auto.anthropic.lastResumeAt', atBegin: 'drill.preLastResumeAt' } as const;
 const DRILL_BREAKER_KEYS = [SUSPENDED_UNTIL, LAST_RESUME_AT] as const;
@@ -686,38 +699,126 @@ function endDrillAttempt(
   restoreBreakerState(db, now);
 }
 
-/** Record a new fire-drill window after the auto agent is fully stopped. */
+/**
+ * Record a new fire-drill attempt after the auto agent is fully stopped. drill-begin calls it under the Claude switch
+ * lock, inside which every switch writes its rows, so a row committed later than this transaction has a larger id than
+ * `afterSwitchId` even when its timestamp equals `now`.
+ */
 export function markDrillBegan(store: Store, now: number = Date.now()): LifecycleResult {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const admission = assertAdmittedInConnection(db, 'auto:drill-begin');
     if (!admission.ok) return admission;
     const current = admission.row!;
+    const window = cutoverWindow(current);
+    if (!window.ok) return { ok: false, code: window.code, row: current };
     if (drillActive(current)) return { ok: false, code: 'drill-already-begun', row: current };
     if (current.drillDoneAt != null) return { ok: false, code: 'drill-already-done', row: current };
     const changed = db.prepare('UPDATE lifecycle SET drill_began_at = ? WHERE id = ? AND state = ?')
       .run(now, current.id, current.state).changes;
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
     captureBreakerState(db);
+    const { afterSwitchId } = db.prepare('SELECT COALESCE(MAX(id), 0) AS afterSwitchId FROM switch_log').get() as { afterSwitchId: number };
+    setConfigValue(db, DRILL_ATTEMPT_KEY, JSON.stringify({ token: randomUUID(), afterSwitchId } satisfies AttemptBinding));
     return { ok: true, row: phaseForConnection(db) };
   });
 }
 
-export function drillRowsPresent(db: DatabaseSync, windowStartMs: number, nowMs: number): { ok: boolean; missing: string[] } {
-  const facts = db.prepare(`SELECT trigger, outcome, injected, detail, error FROM switch_log
-    WHERE ts >= ? AND ts <= ?`).all(windowStartMs, nowMs) as Array<{
-      trigger: string; outcome: string; injected: number; detail: string | null; error: string | null;
+/** The drill.attempt record: switch_log rows with an id above `afterSwitchId` were committed after the attempt began. */
+interface AttemptBinding { token: string; afterSwitchId: number }
+
+function readAttemptBinding(db: DatabaseSync): AttemptBinding | null {
+  let value: unknown;
+  try { value = JSON.parse(configValue(db, DRILL_ATTEMPT_KEY) ?? 'null'); } catch { return null; }
+  if (typeof value !== 'object' || value === null) return null;
+  const { token, afterSwitchId } = value as Record<string, unknown>;
+  return typeof token === 'string' && token !== '' && typeof afterSwitchId === 'number' && Number.isSafeInteger(afterSwitchId) && afterSwitchId >= 0
+    ? { token, afterSwitchId } : null;
+}
+
+/** One drill attempt of one window of one lifecycle row; the undo marker is published bound to it. */
+export interface DrillAttemptRef { lifecycleId: number; generation: number; token: string }
+
+function markerPrefix(attempt: DrillAttemptRef): string {
+  return `${attempt.lifecycleId}:${attempt.generation}:${attempt.token}:`;
+}
+
+function boundMarkerAt(attempt: DrillAttemptRef, marker: string | null): number | null {
+  const prefix = markerPrefix(attempt);
+  if (marker === null || !marker.startsWith(prefix)) return null;
+  const at = marker.slice(prefix.length);
+  return /^\d+$/.test(at) ? Number(at) : null;
+}
+
+/** A rollback counts as the fail-step-8 fact only when it undid the credential write (step 7) and every restore held. */
+function restoredCleanly(stepsJson: string | null): boolean {
+  let steps: unknown;
+  try { steps = JSON.parse(stepsJson ?? 'null'); } catch { return false; }
+  if (typeof steps !== 'object' || steps === null) return false;
+  const { reversed, restoreFailures } = steps as Record<string, unknown>;
+  return Array.isArray(restoreFailures) && restoreFailures.length === 0 && Array.isArray(reversed) && reversed.includes(7);
+}
+
+/**
+ * The facts of `row`'s current attempt: rows committed after its begin (by id, so a row dated in the same millisecond as
+ * the begin stays with the attempt it ran in) and dated inside the window up to `until`, plus the marker bound to it.
+ */
+function drillRowsPresent(db: DatabaseSync, row: LifecycleRow, window: MeasuredWindow, until: number): { ok: boolean; missing: string[] } {
+  const binding = readAttemptBinding(db);
+  const last = Math.min(until, window.end);
+  const facts = binding === null ? [] : db.prepare(`SELECT trigger, outcome, injected, detail, error, steps_json FROM switch_log
+    WHERE id > ? AND ts >= ? AND ts <= ?`).all(binding.afterSwitchId, window.start, last) as Array<{
+      trigger: string; outcome: string; injected: number; detail: string | null; error: string | null; steps_json: string | null;
     }>;
-  const has = (predicate: (row: typeof facts[number]) => boolean) => facts.some(predicate);
-  const marker = db.prepare('SELECT value FROM config WHERE key = ?').get('drill.undoDryRunAt') as { value: string } | undefined;
-  const undoDryRunAt = marker && /^\d+$/.test(marker.value) ? Number(marker.value) : NaN;
+  const has = (predicate: (fact: typeof facts[number]) => boolean) => facts.some(predicate);
+  const markerAt = binding === null ? null
+    : boundMarkerAt({ lifecycleId: row.id, generation: window.generation, token: binding.token }, configValue(db, DRILL_UNDO_MARKER_KEY));
   const missing = [
-    has((row) => row.trigger === 'failover' && row.outcome === 'ok' && row.injected === 1 && row.detail === 'fault-injection:usage-5xx') ? null : 'usage-5xx',
-    has((row) => row.outcome === 'rolled-back' && row.injected === 1 && row.detail === 'fault-injection:fail-step-8') ? null : 'fail-step-8',
-    has((row) => row.trigger === 'failover' && row.outcome === 'refused' && row.injected === 1 && row.detail === 'fault-injection:breaker-rows' && row.error === 'breaker') ? null : 'breaker-rows',
-    Number.isFinite(undoDryRunAt) && undoDryRunAt >= windowStartMs && undoDryRunAt <= nowMs ? null : 'undo-dry-run',
+    has((fact) => fact.trigger === 'failover' && fact.outcome === 'ok' && fact.injected === 1 && fact.detail === 'fault-injection:usage-5xx') ? null : 'usage-5xx',
+    has((fact) => fact.outcome === 'rolled-back' && fact.injected === 1 && fact.detail === 'fault-injection:fail-step-8' && restoredCleanly(fact.steps_json)) ? null : 'fail-step-8',
+    has((fact) => fact.trigger === 'failover' && fact.outcome === 'refused' && fact.injected === 1 && fact.detail === 'fault-injection:breaker-rows' && fact.error === 'breaker') ? null : 'breaker-rows',
+    markerAt !== null && markerAt >= window.start && markerAt <= last ? null : 'undo-dry-run',
   ].filter((fact): fact is string => fact !== null);
   return { ok: missing.length === 0, missing };
+}
+
+export type RecordedDrillFacts =
+  | { ok: true }
+  | { ok: false; code: 'window-state-invalid' | 'drill-not-recorded' | 'drill-rows-missing'; missing: string[] };
+
+/** The report's and retirement's drill check: a drill done inside the current window, with the facts of that attempt up to its done. */
+export function recordedDrillFacts(db: DatabaseSync, row: LifecycleRow): RecordedDrillFacts {
+  const window = cutoverWindow(row);
+  if (!window.ok) return { ok: false, code: window.code, missing: [...DRILL_FACTS] };
+  const doneAt = row.drillDoneAt;
+  if (doneAt == null || doneAt < window.start || doneAt > window.end) return { ok: false, code: 'drill-not-recorded', missing: [...DRILL_FACTS] };
+  const facts = drillRowsPresent(db, row, window, doneAt);
+  return facts.ok ? { ok: true } : { ok: false, code: 'drill-rows-missing', missing: facts.missing };
+}
+
+function activeAttemptInConnection(db: DatabaseSync): DrillAttemptRef | null {
+  const row = phaseForConnection(db);
+  const window = cutoverWindow(row);
+  const binding = readAttemptBinding(db);
+  return drillActive(row) && window.ok && binding !== null ? { lifecycleId: row.id, generation: window.generation, token: binding.token } : null;
+}
+
+/** The active drill attempt, or null when no drill is active. */
+export function activeDrillAttempt(store: Pick<Store, 'dbPath'>): DrillAttemptRef | null {
+  return withDb(store, activeAttemptInConnection);
+}
+
+/** Publishes the undo dry-run marker only while `captured`, read before the dry run planned, is still the active attempt. */
+export function recordUndoDryRun(store: Store, captured: DrillAttemptRef, now: number): LifecycleResult {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const admission = assertAdmittedInConnection(db, 'undo-cswap:dry-run-record');
+    if (!admission.ok) return admission;
+    const current = activeAttemptInConnection(db);
+    if (current === null || markerPrefix(current) !== markerPrefix(captured)) return { ok: false, code: 'drill-attempt-changed', row: admission.row };
+    setConfigValue(db, DRILL_UNDO_MARKER_KEY, `${markerPrefix(current)}${now}`);
+    return { ok: true, row: admission.row };
+  });
 }
 
 export function markDrillDone(store: Store, now: number = Date.now()): LifecycleResult {
@@ -727,7 +828,10 @@ export function markDrillDone(store: Store, now: number = Date.now()): Lifecycle
     if (!admission.ok) return admission;
     const current = admission.row!;
     if (!drillActive(current)) return { ok: false, code: 'drill-not-active', row: current };
-    const drill = drillRowsPresent(db, current.drillBeganAt!, now);
+    const window = cutoverWindow(current);
+    if (!window.ok) return { ok: false, code: window.code, row: current };
+    if (now > window.end) return { ok: false, code: 'window-ended', row: current };
+    const drill = drillRowsPresent(db, current, window, now);
     if (!drill.ok) return { ok: false, code: 'drill-rows-missing', missing: drill.missing, row: current };
     const changed = db.prepare('UPDATE lifecycle SET drill_done_at = ? WHERE id = ? AND state = ?').run(now, current.id, current.state).changes;
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
@@ -744,7 +848,8 @@ export function abortDrill(store: Store, note: string, now: number = Date.now())
     const current = admission.row!;
     if (!drillActive(current)) return { ok: true, aborted: false, row: current };
     db.prepare('UPDATE lifecycle SET drill_began_at = NULL WHERE id = ?').run(current.id);
-    const { missing } = drillRowsPresent(db, current.drillBeganAt!, now);
+    const window = cutoverWindow(current);
+    const { missing } = window.ok ? drillRowsPresent(db, current, window, now) : { missing: [...DRILL_FACTS] };
     endDrillAttempt(db, current, 'aborted', note, missing, now);
     return { ok: true, aborted: true, row: phaseForConnection(db) };
   });

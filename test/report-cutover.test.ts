@@ -37,24 +37,17 @@ function seed(subject: ReturnType<typeof fixture>, options: { piDeferred?: boole
   try {
     const cutoverAt = NOW - 15 * DAY;
     const windowEnd = cutoverAt + 7 * DAY;
-    db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end, drill_began_at) VALUES ('cutover', ?, ?, ?, ?)`)
-      .run(cutoverAt, cutoverAt, windowEnd, cutoverAt);
+    db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end) VALUES ('cutover', ?, ?, ?)`)
+      .run(cutoverAt, cutoverAt, windowEnd);
     db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', ?, '[]', ?)`)
       .run(cutoverAt + 1, options.healthOverall ?? 'PASS', JSON.stringify(options.deadSlots ?? []));
     for (let index = 0; index < (options.switches ?? 10); index++) {
       db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`)
         .run(cutoverAt + 2 + index, `a-${index}`);
     }
-    if (options.drill) {
-      for (const [outcome, detail, trigger, error] of [
-        ['ok', 'fault-injection:usage-5xx', 'failover', null],
-        ['rolled-back', 'fault-injection:fail-step-8', 'manual', null],
-        ['refused', 'fault-injection:breaker-rows', 'failover', 'breaker'],
-      ]) db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected, detail, error) VALUES (?, 'anthropic', 'drill', ?, ?, 1, ?, ?)`).run(NOW, trigger, outcome, detail, error);
-      db.prepare(`INSERT INTO config (key, value) VALUES ('drill.undoDryRunAt', ?)`).run(String(NOW));
-    }
     if (options.piDeferred) db.prepare(`INSERT INTO config (key, value) VALUES ('cutover.piDeferredAt', ?)`).run(String(cutoverAt));
   } finally { db.close(); }
+  if (options.drill) seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: IN_WINDOW, markerAt: WINDOW_START + 2_000 });
 }
 
 function passingDoctor(dbPath: string, options: { overall?: 'PASS' | 'FAIL'; autoAgent?: 'PASS' | 'FAIL' } = {}): ReportCutoverCommandDeps['doctor'] {
@@ -274,7 +267,6 @@ test('a deferred receipt becomes an all-PASS receipt after real post-window evid
     subject.output.length = 0;
     const db = new DatabaseSync(subject.dbPath);
     setPiMigrated(db, NOW);
-    db.prepare('UPDATE lifecycle SET drill_done_at = ?').run(NOW);
     db.prepare("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(NOW));
     db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, injected)
       VALUES (?, 'openai-codex', 'from', 'to', 'proactive', 'ok', 0)`).run(NOW);
@@ -580,6 +572,7 @@ test('missing fire-drill facts fail the report', async () => {
   const subject = fixture();
   try {
     seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: {}, markerAt: WINDOW_START + 2_000 });
     assert.equal(await run(subject), 1);
     const report = JSON.parse(subject.output[0]!);
     assert.equal(report.rows.find((value: { name: string }) => value.name === 'drill:four-facts').code, 'drill-rows-missing');

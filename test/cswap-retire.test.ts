@@ -16,7 +16,8 @@ import piRollback, { executePiRollback } from '../src/commands/pi-rollback';
 import { defaultConfig } from '../src/config';
 import { qlbHomeDir } from '../src/home';
 import { listUnclaimedKeychainServices } from '../src/keychain';
-import { assertAdmitted, beginCutover, beginRetirementFence, drillAttemptId, phase } from '../src/lifecycle';
+import { assertAdmitted, beginCutover, beginRetirementFence, drillAttemptId, markDrillBegan, markDrillDone, phase } from '../src/lifecycle';
+import { FAIL_STEP_8_STEPS, recordDrillFacts, recordUndoMarker } from '../test-support/drill-facts';
 import { defaultPiMigratePaths } from '../src/pi-migrate';
 import { openStore } from '../src/store';
 
@@ -153,15 +154,14 @@ describe('qlb retire cswap (AC22 retire)', () => {
     } finally { f.cleanup(); }
   });
 
-  it('the four drill facts inside the window pass the drill gate', () => {
+  it('the four facts of the done attempt inside the window pass the drill gate', () => {
     const f = fixture();
     try {
       const db = new DatabaseSync(f.store.dbPath);
-      try { db.prepare('UPDATE lifecycle SET drill_began_at = ?').run(NOW - 10); } finally { db.close(); }
-      f.store.recordSwitch({ ts: NOW - 3, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      f.store.recordSwitch({ ts: NOW - 2, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      f.store.recordSwitch({ ts: NOW - 1, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      f.store.setConfig('drill.undoDryRunAt', String(NOW));
+      try { db.prepare('UPDATE lifecycle SET drill_done_at = NULL').run(); } finally { db.close(); }
+      assert.equal(markDrillBegan(f.store, NOW - 10).ok, true);
+      recordDrillFacts(f.store, NOW - 3);
+      assert.equal(markDrillDone(f.store, NOW - 2).ok, true);
       const context = {
         env: { QLB_TEST_MODE: '1', QLB_HOME: f.root }, home: f.root,
         config: { dbPath: f.store.dbPath, cswapSequencePath: join(f.root, 'sequence.json') },
@@ -170,15 +170,18 @@ describe('qlb retire cswap (AC22 retire)', () => {
     } finally { f.cleanup(); }
   });
 
-  it('drill rows before drill_began_at do not count', () => {
+  it('drill rows committed before the attempt began do not count', () => {
     const f = fixture();
     try {
+      f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
+      f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', stepsJson: FAIL_STEP_8_STEPS });
+      f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
       const db = new DatabaseSync(f.store.dbPath);
-      try { db.prepare('UPDATE lifecycle SET drill_began_at = ?').run(NOW); } finally { db.close(); }
-      f.store.recordSwitch({ ts: NOW - 3, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      f.store.recordSwitch({ ts: NOW - 2, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      f.store.recordSwitch({ ts: NOW - 1, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      f.store.setConfig('drill.undoDryRunAt', String(NOW - 1));
+      try { db.prepare('UPDATE lifecycle SET drill_done_at = NULL').run(); } finally { db.close(); }
+      assert.equal(markDrillBegan(f.store, NOW - 5).ok, true);
+      recordUndoMarker(f.store, NOW - 4);
+      const done = new DatabaseSync(f.store.dbPath);
+      try { done.prepare('UPDATE lifecycle SET drill_done_at = ?').run(NOW - 3); } finally { done.close(); }
       const context = {
         env: { QLB_TEST_MODE: '1', QLB_HOME: f.root }, home: f.root,
         config: { dbPath: f.store.dbPath, cswapSequencePath: join(f.root, 'sequence.json') },

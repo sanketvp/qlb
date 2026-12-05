@@ -748,7 +748,7 @@ describe('AC41 writer sweep', () => {
       assert.equal(json.dryRun, true);
       assert.equal(json.slots.length, 1);
       assert.match(json.slots[0]?.item ?? '', /^account-1-ac41-failure-pad /);
-      assert.equal(artifacts.storedDryRunAt, '123');
+      assert.match(artifacts.storedDryRunAt ?? '', /^1:0:[0-9a-f-]{36}:123$/);
       assertClean(artifacts);
     });
 

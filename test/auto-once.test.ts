@@ -21,6 +21,7 @@ import { reconcileClaudeSwitch } from '../src/journal';
 import { runExecutingCommand } from '../src/app';
 import type { CommandContext } from '../src/registry';
 import { beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
+import { openCutoverWindow, recordDrillFacts } from '../test-support/drill-facts';
 import { openStore } from '../src/store';
 import { startCollecting, type ChildCollector } from '../test-support/child-output';
 import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from '../test-support/wal-store';
@@ -79,13 +80,6 @@ function close(root: string): void {
   rmSync(root, { recursive: true, force: true });
 }
 
-function recordDrillFacts(store: ReturnType<typeof openStore>, ts: number): void {
-  store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'fixture', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-  store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'fixture', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-  store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'fixture', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-  store.setConfig('drill.undoDryRunAt', String(ts));
-}
-
 describe('qlb auto --once (G12)', () => {
   it('returns exit 3 for lock and admission refusals', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-auto-agent-refusal-'));
@@ -121,6 +115,7 @@ describe('qlb auto --once (G12)', () => {
     const store = openStore(config.dbPath);
     beginCutover(store, 1);
     assert.equal(transition(store, 'cutover', 2).ok, true);
+    openCutoverWindow(store, 2);
     assert.equal(markDrillBegan(store, 3).ok, true);
     store.close();
     const stdout: string[] = [];
@@ -174,6 +169,7 @@ describe('qlb auto --once (G12)', () => {
     const store = openStore(config.dbPath);
     beginCutover(store, 1);
     assert.equal(transition(store, 'cutover', 2).ok, true);
+    openCutoverWindow(store, 2);
     assert.equal(markDrillBegan(store, 3).ok, true);
     store.close();
     const ctx: CommandContext = {
@@ -200,6 +196,7 @@ describe('qlb auto --once (G12)', () => {
     const store = openStore(config.dbPath);
     beginCutover(store, 1);
     assert.equal(transition(store, 'cutover', 2).ok, true);
+    openCutoverWindow(store, 2);
     let ticks = 0;
     let sleeps = 0;
     let wakeSleep!: () => void;
@@ -271,6 +268,7 @@ describe('qlb auto --once (G12)', () => {
     const store = openStore(config.dbPath);
     beginCutover(store, 1);
     assert.equal(transition(store, 'cutover', 2).ok, true);
+    openCutoverWindow(store, 2);
     assert.equal(markDrillBegan(store, 3).ok, true);
     assert.equal(transition(store, 'retired', 4).ok, true);
     const signals = new EventEmitter();

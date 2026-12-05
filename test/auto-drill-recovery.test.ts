@@ -18,6 +18,7 @@ import { defaultConfig } from '../src/config';
 import { RETIREMENT_IN_PROGRESS, abortDrill, beginCutover, markDrillBegan, markDrillDone, phase, transition } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
+import { FAIL_STEP_8_STEPS, recordDrillFacts as recordBoundDrillFacts, recordUndoMarker } from '../test-support/drill-facts';
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -259,12 +260,7 @@ function attempts(f: Fixture): Json[] {
 
 function recordDrillFacts(f: Fixture, ts: number): void {
   const store = openStore(f.dbPath);
-  try {
-    store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'fixture', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-    store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'fixture', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-    store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'fixture', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-    store.setConfig('drill.undoDryRunAt', String(ts));
-  } finally { store.close(); }
+  try { recordBoundDrillFacts(store, ts); } finally { store.close(); }
 }
 
 async function begun(f: Fixture): Promise<void> {
@@ -840,9 +836,9 @@ describe('T2b drill commands end in an observed agent state', () => {
   it('test 21: a held drill.lock makes every drill command exit 3 drill-busy with nothing written and no launchctl call', async () => {
     const f = fresh();
     f.machine.locks.add(f.machine.drillLock);
-    recordDrillFacts(f, WALL0);
     const store = openStore(f.dbPath);
     try { assert.equal(markDrillBegan(store, WALL0).ok, true); } finally { store.close(); }
+    recordDrillFacts(f, WALL0);
     const before = row(f);
     try {
       assert.equal(await begin(f), 3);
@@ -983,8 +979,8 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
           await f.machine.sleep(MINUTE);
           store.recordSwitch({ ts: f.machine.wall, provider: 'anthropic', fromAccount: 'active', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx', committedAt: f.machine.wall });
           if (finish === 'done') {
-            store.recordSwitch({ ts: f.machine.wall, provider: 'anthropic', fromAccount: 'next', toAccount: 'active', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-            store.setConfig('drill.undoDryRunAt', String(f.machine.wall));
+            store.recordSwitch({ ts: f.machine.wall, provider: 'anthropic', fromAccount: 'next', toAccount: 'active', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', stepsJson: FAIL_STEP_8_STEPS });
+            recordUndoMarker(store, f.machine.wall);
             assert.equal(await done(f), 0, f.stderr.join('\n'));
           } else {
             assert.equal(await abort(f), 0, f.stderr.join('\n'));
@@ -1230,8 +1226,6 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
 });
 
 describe('T3: drill-begin marks its attempt under the Claude switch lock', () => {
-  const FAIL_STEP_8_STEPS = JSON.stringify({ failedStep: 8, started: [4, 5, 6, 7, 8], reversed: ['config', 7], notLanded: [], restoreFailures: [], cleanup: [] });
-
   function recordFailStep8(f: Fixture, ts: number): number {
     const store = openStore(f.dbPath);
     try {

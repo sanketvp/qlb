@@ -35,9 +35,11 @@ import {
   CSWAP_RESTORE_PENDING,
   CUTOVER_BEGIN_IN_PROGRESS,
   RETIREMENT_IN_PROGRESS,
-  assertAdmittedInConnection,
+  activeDrillAttempt,
   phase,
+  recordUndoDryRun,
   transition,
+  type LifecycleResult,
 } from '../lifecycle';
 import { openStoreConnection, openStore } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
@@ -472,6 +474,11 @@ export async function runUndoCswapCommand(
     ctx.stderr('qlb undo cswap: --record-drill requires QLB_FAULT_INJECTION=1');
     return 2;
   }
+  const drillAttempt = options.recordDrill && existsSync(ctx.config.dbPath) ? activeDrillAttempt(ctx.config) : null;
+  if (options.recordDrill && drillAttempt === null) {
+    ctx.stderr('qlb undo cswap: refused: drill-not-active');
+    return 3;
+  }
 
   const home = qlbHomeDir(ctx.env);
   const keychain = dependencies.keychain ?? platformKeychain;
@@ -490,21 +497,12 @@ export async function runUndoCswapCommand(
     if (options.dryRun) {
       const plan = await (dependencies.plan ?? planHandBack)(base);
       await validatePlannedActiveSequence(validateActiveSequence, plan);
-      if (options.recordDrill) {
+      if (drillAttempt !== null) {
         const store = openStore(ctx.config.dbPath);
-        let admissionRefusal: string | null = null;
-        try {
-          store.runImmediate(() => {
-            const admission = assertAdmittedInConnection((store as unknown as { db: import('node:sqlite').DatabaseSync }).db, 'undo-cswap:dry-run-record');
-            if (!admission.ok) {
-              admissionRefusal = admission.code ?? 'lifecycle-refused';
-              return;
-            }
-            store.setConfig('drill.undoDryRunAt', String((dependencies.now ?? Date.now)()));
-          });
-        } finally { store.close(); }
-        if (admissionRefusal !== null) {
-          ctx.stderr(`qlb undo cswap: refused: ${admissionRefusal}`);
+        let recorded: LifecycleResult;
+        try { recorded = recordUndoDryRun(store, drillAttempt, (dependencies.now ?? Date.now)()); } finally { store.close(); }
+        if (!recorded.ok) {
+          ctx.stderr(`qlb undo cswap: refused: ${recorded.code ?? 'lifecycle-refused'}`);
           return 3;
         }
       }

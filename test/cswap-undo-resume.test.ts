@@ -11,7 +11,8 @@ import { undoLineageMatchCheck } from '../src/checks/undo-lineage-match';
 import { runUndoCswapCommand } from '../src/commands/undo-cswap';
 import { productionTryAcquireLock } from '../src/cswap-agent';
 import type { CswapSequenceMember, HandBackDestinationState, HandBackPlan, QlbAddArtifact, QlbAddSlotPlan } from '../src/cswap-undo';
-import { beginCutover, phase, transition } from '../src/lifecycle';
+import { beginCutover, markDrillBegan, phase, transition } from '../src/lifecycle';
+import { openCutoverWindow } from '../test-support/drill-facts';
 import type { CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
 
@@ -116,6 +117,8 @@ function fixture(options: FixtureOptions): Fixture {
   try {
     beginCutover(store, 1);
     assert.equal(transition(store, 'cutover', 2).ok, true);
+    openCutoverWindow(store, 2);
+    assert.equal(markDrillBegan(store, 3).ok, true);
   } finally { store.close(); }
   const db = openStoreConnection(f.dbPath);
   try {

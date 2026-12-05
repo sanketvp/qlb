@@ -8,6 +8,7 @@ import {
   launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
   type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
+import { ClaudeCodeLockTimeout, withClaudeSwitchLock } from '../cc-locks';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
@@ -23,6 +24,7 @@ export interface AutoCommandDeps extends AgentControlDeps {
   /** Test seam for synchronous resume transaction assertions. */
   openStore?: typeof openStore;
   acquireFlock: AcquireFlock;
+  withSwitchLock?: typeof withClaudeSwitchLock;
 }
 
 const AUTO_LOCK_WAIT_MS = 60_000;
@@ -292,9 +294,22 @@ async function stopAgentAndMark(
   if (lease === null) return { ok: false, code: 'auto-lock-still-held' };
   try {
     if (probeAutoService(exec, process.getuid?.()).state !== 'unloaded') return { ok: false, code: 'agent-still-loaded' };
-    return markDrillBegan(store, clock.now());
+    return await markDrillBeganUnderSwitchLock(ctx, store, deps, clock);
   } finally {
     await release(lease, cleanupErrors);
+  }
+}
+
+/**
+ * Every Claude switch writes its rows under this lock, so a switch already in flight lands its row before the attempt
+ * begins, and the attempt's begin time is read only once the lock is held.
+ */
+async function markDrillBeganUnderSwitchLock(ctx: CommandContext, store: Store, deps: AutoCommandDeps, clock: AgentClock): Promise<LifecycleResult> {
+  try {
+    return await (deps.withSwitchLock ?? withClaudeSwitchLock)(() => markDrillBegan(store, clock.now()), { home: ctx.home, env: ctx.env });
+  } catch (error) {
+    if (error instanceof ClaudeCodeLockTimeout) return { ok: false, code: 'switch-lock-held' };
+    throw error;
   }
 }
 

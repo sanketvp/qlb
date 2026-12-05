@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { doctorQlb, type DoctorReport } from '../diagnostics';
 import {
-  assertAdmittedInConnection, configValue, drillRowsPresent, extendWindowInConnection, phase, PI_PROVIDERS, type LifecycleRow,
+  assertAdmittedInConnection, configValue, extendWindowInConnection, phase, PI_PROVIDERS, recordedDrillFacts, type LifecycleRow,
+  type RecordedDrillFacts,
 } from '../lifecycle';
 import { redactJson } from '../redact';
 import { hasRecentPiService, receiptHealthHistory } from '../receipt-gates';
@@ -38,6 +39,12 @@ function row(group: CutoverReportRow['group'], name: string, status: CutoverRepo
 function reportPasses(rows: CutoverReportRow[]): boolean {
   return rows.every((value) => value.status === 'PASS' || value.status === 'DEFERRED');
 }
+
+const DRILL_FAILURE: Record<Exclude<RecordedDrillFacts, { ok: true }>['code'], (missing: string[]) => string> = {
+  'window-state-invalid': () => 'the cutover window is not valid',
+  'drill-not-recorded': () => 'no fire drill is recorded as done inside the cutover window',
+  'drill-rows-missing': (missing) => `missing fire-drill facts: ${missing.join(', ')}`,
+};
 
 function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, now: number): CutoverReportRow[] {
   const start = lifecycle.cutoverAt!;
@@ -94,10 +101,10 @@ function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, now: number): Cut
       ? row('coverage', 'codex:L13-switch', 'DEFERRED', 'Codex L13 verification or non-injected switch coverage deliberately deferred', 'codex-deferred')
       : row('coverage', 'codex:L13-switch', 'FAIL', 'missing Codex L13 verification or non-injected switch coverage', 'codex-coverage-missing'));
 
-  const drill = drillRowsPresent(db, lifecycle.drillBeganAt ?? start, now);
+  const drill = recordedDrillFacts(db, lifecycle);
   rows.push(drill.ok
-    ? row('coverage', 'drill:four-facts', 'PASS', 'all four fire-drill facts are present')
-    : row('coverage', 'drill:four-facts', 'FAIL', `missing fire-drill facts: ${drill.missing.join(', ')}`, 'drill-rows-missing'));
+    ? row('coverage', 'drill:four-facts', 'PASS', 'all four fire-drill facts of the done attempt are in the cutover window')
+    : row('coverage', 'drill:four-facts', 'FAIL', DRILL_FAILURE[drill.code](drill.missing), drill.code));
 
   const injected = db.prepare(`SELECT id, outcome, detail FROM switch_log
     WHERE injected = 1 AND ts >= ? AND ts <= ? ORDER BY ts, id`).all(start, now) as Array<{ id: number; outcome: string; detail: string | null }>;
