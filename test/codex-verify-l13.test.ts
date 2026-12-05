@@ -1100,13 +1100,18 @@ describe('CX7 D28 procedure', () => {
   });
 });
 
-/** A stand-in for Codex: it notes its own pid and arguments in the home it was started with, then idles until told to exit. */
+/**
+ * A stand-in for Codex: it notes its own pid and arguments in the home it was started with, then idles until told to exit.
+ * The note is renamed into place, so a reader never sees it half written.
+ */
 const FAKE_CODEX = `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 const home = process.env.CODEX_HOME;
-fs.writeFileSync(path.join(home, 'fake-codex-launched.json'), JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }));
+const marker = path.join(home, 'fake-codex-launched.json');
+fs.writeFileSync(marker + '.tmp', JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }));
+fs.renameSync(marker + '.tmp', marker);
 const timer = setInterval(() => { if (fs.existsSync(path.join(home, 'fake-codex-exit'))) clearInterval(timer); }, 20);
 setTimeout(() => process.exit(2), 60000).unref();
 `;
