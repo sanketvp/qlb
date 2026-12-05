@@ -172,6 +172,9 @@ async function underHeldLock<T>(hold: (fn: () => Promise<void>) => Promise<void>
   return pending;
 }
 
+/** A reconcile step that takes longer than any fixed hold, as the command's steps before its lock do under load (SAN-323). */
+const slowReconcile = () => new Promise<void>((resolve) => setTimeout(resolve, 300));
+
 const watchNextAt = (h: Harness): number => (h.db.prepare('SELECT next_at FROM codex_watch').get() as { next_at: number }).next_at;
 
 describe('qlb codex latch clear', () => {
@@ -405,7 +408,8 @@ describe('qlb codex latch clear', () => {
       const stop = await latched(h);
       // The rejection is caught as it happens, while the lock is still held.
       const settled = await underHeldLock((fn) => withCodexAuthLock({ home: h.root }, fn),
-        () => clear(h, NOW + 2_000, { kind: 'clear', throughId: stop, reason: 'ok' }).then(() => null, (error: unknown) => error), () => undefined);
+        () => clear(h, NOW + 2_000, { kind: 'clear', throughId: stop, reason: 'ok' }, { reconcile: slowReconcile }).then(() => null, (error: unknown) => error),
+        () => undefined);
       assert.ok(settled instanceof ClaudeCodeLockTimeout, String(settled));
       assert.equal(kinds(h, 'latch-clear').length, 0);
     } finally { close(h); }
@@ -569,7 +573,7 @@ describe('qlb codex latch command: locks and production wiring', () => {
     const h = harness();
     try {
       const stop = await latched(h);
-      const cmd = createCodexLatchCommand({ makeDeps: async () => latchDeps(h, NOW + 2_000, { store: openStore(h.store.dbPath) }) });
+      const cmd = createCodexLatchCommand({ makeDeps: async () => latchDeps(h, NOW + 2_000, { store: openStore(h.store.dbPath), reconcile: slowReconcile }) });
       const c = ctxFor({}, h.store.dbPath);
       const code = await underHeldLock((fn) => withCodexAuthLock({ home: h.root }, fn),
         async () => cmd.execute?.(['clear', '--through', String(stop), '--reason', 'r'], c.ctx), () => undefined);
