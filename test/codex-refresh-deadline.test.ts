@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { createServer as createTlsServer } from 'node:tls';
-import { gzipSync } from 'node:zlib';
+import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 
 import { codexRefreshHoldCheck } from '../src/checks/codex-refresh-hold';
 import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
@@ -592,28 +592,95 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
       }
     }
 
-    it('a server that compresses whenever the request allows it still yields a readable grant', async () => {
-      const h = harness();
-      let posts = 0;
-      const server = createServer((request, response) => {
-        request.resume();
-        request.on('end', () => {
-          posts += 1;
-          const accepted = request.headers['accept-encoding'];
-          const gzip = accepted === undefined || /\bgzip\b/.test(accepted);
-          response.writeHead(200, { 'Content-Type': 'application/json', ...(gzip ? { 'Content-Encoding': 'gzip' } : {}) })
-            .end(gzip ? gzipSync(GRANT) : GRANT);
+    describe('a compressed response is decoded before it is classified', () => {
+      // Each server compresses whatever the request's Accept-Encoding says, as a server may.
+      async function encodedServer(status: number, encoding: string | readonly string[], body: Buffer) {
+        let posts = 0;
+        const accepted: (string | undefined)[] = [];
+        const server = createServer((request, response) => {
+          request.resume();
+          request.on('end', () => {
+            posts += 1;
+            accepted.push(request.headers['accept-encoding']);
+            response.writeHead(status, { 'Content-Type': 'application/json', 'Content-Encoding': typeof encoding === 'string' ? encoding : [...encoding] }).end(body);
+          });
         });
-      });
-      const close = track(server);
-      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-      try {
-        assert.equal((await within(h.consume(to(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`)))).status, 'refreshed');
-        assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
-        assert.equal(posts, 1);
-      } finally {
-        await close();
-        h.close();
+        const close = track(server);
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        return { transport: to(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`), posts: () => posts, accepted, close };
+      }
+
+      const grant = Buffer.from(GRANT);
+      const encodings: readonly (readonly [string, string | readonly string[], (raw: Buffer) => Buffer])[] = [
+        ['gzip', 'gzip', (raw) => gzipSync(raw)],
+        ['x-gzip', 'x-gzip', (raw) => gzipSync(raw)],
+        ['upper-case GZIP', 'GZIP', (raw) => gzipSync(raw)],
+        ['zlib deflate', 'deflate', (raw) => deflateSync(raw)],
+        ['raw deflate', 'deflate', (raw) => deflateRawSync(raw)],
+        ['br', 'br', (raw) => brotliCompressSync(raw)],
+        ['identity', 'identity', (raw) => raw],
+        ['deflate then gzip', 'deflate, gzip', (raw) => gzipSync(deflateSync(raw))],
+        ['deflate then br on two header lines', ['deflate', 'br'], (raw) => brotliCompressSync(deflateSync(raw))],
+      ];
+      for (const [label, encoding, encode] of encodings) {
+        it(`a 200 grant encoded as ${label} is refreshed and saved after one identity-only POST`, async () => {
+          const h = harness();
+          const server = await encodedServer(200, encoding, encode(grant));
+          try {
+            assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+            assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
+            assert.equal(server.posts(), 1);
+            assert.deepEqual(server.accepted, ['identity']);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+
+      const refused = (code: string) => Buffer.from(JSON.stringify({ error: { code, message: 'fixture refusal' } }));
+      for (const [status, code] of [[400, 'invalid_grant'], [401, 'refresh_token_reused']] as const) {
+        it(`a gzip ${status} ${code} marks the slot dead`, async () => {
+          const h = harness();
+          const server = await encodedServer(status, 'gzip', gzipSync(refused(code)));
+          try {
+            assert.equal((await within(h.consume(server.transport))).status, 'dead');
+            assert.equal(slotRow(h).dead, 1);
+            assert.equal(server.posts(), 1);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+
+      const truncated = (raw: Buffer) => { const packed = gzipSync(raw); return packed.subarray(0, packed.length - 12); };
+      const held: readonly (readonly [string, number, string | readonly string[], Buffer])[] = [
+        ['a malformed gzip 200', 200, 'gzip', truncated(grant)],
+        ['a malformed gzip 400', 400, 'gzip', truncated(refused('invalid_grant'))],
+        ['a malformed gzip 401', 401, 'gzip', truncated(refused('refresh_token_reused'))],
+        ['a 401 that is not gzip at all', 401, 'gzip', Buffer.from('not gzip')],
+        ['a 200 in an unknown encoding', 200, 'compress', grant],
+        ['a 400 in an unknown encoding', 400, 'zstd', refused('invalid_grant')],
+        ['a 200 with an unknown encoding after gzip', 200, 'gzip, snappy', gzipSync(grant)],
+        ['a 200 that decodes past the size cap', 200, 'gzip', gzipSync(Buffer.concat([grant, Buffer.alloc(16 * 1024 * 1024, ' ')]))],
+        ['a 400 that decodes past the size cap', 400, 'gzip', gzipSync(Buffer.concat([refused('invalid_grant'), Buffer.alloc(16 * 1024 * 1024, ' ')]))],
+      ];
+      for (const [label, status, encoding, body] of held) {
+        it(`${label} is spend-held, keeps the old token and slot, and is not sent again`, async () => {
+          const h = harness();
+          const server = await encodedServer(status, encoding, body);
+          try {
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+            assert.equal(server.posts(), 1);
+            assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+            assert.equal(slotRow(h).dead, 0);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
       }
     });
 
