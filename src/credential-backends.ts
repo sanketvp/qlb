@@ -658,16 +658,24 @@ export class LinuxLibsecretBackend extends SyncCredentialBackend {
     return wrapCredentialError(op, service, account, err);
   }
 
-  /** KeePassXC leaves a locked collection's items out of a search, so an empty search proves absence only when no collection is locked. */
+  /** KeePassXC leaves a locked collection's items out of a search, so an empty search proves absence only between two identical all-unlocked readings. */
   private provesAbsent(service: string, account: string): boolean {
+    if (process.env.SECRET_SERVICE_BUS_NAME) return false;
     try {
-      if (this.probe('secret-tool', linuxSecretToolSearchArgs(service, account)).trim() !== '') return false;
-      const collections = parseObjectPaths(this.secretServiceProperty('/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', 'Collections'));
-      return collections.length > 0 && collections.every((path) =>
-        this.secretServiceProperty(path, 'org.freedesktop.Secret.Collection', 'Locked').trim() === '(<false>,)');
+      const before = this.unlockedCollections();
+      return before !== null
+        && this.probe('secret-tool', linuxSecretToolSearchArgs(service, account)).trim() === ''
+        && this.unlockedCollections() === before;
     } catch {
       return false;
     }
+  }
+
+  private unlockedCollections(): string | null {
+    const collections = parseObjectPaths(this.secretServiceProperty('/org/freedesktop/secrets', 'org.freedesktop.Secret.Service', 'Collections'));
+    const unlocked = collections.length > 0 && collections.every((path) =>
+      this.secretServiceProperty(path, 'org.freedesktop.Secret.Collection', 'Locked').trim() === '(<false>,)');
+    return unlocked ? collections.join('\n') : null;
   }
 
   private secretServiceProperty(objectPath: string, iface: string, property: string): string {
