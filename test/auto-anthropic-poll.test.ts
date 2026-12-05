@@ -1893,3 +1893,58 @@ describe('a wiped live Claude login seen by the active poll (T6, S69)', () => {
     });
   }
 });
+
+describe('an inactive Claude poll whose stored login date has passed', () => {
+  const ACCESS_EXPIRED = (NOW - 1) * 1000;
+  const loginDate = (NOW - 6 * 3600) * 1000;
+  const passedLogin = (tag: string, accessExpiresAt = ACCESS_EXPIRED) =>
+    claudeCredential(tag, { expiresAt: accessExpiresAt, extra: { refreshTokenExpiresAt: loginDate } });
+
+  it('sends no refresh, records login-expired and leaves the slot alive', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', passedLogin('passed'), { cause: 'fixture' });
+    skipActive(f);
+    await pollAnthropic(f.deps());
+    assert.deepEqual(f.calls(), { gets: 0, posts: 0 });
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'login-expired');
+    assert.equal(f.slots.getSlot('inactive')?.dead, false);
+
+    f.now(NOW + 24 * 3600);
+    skipActive(f);
+    f.store.writeUsagePollPlans('anthropic', {
+      active: { nextDueAt: NOW + 48 * 3600, pollIntervalS: 300 },
+      inactive: { nextDueAt: NOW, pollIntervalS: 300 },
+    });
+    await pollAnthropic(f.deps());
+    assert.deepEqual(f.calls(), { gets: 0, posts: 0 });
+  });
+
+  it('still refreshes a login that Anthropic refreshed after its stored date', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', passedLogin('passed'), { cause: 'fixture' });
+    f.store.recordLineage({ ts: loginDate + 1, provider: 'anthropic', accountId: 'inactive', toFp: 'fixture-fp', cause: 'post', by: 'fixture' });
+    skipActive(f);
+    await pollAnthropic(f.deps());
+    assert.deepEqual(f.calls(), { gets: 1, posts: 1 });
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'ok');
+  });
+
+  it('reads usage without a refresh while the access token is still valid', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', passedLogin('passed', (NOW + 3600) * 1000), { cause: 'fixture' });
+    skipActive(f);
+    await pollAnthropic(f.deps());
+    assert.deepEqual(f.calls(), { gets: 1, posts: 0 });
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'ok');
+  });
+
+  it('stops serving the last reading after 180 s, like other hard failures', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', passedLogin('passed'), { cause: 'fixture' });
+    f.store.upsertSnapshot('inactive', '5h', { usedPct: 42, fetchedAt: (NOW - 200) * 1000, source: 'provider-poll', confidence: 'authoritative' });
+    skipActive(f);
+    const accounts = await pollAnthropic(f.deps());
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'login-expired');
+    assert.equal(accounts.find((account) => account.accountId === 'inactive')?.buckets['5h'], undefined);
+  });
+});
