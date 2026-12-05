@@ -122,6 +122,11 @@ async function prune(fx: Fixture, ...args: string[]): Promise<{ code: number; js
 
 function names(dir: string): string[] { return readdirSync(dir).sort(); }
 
+function scope(fx: Fixture) {
+  const { piAuthJsonPath, anthropicPoolPath } = defaultConfig(fx.root);
+  return { home: fx.root, dbPath: fx.dbPath, piAuthJsonPath, anthropicPoolPath };
+}
+
 describe('qlb backups prune', () => {
   it('keeps the newest 10 and anything under 30 days for each kind, and prunes the rest with their siblings', async () => {
     const fx = fixture();
@@ -504,7 +509,7 @@ describe('doctor fs:backups', () => {
     Array.from({ length: 12 }, (_, i) => snapshot(fx.dir, releaseName(i), 50 - i));
     file(join(fx.dir, 'pi-auth', 'anthropic.json'), 400);
 
-    const row = backupsCheck(fx.dbPath, NOW);
+    const row = backupsCheck(scope(fx), NOW);
 
     assert.equal(row.name, 'fs:backups');
     assert.equal(row.level, 'PASS');
@@ -516,7 +521,7 @@ describe('doctor fs:backups', () => {
     const fx = fixture();
     Array.from({ length: 18 }, (_, i) => bigSnapshot(fx.dir, releaseName(i), 50 - i));
 
-    const row = backupsCheck(fx.dbPath, NOW);
+    const row = backupsCheck(scope(fx), NOW);
 
     assert.equal(row.level, 'WARN');
     assert.match(row.message, /54 files, 144\.0 MiB/);
@@ -529,14 +534,14 @@ describe('doctor fs:backups', () => {
     symlinkSync(join(fx.root, 'outside'), join(fx.dir, 'linked'));
     file(join(fx.dir, 'pi-auth', 'anthropic.json'), 400);
 
-    assert.match(backupsCheck(fx.dbPath, NOW).message, /^1 file, 16 B/);
+    assert.match(backupsCheck(scope(fx), NOW).message, /^1 file, 16 B/);
   });
 
   it('reports when the prune evidence is unknown without failing', () => {
     const fx = fixture(false);
     snapshot(fx.dir, releaseName(0), 50);
 
-    const row = backupsCheck(fx.dbPath, NOW);
+    const row = backupsCheck(scope(fx), NOW);
 
     assert.equal(row.level, 'INFO');
     assert.match(row.message, /3 files/);

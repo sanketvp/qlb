@@ -27,10 +27,14 @@ function readAuth(path: string): JsonObject {
   return existsSync(path) ? asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi auth.json is not an object') : {};
 }
 
-export function piAuthBackupPath(authPath: string, key: string): string {
+export function piAuthBackupRoot(home = qlbHomeDir()): string {
+  return join(home, '.qlb', 'backups', 'pi-auth', 'by-auth');
+}
+
+export function piAuthBackupPath(authPath: string, key: string, home = qlbHomeDir()): string {
   const resolved = resolve(authPath);
   const hash = createHash('sha256').update(resolved, 'utf8').digest('hex').slice(0, 16);
-  return join(qlbHomeDir(), '.qlb', 'backups', 'pi-auth', 'by-auth', hash, `${key}.json`);
+  return join(piAuthBackupRoot(home), hash, `${key}.json`);
 }
 
 export function legacyPiAuthBackupPath(authPath: string, key: string): string {
@@ -41,7 +45,7 @@ function malformed(): never {
   throw new Error('Pi auth backup is malformed');
 }
 
-function backupFrom(value: unknown, authPath: string, key: string, legacy = false): PiAuthBackup {
+export function parsePiAuthBackup(value: unknown, authPath: string, key: string, legacy = false): PiAuthBackup {
   const parsed = asObject(value, 'Pi auth backup is malformed');
   const entryPresent = parsed.entryPresent;
   if (typeof parsed.filePresent !== 'boolean' || typeof entryPresent !== 'boolean') return malformed();
@@ -115,15 +119,15 @@ export function keepReplacedPiAuth(key: string, bytes: Buffer, home = qlbHomeDir
 
 export function readPiAuthBackup(authPath: string, key: string): PiAuthBackup | null {
   const current = piAuthBackupPath(authPath, key);
-  if (existsSync(current)) return backupFrom(JSON.parse(readFileSync(current, 'utf8')), authPath, key);
+  if (existsSync(current)) return parsePiAuthBackup(JSON.parse(readFileSync(current, 'utf8')), authPath, key);
   const legacy = legacyPiAuthBackupPath(authPath, key);
-  if (existsSync(legacy)) return backupFrom(JSON.parse(readFileSync(legacy, 'utf8')), authPath, key, true);
+  if (existsSync(legacy)) return parsePiAuthBackup(JSON.parse(readFileSync(legacy, 'utf8')), authPath, key, true);
   return null;
 }
 
 /** Restore exactly this key while the caller holds the auth.json lock. */
 export function restorePiAuthEntryLocked(authPath: string, key: string, record: PiAuthBackup): unknown {
-  const backup = backupFrom(record, authPath, key);
+  const backup = parsePiAuthBackup(record, authPath, key);
   const auth = readAuth(authPath);
   if (backup.entryPresent) auth[key] = backup.entry;
   else delete auth[key];

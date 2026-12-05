@@ -15,7 +15,7 @@ const HISTORY_TABLES = ['lineage_log', 'health_log'] as const;
 export type BackupKind = 'db-release' | 'db-migrate';
 export type KeepReason = 'newest' | 'recent' | 'referenced' | 'lifecycle-baseline' | 'not-in-live-db';
 
-interface BackupFile {
+export interface BackupFile {
   name: string;
   path: string;
   dev: number;
@@ -93,7 +93,7 @@ function inventory(dir: string): { groups: BackupGroup[]; excluded: string[] } {
   return { groups: prunable, excluded: excluded.sort() };
 }
 
-function quoted(identifier: string): string {
+export function quoted(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
 }
 
@@ -200,7 +200,7 @@ export function planBackupPrune(dbPath: string, now: number = Date.now()): Backu
   }
 }
 
-function fileState(file: BackupFile): 'same' | 'gone' | 'changed' {
+export function fileState(file: BackupFile): 'same' | 'gone' | 'changed' {
   const stats = lstatSync(file.path, { throwIfNoEntry: false });
   if (!stats) return 'gone';
   return stats.isFile() && stats.dev === file.dev && stats.ino === file.ino
