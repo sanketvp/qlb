@@ -563,12 +563,12 @@ export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRo
 }
 
 const DRILL_FACTS = ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'] as const;
-const DRILL_BREAKER_KEYS = [
-  { live: 'auto.anthropic.suspendedUntil', atBegin: 'drill.preSuspendedUntil' },
-  { live: 'auto.anthropic.lastResumeAt', atBegin: 'drill.preLastResumeAt' },
-] as const;
+const SUSPENDED_UNTIL = { live: 'auto.anthropic.suspendedUntil', atBegin: 'drill.preSuspendedUntil' } as const;
+const LAST_RESUME_AT = { live: 'auto.anthropic.lastResumeAt', atBegin: 'drill.preLastResumeAt' } as const;
+const DRILL_BREAKER_KEYS = [SUSPENDED_UNTIL, LAST_RESUME_AT] as const;
 const DRILL_ATTEMPTS_KEY = 'drill.attempts';
 const DRILL_ATTEMPTS_UNREADABLE_KEY = 'drill.attempts.unreadable';
+const DRILL_INJECTED_SUSPENSION_KEY = 'drill.injectedSuspendedUntil';
 
 export interface DrillAttempt {
   lifecycleId: number;
@@ -602,14 +602,52 @@ function readCapture(raw: string | null): BreakerCapture {
   } catch { return { kind: 'unreadable' }; }
 }
 
-function restoreBreakerState(db: DatabaseSync): void {
-  for (const { live, atBegin } of DRILL_BREAKER_KEYS) {
-    const capture = readCapture(configValue(db, atBegin));
-    deleteConfigValue(db, atBegin);
-    if (capture.kind !== 'captured') continue;
-    if (capture.value === null) deleteConfigValue(db, live);
-    else setConfigValue(db, live, capture.value);
-  }
+function restoreLastResumeAt(db: DatabaseSync): void {
+  const { live, atBegin } = LAST_RESUME_AT;
+  const capture = readCapture(configValue(db, atBegin));
+  deleteConfigValue(db, atBegin);
+  if (capture.kind !== 'captured') return;
+  if (capture.value === null) deleteConfigValue(db, live);
+  else setConfigValue(db, live, capture.value);
+}
+
+/**
+ * Removes the suspension the drill's injection wrote, keeps a genuine one, and puts back a pre-drill suspension only
+ * while it is still in force: writing an expired one back would make the next tick move `lastSuspensionEnd` past
+ * failovers the breaker should count.
+ */
+function restoreSuspension(db: DatabaseSync, now: number): void {
+  const capture = readCapture(configValue(db, SUSPENDED_UNTIL.atBegin));
+  const own = configValue(db, DRILL_INJECTED_SUSPENSION_KEY);
+  const live = configValue(db, SUSPENDED_UNTIL.live);
+  deleteConfigValue(db, SUSPENDED_UNTIL.atBegin);
+  deleteConfigValue(db, DRILL_INJECTED_SUSPENSION_KEY);
+  const inForce = (value: string | null): value is string => value !== null && value !== '' && Number(value) > now;
+  const kept = [capture.kind === 'captured' ? capture.value : null, live === own ? null : live]
+    .filter(inForce).sort((a, b) => Number(b) - Number(a))[0];
+  if (kept !== undefined) setConfigValue(db, SUSPENDED_UNTIL.live, kept);
+  else if (live !== null && live === own) deleteConfigValue(db, SUSPENDED_UNTIL.live);
+}
+
+function restoreBreakerState(db: DatabaseSync, now: number): void {
+  restoreSuspension(db, now);
+  restoreLastResumeAt(db);
+}
+
+/** A drill attempt is its lifecycle row's id and `drill_began_at` while it is active; null when no drill is active. */
+export function drillAttemptId(row: LifecycleRow | undefined): string | null {
+  return row !== undefined && drillActive(row) ? `${row.id}:${row.drillBeganAt}` : null;
+}
+
+/**
+ * Run inside the breaker-rows injection's write transaction: true when the drill attempt it was admitted under is
+ * unchanged. Inside a drill it records the suspension as the drill's own, so the drill's end can remove it.
+ */
+export function admitBreakerRowsWrite(store: Store, admittedUnder: string | null, suspendedUntil: number): boolean {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  if (drillAttemptId(phaseForConnection(db)) !== admittedUnder) return false;
+  if (admittedUnder !== null) setConfigValue(db, DRILL_INJECTED_SUSPENSION_KEY, String(suspendedUntil));
+  return true;
 }
 
 function readDrillAttempts(raw: string | null): unknown[] | undefined {
@@ -634,7 +672,7 @@ function endDrillAttempt(
     lifecycleId: current.id, generation: 0, beganAt: current.drillBeganAt, endedAt: now, outcome, note,
     factsPresent: DRILL_FACTS.filter((fact) => !missing.includes(fact)),
   });
-  restoreBreakerState(db);
+  restoreBreakerState(db, now);
 }
 
 /** Record a new fire-drill window after the auto agent is fully stopped. */

@@ -334,10 +334,9 @@ function injectBreakerRows(f: Fixture, store: Store, slots: ClaudeSlots, options
       makeLiveBinding: () => ({
         store, close: () => {}, reconcile: async () => {}, poll: async () => [],
         tick: async () => { throw new Error('the breaker drill never ticks'); },
-        breakerRowsDrill: async (...admittedUnder: unknown[]) => {
+        breakerRowsDrill: async (drillAdmittedUnder) => {
           await options.pause?.();
-          const forwarded = admittedUnder.length === 0 ? {} : { drillAdmittedUnder: admittedUnder[0] };
-          return anthropicBreakerRowsDrill({ store, slots, now: () => f.machine.wall, ...forwarded } as Parameters<typeof anthropicBreakerRowsDrill>[0]);
+          return anthropicBreakerRowsDrill({ store, slots, now: () => f.machine.wall, drillAdmittedUnder });
         },
       }),
     }),

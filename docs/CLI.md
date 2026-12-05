@@ -156,7 +156,7 @@ qlb auto --once --inject usage-5xx anthropic
 
 This synthetic active-usage failure records `http-500`, retains the prior usage snapshot, and makes the active reading unknown for that tick so the normal unknown-grace/failover policy is exercised. It does not read a Claude slot or live credentials, and does not make a usage request. The injection is accepted only with live `--once`; it is rejected for `--dry-run`, the continuous loop, and other `qlb auto` subcommands.
 
-The credential-free breaker drill is `qlb auto --once --inject breaker-rows anthropic`. It does not poll, and refuses when a Claude switch journal exists or C-swap is alive. It leaves `auto.anthropic.suspendedUntil` set for one hour; run `qlb auto resume anthropic` to resume normal switching sooner.
+The credential-free breaker drill is `qlb auto --once --inject breaker-rows anthropic`. It does not poll, and refuses when a Claude switch journal exists or C-swap is alive. It leaves `auto.anthropic.suspendedUntil` set for one hour; run `qlb auto resume anthropic` to resume normal switching sooner. Its write checks, in the same transaction, that the fire drill it was admitted under (or the absence of one) has not changed. If a drill began, ended or was replaced in between, it writes nothing and exits `3` with `qlb auto: refused: drill-changed`. Inside a drill, the suspension it writes is recorded as the drill's own, and the drill's end removes it.
 
 `qlb lifecycle sentinels record [--json]` records the redacted, non-secret output of `claude --version` and its timestamp in QLB's store. It never reads credentials and is available in every lifecycle phase.
 
@@ -192,9 +192,9 @@ Stops the agent and records the drill.
 1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when a drill is active (`drill-already-begun`), or when this cutover's drill is already done (`drill-already-done`).
 2. It runs `launchctl bootout gui/<uid>/com.modus.qlb-auto` and waits up to 60 seconds for `~/.qlb/locks/auto.lock` to be free.
 3. It checks that `launchctl print` reports the service unloaded (exit 113). A loaded service, or a probe that fails, refuses `agent-still-loaded`.
-4. In one transaction it records `drill_began_at` and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. It prints the lifecycle row (`--json`) or `auto drill began` and exits `0`. The agent stays stopped.
+4. In one transaction it records `drill_began_at` and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. It prints the lifecycle row (`--json`) or `auto drill began` and exits `0`. The agent stays stopped. If releasing `auto.lock` fails after that, the drill stays recorded: the error is printed to stderr as `qlb auto drill-begin: warning: <redacted>` and the exit is still `0`.
 
-When any step after the bootout refuses or throws, the command recovers. It releases `auto.lock`, waits until that lock is free or 75 seconds have passed since the bootout, bootstraps the agent, and waits for it:
+When any step after the bootout refuses or throws, the command recovers. It releases `auto.lock`, waits until that lock is free or 75 seconds have passed since the bootout, bootstraps the agent, and waits for it. A release or wait that fails does not stop the recovery: the error is added to `cleanupErrors` in the output (`; cleanup failed: …` without `--json`), and the exit is `1` even when the agent is ready. Right before the bootstrap, the command reads the lifecycle again. A drill that is active then belongs to another drill command, which took `drill.lock` after this one lost it, so the command does not bootstrap: it looks at the agent once and exits `1` with `drill-changed`. If that read fails, it does the same with `drill-state-unknown`.
 
 | After the bootout | Agent | `--json` output | Exit |
 |---|---|---|---|
@@ -202,12 +202,13 @@ When any step after the bootout refuses or throws, the command recovers. It rele
 | refused | not ready | `{"ok":false,"code":"agent-not-ready","refusal":"<refusal>","agent":{…}}` | `1` |
 | threw an error | ready | `{"ok":false,"code":"drill-begin-failed","error":"<redacted>","agent":{…}}` | `1` |
 | threw an error | not ready | `{"ok":false,"code":"agent-not-ready","error":"<redacted>","agent":{…}}` | `1` |
+| refused or threw, and a drill is active at the bootstrap | not bootstrapped | `{"ok":false,"code":"drill-changed","refusal":"<refusal>","agent":{…}}`, with `"error"` in place of `"refusal"` after a throw | `1` |
 
 ### `qlb auto drill-abort --note "<why>" [--json]`
 
 Ends an active drill without its evidence and starts the agent again. Run it after a failed or interrupted drill, including a crash during `drill-begin`. `--note` is required: without it the command prints `usage: qlb auto drill-abort --note "<why>" [--json]` and exits `2`. It is admitted only in the `cutover` phase; otherwise it exits `3` with the refusal and no `launchctl` call.
 
-In one transaction it clears `drill_began_at`, restores `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt` to their values at `drill-begin` (deleting a key that was absent then), and appends an `aborted` record with the note to `drill.attempts`. With no active drill it changes nothing and reports `"aborted":false`, so a repeat is harmless. Either way it then bootstraps the agent and waits for it:
+In one transaction it clears `drill_began_at`, restores the breaker keys (see [Breaker keys at the drill's end](#breaker-keys-at-the-drills-end)), and appends an `aborted` record with the note to `drill.attempts`. With no active drill it changes nothing and reports `"aborted":false`, so a repeat is harmless. Either way it then bootstraps the agent and waits for it:
 
 - Ready: `{"ok":true,"aborted":<true|false>,"agent":{…}}`, exit `0`.
 - Not ready: `{"ok":false,"code":"agent-not-ready","aborted":<true|false>,"agent":{…}}`, exit `1`.
@@ -216,7 +217,7 @@ In one transaction it clears `drill_began_at`, restores `auto.anthropic.suspende
 
 ### `qlb lifecycle drill-done [--json]`
 
-Finishes the active drill once its four facts are recorded since `drill-begin` (see [`qlb auto`](#qlb-auto)). In one transaction it records `drill_done_at`, appends a `done` record to `drill.attempts` and restores both breaker keys. It then bootstraps the agent and waits for it:
+Finishes the active drill once its four facts are recorded since `drill-begin` (see [`qlb auto`](#qlb-auto)). In one transaction it records `drill_done_at`, appends a `done` record to `drill.attempts` and restores the breaker keys (see [Breaker keys at the drill's end](#breaker-keys-at-the-drills-end)). It then bootstraps the agent and waits for it:
 
 - Ready: `{"ok":true,"row":{…},"agent":{…}}`, exit `0`.
 - Not ready: `{"ok":false,"code":"agent-not-ready","row":{…},"agent":{…}}`, exit `1`. The drill stays done (`row.drillDoneAt` is set); fix the agent and confirm with `qlb auto ready`.
@@ -224,6 +225,14 @@ Finishes the active drill once its four facts are recorded since `drill-begin` (
 - If the store cannot be opened or the transaction fails, it writes nothing and does not bootstrap. It looks at the agent once and exits `1` with `drill-done-failed`, the redacted `error` and that state.
 
 Each `drill.attempts` record is `{"lifecycleId","generation","beganAt","endedAt","outcome","note","factsPresent"}`. `outcome` is `aborted` or `done`, and `factsPresent` names the drill facts recorded since the drill began. If `drill.attempts` holds something that is not a JSON array, the next abort or done copies it to `drill.attempts.unreadable` and starts a new list, so the drill can still end.
+
+### Breaker keys at the drill's end
+
+Abort and done end the drill without hiding a genuine failover from the breaker and without leaving a suspension the drill wrote:
+
+- `auto.anthropic.suspendedUntil` becomes the later of the value at `drill-begin` and the current value, counting each only while it is still in force and not counting the suspension the drill's breaker injection wrote. When neither counts, the drill's own suspension is deleted and any other value is left as it is. An expired suspension is never written back, because the next tick would clear it and move `auto.anthropic.lastSuspensionEnd` past failovers the breaker should count.
+- `auto.anthropic.lastResumeAt` returns to its value at `drill-begin` (deleted if it was absent then), so a resume run during the drill does not hide earlier failovers.
+- `auto.anthropic.lastSuspensionEnd` is not written.
 
 ## `qlb auto scope anthropic`
 

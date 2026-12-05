@@ -16,7 +16,7 @@ import piRollback, { executePiRollback } from '../src/commands/pi-rollback';
 import { defaultConfig } from '../src/config';
 import { qlbHomeDir } from '../src/home';
 import { listUnclaimedKeychainServices } from '../src/keychain';
-import { assertAdmitted, beginCutover, beginRetirementFence, phase } from '../src/lifecycle';
+import { assertAdmitted, beginCutover, beginRetirementFence, drillAttemptId, phase } from '../src/lifecycle';
 import { defaultPiMigratePaths } from '../src/pi-migrate';
 import { openStore } from '../src/store';
 
@@ -141,7 +141,7 @@ describe('qlb retire cswap (AC22 retire)', () => {
         f.store.upsertSnapshot(accountId, '5h', { usedPct, fetchedAt: NOW, source: 'provider-poll', confidence: 'authoritative' });
       }
       const slots = { listSlots: () => [{ accountId: 'active', dead: false }, { accountId: 'next', dead: false }] } as unknown as ClaudeSlots;
-      const drill = anthropicBreakerRowsDrill({ store: f.store, slots, now: () => NOW });
+      const drill = anthropicBreakerRowsDrill({ store: f.store, slots, now: () => NOW, drillAdmittedUnder: drillAttemptId(phase(f.store)) });
       assert.equal(drill.decision.kind, 'stay');
       assert.equal(drill.decision.reason, 'breaker');
       f.store.recordSwitch({ ts: NOW, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx', committedAt: NOW });

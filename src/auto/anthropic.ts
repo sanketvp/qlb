@@ -26,6 +26,7 @@ import { isCredentialNotFound } from '../credential-backends';
 import { ClaudeSlots, claudeSpendHold } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
 import { switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
+import { admitBreakerRowsWrite } from '../lifecycle';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
 import { redactSecrets } from '../redact';
 import { Store, type UsagePollRow } from '../store';
@@ -440,8 +441,15 @@ export interface AnthropicTickResult {
   loginExpired?: Array<Pick<ExpiredClaudeLogin, 'accountId' | 'expiresAt'>>;
 }
 
-/** A credential-free breaker drill: its rows affect this decision only. */
-export function anthropicBreakerRowsDrill(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'models'>): AnthropicTickResult {
+export type BreakerRowsDrillResult = AnthropicTickResult & { drillChanged?: true };
+
+/**
+ * A credential-free breaker drill: its rows affect this decision only. `drillAdmittedUnder` is the drill attempt the
+ * run was admitted under (null outside a drill); when it changed before the write, nothing is written.
+ */
+export function anthropicBreakerRowsDrill(
+  deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'models'> & { drillAdmittedUnder: string | null },
+): BreakerRowsDrillResult {
   const input = decisionInput(deps);
   const activeAccountId = input.activeAccountId;
   const seedRows = [1, 2, 3].map((offset) => ({
@@ -458,10 +466,12 @@ export function anthropicBreakerRowsDrill(deps: Pick<AnthropicTickDeps, 'store' 
   if (decision.kind !== 'stay' || decision.reason !== 'breaker' || activeAccountId === null || decision.suspendedUntilMs === undefined) {
     return { decision };
   }
-  deps.store.recordAnthropicBreakerRowsDrill({
-    now: input.nowMs, activeAccountId, suspendedUntil: decision.suspendedUntilMs,
-  });
-  return { decision };
+  const suspendedUntil = decision.suspendedUntilMs;
+  const written = deps.store.recordAnthropicBreakerRowsDrill(
+    { now: input.nowMs, activeAccountId, suspendedUntil },
+    () => admitBreakerRowsWrite(deps.store, deps.drillAdmittedUnder, suspendedUntil),
+  );
+  return written ? { decision } : { decision, drillChanged: true };
 }
 
 const AUTO_PREFIX = 'auto.anthropic.';

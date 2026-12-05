@@ -276,7 +276,14 @@ function refuse(ctx: CommandContext, name: string, json: boolean, code: string):
   return 3;
 }
 
-async function stopAgentAndMark(ctx: CommandContext, store: Store, exec: LaunchctlExec, deps: AutoCommandDeps, clock: AgentClock): Promise<LifecycleResult> {
+/** A lease release that throws is recorded, not thrown: it must not skip the step after it. */
+async function release(lease: CswapLockRelease, cleanupErrors: unknown[]): Promise<void> {
+  try { await lease(); } catch (error) { cleanupErrors.push(error); }
+}
+
+async function stopAgentAndMark(
+  ctx: CommandContext, store: Store, exec: LaunchctlExec, deps: AutoCommandDeps, clock: AgentClock, cleanupErrors: unknown[],
+): Promise<LifecycleResult> {
   const bootout = bootoutAutoAgent(exec);
   if (!bootout.ok) return { ok: false, code: bootout.code };
   const lockPath = autoLockPath(ctx.home);
@@ -287,7 +294,7 @@ async function stopAgentAndMark(ctx: CommandContext, store: Store, exec: Launchc
     if (probeAutoService(exec, process.getuid?.()).state !== 'unloaded') return { ok: false, code: 'agent-still-loaded' };
     return markDrillBegan(store, clock.now());
   } finally {
-    await lease();
+    await release(lease, cleanupErrors);
   }
 }
 
@@ -311,21 +318,27 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
 
       const clock = agentClock(deps);
       const bootoutAt = clock.monotonicNow();
+      const cleanupErrors: unknown[] = [];
       let marked: LifecycleResult | { thrown: unknown };
       try {
-        marked = await stopAgentAndMark(ctx, store, exec, deps, clock);
+        marked = await stopAgentAndMark(ctx, store, exec, deps, clock, cleanupErrors);
       } catch (error) {
         marked = { thrown: error };
       }
       if ('ok' in marked && marked.ok) {
         ctx.stdout(json ? JSON.stringify(marked.row) : 'auto drill began');
+        for (const error of cleanupErrors) ctx.stderr(`qlb auto drill-begin: warning: ${redactError(error, ctx.knownSecrets())}`);
         return 0;
       }
-      const failure = 'thrown' in marked ? { error: marked.thrown } : { code: marked.code ?? 'not-admitted' };
-      const settled = await waitForAutoLock(autoLockPath(ctx.home), bootoutAt + AUTO_LOCK_SETTLE_MS, deps.acquireFlock, clock);
-      await settled?.();
-      const agent = await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
-      return reportDrillBeginRecovery(ctx, json, failure, agent);
+      const failure: DrillBeginFailure = 'thrown' in marked ? { error: marked.thrown } : { code: marked.code ?? 'not-admitted' };
+      try {
+        const settled = await waitForAutoLock(autoLockPath(ctx.home), bootoutAt + AUTO_LOCK_SETTLE_MS, deps.acquireFlock, clock);
+        if (settled !== null) await release(settled, cleanupErrors);
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      const recovered = await bootstrapUnlessDrillActive(ctx, store, exec, clock);
+      return reportDrillBeginRecovery(ctx, json, failure, recovered, cleanupErrors);
     } finally {
       store.close();
     }
@@ -334,18 +347,48 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   }
 }
 
-function reportDrillBeginRecovery(ctx: CommandContext, json: boolean, failure: { code: string } | { error: unknown }, agent: AgentState): number {
-  const ready = agent.state === 'ready';
-  if ('code' in failure) {
-    if (json) ctx.stdout(JSON.stringify(ready ? { ok: false, code: failure.code, agent } : { ok: false, code: 'agent-not-ready', refusal: failure.code, agent }));
-    else ctx.stderr(`qlb auto drill-begin: refused: ${failure.code}; ${describeAgent(agent)}`);
-    return ready ? 3 : 1;
+type DrillBeginFailure = { code: string } | { error: unknown };
+
+/**
+ * Recovery runs only when this begin did not mark the drill, so an active drill belongs to another drill command that
+ * took drill.lock after this one lost it. The re-read and the bootstrap run with no await between them.
+ */
+async function bootstrapUnlessDrillActive(
+  ctx: CommandContext, store: Store, exec: LaunchctlExec, clock: AgentClock,
+): Promise<{ agent: AgentState; skipped: 'drill-changed' | 'drill-state-unknown' | null }> {
+  let skipped: 'drill-changed' | 'drill-state-unknown' | null;
+  try {
+    skipped = drillActive(phase(store)) ? 'drill-changed' : null;
+  } catch {
+    skipped = 'drill-state-unknown';
   }
-  const error = redactError(failure.error, ctx.knownSecrets());
-  const code = ready ? 'drill-begin-failed' : 'agent-not-ready';
-  if (json) ctx.stdout(JSON.stringify({ ok: false, code, error, agent }));
-  else ctx.stderr(`qlb auto drill-begin: ${code}: ${error}; ${describeAgent(agent)}`);
-  return 1;
+  if (skipped !== null) return { agent: observeAgentOnce(exec, ctx.config.dbPath, clock), skipped };
+  return { agent: await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock), skipped };
+}
+
+function reportDrillBeginRecovery(
+  ctx: CommandContext, json: boolean, failure: DrillBeginFailure,
+  recovered: { agent: AgentState; skipped: string | null }, cleanup: unknown[],
+): number {
+  const { agent, skipped } = recovered;
+  const cause: { refusal: string } | { error: string } = 'code' in failure
+    ? { refusal: failure.code }
+    : { error: redactError(failure.error, ctx.knownSecrets()) };
+  const cleanupErrors = cleanup.map((error) => redactError(error, ctx.knownSecrets()));
+  let code: string;
+  if (skipped !== null) code = skipped;
+  else if (agent.state !== 'ready') code = 'agent-not-ready';
+  else code = 'refusal' in cause ? cause.refusal : 'drill-begin-failed';
+  const cleanRefusal = 'refusal' in cause && code === cause.refusal;
+  if (json) {
+    ctx.stdout(JSON.stringify({ ok: false, code, ...(cleanRefusal ? {} : cause), agent, ...(cleanupErrors.length === 0 ? {} : { cleanupErrors }) }));
+  } else {
+    const what = 'refusal' in cause ? `refused: ${cause.refusal}` : `${skipped === null ? code : 'error'}: ${cause.error}`;
+    const skip = skipped === null ? '' : `${skipped}; not bootstrapping; `;
+    const failed = cleanupErrors.length === 0 ? '' : `; cleanup failed: ${cleanupErrors.join('; ')}`;
+    ctx.stderr(`qlb auto drill-begin: ${skip}${what}; ${describeAgent(agent)}${failed}`);
+  }
+  return cleanRefusal && cleanupErrors.length === 0 ? 3 : 1;
 }
 
 const DRILL_ABORT_USAGE = 'usage: qlb auto drill-abort --note "<why>" [--json]';
