@@ -30,7 +30,7 @@ What to do after a refusal depends on its cause. The message reads `qlb migrate 
 
 - **`no-restore-source`, `native-entry-missing` or `native-entry-invalid`** from a rollback (exit 3): go to [A rollback refusal](#a-rollback-refusal).
 - **`pi-auth-locked`:** a Pi process still holds Pi's auth lock. Stage and commit report it with exit 1, rollback and resume with exit 3. Drain Pi as in [Step 2: Drain](#step-2-drain), then run the same command again.
-- **`pi-login-missing`** from stage, rollback or resume (exit 3): Pi's `auth.json` has no usable login for the provider. Nothing was changed. Log in to Pi natively as the only Pi process: start `pi --no-extensions`, run `/login`, then quit Pi. Then run the same command once more. If it refuses again, stop and bring the message to the owner.
+- **`pi-login-missing`** from stage, commit, rollback or resume (exit 3): Pi's `auth.json` has no usable login for the provider. Nothing was changed. Log in to Pi natively as the only Pi process: start `pi --no-extensions`, run `/login`, then quit Pi. Then run the same command once more. After commit or resume, run the rollback command the message names instead, and follow [Step 5: Commit](#step-5-commit). If it refuses again, stop and bring the message to the owner.
 - **`destination-occupied`** from stage (exit 3): the item `qlb:<provider>:default` holds a credential this migration did not stage. Nothing was changed. Stop the sitting. Do not delete the item, because it can hold the only copy of a login. Reopen Pi sessions and bring the message to the owner, who finds out what wrote the item.
 - **`kept-copy-stash-occupied`** from stage (exit 3): an earlier rollback kept QLB's copy in `qlb:<provider>:default`, and the item stage sets it aside in, `qlb:<provider>:kept:<time>`, already holds a different credential. Nothing was changed. Stop the sitting. Do not delete either item. Reopen Pi sessions and bring the message to the owner.
 - **Any other cause**, such as `kept-copy-stash-unverified`, `keychain-unavailable` or `refresh-in-progress`: wait a minute, then run the same command once more. If it refuses again, stop and bring the message to the owner. Do not log in to Pi for these causes.
@@ -155,10 +155,10 @@ qlb migrate status --provider "$p" --json | jq -e '.state == "QLB_OWNED" and .ow
 
 Expect exit 0, then `true`.
 
-Commit refuses with exit 1 when Pi's entry for the provider differs from what stage copied. The message names the case:
+Commit refuses when Pi's entry for the provider differs from what stage copied: with exit 1 when Pi holds a different login, and with exit 3 when Pi holds none. The message names the case:
 
 - **`native entry changed since stage; re-run stage`:** Pi refreshed its login after stage and still holds a usable login. Roll back as for an expired token in [Step 4: Rehearse](#step-4-rehearse), run the [before-commit end-state check](#end-state-before-commit), then repeat from [Step 1: Native turn](#step-1-native-turn).
-- **`native entry missing since stage`:** stop. Pi's `auth.json` has no usable login for the provider, so QLB's staged copy is the only copy of the grant. Pi was drained, so nothing should have removed the login. First log in to Pi natively as the only Pi process: start `pi --no-extensions`, run `/login`, then quit Pi. Only then roll back as in [Step 4: Rehearse](#step-4-rehearse), and run the [before-commit end-state check](#end-state-before-commit). A rollback before the login refuses `pi-login-missing` and changes nothing. Bring the commit message to the owner. The sitting ends here.
+- **`pi-login-missing`:** stop. Pi's `auth.json` has no usable login for the provider, so QLB's staged copy is the only copy of the grant. Pi was drained, so nothing should have removed the login. First log in to Pi natively as the only Pi process: start `pi --no-extensions`, run `/login`, then quit Pi. Only then roll back as in [Step 4: Rehearse](#step-4-rehearse), and run the [before-commit end-state check](#end-state-before-commit). A rollback before the login refuses `pi-login-missing` and changes nothing. Bring the commit message to the owner. The sitting ends here.
 
 ### Step 6: Smoke
 
