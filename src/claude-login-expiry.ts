@@ -32,3 +32,16 @@ export interface ExpiredClaudeLogin {
   fingerprint: string | null;
   expiresAt: string;
 }
+
+/** The logins a live `qlb auto` tick recorded under CLAUDE_LOGIN_EXPIRED_KEY; malformed entries are ignored. */
+export function recordedExpiredClaudeLogins(raw: string | null): ExpiredClaudeLogin[] {
+  if (raw === null || raw === '') return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((item: Record<string, unknown> | null) => {
+    if (typeof item?.accountId !== 'string' || typeof item.expiresAt !== 'string') return [];
+    if (item.fingerprint !== null && typeof item.fingerprint !== 'string') return [];
+    return [{ accountId: item.accountId, fingerprint: item.fingerprint, expiresAt: item.expiresAt }];
+  });
+}

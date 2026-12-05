@@ -8,7 +8,7 @@ import {
   type ParsedUsageResponse,
 } from '../anthropic-oauth';
 import { isWipedOauthBlob } from '../cc-classify';
-import { CLAUDE_LOGIN_EXPIRED_KEY, expiredClaudeLogin, type ExpiredClaudeLogin } from '../claude-login-expiry';
+import { CLAUDE_LOGIN_EXPIRED_KEY, expiredClaudeLogin, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from '../claude-login-expiry';
 import { consumeClaudeSlotOrStash, type ConsumeGateDeps, type StashAdoption } from '../cc-consume';
 import {
   cacheProfileVerdict,
@@ -418,6 +418,8 @@ export interface AnthropicTickDeps {
   accounts?: readonly AutoswitchAccount[];
   /** Dry runs are strictly decision-only and must not mutate or switch. */
   dryRun?: boolean;
+  /** Credential-free callers apply the expired logins the last live tick recorded instead of reading slots. */
+  recordedLoginExpiry?: boolean;
   /** Optional test override; production defaults to the Store projection. */
   breakerRows?: AutoswitchInput['breakerRows'];
   /** The active reading for this tick is explicitly unknown (fault-injection seam). */
@@ -482,11 +484,16 @@ function setOrDelete(store: Store, key: string, value: number | string | undefin
 }
 
 /** Inactive live slots whose stored login date passed with no refresh after it. An unreadable slot is not proof. */
-async function expiredInactiveLogins(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now'>): Promise<ExpiredClaudeLogin[]> {
+async function expiredInactiveLogins(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'recordedLoginExpiry'>): Promise<ExpiredClaudeLogin[]> {
   const activeId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
+  const candidates = deps.slots.listSlots().filter((slot) => !slot.dead && slot.archivedAt == null && slot.accountId !== activeId);
+  if (deps.recordedLoginExpiry === true) {
+    // A recorded verdict holds only for the credential it was made on.
+    const recorded = recordedExpiredClaudeLogins(deps.store.getConfig(CLAUDE_LOGIN_EXPIRED_KEY));
+    return recorded.filter((entry) => candidates.some((slot) => slot.accountId === entry.accountId && slot.fingerprint === entry.fingerprint));
+  }
   const expired: ExpiredClaudeLogin[] = [];
-  for (const slot of deps.slots.listSlots()) {
-    if (slot.dead || slot.archivedAt != null || slot.accountId === activeId) continue;
+  for (const slot of candidates) {
     let credential: string;
     try { credential = (await deps.slots.readSlot(slot.accountId, { cached: true })).credential; } catch { continue; }
     const expiresAt = expiredClaudeLogin(credential, deps.now(), () => deps.store.latestClaudeRefreshAt(slot.accountId));

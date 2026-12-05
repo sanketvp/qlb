@@ -254,7 +254,7 @@ function productionDryBinding(config: QlbConfig, now: () => number): DryBinding 
   return {
     close: () => db.close(),
     admit: () => assertAdmittedInConnection(db, 'auto:dry-run'),
-    tick: () => anthropicTick({ store, slots: slots as ClaudeSlots, now, models, dryRun: true }),
+    tick: () => anthropicTick({ store, slots: slots as ClaudeSlots, now, models, dryRun: true, recordedLoginExpiry: true }),
   };
 }
 

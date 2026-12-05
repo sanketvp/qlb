@@ -1,7 +1,7 @@
 // Read-only Anthropic usage projection shared by auto, status, and doctor.
 
 import { DatabaseSync } from 'node:sqlite';
-import { CLAUDE_LOGIN_EXPIRED_KEY, CLAUDE_RELOGIN_STEP, type ExpiredClaudeLogin } from './claude-login-expiry';
+import { CLAUDE_LOGIN_EXPIRED_KEY, CLAUDE_RELOGIN_STEP, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from './claude-login-expiry';
 import { redactSecrets } from './redact';
 import { currentProviderObservation, failedProviderAttemptAfterReadings, PROVIDER_READING_MAX_AGE_MS } from './routing-authority';
 import type { AccountSnapshot, BucketReading, Confidence } from './types';
@@ -269,20 +269,10 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === 'number' ? value : null;
 }
 
-/** The excluded logins `qlb auto` recorded; malformed entries are ignored. */
 function expiredLogins(db: DatabaseSync): Map<string, ExpiredClaudeLogin> {
-  const raw = (db.prepare('SELECT value FROM config WHERE key = ?').get(CLAUDE_LOGIN_EXPIRED_KEY) as { value?: unknown } | undefined)?.value;
-  const entries = new Map<string, ExpiredClaudeLogin>();
-  if (typeof raw !== 'string' || raw === '') return entries;
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { return entries; }
-  if (!Array.isArray(parsed)) return entries;
-  for (const item of parsed as Array<Record<string, unknown>>) {
-    if (typeof item?.accountId !== 'string' || typeof item.expiresAt !== 'string') continue;
-    if (item.fingerprint !== null && typeof item.fingerprint !== 'string') continue;
-    entries.set(item.accountId, { accountId: item.accountId, fingerprint: item.fingerprint, expiresAt: item.expiresAt });
-  }
-  return entries;
+  const row = db.prepare('SELECT value FROM config WHERE key = ?').get(CLAUDE_LOGIN_EXPIRED_KEY) as { value?: unknown } | undefined;
+  const recorded = recordedExpiredClaudeLogins(typeof row?.value === 'string' ? row.value : null);
+  return new Map(recorded.map((entry) => [entry.accountId, entry]));
 }
 
 function loginExpiredAt(entries: Map<string, ExpiredClaudeLogin>, accountId: string, fingerprint: string | null): { loginExpiredAt?: string } {
