@@ -310,6 +310,29 @@ describe('TB-C13 (P7g-3, P7b5-39): migration executes only the prepared path pla
     });
   }
 
+  it('a linked Pi auth backup directory refuses commit before any write', async () => {
+    const a = aliasedFixture();
+    const physicalAuth = realpathSync(a.f.authJsonPath);
+    const args = ['--provider', 'xai', '--auth-json', a.f.authJsonPath, '--owner-file', a.f.ownerPath];
+    assert.equal(await cli(a.f, ['migrate', 'stage', ...args]), 0);
+    await createSingleGrantMigration(a.f.store, platformKeychain, 'xai', physicalAuth, a.f.ownerPath).rehearse(async () => ({ ok: true }));
+    const hashDir = dirname(piAuthBackupPath(physicalAuth, 'xai'));
+    const elsewhere = join(protectedDir(), 'backup-dir');
+    mkdirSync(elsewhere, { recursive: true });
+    for (const dir of [dirname(dirname(hashDir)), dirname(hashDir), hashDir]) {
+      rmSync(dirname(dirname(hashDir)), { recursive: true, force: true });
+      mkdirSync(dirname(dir), { recursive: true });
+      symlinkSync(elsewhere, dir);
+      const before = world(a);
+      const error = await cliRefusal(a.f, ['migrate', 'commit', ...args]);
+      assertPathRefusal(error, /symlinked derived entry/);
+      assert.ok(error.message.includes(dir), `${dir}: ${error.message}`);
+      assert.deepEqual(world(a), before, dir);
+      assert.deepEqual(readdirSync(elsewhere), [], `${dir}: nothing was written through the link`);
+    }
+    assert.equal(a.f.store.getMigration('pi-xai')?.state, 'VALIDATED');
+  });
+
   it('stage refuses an unsafe derived entry before it takes any lock', async () => {
     const a = aliasedFixture();
     symlinkSync(join(protectedDir(), 'planted.json'), `${a.f.ownerPath}.xai.staging`);
