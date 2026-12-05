@@ -8,9 +8,10 @@ import { exitCodeForError, parseArgs, prepareCommandArgv, runMigrate } from '../
 import { config } from '../src/config';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { MigratePathError } from '../src/migrate-paths';
-import { createSingleGrantMigration, stagingOwnerPath } from '../src/migration';
+import { createSingleGrantMigration, PI_POOL_STORE, stagingOwnerPath } from '../src/migration';
 import { legacyPiAuthBackupPath, piAuthBackupPath, piAuthBackupRoot } from '../src/pi-auth-backup';
 import { openStoreConnection } from '../src/store';
+import { seedActiveSlots } from '../test-support/adoption-slots';
 import { createDrillFixture, stageAndRehearse, type DrillFixture } from '../test-support/pi-rollback-scenarios';
 
 const IDENTITY_REFUSAL = /^unsafe-migrate-path: recorded migration path identity differs; explicit recovery required/;
@@ -341,6 +342,37 @@ describe('TB-C13 (P7g-3, P7b5-39): migration executes only the prepared path pla
 
     assert.equal(await cli(a.f, ['migrate', 'rollback', ...args]), 0);
     assert.notEqual(a.f.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+  });
+
+  it('28 migrate executes only prepared canonical paths for the Anthropic pool', async () => {
+    const a = aliasedFixture();
+    const physicalAgent = realpathSync(a.f.agentDir);
+    const members = ['a', 'b'].map((tag) => ({
+      id: `acct-${tag}`,
+      name: `Account ${tag.toUpperCase()}`,
+      accountUuid: `00000000-0000-4000-8000-00000000000${tag}`,
+      credentials: { type: 'oauth' as const, access: `sk-ant-oat-fake-${tag}`, refresh: `sk-ant-ort-fake-${tag}`, expires: Date.now() + 7 * 24 * 3_600_000 },
+    }));
+    rmSync(a.f.ownerPath);
+    writeFileSync(a.f.authJsonPath, JSON.stringify({
+      anthropic: { type: 'oauth', access: 'pi-native-anthropic', refresh: 'pi-native-refresh', expires: Date.now() + 3_600_000 },
+    }, null, 2) + '\n', { mode: 0o600 });
+    writeFileSync(join(a.f.agentDir, 'anthropic-pool.json'), JSON.stringify({ version: 1, accounts: members, activeIndex: 0 }, null, 2) + '\n', { mode: 0o600 });
+    mkdirSync(join(a.f.agentDir, 'extensions', 'anthropic-pool'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(a.f.agentDir, 'extensions', 'anthropic-pool', 'index.js'), 'extension\n', { mode: 0o600 });
+    seedActiveSlots(a.f.store, members.map((member) => ({ accountId: member.accountUuid })), members[0]!.accountUuid);
+
+    const { result, locks } = await locksTaken(() => cli(a.f, [
+      'migrate', 'stage', '--provider', 'anthropic',
+      '--pool-file', join(a.alias, 'anthropic-pool.json'), '--auth-json', a.auth, '--owner-file', a.owner,
+    ]));
+    assert.equal(result, 0);
+    assert.equal(a.f.store.getMigration(PI_POOL_STORE)?.state, 'MIRRORED');
+    const detail = JSON.parse(a.f.store.getMigration(PI_POOL_STORE)?.detail_json ?? '{}') as Record<string, unknown>;
+    assert.equal(detail.poolFilePath, join(physicalAgent, 'anthropic-pool.json'));
+    assert.equal(detail.ownerFilePath, join(physicalAgent, 'qlb-owner.json'));
+    assert.ok(locks.length > 0);
+    assert.deepEqual([...new Set(locks)], [`${join(physicalAgent, 'auth.json')}.lock`], 'no lock is taken through the alias spelling');
   });
 
   it('32 migrate rejects unsafe journal auth keys before deriving backup names', async () => {
