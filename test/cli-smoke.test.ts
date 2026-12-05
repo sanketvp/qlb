@@ -796,6 +796,23 @@ describe('CLI smoke — documented commands', () => {
     assert.equal(existsSync(join(safe, 'auth.json.lock')), false);
   });
 
+  it('migrate treats an owner-map auth.json linked into the protected Pi directory as a real cutover (TB-C13)', () => {
+    const { env, safe, live } = migrateFixture();
+    const pi = join(safe, 'pi');
+    mkdirSync(pi);
+    writeFileSync(join(pi, 'auth.json'), '{}\n');
+    symlinkSync(join(live, 'auth.json'), join(safe, 'auth.json'));
+
+    const result = runCli([
+      'migrate', 'rollback', '--provider', 'xai',
+      '--auth-json', join(pi, 'auth.json'), '--owner-file', join(safe, 'qlb-owner.json'),
+    ], env);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /REAL Pi credential cutover/);
+    assert.equal(existsSync(join(live, 'auth.json.lock')), false);
+    assert.equal(readFileSync(join(live, 'auth.json'), 'utf8'), '{}\n');
+  });
+
   it('migrate refuses structural path errors before creating a store or backup', () => {
     const cases: Array<{ name: string; setup: (fixture: MigrateFixture) => string[]; detail: RegExp }> = [
       {
