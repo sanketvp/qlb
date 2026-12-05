@@ -296,10 +296,11 @@ async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommand
     ctx.stderr('qlb auto ready: refused: exec-seam-required');
     return 3;
   }
-  const since = (deps.now ?? Date.now)();
-  const agent = await waitForAgentReady(since, {
+  const now = deps.now ?? Date.now;
+  const agent = await waitForAgentReady(now(), {
     probe: () => probeAutoService(exec, process.getuid?.()),
     readTick: () => readAgentTick(ctx.config.dbPath),
+    now,
     monotonicNow: deps.monotonicNow ?? (() => performance.now()),
     sleep: deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
   });

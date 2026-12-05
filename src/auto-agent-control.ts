@@ -58,6 +58,7 @@ export function probeAutoService(exec: LaunchctlExec, uid: number | undefined): 
 export interface ObserveDeps {
   probe(): ServiceProbe;
   readTick(): string | null;
+  now(): number;
 }
 
 /** Ready only when launchd's registered process for the agent wrote a loop tick after `since`. */

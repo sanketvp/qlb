@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { runAuto } from '../src/auto';
@@ -80,13 +81,13 @@ describe('observeAgent', () => {
   it('never reads an empty, malformed or partial tick record as ready', () => {
     for (const raw of [null, '', 'not json', String(START + 1), 'null', '[]', '{}',
       JSON.stringify({ pid: String(P), at: START + 1 }), JSON.stringify({ pid: P, at: String(START + 1) }), JSON.stringify({ pid: P })]) {
-      assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw }), { state: 'loaded-unconfirmed', pid: P }, String(raw));
+      assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'loaded-unconfirmed', pid: P }, String(raw));
     }
   });
 
   it('accepts a tick record carrying more fields than pid and at', () => {
     const raw = JSON.stringify({ pid: P, at: START + 1, buildSha: 'fixture', lstart: 'fixture' });
-    assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw }), { state: 'ready', pid: P, tickAt: START + 1 });
+    assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'ready', pid: P, tickAt: START + 1 });
   });
 });
 
@@ -96,7 +97,7 @@ function fakeLaunchctl(service: () => FakeService): LaunchctlExec {
   return (file, args) => {
     assert.equal(file, '/bin/launchctl');
     assert.equal(args[0], 'print');
-    assert.equal(args[1]!.endsWith('/com.modus.qlb-auto'), true);
+    assert.match(args[1]!, /\/com\.modus\.qlb-auto$/);
     const current = service();
     if (current.kind === 'unloaded') throw launchctlStatus(113);
     if (current.kind === 'failed') throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT', status: null });
@@ -179,14 +180,10 @@ function harness() {
   };
 }
 
-function seededStore(config: ReturnType<typeof defaultConfig>): Store {
-  return openStore(config.dbPath);
-}
-
 describe('qlb auto ready (T2a)', () => {
   it('3: an unloaded service is not ready while a one-shot keeps advancing the heartbeat', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const run = await h.ready(['--json'], () => ({ kind: 'unloaded' }), (now) => oneShotTick(store, now));
       assert.equal(run.code, 1);
@@ -198,7 +195,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('3: a loaded service is not ready when only a one-shot ticks', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), (now) => oneShotTick(store, now));
       assert.equal(run.code, 1);
@@ -208,7 +205,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('4: a loaded service whose every loop tick throws reads loaded-unconfirmed, not unloaded', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), (now) => agentLoopTick(store, P, now, 'throws'));
       assert.equal(run.code, 1);
@@ -219,7 +216,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('5: a tick from a loop whose pid launchd does not report is not ready', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), (now) => agentLoopTick(store, Q, now));
       assert.equal(run.code, 1);
@@ -230,7 +227,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('6: a tick from the registered pid dated at or before the command started is not ready, and gives up at 180 s', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       await agentLoopTick(store, P, START);
       const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
@@ -242,7 +239,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('6: a tick from the registered pid written after the command started is ready', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       await agentLoopTick(store, P, START - 30_000);
       let ticked = false;
@@ -259,9 +256,26 @@ describe('qlb auto ready (T2a)', () => {
     } finally { store.close(); h.close(); }
   });
 
+  it('6: a tick from the registered pid dated more than 60 s ahead of the clock is not ready until the agent ticks again', async () => {
+    const h = harness();
+    const store = openStore(h.config.dbPath);
+    try {
+      await agentLoopTick(store, P, START + 600_000);
+      const stuck = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
+      assert.equal(stuck.code, 1);
+      assert.deepEqual(stuck.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+
+      const healthy = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (now) => {
+        if (now === START + 2_000) await agentLoopTick(store, P, now);
+      });
+      assert.equal(healthy.code, 0);
+      assert.deepEqual(healthy.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 2_000 }]);
+    } finally { store.close(); h.close(); }
+  });
+
   it('6: a service between respawns (loaded, no pid) is never ready, even with a fresh tick', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: null }), (now) => agentLoopTick(store, P, now));
       assert.equal(run.code, 1);
@@ -271,7 +285,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('7: a failed kickstart (old release keeps a fresh heartbeat, no agentTick) reads loaded-unconfirmed', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const oldRelease = async (now: number) => { store.setConfig('auto.heartbeatAt', String(now)); };
       const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), oldRelease);
@@ -282,7 +296,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('reports the last state observed when the probe keeps failing', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     try {
       const run = await h.ready(['--json'], () => ({ kind: 'failed' }), (now) => agentLoopTick(store, P, now));
       assert.equal(run.code, 1);
@@ -292,7 +306,7 @@ describe('qlb auto ready (T2a)', () => {
 
   it('becomes ready once the service is bootstrapped and its own process ticks', async () => {
     const h = harness();
-    const store = seededStore(h.config);
+    const store = openStore(h.config.dbPath);
     let service: FakeService = { kind: 'unloaded' };
     try {
       const run = await h.ready([], () => service, async (now) => {
@@ -311,6 +325,22 @@ describe('qlb auto ready (T2a)', () => {
       assert.equal(run.code, 1);
       assert.deepEqual(run.stdout, [`agent not ready: loaded-unconfirmed (pid ${P})`]);
       assert.equal(existsSync(h.config.dbPath), false, 'ready opens the store read-only and never creates it');
+    } finally { h.close(); }
+  });
+
+  it('reads the store without changing its journal mode', async () => {
+    const h = harness();
+    openStore(h.config.dbPath).close();
+    const db = new DatabaseSync(h.config.dbPath);
+    db.exec('PRAGMA journal_mode = DELETE');
+    db.close();
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
+      assert.equal(run.code, 1);
+      const reopened = new DatabaseSync(h.config.dbPath, { readOnly: true });
+      try {
+        assert.equal((reopened.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode, 'delete');
+      } finally { reopened.close(); }
     } finally { h.close(); }
   });
 
