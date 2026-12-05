@@ -1,4 +1,5 @@
 import { applyBackupPrune, formatBytes, planBackupPrune, totalBytes, type BackupGroup } from '../backups';
+import { applyPiAuthPrune, planPiAuthPrune } from '../pi-auth-prune';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 const USAGE = 'usage: qlb backups prune [--dry-run] [--json]';
@@ -15,23 +16,36 @@ export function executeBackupsPrune(args: string[], ctx: CommandContext, now: nu
     return 2;
   }
 
-  const plan = planBackupPrune(ctx.config.dbPath, now);
-  if (plan.state === 'refused') {
-    if (json) ctx.stdout(JSON.stringify({ ok: false, code: plan.code, message: plan.message, dir: plan.dir }));
-    else ctx.stderr(`qlb backups prune: refused: ${plan.code}: ${plan.message}`);
+  const { dbPath, piAuthJsonPath, anthropicPoolPath } = ctx.config;
+  const plan = planBackupPrune(dbPath, now);
+  const piAuth = planPiAuthPrune({ home: ctx.home, dbPath, piAuthJsonPath, anthropicPoolPath }, now);
+  const refuse = ({ code, message, dir }: { code: string; message: string; dir: string }): number => {
+    if (json) ctx.stdout(JSON.stringify({ ok: false, code, message, dir }));
+    else ctx.stderr(`qlb backups prune: refused: ${code}: ${message}`);
     return 3;
-  }
+  };
+  if (plan.state === 'refused') return refuse(plan);
+  if (piAuth.state === 'refused') return refuse(piAuth);
 
   const result = dryRun ? { pruned: plan.prune, failed: [] } : applyBackupPrune(plan);
+  const piResult = dryRun ? { pruned: piAuth.prune, failed: [] } : applyPiAuthPrune(piAuth);
+  const ok = result.failed.length === 0 && piResult.failed.length === 0;
   if (json) {
     ctx.stdout(JSON.stringify({
-      ok: result.failed.length === 0,
+      ok,
       dryRun,
       dir: plan.dir,
       pruned: result.pruned.map(group),
       kept: plan.kept.map(({ group: kept, reason }) => ({ name: kept.name, kind: kept.kind, reason })),
       excluded: plan.excluded,
       failed: result.failed.map(({ group: failed, reason }) => ({ name: failed.name, reason })),
+      piAuth: {
+        dir: piAuth.dir,
+        pruned: piResult.pruned.map(({ name, key, size }) => ({ path: name, key, bytes: size })),
+        kept: piAuth.kept.map(({ copy, reason }) => ({ path: copy.name, key: copy.key, reason })),
+        excluded: piAuth.excluded,
+        failed: piResult.failed.map(({ copy, reason }) => ({ path: copy.name, reason })),
+      },
     }));
   } else {
     const verb = dryRun ? 'would delete' : 'deleted';
@@ -39,8 +53,12 @@ export function executeBackupsPrune(args: string[], ctx: CommandContext, now: nu
     for (const { group: failed, reason } of result.failed) ctx.stderr(`not deleted ${failed.name}: ${reason}`);
     ctx.stdout(`${verb} ${result.pruned.length} database backups (${formatBytes(totalBytes(result.pruned))}) in ${plan.dir}; `
       + `kept ${plan.kept.length}; left ${plan.excluded.length} other entries untouched`);
+    for (const copy of piResult.pruned) ctx.stdout(`${verb} pi-auth/by-auth/${copy.name}`);
+    for (const { copy, reason } of piResult.failed) ctx.stderr(`not deleted pi-auth/by-auth/${copy.name}: ${reason}`);
+    ctx.stdout(`${verb} ${piResult.pruned.length} Pi auth backups (${formatBytes(piResult.pruned.reduce((total, copy) => total + copy.size, 0))}) `
+      + `in ${piAuth.dir}; kept ${piAuth.kept.length}; left ${piAuth.excluded.length} other entries untouched`);
   }
-  return result.failed.length === 0 ? 0 : 1;
+  return ok ? 0 : 1;
 }
 
 const command: CommandDefinition = { name: 'backups prune', execute: executeBackupsPrune };

@@ -970,7 +970,9 @@ export async function doctorQlb(
       ],
       stashRoot: stashRootFor(qlbHomeDir()),
     }),
-    backupsCheck(config.dbPath, options.now?.() ?? Date.now()),
+    backupsCheck({
+      home: qlbHomeDir(), dbPath: config.dbPath, piAuthJsonPath: config.piAuthJsonPath, anthropicPoolPath: config.anthropicPoolPath,
+    }, options.now?.() ?? Date.now()),
     autoBreakerCheck(config.dbPath, 'anthropic', lifecycle),
     autoParkedCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
     autoAgentCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),

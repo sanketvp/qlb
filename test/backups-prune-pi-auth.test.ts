@@ -354,7 +354,18 @@ describe('doctor fs:backups counts Pi auth copies prune would remove', () => {
     const row = backupsCheck(scope(fx), NOW);
 
     assert.equal(row.level, 'PASS');
-    assert.match(row.message, /^3 files, /);
-    assert.match(row.message, /qlb backups prune would remove 2 files/);
+    assert.match(row.message, /qlb backups prune would remove 2 files \(\d+ B\)/);
+  });
+
+  it('reports, without failing, when the Pi auth copies cannot be planned', () => {
+    const fx = fixture();
+    mkdirSync(dirname(fx.dir), { recursive: true });
+    mkdirSync(join(fx.root, 'elsewhere'));
+    symlinkSync(join(fx.root, 'elsewhere'), fx.dir);
+
+    const row = backupsCheck(scope(fx), NOW);
+
+    assert.equal(row.level, 'INFO');
+    assert.match(row.message, /pi-auth-dir-not-directory/);
   });
 });
