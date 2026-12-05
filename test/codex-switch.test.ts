@@ -2026,7 +2026,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
       const undated = { pid: 9903, lstart: 'not a ps lstart', host: 'codex' };
       assert.equal((await h.runWith({ list: async () => [undated] })).outcome, 'ok');
       const sessions = JSON.parse((h.db.prepare('SELECT open_sessions_json FROM switch_log ORDER BY id DESC').get() as { open_sessions_json: string }).open_sessions_json) as Array<CodexProcess & { holderSet: string[] }>;
-      assert.deepEqual(sessions, [{ ...undated, holderSet: ['a:account', 'c:account'] }]);
+      assert.deepEqual(sessions, [{ ...undated, holderSet: ['a:account', 'b:account', 'c:account'] }]);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
