@@ -569,6 +569,29 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
       });
     }
 
+    const refusal = (code: string) => JSON.stringify({ error: { code, message: 'fixture refusal' } });
+    for (const [status, body] of [[401, refusal('refresh_token_reused')], [400, refusal('invalid_grant')]] as const) {
+      for (const [label, cut] of [['resets', (socket: Socket) => socket.resetAndDestroy()], ['stalls past the deadline', () => undefined]] as const) {
+        it(`a ${status} with no length whose body the server ${label} part way is spend-held and not sent again`, async () => {
+          const h = harness();
+          const server = await rawServer((socket) => {
+            socket.once('data', () => {
+              socket.write(`HTTP/1.1 ${status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${body.slice(0, 10)}`, () => cut(socket));
+            });
+          });
+          try {
+            assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+            assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+            assert.equal(server.connections(), 1);
+            assert.equal(slotRow(h).dead, 0);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+    }
+
     it('a server that compresses whenever the request allows it still yields a readable grant', async () => {
       const h = harness();
       let posts = 0;
