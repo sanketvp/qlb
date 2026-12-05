@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, it, mock } from 'node:test';
 
@@ -8,7 +8,7 @@ import { exitCodeForError, parseArgs, prepareCommandArgv, runMigrate } from '../
 import { config } from '../src/config';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { MigratePathError } from '../src/migrate-paths';
-import { createSingleGrantMigration } from '../src/migration';
+import { createSingleGrantMigration, stagingOwnerPath } from '../src/migration';
 import { legacyPiAuthBackupPath, piAuthBackupPath, piAuthBackupRoot } from '../src/pi-auth-backup';
 import { openStoreConnection } from '../src/store';
 import { createDrillFixture, stageAndRehearse, type DrillFixture } from '../test-support/pi-rollback-scenarios';
@@ -431,4 +431,31 @@ describe('TB-C13 (P7g-3, P7b5-39): migration executes only the prepared path pla
     assert.equal(after.item, (before as { item: unknown }).item, 'no Keychain item');
     assert.deepEqual(after.accounts, (before as { accounts: unknown }).accounts);
   });
+});
+
+describe('TB-C14 (P7g-5): migrate status never changes a file mode', () => {
+  for (const live of [false, true]) {
+    it(`31 migrate status does not harden owner-file permissions${live ? ' inside the protected Pi directory' : ''}`, async () => {
+      const a = aliasedFixture();
+      const dir = live ? mkdtempSync(join(protectedDir(), 'c14-')) : a.f.agentDir;
+      const auth = join(dir, 'auth.json');
+      const owner = join(dir, 'qlb-owner.json');
+      if (live) writeFileSync(auth, readFileSync(a.f.authJsonPath));
+      await stageAndRehearse(createSingleGrantMigration(a.f.store, platformKeychain, 'xai', auth, owner));
+      assert.equal(a.f.store.getMigration('pi-xai')?.state, 'VALIDATED');
+      // A legacy v1 sidecar published by an older QLB at 0644: the document
+      // status validates and commit hardens.
+      const sidecar = join(dir, 'qlb-owner-xai.json');
+      writeFileSync(sidecar, readFileSync(stagingOwnerPath(owner, 'xai')));
+      chmodSync(sidecar, 0o644);
+      const before = { mode: lstatSync(sidecar).mode, bytes: readFileSync(sidecar, 'utf8') };
+
+      assert.equal(await cli(a.f, ['migrate', 'status', '--provider', 'xai', '--auth-json', auth, '--owner-file', owner, '--json']), 0);
+      assert.deepEqual({ mode: lstatSync(sidecar).mode, bytes: readFileSync(sidecar, 'utf8') }, before);
+      if (live) return;
+
+      assert.equal(await cli(a.f, ['migrate', 'commit', '--provider', 'xai', '--auth-json', auth, '--owner-file', owner]), 0);
+      assert.equal(lstatSync(sidecar).mode & 0o777, 0o600, 'commit still hardens the validated owner document');
+    });
+  }
 });
