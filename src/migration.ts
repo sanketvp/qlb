@@ -1561,7 +1561,7 @@ export class Migration {
       throw new Error(`cannot commit: missing ${staging}`);
     }
 
-    this.withPoolRollbackAuthLock(() => {
+    return this.withPoolRollbackAuthLock(() => {
       this.withOwnerMapLockUnlessHeld(() => {
         this.beforePoolCommitLock?.();
         this.beforeFinalPublicationAdmission?.();
@@ -1614,9 +1614,9 @@ export class Migration {
         this.afterWrite?.('placeholder');
         this.recordAnthropicPoolExtension(this.disableAnthropicPoolExtension());
       });
+      if (stagingPresent) this.unlinkIfExists(staging);
+      return this.finishHygiene();
     });
-    if (stagingPresent) this.unlinkIfExists(staging);
-    return this.finishHygiene();
   }
 
   private staticKeychainLocations(): Array<{ service: string; account: string }> {
@@ -2426,14 +2426,28 @@ export class Migration {
     return this.withRollbackAuthLock(resolve(this.poolFilePath), fn);
   }
 
+  /** Pi's configured auth.json lock for pool writes. A lock rollback()/resume() already hold is reused: it is not re-entrant. */
   private withPoolRollbackAuthLock<T>(fn: () => T): T {
+    if (this.piAuthLockRefresh) return fn();
     return this.withRollbackAuthLock(this.authJsonPath, fn);
   }
 
+  private poolAuthDirectoryPresent(): boolean {
+    return statSync(dirname(this.authJsonPath), { throwIfNoEntry: false })?.isDirectory() === true;
+  }
+
+  /**
+   * Rollback and resume hold Pi's auth.json lock for the whole command. A pool
+   * whose auth.json directory is missing has no lock to take and runs without one.
+   */
+  private withRollbackCommandLock<T>(fn: () => T): T {
+    if (this.kind === 'single-grant') return this.withSingleGrantRollbackAuthLock(fn);
+    if (this.kind === 'pool' && this.poolAuthDirectoryPresent()) return this.withPoolRollbackAuthLock(fn);
+    return fn();
+  }
+
   rollback(): MigrationStatus {
-    return this.stopOnLostLock('rollback', () => (this.kind === 'single-grant'
-      ? this.withSingleGrantRollbackAuthLock(() => this.rollbackUnlocked())
-      : this.rollbackUnlocked()));
+    return this.stopOnLostLock('rollback', () => this.withRollbackCommandLock(() => this.rollbackUnlocked()));
   }
 
   private rollbackUnlocked(): MigrationStatus {
@@ -2491,9 +2505,7 @@ export class Migration {
    *   - MIRRORED / staging leftovers         → preCommitRollback
    */
   resume(): MigrationStatus {
-    return this.stopOnLostLock('resume', () => (this.kind === 'single-grant'
-      ? this.withSingleGrantRollbackAuthLock(() => this.resumeUnlocked())
-      : this.resumeUnlocked()));
+    return this.stopOnLostLock('resume', () => this.withRollbackCommandLock(() => this.resumeUnlocked()));
   }
 
   private resumeUnlocked(): MigrationStatus {
@@ -3003,6 +3015,7 @@ export class Migration {
     const native = this.poolFilePath;
     const retired = preQlbPath(native);
     if (existsSync(native) && !existsSync(retired)) {
+      this.beforeDurableWrite();
       renameSync(native, retired);
       this.afterStep?.('H1');
     }
@@ -3012,6 +3025,7 @@ export class Migration {
       for (const a of owner?.accounts ?? []) {
         fingerprints[a.id] = a.fingerprint;
       }
+      this.beforeDurableWrite();
       atomicWriteText(
         sidecarPath(native),
         JSON.stringify(
@@ -3435,18 +3449,7 @@ export class Migration {
   }
 
   private postCommitRollback(): MigrationStatus {
-    // For ordinary pool paths, keep the auth lock across the foreign-claim
-    // check, rollback intent and RC. A missing/non-directory parent retains
-    // the existing RC refusal instead of trying to create its lock directory.
-    const authDir = dirname(this.authJsonPath);
-    if (this.kind === 'pool' && existsSync(authDir) && statSync(authDir).isDirectory()) {
-      return this.withPoolRollbackAuthLock(() => this.postCommitRollbackLocked());
-    }
-    return this.postCommitRollbackLocked();
-  }
-
-  private postCommitRollbackLocked(): MigrationStatus {
-    // Refuse foreign legacy claims before writing the rollback intent.
+    // Refuse before writing the rollback intent.
     if (this.kind === 'pool') this.assertPoolRollbackOwnerDocumentSafe();
     this.journal(this.journalState(), {
       intent: 'rollback',
@@ -3515,6 +3518,9 @@ export class Migration {
       return this.finishRollbackJournal();
     }
 
+    // A resumed (C4) rollback re-checks before R4: a claim another provider
+    // added after the crash must refuse with nothing written.
+    this.assertPoolRollbackOwnerDocumentSafe();
     const native = this.poolFilePath;
     const retired = preQlbPath(native);
 
@@ -3527,7 +3533,7 @@ export class Migration {
 
     // RC — restore any P7b8 Anthropic placeholder and only then unlink its
     // owner claim. Legacy v1 pool documents never recorded a v2 owner entry
-    // or Pi backup, so they do not read or lock auth.json at all.
+    // or Pi backup, so they do not read auth.json.
     if (existsSync(native)) {
       if (this.poolRollbackNeedsAuthReconciliation()) {
         const authDir = dirname(this.authJsonPath);
@@ -3536,14 +3542,12 @@ export class Migration {
           if (backup) throw this.poolRollbackRefusal('Pi auth.json directory is missing');
           throw this.poolRollbackRefusal('no Anthropic auth backup');
         }
-        const reconcile = () => {
+        this.withPoolRollbackAuthLock(() => {
           this.restorePoolAnthropicAuthIfPlaceholder();
           this.removePoolOwnerEntry();
           this.unlinkIfExists(piAuthBackupPath(this.authJsonPath, 'anthropic'));
           this.unlinkIfExists(legacyPiAuthBackupPath(this.authJsonPath, 'anthropic'));
-        };
-        if (this.piAuthLockRefresh) reconcile();
-        else this.withPoolRollbackAuthLock(reconcile);
+        });
       } else {
         this.removePoolOwnerEntry();
       }
