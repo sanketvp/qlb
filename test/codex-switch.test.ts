@@ -24,6 +24,7 @@ import { discoverCommands, type CommandContext } from '../src/registry';
 import { assertAdmitted, beginCutover, type LifecycleOperation } from '../src/lifecycle';
 import { openStore, type Store } from '../src/store';
 import { withL13Transaction } from '../src/codex-l13-store';
+import { decideL13Receipt, type L13Attempt, type L13Evidence, type L13SwitchRow } from '../src/codex-l13';
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'qlb-codex-switch-'));
@@ -3820,7 +3821,7 @@ describe('Codex watch tick — C6-21', () => {
         const watch = await committedWatch(h);
         codexWrites(h, written);
         assert.deepEqual(await tick(h, watch, 30_000), verdict, label);
-        assert.deepEqual(publishedFps(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b) },
+        assert.deepEqual(publishedFps(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b), adoptedExternal: false },
           { outcome: label === 'revert' ? 'reverted-by-codex' : 'failed', publishedFp: null }], label);
       } finally { close(h); }
     }
@@ -5159,7 +5160,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
   const close = (h: SwitchHarness) => { h.store.close(); rmSync(h.root, { recursive: true, force: true }); };
   /** What the C9 receipt reads: every Codex switch row through the verify-l13 evidence reader. */
   const published = (h: SwitchHarness) => withL13Transaction(h.store.dbPath, join(h.root, 'journal'), () => undefined,
-    (tx) => tx.evidence(0).switches.map((row) => ({ outcome: row.outcome, publishedFp: row.publishedFp })));
+    (tx) => tx.evidence(0).switches.map((row) => ({ outcome: row.outcome, publishedFp: row.publishedFp, adoptedExternal: row.adoptedExternal })));
   const steps = (h: SwitchHarness) => (h.db.prepare('SELECT steps_json FROM switch_log ORDER BY id').all() as Array<{ steps_json: string | null }>)
     .map((row) => row.steps_json === null ? null : JSON.parse(row.steps_json) as Record<string, unknown>);
   const liveFp = (h: SwitchHarness) => codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument);
@@ -5170,7 +5171,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
     try {
       assert.equal((await h.run()).outcome, 'ok');
       const fp = codexFingerprint(h.b);
-      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp }]);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp, adoptedExternal: false }]);
       assert.equal(liveFp(h), fp);
       assert.equal(h.slots.readSlot('b:account').fingerprint, fp);
       // The row holds the fingerprint and nothing else new: no token.
@@ -5185,19 +5186,98 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       writeFileSync(h.authPath, JSON.stringify(h.b));
       writeCodexSwitchJournal(j, { journalDir: join(h.root, 'journal') });
       assert.deepEqual(await h.recover(), { state: 'clear' });
-      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: j.target.fingerprint }]);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: j.target.fingerprint, adoptedExternal: false }]);
     } finally { close(h); }
   });
 
   it('the published fingerprint differs from a later post-publish observation when Codex rewrites the file', async () => {
     const h = switchHarness();
     try {
-      const bPrime = observedDocument('b', 'b-rotated-after-publish');
+      assert.equal((await h.run()).outcome, 'ok');
+      // Codex rewrites the file after the commit: the row keeps what landed, the watch sees the rest.
+      const bPrime = observedDocument('b', 'b-rotated-after-commit');
+      codexWrites(h, bPrime);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b), adoptedExternal: false }]);
+      assert.equal(liveFp(h), codexFingerprint(bPrime));
+    } finally { close(h); }
+  });
+
+  it('a Codex rewrite adopted before the commit records the landed fingerprint and adoptedExternal', async () => {
+    const h = switchHarness();
+    try {
+      const bPrime = observedDocument('b', 'b-rotated-before-verify');
       const result = await h.runWith({ hooks: { afterRename: () => { codexWrites(h, bPrime); } } });
       assert.equal(result.outcome, 'ok');
-      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b) }]);
-      assert.equal(liveFp(h), codexFingerprint(bPrime));
-      assert.equal(h.store.getCodexSlot('b:account')?.fingerprint, codexFingerprint(bPrime));
+      const fp = codexFingerprint(bPrime);
+      assert.deepEqual({ live: liveFp(h), db: h.store.getCodexSlot('b:account')?.fingerprint, keychain: h.slots.readSlot('b:account').fingerprint },
+        { live: fp, db: fp, keychain: fp });
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp, adoptedExternal: true }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true }]);
+    } finally { close(h); }
+  });
+
+  it('a recovered commit after an adopted Codex rewrite records the landed fingerprint and adoptedExternal', async () => {
+    const h = switchHarness();
+    try {
+      const j = recoveryJournal(h);
+      // QLB renamed B in, then Codex replaced it with B′ before any verify read.
+      const bPrime = observedDocument('b', 'b-rotated-before-recovery');
+      writeFileSync(h.authPath, JSON.stringify(bPrime));
+      writeCodexSwitchJournal(j, { journalDir: join(h.root, 'journal') });
+      assert.deepEqual(await h.recover(), { state: 'clear' });
+      const fp = codexFingerprint(bPrime);
+      assert.deepEqual({ db: h.store.getCodexSlot('b:account')?.fingerprint, keychain: h.slots.readSlot('b:account').fingerprint }, { db: fp, keychain: fp });
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp, adoptedExternal: true }]);
+    } finally { close(h); }
+  });
+
+  it('an ok row whose target Keychain copy does not hold the live grant records null', async () => {
+    const h = switchHarness();
+    try {
+      let renamed = false;
+      const readSlot = h.slots.readSlot;
+      h.slots.readSlot = (id: string) => (renamed && id === 'b:account' ? { document: h.a, fingerprint: codexFingerprint(h.a) } : readSlot(id));
+      assert.equal((await h.runWith({ hooks: { afterRename: () => { renamed = true; } } })).outcome, 'ok');
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: null, adoptedExternal: false }]);
+    } finally { close(h); }
+  });
+
+  /** A verified-shaped C9 attempt and evidence (as in test/codex-l13.test.ts) around one real rowBA. */
+  const c9Receipt = (successorFp: string, real: L13SwitchRow) => {
+    const sample = (readStart: number) => ({ readStart, readEnd: readStart + 500, valid: true, identity: 'b:account' });
+    const ab: L13SwitchRow = { id: 21, ts: 995_000, publishedAt: 994_000, committedAt: 995_000, trigger: 'manual', outcome: 'ok',
+      from: 'a:account', to: 'b:account', publishedFp: 'fp-b', adoptedExternal: false, verdict: 'confirmed' };
+    const ba: L13SwitchRow = { id: 22, ts: 1_076_000, publishedAt: 1_075_000, committedAt: 1_076_000, trigger: 'manual', outcome: 'ok',
+      from: 'b:account', to: 'a:account', publishedFp: real.publishedFp, adoptedExternal: real.adoptedExternal, verdict: 'confirmed' };
+    const evidence: L13Evidence = { switchInFlight: false, switches: [ab, ba], stop: null,
+      samples: [...Array.from({ length: 10 }, (_, k) => sample(995_000 + 8_000 * k)), sample(1_073_000)], aLineageTs: [], pi: 'separate',
+      session: [{ sessionStartedAt: 50_000, grantFp: 'fp-a', kind: 'refused', at: 1_004_000 }], sessionCoveredTo: 1_085_000 };
+    const attempt: L13Attempt = { id: 'attempt-1', beginAt: 100_000, aSlot: 'a:account', aLineageFp: 'fp-a', aGrantAt: 40_000, aJwtExp: 1_000_000,
+      aSessionStartedAt: 50_000, aSessionBinding: 'bound', phase: 'refreshed', messageAfterExpAt: 1_005_000, sentAt: 1_065_500,
+      forcedRefreshAt: 1_066_000, successorFp };
+    return decideL13Receipt(attempt, evidence, 1_085_000);
+  };
+
+  it('Grok C9 sequence: a B→A whose published successor Codex replaced before the verify read never verifies', async () => {
+    const h = switchHarness();
+    try {
+      assert.equal((await h.run()).outcome, 'ok');
+      // The forced refresh left successor S in slot A; the manual B→A journals and renames S in.
+      const successorFp = h.slots.readSlot('a:account').fingerprint;
+      const control = await h.runWith({ attempt: 'back-clean' }, { target: 'a:account', trigger: 'manual' });
+      assert.equal(control.outcome, 'ok');
+      const clean = withL13Transaction(h.store.dbPath, join(h.root, 'journal'), () => undefined, (tx) => tx.evidence(0).switches.at(-1)!);
+      // With S landed and kept, the same evidence verifies: the fixture is otherwise complete.
+      assert.deepEqual(c9Receipt(successorFp, clean), { class: 'ok', code: 'verified' });
+      assert.equal((await h.runWith({ attempt: 'forth-again' })).outcome, 'ok');
+      // Codex writes A′ before the verify read; the adopt copies A′ into slot A's Keychain item and head.
+      const aPrime = observedDocument('a', 'a-prime-before-verify');
+      const back = await h.runWith({ attempt: 'back-replaced', hooks: { afterRename: () => { codexWrites(h, aPrime); } } },
+        { target: 'a:account', trigger: 'manual' });
+      assert.equal(back.outcome, 'ok');
+      assert.equal(h.slots.readSlot('a:account').fingerprint, codexFingerprint(aPrime));
+      const replaced = withL13Transaction(h.store.dbPath, join(h.root, 'journal'), () => undefined, (tx) => tx.evidence(0).switches.at(-1)!);
+      assert.deepEqual(c9Receipt(successorFp, replaced), { class: 'proof-gap', code: 'published-adopted-external' });
     } finally { close(h); }
   });
 
@@ -5209,7 +5289,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
         return original(from, to);
       }) as typeof original;
       assert.equal((await h.run()).outcome, 'failed');
-      assert.deepEqual(published(h), [{ outcome: 'failed', publishedFp: null }]);
+      assert.deepEqual(published(h), [{ outcome: 'failed', publishedFp: null, adoptedExternal: false }]);
     } finally { mutableFs.renameSync = original; close(h); }
   });
 
@@ -5217,7 +5297,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
     const h = switchHarness();
     try {
       assert.equal((await h.runWith({}, { target: 'a:account', trigger: 'manual' })).outcome, 'noop');
-      assert.deepEqual(published(h), [{ outcome: 'noop', publishedFp: null }]);
+      assert.deepEqual(published(h), [{ outcome: 'noop', publishedFp: null, adoptedExternal: false }]);
     } finally { close(h); }
   });
 
@@ -5228,7 +5308,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.equal((await h.runWith({ attempt: 'refused-precondition' }, { target: 'c:account', trigger: 'manual' })).outcome, 'refused');
       const writing = await h.runWith({ attempt: 'refused-locked', readLive: async () => ({ status: 'unstable' }) });
       assert.deepEqual({ outcome: writing.outcome, reason: writing.reason }, { outcome: 'refused', reason: 'codex-writing' });
-      assert.deepEqual(published(h), [{ outcome: 'refused', publishedFp: null }, { outcome: 'refused', publishedFp: null }]);
+      assert.deepEqual(published(h), [{ outcome: 'refused', publishedFp: null, adoptedExternal: false }, { outcome: 'refused', publishedFp: null, adoptedExternal: false }]);
     } finally { close(h); }
   });
 
@@ -5242,7 +5322,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
         reason: 'slot-split', involvedAccounts: ['a:account', 'b:account'], since: 2 };
       h.store.setRecoveryFence(fence);
       h.store.commitFenceResolution({ fence, effect: { outcome: 'ok' }, attempt: fence.attempt, now: 3 });
-      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b) }, { outcome: 'ok', publishedFp: null }]);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b), adoptedExternal: false }, { outcome: 'ok', publishedFp: null, adoptedExternal: false }]);
     } finally { close(h); }
   });
 
@@ -5256,7 +5336,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
     const h = switchHarness();
     try {
       insertRows(h, ['{"attempt":"before-cx3","via":"switch"}']);
-      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: null }]);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: null, adoptedExternal: false }]);
     } finally { close(h); }
   });
 

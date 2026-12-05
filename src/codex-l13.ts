@@ -50,6 +50,8 @@ export interface L13SwitchRow {
   from: string | null;
   to: string;
   publishedFp: string | null;
+  /** The landed grant is a Codex rewrite QLB adopted, not the grant it journaled (CX3). */
+  adoptedExternal: boolean;
   verdict: CodexWatchVerdict | null;
 }
 
@@ -95,7 +97,7 @@ type L13DeadCode = 'invalid_grant' | 'http_401' | 'refresh_token_expired' | 'no_
 export type L13ProofGap =
   | 'interval-broken' | 'verdict-not-quiet' | `stop-evidence-${StopRule}` | 'order-violated'
   | 'a-session-stale' | 'a-session-unbound' | 'session-refusal-unobserved' | 'a-rotated-before-switch'
-  | 'forced-refresh-not-rotated' | 'published-not-successor' | 'identity-unexpected' | 'watcher-gap'
+  | 'forced-refresh-not-rotated' | 'published-adopted-external' | 'published-not-successor' | 'identity-unexpected' | 'watcher-gap'
   | 'pi-shares-grant' | `forced-refresh-dead-${L13DeadCode}` | 'a-spend-held' | 'a-lineage-changed'
   | 'successor-not-persisted' | 'a-slot-removed' | 'a-slot-malformed' | 'a-slot-split' | 'a-session-gone';
 

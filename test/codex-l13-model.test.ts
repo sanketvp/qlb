@@ -33,7 +33,7 @@ import {
 
 type ModelRow = {
   id: number; ts: number; publishedAt: number | null; committedAt: number | null; trigger: string; outcome: string;
-  from: number | null; to: number; publishedFp: number | null; verdict: CodexWatchVerdict | null;
+  from: number | null; to: number; publishedFp: number | null; adoptedExternal: boolean; verdict: CodexWatchVerdict | null;
 };
 type ModelSample = { readStart: number; readEnd: number; valid: boolean; identity: number | null };
 type ModelObservation = { sessionStartedAt: number; grantFp: number; kind: 'refused' | 'sent'; at: number };

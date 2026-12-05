@@ -37,16 +37,16 @@ const NOW = 1_085_000;
 
 const rowAB: L13SwitchRow = {
   id: 21, ts: 995_000, publishedAt: 994_000, committedAt: 995_000, trigger: 'manual', outcome: 'ok',
-  from: A, to: B, publishedFp: 'fp-b', verdict: 'confirmed',
+  from: A, to: B, publishedFp: 'fp-b', adoptedExternal: false, verdict: 'confirmed',
 };
 const rowBA: L13SwitchRow = {
   id: 22, ts: 1_076_000, publishedAt: 1_075_000, committedAt: 1_076_000, trigger: 'manual', outcome: 'ok',
-  from: B, to: A, publishedFp: FP_NEXT, verdict: 'confirmed',
+  from: B, to: A, publishedFp: FP_NEXT, adoptedExternal: false, verdict: 'confirmed',
 };
 const fenceCopy: L13SwitchRow = { ...rowAB, id: 23, ts: 1_035_000, committedAt: null, verdict: null };
 const revertRow = (ts: number): L13SwitchRow => ({
   id: 23, ts, publishedAt: null, committedAt: null, trigger: 'watch', outcome: 'reverted-by-codex',
-  from: B, to: A, publishedFp: null, verdict: null,
+  from: B, to: A, publishedFp: null, adoptedExternal: false, verdict: null,
 });
 
 const sample = (readStart: number, identity: string | null = B, valid = true): L13Sample => ({ readStart, readEnd: readStart + 500, valid, identity });

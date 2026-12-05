@@ -202,9 +202,10 @@ function switchRowsSince(db: DatabaseSync, since: number): L13SwitchRow[] {
         THEN json_extract(s.steps_json, '$.publishedFp') END AS publishedFp
     FROM switch_log s LEFT JOIN codex_watch_verdicts v ON v.switch_id = s.id
     WHERE s.provider = 'openai-codex' AND (s.ts >= ? OR s.published_at >= ? OR s.committed_at >= ?)
-    ORDER BY s.id`).all(since, since, since) as Array<Omit<L13SwitchRow, 'verdict'> & { verdict: string | null }>;
+    ORDER BY s.id`).all(since, since, since) as Array<Omit<L13SwitchRow, 'verdict' | 'adoptedExternal'> & { verdict: string | null }>;
   return rows.map(({ verdict, ...row }) => ({
     ...row,
+    adoptedExternal: false,
     verdict: WATCH_VERDICTS.has(verdict as CodexWatchVerdict) ? verdict as CodexWatchVerdict : null,
   }));
 }
