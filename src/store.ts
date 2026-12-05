@@ -3130,7 +3130,10 @@ export class Store {
     via: 'switch' | 'journal';
     openSessionsJson: string;
     publishedAt: number | null;
-    /** The fingerprint of the grant this attempt put into auth.json; null when it published nothing. */
+    /**
+     * The fingerprint of the grant this attempt put into auth.json; null when it proved it published nothing
+     * (noop, not-published). Only an ok row proves the grant landed: a recovered non-ok row also carries it.
+     */
     publishedFp: string | null;
     committedAt: number;
     detail?: string | null;

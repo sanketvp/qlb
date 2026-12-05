@@ -3808,6 +3808,24 @@ describe('Codex watch tick — C6-21', () => {
     h.keychain.setSync(qlbKeychainService('openai-codex', id), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(observedDocument(user!, refresh)));
   };
 
+  it('a watch revert or stop row records null', async () => {
+    const publishedFps = (h: Harness) => withL13Transaction(h.store.dbPath, join(h.root, 'journal'), () => undefined,
+      (tx) => tx.evidence(0).switches.map((row) => ({ outcome: row.outcome, publishedFp: row.publishedFp })));
+    for (const [label, written, verdict] of [
+      ['revert', observedDocument('a', 'a-prime'), { state: 'reverted' }],
+      ['stop', observedDocument('z', 'z-live'), { state: 'stopped', reason: 'unknown-live-identity' }],
+    ] as const) {
+      const h = switchHarness();
+      try {
+        const watch = await committedWatch(h);
+        codexWrites(h, written);
+        assert.deepEqual(await tick(h, watch, 30_000), verdict, label);
+        assert.deepEqual(publishedFps(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b) },
+          { outcome: label === 'revert' ? 'reverted-by-codex' : 'failed', publishedFp: null }], label);
+      } finally { close(h); }
+    }
+  });
+
   it('A′ at +30 s ⇒ reverted-by-codex row with the switch\'s trigger, slot A holds A′, active A, no dead mark, no relogin row', async () => {
     const h = switchHarness();
     try {
@@ -5146,7 +5164,8 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
     .map((row) => row.steps_json === null ? null : JSON.parse(row.steps_json) as Record<string, unknown>);
   const liveFp = (h: SwitchHarness) => codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument);
 
-  it('a committed switch records the published fingerprint, the one in the Keychain slot and auth.json', async () => {
+  it('a committed switch records the published fingerprint', async () => {
+    // The one in the Keychain slot and in auth.json after the publish.
     const h = switchHarness();
     try {
       assert.equal((await h.run()).outcome, 'ok');
@@ -5194,16 +5213,27 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
     } finally { mutableFs.renameSync = original; close(h); }
   });
 
-  it('a noop row and a refusal row record null', async () => {
+  it('a noop row records null', async () => {
     const h = switchHarness();
     try {
       assert.equal((await h.runWith({}, { target: 'a:account', trigger: 'manual' })).outcome, 'noop');
-      assert.equal((await h.runWith({ attempt: 'refused-attempt' }, { target: 'c:account', trigger: 'manual' })).outcome, 'refused');
-      assert.deepEqual(published(h), [{ outcome: 'noop', publishedFp: null }, { outcome: 'refused', publishedFp: null }]);
+      assert.deepEqual(published(h), [{ outcome: 'noop', publishedFp: null }]);
     } finally { close(h); }
   });
 
-  it('a fence-resolution row records null though it carries the fence\'s published_at (D8)', async () => {
+  it('a refusal row records null, before and under the switch lock', async () => {
+    const h = switchHarness();
+    try {
+      // A precondition refusal (target missing), then a refusal under the lock (the live file never settles).
+      assert.equal((await h.runWith({ attempt: 'refused-precondition' }, { target: 'c:account', trigger: 'manual' })).outcome, 'refused');
+      const writing = await h.runWith({ attempt: 'refused-locked', readLive: async () => ({ status: 'unstable' }) });
+      assert.deepEqual({ outcome: writing.outcome, reason: writing.reason }, { outcome: 'refused', reason: 'codex-writing' });
+      assert.deepEqual(published(h), [{ outcome: 'refused', publishedFp: null }, { outcome: 'refused', publishedFp: null }]);
+    } finally { close(h); }
+  });
+
+  it('a fence-resolution row records null', async () => {
+    // D8: though it carries the fence's published_at.
     const h = switchHarness();
     try {
       assert.equal((await h.run()).outcome, 'ok');
@@ -5216,13 +5246,25 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
     } finally { close(h); }
   });
 
-  it('an old row, a NULL, malformed or non-text steps_json reads null', () => {
+  const insertRows = (h: SwitchHarness, stepsJsons: Array<string | null>) => {
+    const insert = h.db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, steps_json, published_at, committed_at)
+      VALUES (1, 'openai-codex', 'a:account', 'b:account', 'manual', 'ok', ?, 1, 1)`);
+    for (const stepsJson of stepsJsons) insert.run(stepsJson);
+  };
+
+  it('an old row reads null', () => {
     const h = switchHarness();
     try {
-      const insert = h.db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, steps_json, published_at, committed_at)
-        VALUES (1, 'openai-codex', 'a:account', 'b:account', 'manual', 'ok', ?, 1, 1)`);
-      for (const stepsJson of ['{"attempt":"before-cx3","via":"switch"}', null, '{not json', '{"attempt":"x","via":"switch","publishedFp":7}']) insert.run(stepsJson);
-      assert.deepEqual(published(h).map((row) => row.publishedFp), [null, null, null, null]);
+      insertRows(h, ['{"attempt":"before-cx3","via":"switch"}']);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: null }]);
+    } finally { close(h); }
+  });
+
+  it('a NULL, malformed or non-text steps_json reads null', () => {
+    const h = switchHarness();
+    try {
+      insertRows(h, [null, '{not json', '{"attempt":"x","via":"switch","publishedFp":7}']);
+      assert.deepEqual(published(h).map((row) => row.publishedFp), [null, null, null]);
     } finally { close(h); }
   });
 });
