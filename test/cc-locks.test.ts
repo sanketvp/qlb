@@ -509,7 +509,7 @@ describe('Claude Code proper-lockfile locks', () => {
     }
   });
 
-  it('touches and releases a replacement lock by pathname, matching upstream', async () => {
+  it('touches a replacement lock by pathname, as upstream does, but leaves it in place on release', async () => {
     const home = await tempHome();
     const lock = join(home, 'replacement.lock');
     const fsPromises = require('node:fs/promises') as Record<string, (...args: any[]) => Promise<any>>;
@@ -542,7 +542,7 @@ describe('Claude Code proper-lockfile locks', () => {
         );
         assert.ok((await stat(lock)).mtimeMs > replacementMtime, 'upstream toucher refreshes by pathname');
       });
-      assert.equal(existsSync(lock), false, 'upstream release removes by pathname');
+      assert.equal(existsSync(lock), true, 'release never removes a directory this holder did not create');
     } finally {
       fsPromises.utimes = originalUtimes;
       await rm(home, { recursive: true, force: true });

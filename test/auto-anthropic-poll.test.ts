@@ -602,7 +602,7 @@ describe('auto anthropic poll (G8)', () => {
       const events: string[] = [];
       const lock = (name: string) => async <T>(fn: (handle: never) => Promise<T>): Promise<T> => {
         held.push(name);
-        try { return await fn({} as never); } finally { held.splice(held.lastIndexOf(name), 1); }
+        try { return await fn({ assertHeld: () => {} } as never); } finally { held.splice(held.lastIndexOf(name), 1); }
       };
       const set = f.backend.set.bind(f.backend);
       f.backend.set = async (service, account, value) => {

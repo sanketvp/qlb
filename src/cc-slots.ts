@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, persistUsageObservation } from './store';
 import { assertAdmittedInConnection } from './lifecycle';
 import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
-import { withClaudeSwitchLock } from './cc-locks';
+import { withClaudeSwitchLock, type HeldClaudeSwitchLock } from './cc-locks';
 import { recordRelogin } from './relogin';
 import { ROW_FLOOR_TS_SQL } from './row-floor';
 import { isCredentialNotFound } from './credential-backends';
@@ -956,7 +956,7 @@ export interface ClaudeSlotsOptions {
   /** Test seam invoked after the durable index reservation, before body storage. */
   afterStashReservation?: () => void | Promise<void>;
   /** Serializes externally-visible slot writers with the consume gate. */
-  withSwitchLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  withSwitchLock?: <T>(fn: (held?: HeldClaudeSwitchLock) => Promise<T>) => Promise<T>;
   onDeadStrike?: (accountId: string, reason: ClaudeSlotStrike['reason']) => void;
 }
 
@@ -1048,6 +1048,12 @@ function missingFile(error: unknown): boolean {
   return !!error && typeof error === 'object' && (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+/** The ClaudeSlots methods that write and may run under a caller's switch lock. */
+export const CLAUDE_SLOT_WRITES = [
+  'createSlot', 'writeSlot', 'deleteSlot', 'strikeDead', 'beginSpend', 'clearSpend', 'rejectSpend',
+  'stashUnclaimed', 'sweepUnclaimed', 'adoptStashedSuccessor', 'adoptIdentityStash',
+] as const satisfies readonly (keyof ClaudeSlots)[];
+
 /**
  * Slot/keychain coordinator. Every effect is injectable: tests use an
  * in-memory credential backend, in-memory repository, clock, and temp files.
@@ -1060,7 +1066,7 @@ export class ClaudeSlots {
   private readonly platform: NodeJS.Platform;
   private readonly directorySync: ((path: string) => Promise<void>) | undefined;
   private readonly warn: (message: string) => void;
-  private readonly switchLock: <T>(fn: () => Promise<T>) => Promise<T>;
+  private readonly switchLock: <T>(fn: (held?: HeldClaudeSwitchLock) => Promise<T>) => Promise<T>;
   private readonly cache = new Map<string, CachedSlot>();
   private readonly slotWrites = new Map<string, Promise<void>>();
   private cacheEpoch = 0;
@@ -1268,7 +1274,7 @@ export class ClaudeSlots {
     replace: boolean;
   }): Promise<ClaudeAddEffectsResult> {
     assertSlotId(input.accountId);
-    return this.switchLock(() => this.withSlotWrite(input.accountId, () => this.options.repository.withWriteTransaction(async (onRollback) => {
+    return this.switchLock((held) => this.withSlotWrite(input.accountId, () => this.options.repository.withWriteTransaction(async (onRollback) => {
       this.options.repository.assertAddAdmitted();
       const existing = this.options.repository.getSlot(input.accountId);
       if (input.replace ? !existing : Boolean(existing && existing.archivedAt == null)) {
@@ -1292,11 +1298,15 @@ export class ClaudeSlots {
           input.accountId, oldCurrent, oldPrevious, input.credential,
           savePrevious ? oldCurrent : clearArchivedPrevious ? null : oldPrevious,
         ));
+        held?.assertHeld();
         if (savePrevious) await this.backend.set(this.previousService(input.accountId), QLB_KEYCHAIN_ACCOUNT, oldCurrent!);
         else if (clearArchivedPrevious) await this.deleteIfPresent(this.previousService(input.accountId));
+        held?.assertHeld();
         await this.backend.set(this.slotService(input.accountId), QLB_KEYCHAIN_ACCOUNT, input.credential);
       }
       await this.releaseUnreadableSpendForLineageHeldNowhere(input.accountId, fingerprint, [oldCurrent, oldPrevious]);
+      // Also covers dropSpend above: both SQLite writes commit with this transaction.
+      held?.assertHeld();
       const result = this.options.repository.applyAddEffects({
         accountId: input.accountId, fingerprint, email: input.email, alias: input.alias, orgUuid: input.orgUuid,
         configJson: input.configJson, now: this.now(), mode: input.replace ? 'replace' : 'add',
@@ -1493,15 +1503,22 @@ export class ClaudeSlots {
 
   /** Restores an S36 record issued from the destination account's lineage, or an unused one proven to be its own once the slot is dead. */
   async restoreUnclaimed(timestamp: string, accountId: string): Promise<RestoreUnclaimedResult> {
-    return this.switchLock(() => this.restoreStash(timestamp, accountId, async (slot) => slot.dead === true));
+    return this.switchLock((held) => this.restoreStash(timestamp, accountId, async (slot) => slot.dead === true, held));
   }
 
   async discardUnclaimed(stashId: string, accountId: string): Promise<{ proof: DiscardUnclaimedProof }> {
     this.assertExistingTimestamp(stashId);
     assertSlotId(accountId);
-    return this.switchLock(() => this.withSlotWrite(accountId, async () => {
-      const proof = await this.options.repository.withWriteTransaction(() => this.proveStashObsolete(stashId, accountId));
+    return this.switchLock((held) => this.withSlotWrite(accountId, async () => {
+      const proof = await this.options.repository.withWriteTransaction(async () => {
+        const obsolete = await this.proveStashObsolete(stashId, accountId);
+        // Before commit, so a lost lock rolls back proveStashObsolete's lineage marks.
+        held?.assertHeld();
+        return obsolete;
+      });
+      held?.assertHeld();
       await this.deleteUnclaimed(stashId);
+      held?.assertHeld();
       await removeStash(this.indexRoot(), { provider: ANTHROPIC_PROVIDER, stashId }, this.indexOptions());
       return { proof };
     }));
@@ -1582,6 +1599,7 @@ export class ClaudeSlots {
     timestamp: string,
     accountId: string,
     acceptsIdentity: (slot: ClaudeSlot) => Promise<boolean>,
+    held?: HeldClaudeSwitchLock,
   ): Promise<RestoreUnclaimedResult> {
     this.assertExistingTimestamp(timestamp);
     assertSlotId(accountId);
@@ -1601,11 +1619,14 @@ export class ClaudeSlots {
         if (!successor && (!entry || !this.unusedIdentityStash(record, entry.createdAt, accountId) || !await acceptsIdentity(slot))) {
           throw new Error('unclaimed lineage mismatch');
         }
+        held?.assertHeld();
         await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence: successor ? 'lineage' : 'identity' }, onRollback);
       });
       try {
         // The safety copy is only disposable after its slot metadata commit.
+        held?.assertHeld();
         await this.deleteUnclaimed(timestamp);
+        held?.assertHeld();
         await removeStash(this.indexRoot(), { provider: ANTHROPIC_PROVIDER, stashId: timestamp }, this.indexOptions());
         return { cleanupPending: false };
       } catch {
