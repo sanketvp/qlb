@@ -12,6 +12,7 @@ import { beginCutover } from '../src/lifecycle';
 import { openStore } from '../src/store';
 
 const cliPath = join(__dirname, '..', 'src', 'cli.js');
+const frozenNow = join(__dirname, '..', 'test-support', 'frozen-now.js');
 
 type CliResult = { status: number; stdout: string; stderr: string };
 
@@ -38,7 +39,7 @@ function hash(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-function fixtureDb(includeExternalCache = false): { path: string; freshAt: number; staleAt: number; poolRecordedAt: number } {
+function fixtureDb(includeExternalCache = false): { path: string; now: number; freshAt: number; staleAt: number; poolRecordedAt: number } {
   const root = mkdtempSync(join(tmpdir(), 'qlb-export-'));
   const path = join(root, 'qlb.db');
   const now = Date.now();
@@ -87,7 +88,7 @@ function fixtureDb(includeExternalCache = false): { path: string; freshAt: numbe
   } finally {
     store.close();
   }
-  return { path, freshAt, staleAt, poolRecordedAt };
+  return { path, now, freshAt, staleAt, poolRecordedAt };
 }
 
 describe('cache-only export', () => {
@@ -177,7 +178,8 @@ describe('cache-only export', () => {
   it('emits stored readings with timestamps and stale flags without changing the database', () => {
     const fixture = fixtureDb(true);
     const before = hash(fixture.path);
-    const result = runExport(fixture.path);
+    // The export reads the fixture's clock, so the 1 s margins around the stale line hold however late the child starts.
+    const result = runExport(fixture.path, frozenNow, { QLB_TEST_NOW: String(fixture.now) });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(hash(fixture.path), before);
 
@@ -186,7 +188,7 @@ describe('cache-only export', () => {
       readings: Array<{ bucket: string; fetchedAt: number; stale: boolean; routingAuthority: string; accountId: string; provider: string; source: string; status: string }>;
       surfaces: Array<{ id: string; recordedAt: number; complete: boolean; members: Array<{ target: string; accountId: string | null; readings: unknown[] }> }>;
     };
-    assert.equal(typeof body.exportedAt, 'number');
+    assert.equal(body.exportedAt, fixture.now);
     assert.deepEqual(body.readings.map((reading) => ({
       bucket: reading.bucket,
       fetchedAt: reading.fetchedAt,

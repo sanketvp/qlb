@@ -1108,25 +1108,24 @@ describe('sightProcess', () => {
       assert.deepEqual(await sightProcess(4242, { runPs: fakePs(error) }), { state: 'unknown' }, String((error as { code?: unknown }).code));
     }
     for (const output of ['', '\n', 'Ss\n', 'Wed Mar  5 11:50:00 2031\n', 'Q    Wed Mar  5 11:50:00 2031\n', '?    Wed Mar  5 11:50:00 2031\n',
+      // macOS shows a process that is still exiting, not yet a zombie, as `?E`.
+      '?E   Wed Mar  5 11:50:00 2031\n',
       'Ss   tomorrow\n', 'Ss   Wed Mar  5 11:50:00 2031\nSs   Wed Mar  5 11:50:00 2031\n', 'Ss   Thu Feb 30 11:50:00 2031\n']) {
       assert.deepEqual(await sightProcess(4242, { runPs: fakePs(output) }), { state: 'unknown' }, JSON.stringify(output));
     }
   });
 
-  it('reads a real child that exited unreaped as exited', async () => {
-    const holder = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  it('reads a real child that exited unreaped as exited', { timeout: 60_000 }, async () => {
+    // `exec sleep` never reaps, so once `ps` shows the child as a zombie it stays one until the holder dies.
+    const holder = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
     try {
       const [chunk] = await once(holder.stdout, 'data') as [Buffer];
       const zombie = Number(String(chunk).trim());
-      const deadline = Date.now() + 4_000;
-      let seen = await sightProcess(zombie);
-      while (seen.state === 'running' && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        seen = await sightProcess(zombie);
-      }
-      assert.match(spawnSync('ps', ['-p', String(zombie), '-o', 'stat='], { encoding: 'utf8', env: { LC_ALL: 'C', PATH: '/usr/bin:/bin' } }).stdout, /^\s*Z/,
-        'ps still lists the child, as a zombie');
-      assert.deepEqual(seen, { state: 'exited' });
+      const stat = (): string => spawnSync('ps', ['-p', String(zombie), '-o', 'stat='], { encoding: 'utf8', env: { LC_ALL: 'C', PATH: '/usr/bin:/bin' } }).stdout;
+      const deadline = performance.now() + 30_000;
+      while (!/^\s*Z/.test(stat()) && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.match(stat(), /^\s*Z/, 'ps lists the child as a zombie');
+      assert.deepEqual(await sightProcess(zombie), { state: 'exited' });
     } finally {
       holder.kill('SIGKILL');
     }

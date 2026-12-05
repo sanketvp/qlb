@@ -19,6 +19,7 @@ import {
   withProperLockfile,
 } from '../src/cc-locks';
 import { spliceOauthAccount } from '../src/cc-credentials';
+import { recordTimerWaits } from '../test-support/timer-waits';
 
 const PYTHON = 'python3';
 const PYTHON_REQUIREMENT = 'vendored claude-swap v0.28.0 requires Python 3.12 or newer';
@@ -366,6 +367,24 @@ describe('Claude Code proper-lockfile locks', () => {
         ClaudeCodeLockTimeout,
       );
       assert.ok(Date.now() - started >= 55);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('spends its default wait budget in real time: the sleeps before a timeout never exceed the budget plus one retry', async () => {
+    const home = await tempHome();
+    const lock = join(home, 'held.lock');
+    try {
+      await mkdir(lock, { recursive: true });
+      // Every sleep lasts at least as long as it asked, so load only lowers this sum; a slow clock raises it.
+      const waits = recordTimerWaits();
+      try {
+        await assert.rejects(withProperLockfile(lock, { timeoutMs: 1_000, retryMinMs: 100, retryJitterMs: 0 }, async () => {}), ClaudeCodeLockTimeout);
+      } finally {
+        waits.restore();
+      }
+      assert.ok(waits.waitedMs() <= 1_100, `slept ${waits.waitedMs()}ms inside a 1000 ms budget`);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
