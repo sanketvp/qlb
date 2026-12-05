@@ -1138,6 +1138,7 @@ describe('T4b: every reader measures the current window generation', () => {
   const REPLACED_GEN0 = {
     lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: GEN0_END, extendedAt: null, drillBeganAt: null, drillDoneAt: null,
     outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt: GEN1_START, note: 'a relogin nobody typed',
+    lastRowIds: { switchLog: 0, healthLog: 0, reloginEvents: 0 },
   };
 
   function cutoverStore() {

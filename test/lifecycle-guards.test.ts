@@ -14,7 +14,7 @@ import { runAutoCommand } from '../src/commands/auto';
 import { createSwitchAnthropicCommand, type SwitchAnthropicCommandDeps } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
 import { MockKeychain } from '../src/keychain';
-import { assertAdmitted, beginCutover, transition, type LifecycleState } from '../src/lifecycle';
+import { RETIREMENT_IN_PROGRESS, assertAdmitted, beginCutover, transition, type LifecycleState } from '../src/lifecycle';
 import type { CommandContext, CommandDefinition } from '../src/registry';
 import { openStore } from '../src/store';
 import { credential as buildCredential, twoSlotFixture } from '../test-support/claude-fixtures';
@@ -151,6 +151,27 @@ describe('Claude switch lifecycle guards (K5-8)', () => {
       } finally {
         store.close();
       }
+    }
+  });
+
+  it('cutover remeasure is admitted only in cutover, and the retirement fence refuses it', () => {
+    for (const state of ['pre-cutover', 'cutting-over', 'cutover', 'undoing', 'rolled-back', 'retired', 'aborted'] as const) {
+      const store = openStore(':memory:');
+      try {
+        setLifecycle(store, state);
+        assert.equal(assertAdmitted(store, 'cutover-remeasure').ok, state === 'cutover', state);
+      } finally {
+        store.close();
+      }
+    }
+    const fenced = openStore(':memory:');
+    try {
+      setLifecycle(fenced, 'cutover');
+      (fenced as unknown as { db: { prepare(sql: string): { run(...values: string[]): void } } }).db
+        .prepare('UPDATE lifecycle SET note = ?').run(RETIREMENT_IN_PROGRESS);
+      assert.equal(assertAdmitted(fenced, 'cutover-remeasure').code, RETIREMENT_IN_PROGRESS);
+    } finally {
+      fenced.close();
     }
   });
 

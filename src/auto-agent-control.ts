@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 
 import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import type { CswapLockRelease } from './cswap-agent';
@@ -28,7 +29,7 @@ export type AgentState =
   | { state: 'unloaded' }
   | { state: 'probe-failed'; reason?: StartRecordProblem };
 
-interface AgentTick { pid: number; seq: number; at: number }
+export interface AgentTick { pid: number; seq: number; at: number }
 
 type StartRecordProblem = 'start-record-unreadable' | 'start-record-malformed';
 
@@ -113,6 +114,33 @@ export async function waitForAgentReady(
     if (observed.state === 'ready' || remaining <= 0) return observed;
     await deps.sleep(Math.min(READY_POLL_MS, remaining));
   }
+}
+
+export type LoadedAgentTick =
+  | { ok: true; agent: Extract<AgentState, { state: 'ready' }>; tick: AgentTick }
+  | { ok: false; state: AgentState['state'] | 'pid-changed' };
+
+/**
+ * Waits for the agent to be ready, then asks launchd again, because a booted-out agent's last tick stays in the store.
+ * Returns the tick that made it ready only while launchd still runs that pid.
+ */
+export async function waitForLoadedAgentTick(
+  start: StartRecord,
+  deps: ObserveDeps & { monotonicNow(): number; sleep(ms: number): Promise<void> },
+): Promise<LoadedAgentTick> {
+  let lastRead: string | null = null;
+  const agent = await waitForAgentReady(start, { ...deps, readTick: () => (lastRead = deps.readTick()) });
+  const tick = parseAgentTick(lastRead);
+  if (agent.state !== 'ready' || tick === null) return { ok: false, state: agent.state };
+  const service = deps.probe();
+  if (service.state !== 'loaded') return { ok: false, state: service.state };
+  if (service.pid !== agent.pid) return { ok: false, state: 'pid-changed' };
+  return { ok: true, agent, tick };
+}
+
+export function stillConfirmedAgent(db: DatabaseSync, confirmed: AgentTick): boolean {
+  const tick = parseAgentTick(readConfig(db, AGENT_TICK_KEY));
+  return tick !== null && tick.pid === confirmed.pid && tick.seq >= confirmed.seq;
 }
 
 const SQLITE_SIDECARS = ['-wal', '-shm', '-journal'];

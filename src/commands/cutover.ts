@@ -2,8 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import {
+  agentClock, agentObserver, launchctlExec, readStartRecord, stillConfirmedAgent, tryAcquireDrillLock, waitForLoadedAgentTick,
+  type AcquireFlock, type AgentControlDeps, type AgentState, type LaunchctlExec,
+} from '../auto-agent-control';
 import { processLstart, provenLiveness, startTime } from '../codex-sessions';
-import { CSWAP_AGENT_ROOT, productionLaunchctlCswapAgent, unavailableCswapAgent, type CswapAgent, type CswapAgentResult } from '../cswap-agent';
+import {
+  CSWAP_AGENT_ROOT, productionLaunchctlCswapAgent, productionTryAcquireLock, unavailableCswapAgent, type CswapAgent, type CswapAgentResult,
+} from '../cswap-agent';
 import { runUndoCswapCommand, type UndoCswapCommandDependencies } from './undo-cswap';
 import {
   abortCutoverBegin,
@@ -15,12 +21,19 @@ import {
   phase,
   phaseForConnection,
   readCutoverBeginRecord,
+  remeasureRefusal,
+  remeasureWindow,
   replaceCutoverBeginRecord,
+  retirementJournalPath,
+  retirementLockPath,
   startCutoverBegin,
+  withRetirementMutationLock,
   type CutoverBeginOwner,
   type LifecycleRow,
+  type RemeasureResult,
 } from '../lifecycle';
 import { qlbHomeDir } from '../home';
+import { redactSecrets } from '../redact';
 import { currentReleaseSha, readReleaseManifest } from '../release';
 import { openStore, openStoreConnection, readOnlySchemaRefusal, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
@@ -194,13 +207,16 @@ export async function cutoverBegin(
   } finally { store.close(); }
 }
 
-export interface CutoverCommandDeps {
+export interface CutoverCommandDeps extends AgentControlDeps {
   /** Tests replace the S57 C-swap agent before the command begins its transaction. */
   makeAgent?: (ctx: CommandContext) => CswapAgent;
   piProcessList?: () => string;
   /** G18's hand-back seams; tests inject every process and plist effect. */
   undoCswap?: UndoCswapCommandDependencies;
   bootSession?: () => string | null;
+  acquireFlock?: AcquireFlock;
+  withRetirementLock?: <T>(lockPath: string, fn: () => Promise<T>) => Promise<T>;
+  beforeCommit?: () => Promise<void> | void;
 }
 
 function defaultMakeAgent(ctx: CommandContext): CswapAgent {
@@ -223,6 +239,86 @@ function reportRecoveryAbort(ctx: CommandContext, result: CutoverBeginResult, as
     printFollowUp(ctx, result);
   }
   return aborted ? 0 : 3;
+}
+
+const REMEASURE_USAGE = 'usage: qlb cutover remeasure --note "<why>" [--json]';
+
+function parseRemeasureArgs(args: string[]): { note: string; json: boolean } | null {
+  const rest = args.filter((arg) => arg !== '--json');
+  const jsonFlags = args.length - rest.length;
+  if (jsonFlags > 1 || rest.length !== 2 || rest[0] !== '--note' || rest[1] === '') return null;
+  return { note: rest[1]!, json: jsonFlags === 1 };
+}
+
+type RemeasureOutcome =
+  | { refusal: { code: string; state?: string } }
+  | { remeasured: Extract<RemeasureResult, { ok: true }>; agent: AgentState };
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+async function remeasure(ctx: CommandContext, args: string[], deps: CutoverCommandDeps): Promise<number> {
+  const options = parseRemeasureArgs(args);
+  if (!options) {
+    ctx.stderr(REMEASURE_USAGE);
+    return 2;
+  }
+  const exec = launchctlExec(ctx.env, deps.exec);
+  if (!exec) return reportRemeasure(ctx, options.json, { refusal: { code: 'exec-seam-required' } });
+  const stateDir = join(qlbHomeDir(ctx.env), '.qlb');
+  let outcome: RemeasureOutcome;
+  try {
+    outcome = await (deps.withRetirementLock ?? withRetirementMutationLock)(retirementLockPath(stateDir), async (): Promise<RemeasureOutcome> => {
+      const drillLock = await tryAcquireDrillLock(ctx.home, deps.acquireFlock ?? productionTryAcquireLock);
+      if (drillLock === null) return { refusal: { code: 'drill-busy' } };
+      try {
+        return await remeasureUnderLocks(ctx, exec, retirementJournalPath(stateDir), options.note, deps);
+      } finally {
+        await drillLock();
+      }
+    });
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code !== 'retirement-locked') throw error;
+    outcome = { refusal: { code: 'retirement-locked' } };
+  }
+  return reportRemeasure(ctx, options.json, outcome);
+}
+
+async function remeasureUnderLocks(
+  ctx: CommandContext, exec: LaunchctlExec, journalPath: string, note: string, deps: CutoverCommandDeps,
+): Promise<RemeasureOutcome> {
+  const clock = agentClock(deps);
+  const store = openStore(ctx.config.dbPath);
+  try {
+    const refusal = remeasureRefusal(store, clock.now(), journalPath);
+    if (refusal !== null) return { refusal: { code: refusal } };
+    // Readiness waits for the agent's next tick, so it runs outside any transaction; the agent needs the write lock to tick.
+    const observer = agentObserver(exec, ctx.config.dbPath, clock);
+    const loaded = await waitForLoadedAgentTick(readStartRecord(observer.readTick), observer);
+    if (!loaded.ok) return { refusal: { code: 'agent-not-ready', state: loaded.state } };
+    await deps.beforeCommit?.();
+    const result = remeasureWindow(store, {
+      note: redactSecrets(note, ctx.knownSecrets()), nowUnderWriteLock: clock.now, retirementJournalPath: journalPath,
+      agentStillReady: (db) => stillConfirmedAgent(db, loaded.tick),
+    });
+    return result.ok ? { remeasured: result, agent: loaded.agent } : { refusal: { code: result.code, state: result.state } };
+  } finally {
+    store.close();
+  }
+}
+
+function reportRemeasure(ctx: CommandContext, asJson: boolean, outcome: RemeasureOutcome): number {
+  if ('refusal' in outcome) {
+    const { code, state } = outcome.refusal;
+    if (asJson) json(ctx, { ok: false, code, ...(state === undefined ? {} : { state }) });
+    else ctx.stderr(`cutover remeasure refused: ${code}${state === undefined ? '' : ` (${state})`}`);
+    return 3;
+  }
+  const { remeasured: { replaced, window: { generation, start, end, extendedAt } }, agent } = outcome;
+  if (asJson) json(ctx, { ok: true, generation, window: { generation, start, end, extendedAt }, replaced, agent });
+  else ctx.stdout(`cutover remeasured: generation ${generation} from ${iso(start)} to ${iso(end)}; window ${replaced.generation} replaced`);
+  return 0;
 }
 
 async function execute(args: string[], ctx: CommandContext, deps: CutoverCommandDeps): Promise<number> {
@@ -297,11 +393,11 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
       cswapAgent: deps.undoCswap?.cswapAgent ?? makeAgent(ctx),
     });
   }
-  ctx.stderr('usage: qlb cutover begin|commit [--pi-deferred] [--json]|abort [--json]');
+  if (subcommand === 'remeasure') return remeasure(ctx, rest, deps);
+  ctx.stderr('usage: qlb cutover begin|commit [--pi-deferred] [--json]|abort [--json]|remeasure --note "<why>" [--json]');
   return 2;
 }
 
-/** `qlb cutover begin|commit|abort [--json]` (AC49). */
 export function createCutoverCommand(deps: CutoverCommandDeps = {}): CommandDefinition {
   return { name: 'cutover', execute: (args, ctx) => execute(args, ctx, deps) };
 }

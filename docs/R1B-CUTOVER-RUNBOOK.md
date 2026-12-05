@@ -171,6 +171,57 @@ Expect these after the steps above:
 
 `native-sync` is `inspectOwnedNativeDrift` (`src/native-resync.ts`), called from `src/diagnostics.ts`. It selects every `accounts` row whose provider store is `QLB_OWNED` or `RETIRED`. Anthropic's store name is `pi-pool`, so an owned pool also compares Claude Code switching accounts and historical Anthropic rows. An unreadable owned copy is reported as `QLB Keychain copy unreadable`, and a missing shadow-retain native credential as `native credential not found`. A native store that exists but cannot be read or parsed is a `WARN` with `native store unreadable: <code>` for every provider, including the Anthropic pool. A separate change, still in progress, will limit that scan to owned `pi-pool` members and will report a missing Keychain label separately from an unreadable one. That change does not delete database rows or credentials. A `WARN` on `native-sync:*` does not by itself make `qlb doctor` exit 1.
 
+## Re-run a failed window
+
+Use this once, when the first cutover window (generation 0) has ended and `qlb report cutover` failed one of its window rows. [`qlb cutover remeasure`](CLI.md#qlb-cutover-remeasure---note-why---json) keeps that window in the history and starts a new seven-day window, generation 1. A lifecycle gets one replacement, and no command undoes it. The owner script, with its go/no-go gates, the fire-drill rehearsal that comes first and the run log, is step C4 in §8.4 of the cutover trial plan (rev 4.3). This section lists the commands and what each must show.
+
+Before you start, confirm all of these:
+
+- The window has ended: `qlb lifecycle status --json | jq .window.end` is earlier than now.
+- No drill is active, and no `qlb retire cswap` or other drill command is running.
+- The automatic agent runs: `qlb auto ready` exits `0`.
+
+1. Run the report on the ended window and keep its output:
+
+   ```bash
+   mkdir -p ~/.qlb/reports
+   qlb report cutover --json > ~/.qlb/reports/cutover-gen0.json; echo "exit $?"
+   jq -r '.rows[]|select(.status=="FAIL" or .status=="EXTEND")|"\(.status) \(.group) \(.name)"' ~/.qlb/reports/cutover-gen0.json
+   ```
+
+   Continue only when it exits `1` and a window row, such as `AC18:relogins`, is `FAIL`. If it exits `3` with `window-changed`, run it again. A report that fails only receipt rows, such as the doctor row, is not a reason to remeasure: a new window does not change them, and remeasure refuses `last-outcome-receipt-only`.
+
+2. Replace the window. Run `qlb auto ready` immediately before it:
+
+   ```bash
+   qlb auto ready --json; echo "exit $?"
+   qlb cutover remeasure --note "<why the window failed>" --json; echo "exit $?"
+   ```
+
+   Expect `"generation":1` and exit `0`. The note is stored in the history; write the failing row and its cause, never a credential or an account address.
+
+3. Confirm the new window:
+
+   ```bash
+   qlb lifecycle status --json | jq -c '{cutoverAt, windowEnd, window, extendedAt, drillBeganAt, drillDoneAt}'
+   qlb report cutover; echo "exit $?"
+   ```
+
+   `cutoverAt` is unchanged, `window.generation` is `1`, `windowEnd` is seven days after the remeasure, and the extension and drill fields are `null`. The report refuses `window-not-ended` and exits `3` until the new window ends.
+
+If remeasure exits `3`, it wrote nothing:
+
+| Code | Next step |
+|---|---|
+| `agent-not-ready` | Read its `state`, get `qlb auto ready` to exit `0`, then run step 2 again. |
+| `drill-busy`, `retirement-locked` | Wait for the other command to finish, then run step 2 again. |
+| `last-outcome-missing` | Run step 1 again: the latest report does not belong to this window. |
+| any other code | Stop and report. The [CLI reference](CLI.md#qlb-cutover-remeasure---note-why---json) names each cause. |
+
+Exit `1` means an error stopped the command. Run `qlb lifecycle status --json`: `window.generation` `1` means the replacement committed, and `0` means nothing was written. Either way, stop and report the error.
+
+Run the fire drill and the final report in the new window as the plan's §8.6 and §8.7 describe. Each report then also lists the replaced window as an `INFO` row `history:window-0`.
+
 ## Rollback
 
 Stop the switching agent before hand-back so a tick cannot run during restore. `<uid>` is `id -u`:

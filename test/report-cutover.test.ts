@@ -1167,11 +1167,13 @@ test('T4a-7: the finalize raises cutover.rowFloor to max(now, end + 1) and never
   }
 });
 
+const HOUR = DAY / 24;
 const GEN1_START = WINDOW_END + 1;
 const GEN1_END = GEN1_START + 7 * DAY;
+const NO_ROWS = { switchLog: 0, healthLog: 0, reloginEvents: 0 };
 const REPLACED_GEN0 = {
   lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: WINDOW_END, extendedAt: null, drillBeganAt: null, drillDoneAt: null,
-  outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt: GEN1_START, note: 'a relogin nobody typed',
+  outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt: GEN1_START, note: 'a relogin nobody typed', lastRowIds: NO_ROWS,
 };
 
 function remeasure(subject: ReturnType<typeof fixture>, history: unknown = [REPLACED_GEN0], windowEnd = GEN1_END, extendedAt: number | null = null): void {
@@ -1298,6 +1300,14 @@ test('T4b-6/7: a history the lifecycle row does not support refuses window-state
     ['a bound that is not a number', [{ ...REPLACED_GEN0, end: String(WINDOW_END) }]],
     ['an entry with no lifecycle id', [{ ...REPLACED_GEN0, lifecycleId: undefined }]],
     ['failing names that are not strings', [{ ...REPLACED_GEN0, windowFailing: [1] }]],
+    ['an entry with no row ids', [{ ...REPLACED_GEN0, lastRowIds: undefined }]],
+    ['row ids that are not an object', [{ ...REPLACED_GEN0, lastRowIds: 7 }]],
+    ['row ids as an array', [{ ...REPLACED_GEN0, lastRowIds: [0, 0, 0] }]],
+    ['row ids missing a table', [{ ...REPLACED_GEN0, lastRowIds: { switchLog: 0, healthLog: 0 } }]],
+    ['a negative row id', [{ ...REPLACED_GEN0, lastRowIds: { ...NO_ROWS, healthLog: -1 } }]],
+    ['a fractional row id', [{ ...REPLACED_GEN0, lastRowIds: { ...NO_ROWS, switchLog: 1.5 } }]],
+    ['a row id as a string', [{ ...REPLACED_GEN0, lastRowIds: { ...NO_ROWS, reloginEvents: '0' } }]],
+    ['another lifecycle\'s entry with no row ids', [{ ...REPLACED_GEN0, lifecycleId: 2, lastRowIds: undefined }], WINDOW_END],
   ];
   for (const [name, history, windowEnd = GEN1_END, extendedAt = null] of cases) {
     const subject = fixture();
@@ -1344,6 +1354,103 @@ test('Sol P1-2: a switch committed at the replaced window\'s end never counts fo
         const report = JSON.parse(subject.output[0]!) as { rows: CutoverReportRowJson[] };
         assert.match(reportRow(report, 'anthropic:automatic-switches')!.message, /^9\/10 /, name);
       }
+    } finally { subject.close(); }
+  }
+});
+
+function lastRowIds(db: DatabaseSync): typeof NO_ROWS {
+  const last = (table: string) => (db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM ${table}`).get() as { id: number }).id;
+  return { switchLog: last('switch_log'), healthLog: last('health_log'), reloginEvents: last('relogin_events') };
+}
+
+/** Generation 1 passes on rows committed after the replacement alone: a health row, ten automatic switches and a done drill. */
+function seedGeneration1(subject: ReturnType<typeof fixture>, rowsBefore: (db: DatabaseSync) => void, rowsAfter: (db: DatabaseSync) => void): void {
+  const db = new DatabaseSync(subject.dbPath);
+  let fence: typeof NO_ROWS;
+  try {
+    db.prepare(`INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', '1')`).run();
+    rowsBefore(db);
+    fence = lastRowIds(db);
+    const insertHealth = db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`);
+    insertHealth.run(GEN1_START + 1);
+    insertHealth.run(NOW - 2 * HOUR);
+    for (let index = 0; index < 10; index++) {
+      db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`)
+        .run(GEN1_START + 2 + index, `g1-${index}`);
+    }
+    rowsAfter(db);
+  } finally { db.close(); }
+  seedDrillAttempt(subject, {
+    beganAt: GEN1_START + 1_000, doneAt: GEN1_START + 3_000, markerAt: GEN1_START + 2_000,
+    facts: { 'usage-5xx': GEN1_START + 2_000, 'fail-step-8': GEN1_START + 2_000, 'breaker-rows': GEN1_START + 2_000 },
+    marker: (id, ts) => `${id}:1:attempt-1:${ts}`,
+  });
+  remeasure(subject, [{ ...REPLACED_GEN0, lastRowIds: fence }]);
+}
+
+test('Sol P1: a row committed before the replacement never counts for generation 1, whatever its ts; committed after, it counts', async () => {
+  const at = GEN1_START + DAY;
+  const insert = (statement: string, ...values: Array<string | number>) => (db: DatabaseSync) => { db.prepare(statement).run(...values); };
+  const health = (ts: number, overall: string, deadSlots: string) => insert(
+    `INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', ?, '[]', ?)`, ts, overall, deadSlots);
+  const anthropicSwitch = (outcome: string, injected: number) => insert(
+    `INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected, detail) VALUES (?, 'anthropic', 'x', 'proactive', ?, ?, 'pre-replacement')`,
+    at, outcome, injected);
+  const cases: Array<[string, (db: DatabaseSync) => void, string, [string, RegExp], [string, RegExp]]> = [
+    ['a failed Anthropic switch', anthropicSwitch('failed', 0), 'AC19:anthropic-switches', ['PASS', /^no /], ['FAIL', /failed#/]],
+    ['an automatic Anthropic switch', anthropicSwitch('ok', 0), 'anthropic:automatic-switches', ['PASS', /^10 /], ['PASS', /^11 /]],
+    ['an injected switch', anthropicSwitch('ok', 1), 'injected:switches', ['PASS', /^(?!.*pre-replacement)/], ['PASS', /pre-replacement/]],
+    ['a Codex switch', insert(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, injected)
+      VALUES (?, 'openai-codex', 'a', 'b', 'proactive', 'ok', 0)`, at), 'codex:L13-switch', ['DEFERRED', /deferred/], ['PASS', /recorded/]],
+    ['a health row', health(at, 'PASS', '[]'), 'AC21:health-log', ['PASS', /^1 /], ['PASS', /^2 /]],
+    ['a health row naming a dead slot', health(at, 'PASS', '["slot-x"]'), 'AC21:dead-slots', ['PASS', /^no /], ['FAIL', /slot-x/]],
+    ['a FAIL after the last PASS of the final 24 hours', health(NOW - HOUR, 'FAIL', '[]'), 'health:final-24h', ['PASS', /^no /], ['FAIL', /follows/]],
+    ['an Anthropic relogin', insert(`INSERT INTO relogin_events (ts, provider, account_id, kind) VALUES (?, 'anthropic', 'x', 'external-login')`, at),
+      'AC18:relogins', ['PASS', /^no /], ['FAIL', /external-login/]],
+  ];
+  for (const [name, row, check, fenced, counted] of cases) {
+    for (const committed of ['before', 'after'] as const) {
+      const subject = fixture();
+      try {
+        seed(subject, { piDeferred: true, switches: 0 });
+        seedGeneration1(subject, committed === 'before' ? row : () => {}, committed === 'after' ? row : () => {});
+        const exit = await run(subject);
+        const shown = reportRow(JSON.parse(subject.output[0]!), check)!;
+        const [status, message] = committed === 'before' ? fenced : counted;
+        assert.equal(shown.status, status, `${name} committed ${committed}: ${shown.message}`);
+        assert.match(shown.message, message, `${name} committed ${committed}`);
+        if (committed === 'before') assert.equal(exit, 0, `${name}: ${subject.output.join('\n')}`);
+      } finally { subject.close(); }
+    }
+  }
+});
+
+test('Sol P1: drill facts committed before the replacement never complete a generation-1 drill, even under a binding older than them', async () => {
+  for (const committed of ['before', 'after'] as const) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, switches: 0 });
+      const drill = () => seedDrillAttempt(subject, {
+        beganAt: GEN1_START + 1_000, doneAt: GEN1_START + 3_000, markerAt: GEN1_START + 2_000,
+        facts: { 'usage-5xx': GEN1_START + 2_000, 'fail-step-8': GEN1_START + 2_000, 'breaker-rows': GEN1_START + 2_000 },
+        marker: (id, ts) => `${id}:1:attempt-1:${ts}`,
+      });
+      if (committed === 'before') drill();
+      const db = new DatabaseSync(subject.dbPath);
+      let fence: typeof NO_ROWS;
+      try {
+        fence = lastRowIds(db);
+        db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(GEN1_START + 1);
+        for (let index = 0; index < 10; index++) {
+          db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`)
+            .run(GEN1_START + 2 + index, `g1-${index}`);
+        }
+      } finally { db.close(); }
+      if (committed === 'after') drill();
+      remeasure(subject, [{ ...REPLACED_GEN0, lastRowIds: fence }]);
+      assert.equal(await run(subject), committed === 'before' ? 1 : 0, subject.output.join('\n'));
+      const shown = reportRow(JSON.parse(subject.output[0]!), 'drill:four-facts')!;
+      assert.deepEqual([shown.status, shown.code], committed === 'before' ? ['FAIL', 'drill-rows-missing'] : ['PASS', undefined], committed);
     } finally { subject.close(); }
   }
 });

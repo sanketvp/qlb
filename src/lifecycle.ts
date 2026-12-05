@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
+import { raiseRowFloorInConnection } from './row-floor';
 import type { Store } from './store';
 import type { CodexProcess } from './codex-sessions';
 
@@ -15,7 +16,7 @@ export type LifecycleOperation =
   | 'import-cswap' | 'import-cswap:reconcile' | 'import-cswap:reconcile-preview'
   | 'undo-cswap' | 'undo-cswap:resume' | 'undo-cswap:dry-run-record' | 'retire-cswap' | 'retire-cswap:resume'
   | 'pi-migrate' | 'pi-inventory-record' | 'pi-rollback' | 'pi-repair' | 'codex-import-active' | 'codex-add' | 'codex-repair' | 'claude-add' | 'claude-threshold'
-  | 'cutover-begin' | 'cutover-commit' | 'cutover-abort' | 'keychain-authorize-cswap'
+  | 'cutover-begin' | 'cutover-commit' | 'cutover-abort' | 'cutover-remeasure' | 'keychain-authorize-cswap'
   | 'keychain-check-launchd-live' | 'verify-l13' | 'report-cutover' | 'doctor' | 'status'
   | 'lifecycle-close' | 'lifecycle-drill-done' | 'lifecycle-sentinels-record' | 'claude-journal-resolve'
   | 'codex-stage-start' | 'codex-stage-close' | 'codex-latch-clear'
@@ -85,7 +86,7 @@ export const PHASE_RULES: Record<LifecycleState, Set<LifecycleOperation>> = {
     'import-cswap:reconcile', 'import-cswap:reconcile-preview',
     'codex-import-active', 'codex-add', 'codex-repair', 'claude-add', 'claude-threshold', 'claude-journal-resolve', 'pi-migrate', 'pi-inventory-record', 'pi-rollback', 'pi-repair',
     'verify-l13', 'report-cutover', 'undo-cswap', 'undo-cswap:dry-run-record', 'retire-cswap', 'retire-cswap:resume', 'lifecycle-drill-done', 'lifecycle-sentinels-record',
-    'auto:drill-abort',
+    'auto:drill-abort', 'cutover-remeasure',
     'codex-stage-start', 'codex-stage-close', 'codex-latch-clear',
   ),
   undoing: rules('doctor', 'status', 'lifecycle-sentinels-record', 'undo-cswap:resume', 'pi-rollback'),
@@ -169,6 +170,7 @@ function assertAdmittedForPhase(current: LifecycleRow, operation: LifecycleOpera
     operation === 'undo-cswap' || operation === 'undo-cswap:resume' || operation === 'pi-rollback' || operation === 'retire-cswap'
     || operation === 'pi-inventory-record' || operation === 'lifecycle-close'
     || operation === 'auto:drill-begin' || operation === 'auto:drill-abort' || operation === 'lifecycle-drill-done'
+    || operation === 'cutover-remeasure'
   )) {
     return { ok: false, code: RETIREMENT_IN_PROGRESS, row: current };
   }
@@ -274,8 +276,12 @@ export function clearRetirementFence(store: Store): LifecycleResult {
     : { ok: false, code: 'retirement-fence-state-lost', row: phase(store) };
 }
 
+export function retirementJournalPath(stateDir: string): string {
+  return join(stateDir, 'journal', 'retire-cswap.json');
+}
+
 export function retirementLockPath(stateDir: string): string {
-  return join(stateDir, 'journal', 'retire-cswap.json.lock');
+  return `${retirementJournalPath(stateDir)}.lock`;
 }
 
 /** Pi rollback is phase-independent but must wait for either active mutation marker. */
@@ -571,42 +577,170 @@ const MAX_REPLACEMENTS = 1;
 const WINDOW_WIDTHS = [WINDOW_MS, EXTENDED_WINDOW_MS];
 
 export interface ReplacedWindow { generation: number; start: number; end: number; replacedAt: number; windowFailing: string[] }
+/** The highest id in each table the window readers count. */
+export interface RowIds { switchLog: number; healthLog: number; reloginEvents: number }
+/** `rowsAfter`: a reader counts a row only when its id is above these, so a row committed before this generation began never counts, whatever its ts. */
 export type CutoverWindow =
-  | { ok: true; generation: number; start: number; end: number; extendedAt: number | null; replaced: ReplacedWindow[] }
+  | { ok: true; generation: number; start: number; end: number; extendedAt: number | null; replaced: ReplacedWindow[]; rowsAfter: RowIds }
   | { ok: false; code: 'window-state-invalid' };
 export type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
 
 const INVALID_WINDOW: CutoverWindow = { ok: false, code: 'window-state-invalid' };
+const NO_ROWS: RowIds = { switchLog: 0, healthLog: 0, reloginEvents: 0 };
 
-function readReplacedWindows(raw: string | null, lifecycleId: number): ReplacedWindow[] | null {
+function pastWindowEnd(at: number, end: number): boolean {
+  return at > end;
+}
+
+type HistoryEntry = ReplacedWindow & { lifecycleId: number; lastRowIds: RowIds };
+
+function isRowIds(value: unknown): value is RowIds {
+  if (typeof value !== 'object' || value === null) return false;
+  const { switchLog, healthLog, reloginEvents } = value as Record<string, unknown>;
+  return [switchLog, healthLog, reloginEvents].every((id) => Number.isSafeInteger(id) && (id as number) >= 0);
+}
+
+function lastRowIdsInConnection(db: DatabaseSync): RowIds {
+  const last = (table: string) => (db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM ${table}`).get() as { id: number }).id;
+  return { switchLog: last('switch_log'), healthLog: last('health_log'), reloginEvents: last('relogin_events') };
+}
+
+/** Every lifecycle's entries, each kept whole so an append writes them back unchanged; null when any entry is invalid. */
+function readRemeasureHistory(raw: string | null): HistoryEntry[] | null {
   if (raw === null) return [];
   let history: unknown;
   try { history = JSON.parse(raw); } catch { return null; }
   if (!Array.isArray(history)) return null;
-  const replaced: ReplacedWindow[] = [];
   for (const entry of history) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
-    const { lifecycleId: id, generation, start, end, replacedAt, windowFailing } = entry as Record<string, unknown>;
-    if (![id, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
+    const { lifecycleId, generation, start, end, replacedAt, windowFailing, lastRowIds } = entry as Record<string, unknown>;
+    if (![lifecycleId, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
     if (!Array.isArray(windowFailing) || !windowFailing.every((name) => typeof name === 'string')) return null;
-    const replacement = { generation, start, end, replacedAt, windowFailing } as ReplacedWindow;
-    if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || replacement.replacedAt <= replacement.end) return null;
-    if (id === lifecycleId) replaced.push(replacement);
+    if (!isRowIds(lastRowIds)) return null;
+    const replacement = entry as HistoryEntry;
+    if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || !pastWindowEnd(replacement.replacedAt, replacement.end)) return null;
   }
-  return replaced;
+  return history as HistoryEntry[];
 }
 
 export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindow {
+  const history = readRemeasureHistory(configValue(db, REMEASURES_KEY));
+  return history === null ? INVALID_WINDOW : measureWindow(row, history);
+}
+
+function measureWindow(row: LifecycleRow, history: HistoryEntry[]): CutoverWindow {
   if (row.cutoverAt == null || row.windowEnd == null) return INVALID_WINDOW;
-  const replaced = readReplacedWindows(configValue(db, REMEASURES_KEY), row.id);
-  if (replaced === null || replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
+  const own = history.filter((entry) => entry.lifecycleId === row.id);
+  const replaced = own.map(({ generation, start, end, replacedAt, windowFailing }): ReplacedWindow => ({ generation, start, end, replacedAt, windowFailing }));
+  if (replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
   let start = row.cutoverAt;
   for (const [index, replacement] of replaced.entries()) {
     if (replacement.generation !== index || replacement.start !== start) return INVALID_WINDOW;
     start = replacement.replacedAt;
   }
   if (row.windowEnd - start !== (row.extendedAt == null ? WINDOW_MS : EXTENDED_WINDOW_MS)) return INVALID_WINDOW;
-  return { ok: true, generation: replaced.length, start, end: row.windowEnd, extendedAt: row.extendedAt, replaced };
+  return { ok: true, generation: replaced.length, start, end: row.windowEnd, extendedAt: row.extendedAt, replaced, rowsAfter: own.at(-1)?.lastRowIds ?? NO_ROWS };
+}
+
+const LAST_OUTCOME_KEY = 'report.lastOutcome';
+const RECEIPT_KEYS = ['report.receiptAt', 'report.receiptHealthLogId', 'report.receiptDeferred'] as const;
+
+export interface ReplacementRecord {
+  lifecycleId: number;
+  generation: number;
+  start: number;
+  end: number;
+  extendedAt: number | null;
+  drillBeganAt: number | null;
+  drillDoneAt: number | null;
+  outcome: 'FAIL';
+  windowFailing: string[];
+  replacedAt: number;
+  note: string;
+  lastRowIds: RowIds;
+}
+
+export interface RemeasureInput {
+  note: string;
+  nowUnderWriteLock: () => number;
+  retirementJournalPath: string;
+  agentStillReady: (db: DatabaseSync) => boolean;
+}
+
+export type RemeasureResult =
+  | { ok: true; replaced: ReplacementRecord; window: MeasuredWindow }
+  | { ok: false; code: string; state?: 'tick-changed' };
+
+type RemeasureCheck =
+  | { ok: true; row: LifecycleRow; window: MeasuredWindow; history: HistoryEntry[]; windowFailing: string[] }
+  | { ok: false; code: string };
+
+function journalAbsent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT';
+  }
+}
+
+function boundOutcome(raw: string | null, row: LifecycleRow, window: MeasuredWindow): { outcome: string; windowFailing: string[] } | null {
+  let value: unknown;
+  try { value = JSON.parse(raw ?? 'null'); } catch { return null; }
+  if (typeof value !== 'object' || value === null) return null;
+  const { lifecycleId, generation, end, outcome, windowFailing } = value as Record<string, unknown>;
+  if (lifecycleId !== row.id || generation !== window.generation || end !== window.end || typeof outcome !== 'string') return null;
+  if (!Array.isArray(windowFailing) || !windowFailing.every((name) => typeof name === 'string')) return null;
+  return { outcome, windowFailing };
+}
+
+function checkRemeasure(db: DatabaseSync, now: number, journalPath: string): RemeasureCheck {
+  const refuse = (code: string): RemeasureCheck => ({ ok: false, code });
+  const admission = assertAdmittedInConnection(db, 'cutover-remeasure');
+  if (!admission.ok) return refuse(admission.code ?? 'not-admitted');
+  const row = admission.row!;
+  const history = readRemeasureHistory(configValue(db, REMEASURES_KEY));
+  if (history === null) return refuse('window-state-invalid');
+  const window = measureWindow(row, history);
+  if (!window.ok) return refuse(window.code);
+  if (drillActive(row)) return refuse('drill-active');
+  if (!journalAbsent(journalPath)) return refuse('retirement-journal-present');
+  if (!pastWindowEnd(now, window.end)) return refuse('window-not-ended');
+  if (window.generation >= MAX_REPLACEMENTS) return refuse('replacement-used');
+  const bound = boundOutcome(configValue(db, LAST_OUTCOME_KEY), row, window);
+  if (bound === null) return refuse('last-outcome-missing');
+  if (bound.outcome !== 'FAIL') return refuse('last-outcome-not-fail');
+  if (bound.windowFailing.length === 0) return refuse('last-outcome-receipt-only');
+  return { ok: true, row, window, history, windowFailing: bound.windowFailing };
+}
+
+export function remeasureRefusal(store: Store, now: number, journalPath: string): string | null {
+  const check = checkRemeasure((store as unknown as { db: DatabaseSync }).db, now, journalPath);
+  return check.ok ? null : check.code;
+}
+
+export function remeasureWindow(store: Store, input: RemeasureInput): RemeasureResult {
+  return store.runImmediate((): RemeasureResult => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const now = input.nowUnderWriteLock();
+    const check = checkRemeasure(db, now, input.retirementJournalPath);
+    if (!check.ok) return { ok: false, code: check.code };
+    if (!input.agentStillReady(db)) return { ok: false, code: 'agent-not-ready', state: 'tick-changed' };
+    const { row, window, history, windowFailing } = check;
+    const replaced: ReplacementRecord = {
+      lifecycleId: row.id, generation: window.generation, start: window.start, end: window.end, extendedAt: window.extendedAt,
+      drillBeganAt: row.drillBeganAt, drillDoneAt: row.drillDoneAt, outcome: 'FAIL', windowFailing, replacedAt: now, note: input.note,
+      lastRowIds: lastRowIdsInConnection(db),
+    };
+    setConfigValue(db, REMEASURES_KEY, JSON.stringify([...history, replaced]));
+    db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = NULL, drill_began_at = NULL, drill_done_at = NULL WHERE id = ?')
+      .run(now + WINDOW_MS, row.id);
+    for (const key of RECEIPT_KEYS) setConfigValue(db, key, '');
+    raiseRowFloorInConnection(db, now);
+    const next = cutoverWindow(db, phaseForConnection(db));
+    if (!next.ok) throw new Error(`remeasure would write a window its readers refuse: ${next.code}`);
+    return { ok: true, replaced, window: next };
+  });
 }
 
 const DRILL_FACTS = ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'] as const;
@@ -793,7 +927,7 @@ function drillRowsPresent(db: DatabaseSync, row: LifecycleRow, window: MeasuredW
   const binding = readAttemptBinding(db);
   const last = Math.min(until, window.end);
   const facts = binding === null ? [] : db.prepare(`SELECT trigger, outcome, injected, detail, error, steps_json FROM switch_log
-    WHERE id > ? AND ts >= ? AND ts <= ?`).all(binding.afterSwitchId, window.start, last) as Array<{
+    WHERE id > ? AND ts >= ? AND ts <= ?`).all(Math.max(binding.afterSwitchId, window.rowsAfter.switchLog), window.start, last) as Array<{
       trigger: string; outcome: string; injected: number; detail: string | null; error: string | null; steps_json: string | null;
     }>;
   const has = (predicate: (fact: typeof facts[number]) => boolean) => facts.some(predicate);

@@ -15,6 +15,7 @@ import { credentialWithFixtureAccess } from '../test-support/claude-fixtures';
 
 import { runExecutingCommand } from '../src/app';
 import { runAuto } from '../src/auto';
+import { agentTickValue } from '../src/auto-agent-control';
 import { pollAnthropic } from '../src/auto/anthropic';
 import { claudePaths } from '../src/cc-paths';
 import { ProbeVerdictMemo, type LiveIdentity } from '../src/cc-resync';
@@ -23,6 +24,7 @@ import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { claudeSwitchJournalPath, createClaudeSwitchJournal, deleteClaudeSwitchJournal, updateClaudeSwitchJournal } from '../src/cc-switch-journal';
 import { createReportCutoverCommand, type ReportCutoverCommandDeps } from '../src/commands/report-cutover';
 import { runAutoCommand } from '../src/commands/auto';
+import { createCutoverCommand } from '../src/commands/cutover';
 import { createClaudeJournalResolveCommand } from '../src/commands/claude-journal-resolve';
 import importCswapCommand from '../src/commands/import-cswap';
 import lifecycleCommand, { createLifecycleCommand } from '../src/commands/lifecycle';
@@ -712,6 +714,55 @@ export async function runSentinelsRecord(): Promise<ScenarioArtifacts> {
     try {
       const stored = (db.prepare("SELECT value FROM config WHERE key = 'sentinel.claudeCodeVersion'").get() as { value: string } | undefined)?.value ?? null;
       return { ...flatten({ text, json }), storedVersion: stored };
+    } finally { db.close(); }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+export async function runCutoverRemeasure(): Promise<ScenarioArtifacts> {
+  const home = root('remeasure');
+  try {
+    const dbPath = join(home, 'qlb.db');
+    const windowEnd = 20 + 7 * 24 * 60 * 60 * 1000;
+    const store = cutoverStore(dbPath);
+    try {
+      store.setConfig('report.lastOutcome', JSON.stringify({
+        lifecycleId: 1, generation: 0, start: 20, end: windowEnd, outcome: 'FAIL', windowFailing: ['AC18:relogins'], receiptFailing: [], at: windowEnd + 1,
+      }));
+      store.setConfig('auto.agentTick', agentTickValue(4242, 1, windowEnd));
+    } finally { store.close(); }
+    const { ctx, take } = commandContext(home, dbPath);
+    let wall = windowEnd + 60_000;
+    let mono = 0;
+    let seq = 1;
+    const deps = {
+      exec: (_file: string, args: string[]) => {
+        if (args[0] !== 'print') throw new Error(`unexpected launchctl ${args[0]}`);
+        return 'gui/501/com.modus.qlb-auto = {\n\tpid = 4242\n}\n';
+      },
+      acquireFlock: async () => async () => {},
+      now: () => wall,
+      monotonicNow: () => mono,
+      sleep: async (ms: number) => {
+        mono += ms;
+        wall += ms;
+        seq += 1;
+        const ticking = openStore(dbPath);
+        try { ticking.setConfig('auto.agentTick', agentTickValue(4242, seq, wall)); } finally { ticking.close(); }
+      },
+    };
+    const run = (args: string[]) => runExecutingCommand({ command: createCutoverCommand(deps), args: ['remeasure', '--note', AC41_BODY, ...args] }, ctx);
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec(`CREATE TRIGGER ac41_remeasure BEFORE UPDATE OF window_end ON lifecycle BEGIN SELECT RAISE(ABORT, '${AC41_BODY}'); END`);
+    } finally { writer.close(); }
+    const failedJson = take(await run(['--json']));
+    const dropper = new DatabaseSync(dbPath);
+    try { dropper.exec('DROP TRIGGER ac41_remeasure'); } finally { dropper.close(); }
+    const text = take(await run([]));
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const stored = (db.prepare("SELECT value FROM config WHERE key = 'cutover.remeasures'").get() as { value: string } | undefined)?.value ?? null;
+      return { ...flatten({ failedJson, text }), storedHistory: stored };
     } finally { db.close(); }
   } finally { rmSync(home, { recursive: true, force: true }); }
 }

@@ -8,12 +8,12 @@ import {
   runDoctorUndoIncomplete, runDoctorUndoLineage, runDoctorUnpersistedToken, runPoll4xx, runReportCutover, runStatusHistory, runSwitchStep7,
   AC41_STASH_ID, runDoctorAutoParked, runDoctorLoginExpiry, runDoctorStrayTemps, runDoctorUnclaimed, runDoctorVersionDrift,
   runAutoDrillAbortBeginFailure, runAutoResumeDrillBegin, runImportReconcile, runJournalResolve, runLifecycleDrillDone, runSentinelsRecord, runSwitchJournalFields,
-  runUndoRecordDrill,
+  runCutoverRemeasure, runUndoRecordDrill,
   type DoctorArtifacts,
 } from './ac41-writer-scenarios';
 
 const REDACTED = '[redacted]';
-const AC41_INVENTORY_ROWS = 24;
+const AC41_INVENTORY_ROWS = 25;
 
 function fingerprint(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -775,6 +775,18 @@ describe('AC41 writer sweep', () => {
       assert.match(artifacts.textStderr ?? '', /^lifecycle sentinel recorded: ac41-failure-pad /);
       assert.match(artifacts.storedVersion ?? '', /^ac41-failure-pad /);
       assert.equal((JSON.parse(artifacts.jsonStdout ?? '') as { claudeCodeVersion: string }).claudeCodeVersion, artifacts.storedVersion);
+      assertClean(artifacts);
+    });
+
+    await sweepRow('row 25 cutover remeasure note and commit failure (redaction proof)', async () => {
+      const artifacts = await runCutoverRemeasure();
+      assert.equal(artifacts.failedJsonCode, '1');
+      assert.match(artifacts.failedJsonStderr ?? '', /^qlb cutover: ac41-failure-pad /);
+      assert.equal(artifacts.textCode, '0');
+      assert.match(artifacts.textStdout ?? '', /^cutover remeasured: generation 1 /);
+      const stored = JSON.parse(artifacts.storedHistory ?? '[]') as Array<{ note: string; generation: number }>;
+      assert.deepEqual(stored.map((entry) => entry.generation), [0]);
+      assert.match(stored[0]!.note, /^ac41-failure-pad .*\[redacted\]/);
       assertClean(artifacts);
     });
 
