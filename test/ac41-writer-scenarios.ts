@@ -590,7 +590,6 @@ export async function runAutoDrillAbortBeginFailure(): Promise<ScenarioArtifacts
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
-/** Row 20: `qlb undo cswap --dry-run --record-drill` (text and --json) during a drill, with a Claude slot email holding the AC41 body. */
 export async function runUndoRecordDrill(): Promise<ScenarioArtifacts> {
   const home = root('undo-drill');
   try {

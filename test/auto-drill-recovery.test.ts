@@ -979,7 +979,7 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
           await f.machine.sleep(MINUTE);
           store.recordSwitch({ ts: f.machine.wall, provider: 'anthropic', fromAccount: 'active', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx', committedAt: f.machine.wall });
           if (finish === 'done') {
-            store.recordSwitch({ ts: f.machine.wall, provider: 'anthropic', fromAccount: 'next', toAccount: 'active', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', stepsJson: FAIL_STEP_8_STEPS });
+            store.recordSwitch({ ts: f.machine.wall, provider: 'anthropic', fromAccount: 'next', toAccount: 'active', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', stepsJson: JSON.stringify(FAIL_STEP_8_STEPS) });
             recordUndoMarker(store, f.machine.wall);
             assert.equal(await done(f), 0, f.stderr.join('\n'));
           } else {
@@ -1229,7 +1229,7 @@ describe('T3: drill-begin marks its attempt under the Claude switch lock', () =>
   function recordFailStep8(f: Fixture, ts: number): number {
     const store = openStore(f.dbPath);
     try {
-      return store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', error: 'injected', stepsJson: FAIL_STEP_8_STEPS });
+      return store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', error: 'injected', stepsJson: JSON.stringify(FAIL_STEP_8_STEPS) });
     } finally { store.close(); }
   }
 

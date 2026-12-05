@@ -11,12 +11,12 @@ import { MockKeychain } from '../src/keychain';
 import { abortDrill, markDrillBegan, markDrillDone, phase } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
+import { FAIL_STEP_8_STEPS, recordSwitchFacts } from '../test-support/drill-facts';
 
 const DAY = 24 * 60 * 60 * 1000;
 const START = 1_700_000_000_000;
 const END = START + 7 * DAY;
 const T = START + DAY;
-const FAIL_STEP_8_STEPS = { failedStep: 8, started: [4, 5, 6, 7, 8], reversed: ['config', 7], notLanded: [], restoreFailures: [], cleanup: [] };
 const EMPTY_PLAN = { slots: [], deleteEnc: [], skippedDead: [], activeAccountNumber: null };
 const ALL_FACTS = ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'];
 
@@ -53,14 +53,6 @@ function marker(f: Fixture): string | null {
   return withStore(f, (store) => store.getConfig('drill.undoDryRunAt'));
 }
 
-/** The three switch_log facts as the injections write them. */
-function recordSwitchFacts(store: Store, ts: number, steps: object = FAIL_STEP_8_STEPS): void {
-  store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-  store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', error: 'injected', stepsJson: JSON.stringify(steps) });
-  store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-}
-
-/** `qlb undo cswap --dry-run --record-drill` at `now`; `planning` holds the plan open until it settles. */
 function recordDrill(f: Fixture, now: () => number, options: { planning?: Promise<void>; planned?: () => void } = {}): Promise<number> {
   return runUndoCswapCommand(['--dry-run', '--record-drill'], f.ctx, {
     keychain: new MockKeychain(), backupDir: join(f.ctx.home, 'cswap'), now,

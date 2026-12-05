@@ -174,7 +174,7 @@ describe('qlb retire cswap (AC22 retire)', () => {
     const f = fixture();
     try {
       f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', stepsJson: FAIL_STEP_8_STEPS });
+      f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', stepsJson: JSON.stringify(FAIL_STEP_8_STEPS) });
       f.store.recordSwitch({ ts: NOW - 5, provider: 'anthropic', toAccount: 'next', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
       const db = new DatabaseSync(f.store.dbPath);
       try { db.prepare('UPDATE lifecycle SET drill_done_at = NULL').run(); } finally { db.close(); }

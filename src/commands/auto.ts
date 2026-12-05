@@ -300,10 +300,6 @@ async function stopAgentAndMark(
   }
 }
 
-/**
- * Every Claude switch writes its rows under this lock, so a switch already in flight lands its row before the attempt
- * begins, and the attempt's begin time is read only once the lock is held.
- */
 async function markDrillBeganUnderSwitchLock(ctx: CommandContext, store: Store, deps: AutoCommandDeps, clock: AgentClock): Promise<LifecycleResult> {
   try {
     return await (deps.withSwitchLock ?? withClaudeSwitchLock)(() => markDrillBegan(store, clock.now()), { home: ctx.home, env: ctx.env });

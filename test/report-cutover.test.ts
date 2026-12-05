@@ -607,10 +607,6 @@ function insertDrillFact(db: DatabaseSync, fact: DrillFact, ts: number): void {
     VALUES (?, 'anthropic', 'drill', ?, ?, 1, ?, ?, ?)`).run(ts, trigger, outcome, detail, error, steps);
 }
 
-/**
- * One drill attempt as drill-begin, the injections, the undo dry run and drill-done record it: `factsBefore` rows are
- * committed before the attempt began, `facts` after; the marker is bound to the attempt's token unless `marker` says otherwise.
- */
 function seedDrillAttempt(subject: ReturnType<typeof fixture>, options: {
   beganAt: number; doneAt: number | null; facts: Partial<Record<DrillFact, number>>; factsBefore?: Partial<Record<DrillFact, number>>;
   markerAt: number; marker?: (lifecycleId: number, ts: number) => string;

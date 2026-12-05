@@ -966,7 +966,7 @@ describe('lifecycle (AC49)', () => {
     const store = drillStore();
     try {
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', committedAt: 1, stepsJson: FAIL_STEP_8_STEPS });
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', committedAt: 1, stepsJson: JSON.stringify(FAIL_STEP_8_STEPS) });
       store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker', committedAt: 1 });
       const { missing } = markDrillDone(store, 60);
       assert.ok(!missing!.includes('fail-step-8'));
