@@ -251,7 +251,25 @@ describe('T3: drill facts count only for the attempt they ran in, inside the cur
     } finally { f.close(); }
   });
 
-  it('a fact written after drill-done is not a fact of the attempt', async () => {
+  it('a cutover row whose window_end is before cutover_at refuses drill-begin and drill-done with window-state-invalid', () => {
+    const f = fixture();
+    try {
+      withStore(f, (store) => {
+        const db = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+        db.prepare('UPDATE lifecycle SET window_end = ?').run(START - 1);
+        assert.equal(markDrillBegan(store, T).code, 'window-state-invalid');
+        assert.equal(phase(store).drillBeganAt, null);
+        db.prepare('UPDATE lifecycle SET window_end = ?').run(END);
+        assert.equal(markDrillBegan(store, T).ok, true);
+        recordSwitchFacts(store, T + 1);
+        db.prepare('UPDATE lifecycle SET window_end = ?').run(START - 1);
+        assert.equal(markDrillDone(store, T + 2).code, 'window-state-invalid');
+        assert.equal(phase(store).drillDoneAt, null);
+      });
+    } finally { f.close(); }
+  });
+
+  it('after drill-done, --record-drill refuses drill-not-active', async () => {
     const f = fixture();
     try {
       withStore(f, (store) => {
