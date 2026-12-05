@@ -1948,7 +1948,8 @@ export class Migration {
     } else if (poolV2Owner && !poolPlaceholder && this.poolCustomOwnerDocumentChangedDuringConversion()) {
       resumeAction = 'owner-file-orphan: custom owner document changed during conversion; roll back';
       next = 'rollback';
-    } else if (this.kind === 'pool' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
+    } else if (this.kind === 'pool' && state !== 'NATIVE' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
+      // A pre-commit rollback keeps the backup; at NATIVE, Pi's newer login is simply Pi's own.
       resumeAction = 'stale native writer: auth.json[anthropic] is not the placeholder; roll back';
       next = 'rollback';
     } else if (poolLegacyOwner && !poolV2Owner && !(state === 'VALIDATED' && this.readOwnerFileAt(this.ownerFilePath) !== null)) {
