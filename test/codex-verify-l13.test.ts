@@ -423,6 +423,8 @@ async function begunAndSwitched(r: Rig): Promise<void> {
 
 const stderrOf = (r: Rig): string => r.err.join('\n');
 
+const nullFence = (r: Rig): void => r.sql("INSERT INTO config (key, value) VALUES ('codex.recoveryFence', NULL)");
+
 describe('CX7 qlb codex verify-l13 --begin', () => {
   it('--begin refuses flag-off', async () => withRig(async (r) => {
     assert.equal(await r.run(['--begin'], { flagEnabled: false }), 3);
@@ -636,6 +638,24 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     assert.deepEqual(r.l13Keys(), before);
   }));
 
+  it('--begin refuses fence-set for a present NULL recovery fence row and writes nothing', async () => withRig(async (r) => {
+    nullFence(r);
+    const before = r.l13Keys();
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: fence-set/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('--begin --restart with a present NULL recovery fence row refuses switch-in-flight and closes nothing', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    nullFence(r);
+    const before = r.l13Keys();
+    r.clock.now = T + 4 * MIN;
+    assert.equal(await r.run(['--begin', '--restart']), 3);
+    assert.match(stderrOf(r), /not ready: switch-in-flight/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
   it('--begin --restart reads the journal after it holds the switch lock', async () => withRig(async (r) => {
     await begunAndSwitched(r);
     r.clock.now = T + 4 * MIN;
@@ -701,6 +721,19 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
     assert.equal(r.out.at(-1), 'PROOF-GAP a-session-gone');
     assert.equal(r.config('codex.l13.state'), 'closed');
     assert.equal(r.config('codex.l13.lastClose'), `proof-gap:a-session-gone:${T + 31 * MIN}`);
+  }));
+
+  it('--mark-message with a present NULL recovery fence row and pane 1 gone refuses switch-in-flight and keeps the attempt', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    nullFence(r);
+    r.panes.length = 0;
+    r.clock.now = T + 31 * MIN;
+    const before = r.l13Keys();
+    r.out.length = 0;
+    assert.equal(await r.run(['--mark-message']), 3);
+    assert.match(stderrOf(r), /not ready: switch-in-flight/);
+    assert.deepEqual(r.out, []);
+    assert.deepEqual(r.l13Keys(), before);
   }));
 
   it('--mark-message with a gone session closes as the finding inside I\' first', async () => withRig(async (r) => {
