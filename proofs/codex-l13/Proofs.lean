@@ -251,6 +251,7 @@ theorem stale_event_inert (s : State) (id now fp : Nat) (gone bLive : Bool) (ev 
     step s (.persist id fp now) = unchanged s .inert ∧
     step s (.forced id now result ev) = unchanged s .inert ∧
     step s (.complete id now ev) = unchanged s .inert ∧
+    step s (.notSent id) = unchanged s .inert ∧
     step s (.send id f) = unchanged s (.refused (.c9 .attemptChanged)) := by
   simp [step, openWith_stale s id stale, stale_admit s id f stale]
 
@@ -280,9 +281,9 @@ theorem verified_kept (s : State) (e : Event) (t : Nat) (h : s.verifiedAt = some
     simp_all [unchanged, changed, closeFinding, closeGap, closeWith]
 
 /-- After the receipt, `--begin` refuses and writes nothing. -/
-theorem begin_after_verified (s : State) (refusal : Option BeginRefusal) (restart : Bool) (seed : Seed) (ev : Evidence)
+theorem begin_after_verified (s : State) (id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence)
     (h : s.verifiedAt.isSome) :
-    ∃ r, step s (.begin refusal restart seed ev) = unchanged s (.refused r) := by
+    ∃ r, step s (.begin id restart snap ev) = unchanged s (.refused r) := by
   simp only [step, beginStep]
   split
   · exact ⟨_, rfl⟩
@@ -295,9 +296,9 @@ theorem finding_kept (s : State) (e : Event) (x : Finding × Nat) (h : s.finding
     simp_all [unchanged, changed, closeFinding, closeGap, closeWith]
 
 /-- After a finding, `--begin` refuses and writes nothing. -/
-theorem begin_after_finding (s : State) (refusal : Option BeginRefusal) (restart : Bool) (seed : Seed) (ev : Evidence)
+theorem begin_after_finding (s : State) (id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence)
     (h : s.finding.isSome) :
-    ∃ r, step s (.begin refusal restart seed ev) = unchanged s (.refused r) := by
+    ∃ r, step s (.begin id restart snap ev) = unchanged s (.refused r) := by
   simp only [step, beginStep]
   split
   · exact ⟨_, rfl⟩
@@ -327,11 +328,11 @@ theorem findings_first (s : State) (a : Attempt) (ev : Evidence) (now : Nat) (co
   · rintro result (⟨_, hc⟩ | ⟨_, hc⟩ | ⟨_, hc⟩) <;> simp [step, self, hc, afterFindings, found, closeFinding]
 
 /-- At `--begin --restart`, an open attempt with a finding closes as that finding, never as restarted. -/
-theorem restart_findings_first (s : State) (a : Attempt) (refusal : Option BeginRefusal) (seed : Seed) (ev : Evidence)
-    (code : Finding) (isOpen : openAt s a) (found : findings a ev seed.beginAt = .found code)
-    (noGate : (refusal.map BeginRefusal.isGate).getD false = false) (notVerified : s.verifiedAt = none)
+theorem restart_findings_first (s : State) (a : Attempt) (id : Nat) (snap : Snapshot) (ev : Evidence)
+    (code : Finding) (isOpen : openAt s a) (found : findings a ev snap.now = .found code)
+    (noGate : ((beginRefusal snap).map BeginRefusal.isGate).getD false = false) (notVerified : s.verifiedAt = none)
     (noFinding : s.finding = none) :
-    (step s (.begin refusal true seed ev)).outcome = .finding code := by
+    (step s (.begin id true snap ev)).outcome = .finding code := by
   simp [openAt] at isOpen
   simp [step, beginStep, noGate, notVerified, noFinding, isOpen, afterFindings, found, closeFinding]
 
@@ -353,11 +354,11 @@ theorem in_flight_not_ready (s : State) (a : Attempt) (ev : Evidence) (now : Nat
   · rintro result (⟨_, hc⟩ | ⟨_, hc⟩ | ⟨_, hc⟩) <;> simp [step, self, hc, afterFindings, inFlight]
 
 /-- At `--begin --restart`, nothing is closed while a switch is in flight. -/
-theorem restart_in_flight (s : State) (a : Attempt) (refusal : Option BeginRefusal) (seed : Seed) (ev : Evidence)
+theorem restart_in_flight (s : State) (a : Attempt) (id : Nat) (snap : Snapshot) (ev : Evidence)
     (isOpen : openAt s a) (flight : ev.switchInFlight = true)
-    (noGate : (refusal.map BeginRefusal.isGate).getD false = false) (notVerified : s.verifiedAt = none)
+    (noGate : ((beginRefusal snap).map BeginRefusal.isGate).getD false = false) (notVerified : s.verifiedAt = none)
     (noFinding : s.finding = none) :
-    step s (.begin refusal true seed ev) = unchanged s (.notReady .switchInFlight) := by
+    step s (.begin id true snap ev) = unchanged s (.notReady .switchInFlight) := by
   simp [openAt] at isOpen
   simp [step, beginStep, noGate, notVerified, noFinding, isOpen, afterFindings, findings, flight]
 
@@ -424,7 +425,7 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
       (∀ s ∈ ev.samples, s.valid = true → lo ≤ s.readStart → s.readEnd < hi → s.identity = some ab.dst) ∧
       (∀ p ∈ coveragePoints ev.samples lo hi, p + maxGapMs < hi →
         ∃ q ∈ coveragePoints ev.samples lo hi, p < q ∧ q ≤ p + maxGapMs) ∧
-      ev.pi = .separate := by
+      ev.pi = .separate ∧ hi ≤ ev.sessionCoveredTo := by
   simp only [decideReceipt] at h
   split at h
   · cases h
@@ -446,6 +447,7 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
   rw [hEnd] at noRow noA noSent
   obtain ⟨_, h⟩ := ite_notReady_ok h
   obtain ⟨piKnown, h⟩ := ite_notReady_ok h
+  obtain ⟨logCovered, h⟩ := ite_notReady_ok h
   simp only [receiptGaps] at h
   obtain ⟨backToA, h⟩ := ite_gap_ok h
   obtain ⟨verdicts, h⟩ := ite_gap_ok h
@@ -479,7 +481,7 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
   refine ⟨noFlight, messageAt, sentAt, refreshAt, succ, ab, lo, ba, hi, hphase, hab, hba, ?_⟩
   refine ⟨backToA.1.1.1, backToA.1.1.2, backToA.1.2, backToA.2, verdicts.1, verdicts.2, rfl, order.1.1.1.1,
     order.1.1.1.2, order.1.1.2, order.1.2, order.2, ?_, ?_, ?_, noSent, ?_, rotated, by simpa using published,
-    ?_, ?_, ?_, ?_⟩
+    ?_, ?_, ?_, ?_, by omega⟩
   · cases hstart : a.aSessionStart with
     | none => simp [hstart] at fresh
     | some start => simp [hstart] at fresh; exact ⟨start, rfl, fresh⟩
@@ -497,6 +499,21 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
     · exact absurd gap far
     · exact near
   · cases hpi : ev.pi <;> simp_all
+
+def runPosts : State → List Event → State × Nat
+  | s, [] => (s, 0)
+  | s, e :: es => ((runPosts (step s e).state es).1, (step s e).posts + (runPosts (step s e).state es).2)
+
+/-- POSTs of the current attempt that may have reached the provider: admitted sends less proven no-sends, reset by `--begin`. -/
+def tally (cur : Nat) (s : State) (e : Event) : Nat :=
+  match e with
+  | .begin .. => if (step s e).outcome = .ok .begun then 0 else cur
+  | .notSent _ => if (step s e).outcome = .ok .released then cur - 1 else cur
+  | _ => cur + (step s e).posts
+
+def runTally : State → Nat → List Event → State × Nat
+  | s, cur, [] => (s, cur)
+  | s, cur, e :: es => runTally (step s e).state (tally cur s e) es
 
 open Scenarios
 
@@ -518,10 +535,11 @@ theorem false_pass_both_refreshed :
 
 theorem false_pass_session_sent : (run initial sessionSent).finding = some (.sessionSentRefresh, completeAt) := by decide
 
-/-- A session bound to another CODEX_HOME never yields a receipt. -/
+/-- A session bound to another CODEX_HOME never yields a receipt: `--begin` refuses it and opens nothing. -/
 theorem false_pass_foreign_home :
-    (run initial foreignHome).verifiedAt = none ∧
-    (run initial foreignHome).closes = [.gap 1 .aSessionUnbound completeAt] := by decide
+    (step initial ((foreignHome).getD 0 (.notSent 0))).outcome = .refused (.begin .aSessionUnbound) ∧
+    (run initial foreignHome).verifiedAt = none ∧ (run initial foreignHome).attempt = none ∧
+    (run initial foreignHome).closes = [] := by decide
 
 /-- A B→C switch between `--pre-switch` and the locked send makes zero POSTs. -/
 theorem interval_ended_zero_posts :
@@ -542,7 +560,31 @@ theorem cas_miss_healthy_locks :
 /-- With the locks lost, a restart during the POST leaves the new attempt untouched. -/
 theorem cas_miss_lock_lost :
     (run initial casMissLockLost).closes = [.restarted 1 (preSwitchAt + 500)] ∧
-    (run initial casMissLockLost).attempt = some (seed 2 (at_ := preSwitchAt + 500)).attempt := by decide
+    (run initial casMissLockLost).attempt = some ((snapAt (preSwitchAt + 500)).attempt 2) := by decide
+
+/-- A 429 after the send is terminal: the retry is refused with no POST, and only `--begin --restart` goes on. -/
+theorem http_transient_zero_retry_posts :
+    (step (run initial ((httpTransientThenRetry).take 4)) (.forced 1 forcedAt .transient evPre)).outcome =
+      .refused .restartRequired ∧
+    (runPosts initial httpTransientThenRetry).2 = 1 ∧
+    (step (run initial ((httpTransientThenRetry).take 6)) (.send 1 { sendFacts with now := forcedAt + 1000 })).outcome =
+      .refused (.c9 .notMarked) := by decide
+
+/-- A proven no-send rearms the attempt: the retry makes the one POST that reaches the provider, and the receipt follows. -/
+theorem not_sent_rearms_one_post :
+    (run initial notSentThenRetry).verifiedAt = some completeAt ∧ (runPosts initial notSentThenRetry).2 = 2 ∧
+    (runTally initial 0 ((notSentThenRetry).take 5)).2 = 0 := by decide
+
+/-- A session log read that stops before rowBA's publish never verifies; the covering read finds the send. -/
+theorem false_pass_stale_session_log :
+    (step (run initial refreshedPrefix) (.complete 1 completeAt { evFull with sessionCoveredTo := forcedAt + 1000 })).outcome =
+      .notReady .sessionLogBehind ∧
+    (run initial staleSessionLog).verifiedAt = none ∧
+    (run initial staleSessionLog).finding = some (.sessionSentRefresh, completeAt + 1000) := by decide
+
+/-- The happy witness's `--begin` runs inside the 10 to 45 minute window. -/
+theorem witness_inside_window :
+    beginRefusal (snapAt beginAt) = none ∧ beginMinMs ≤ aJwtExp - beginAt ∧ aJwtExp - beginAt ≤ beginMaxMs := by decide
 
 /-- A fence copy of rowAB's publish does not end `I`, so the A sample after it is a finding. -/
 theorem fence_copy_keeps_findings :
@@ -592,11 +634,7 @@ theorem step_advanced (s : State) (e : Event) :
   | _ =>
     simp only [step, beginStep, afterFindings]
     (repeat' split) <;>
-      simp_all [advanced, unchanged, changed, closeFinding, closeGap, closeWith, start, Seed.attempt, Phase.posted]
-
-def runPosts : State → List Event → State × Nat
-  | s, [] => (s, 0)
-  | s, e :: es => ((runPosts (step s e).state es).1, (step s e).posts + (runPosts (step s e).state es).2)
+      simp_all [advanced, unchanged, changed, closeFinding, closeGap, closeWith, start, Snapshot.attempt, Phase.posted]
 
 theorem runPosts_state (s : State) (es : List Event) : (runPosts s es).1 = run s es := by
   induction es generalizing s with
@@ -634,17 +672,234 @@ theorem posted_no_post (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt
     simp [phase, Phase.posted] at posted
 
 /--
-At most one POST per attempt: an attempt past its send never returns to `marked`, the only
-phase the send check admits; another POST needs a new `--begin` and `--mark-message`.
+An attempt past its send returns to `marked`, the only phase the send check admits, only through
+the no-send release of that attempt, and only from `sent`: never after a refresh, and never on an
+answer that reached the provider, such as a 429.
 -/
-theorem posted_never_marked (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt = some a)
-    (posted : a.phase.posted = true) (b : Attempt) (hb : (step s e).state.attempt = some b) (m : Nat) :
-    b.phase ≠ .marked m := by
+theorem posted_marked_only_by_not_sent (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt = some a)
+    (posted : a.phase.posted = true) (b : Attempt) (hb : (step s e).state.attempt = some b) (m : Nat)
+    (marked : b.phase = .marked m) :
+    e = .notSent a.id ∧ ∃ t, a.phase = .sent m t := by
   have notBegun : a.phase ≠ .begun := by intro hp; simp [hp, Phase.posted] at posted
   have notMarked : ∀ m', a.phase ≠ .marked m' := by intro m' hp; simp [hp, Phase.posted] at posted
   cases e <;> simp only [step, beginStep, afterFindings, openWith, isOpen] at hb <;> (repeat' split at hb) <;>
-    simp_all [unchanged, changed, closeFinding, closeGap, closeWith, start, Seed.attempt, Attempt.sendAt] <;>
-    (subst hb; simp)
+    simp_all [unchanged, changed, closeFinding, closeGap, closeWith, start, Snapshot.attempt, Attempt.sendAt] <;>
+    (subst hb; simp_all) <;> exact (‹a.id = _ ∧ a = _›.2 ▸ ‹a.id = _ ∧ a = _›.1).symm
+
+def Inv (s : State) (cur : Nat) : Prop :=
+  cur ≤ 1 ∧ ∀ a, s.attempt = some a → (a.phase.posted = true ↔ cur = 1)
+
+theorem inv_initial : Inv initial 0 := by simp [Inv, initial]
+
+theorem inv_begin (s : State) (cur id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence) (h : Inv s cur) :
+    Inv (step s (.begin id restart snap ev)).state (tally cur s (.begin id restart snap ev)) ∧
+    (step s (.begin id restart snap ev)).posts = 0 := by
+  obtain ⟨le, iff⟩ := h
+  simp only [tally, step, beginStep]
+  cases hr : beginRefusal snap with
+  | some r =>
+    by_cases gate : r.isGate = true
+    · simp [gate, unchanged, Inv]; exact ⟨le, iff⟩
+    · have hg : r.isGate = false := by simpa using gate
+      simp only [Option.map_some, Option.getD_some, hg]
+      cases hv : s.verifiedAt.isSome
+      · cases hf : s.finding.isSome
+        · cases ha : s.attempt with
+          | none => simp [unchanged, Inv, le, ha]
+          | some a =>
+            cases restart
+            · simp [unchanged, Inv, le]; exact iff
+            · simp only [afterFindings, Bool.false_eq_true, ↓reduceIte, Bool.not_true]
+              split <;> simp [unchanged, closeFinding, closeWith, Inv, le] <;> exact iff
+        · simp [unchanged, Inv, le]; exact iff
+      · simp [unchanged, Inv, le]; exact iff
+  | none =>
+    simp only [Option.map_none, Option.getD_none]
+    cases hv : s.verifiedAt.isSome
+    · cases hf : s.finding.isSome
+      · cases ha : s.attempt with
+        | none => simp [changed, start, Inv, Snapshot.attempt, Phase.posted]
+        | some a =>
+          cases restart
+          · simp [unchanged, Inv, le]; exact iff
+          · simp only [afterFindings, Bool.false_eq_true, ↓reduceIte, Bool.not_true]
+            split <;> simp [unchanged, closeFinding, closeWith, changed, start, Inv, le, Snapshot.attempt, Phase.posted] <;>
+              exact iff
+      · simp [unchanged, Inv, le]; exact iff
+    · simp [unchanged, Inv, le]; exact iff
+
+theorem inv_same {s : State} {cur : Nat} (h : Inv s cur) (o : Outcome) : Inv (unchanged s o).state cur := h
+
+theorem inv_closed {s : State} {cur : Nat} (h : Inv s cur) {st : State} (none : st.attempt = none) : Inv st cur :=
+  ⟨h.1, fun a ha => by simp [none] at ha⟩
+
+theorem inv_after {s : State} {cur : Nat} (h : Inv s cur) (a : Attempt) (ev : Evidence) (now : Nat) (next : Unit → Result)
+    (hn : Inv (next ()).state cur ∧ (next ()).posts = 0) :
+    Inv (afterFindings s a ev now next).state cur ∧ (afterFindings s a ev now next).posts = 0 := by
+  unfold afterFindings
+  split
+  · exact ⟨h, rfl⟩
+  · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
+  · exact hn
+
+theorem inv_mark (s : State) (cur id now : Nat) (gone : Bool) (ev : Evidence) (h : Inv s cur) :
+    Inv (step s (.mark id now gone ev)).state (tally cur s (.mark id now gone ev)) ∧
+    (step s (.mark id now gone ev)).posts = 0 := by
+  have hp0 : (step s (.mark id now gone ev)).posts = 0 := by
+    simp only [step]; repeat' split
+    all_goals first | rfl | (simp only [afterFindings]; repeat' split) <;> rfl
+  refine ⟨?_, hp0⟩
+  have ht : tally cur s (.mark id now gone ev) = cur := by simp only [tally, hp0, Nat.add_zero]
+  rw [ht]
+  simp only [step]
+  split
+  · exact h
+  · rename_i a ha
+    have isOpen := openWith_some ha
+    split
+    · rename_i begun
+      split
+      · exact (inv_after h a ev now _ ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩).1
+      · split
+        · exact h
+        · have := h.2 a isOpen
+          simp [begun, Phase.posted] at this
+          refine ⟨h.1, fun b hb => ?_⟩
+          simp [changed] at hb
+          subst hb
+          simp [Phase.posted]
+          exact this
+    · exact h
+
+theorem inv_preSwitch (s : State) (cur id now : Nat) (bLive : Bool) (ev : Evidence) (h : Inv s cur) :
+    Inv (step s (.preSwitch id now bLive ev)).state (tally cur s (.preSwitch id now bLive ev)) ∧
+    (step s (.preSwitch id now bLive ev)).posts = 0 := by
+  have key : Inv (step s (.preSwitch id now bLive ev)).state cur ∧ (step s (.preSwitch id now bLive ev)).posts = 0 := by
+    simp only [step]
+    split
+    · exact ⟨h, rfl⟩
+    · rename_i a _
+      exact inv_after h a ev now _ (by split <;> (try split) <;> (try split) <;> (try split) <;> exact ⟨h, rfl⟩)
+  have ht : tally cur s (.preSwitch id now bLive ev) = cur := by simp only [tally, key.2, Nat.add_zero]
+  rw [ht]
+  exact key
+
+theorem inv_send (s : State) (cur id : Nat) (f : SendFacts) (h : Inv s cur) :
+    Inv (step s (.send id f)).state (tally cur s (.send id f)) ∧ ((step s (.send id f)).posts = 1 → cur = 0) := by
+  simp only [tally, step]
+  split
+  · rename_i adm
+    obtain ⟨a, m, _, _, same, _, phase, _⟩ := (admit_iff _ _ _).mp adm
+    have zero : cur = 0 := by
+      have := h.2 a same
+      simp [phase, Phase.posted] at this
+      have := h.1
+      omega
+    subst zero
+    refine ⟨⟨by simp, fun b hb => ?_⟩, fun _ => rfl⟩
+    simp [same, Attempt.sendAt, phase] at hb
+    subst hb
+    simp [Phase.posted]
+  · exact ⟨h, by simp [unchanged]⟩
+
+theorem inv_notSent (s : State) (cur id : Nat) (h : Inv s cur) :
+    Inv (step s (.notSent id)).state (tally cur s (.notSent id)) ∧ (step s (.notSent id)).posts = 0 := by
+  rcases ho : openWith s id with _ | a
+  · simp only [tally, step, ho]
+    exact ⟨h, rfl⟩
+  · have isOpen := openWith_some ho
+    rcases hp : a.phase with _ | m | ⟨m, t⟩ | ⟨m, t, r, succ⟩ <;> simp only [tally, step, ho, hp]
+    · exact ⟨h, rfl⟩
+    · exact ⟨h, rfl⟩
+    · have one : cur = 1 := by have := h.2 a isOpen; simp [hp, Phase.posted] at this; exact this
+      subst one
+      refine ⟨⟨by simp [changed], fun b hb => ?_⟩, rfl⟩
+      simp [changed] at hb
+      subst hb
+      simp [changed, Phase.posted]
+    · exact ⟨h, rfl⟩
+
+theorem inv_persist (s : State) (cur id fp now : Nat) (h : Inv s cur) :
+    Inv (step s (.persist id fp now)).state (tally cur s (.persist id fp now)) ∧ (step s (.persist id fp now)).posts = 0 := by
+  rcases ho : openWith s id with _ | a
+  · simp only [tally, step, ho]
+    exact ⟨by simpa [unchanged] using h, rfl⟩
+  · have isOpen := openWith_some ho
+    rcases hp : a.phase with _ | m | ⟨m, t⟩ | ⟨m, t, r, succ⟩ <;> simp only [tally, step, ho, hp]
+    · exact ⟨by simpa [unchanged] using h, rfl⟩
+    · exact ⟨by simpa [unchanged] using h, rfl⟩
+    · refine ⟨⟨by simpa [changed] using h.1, fun b hb => ?_⟩, rfl⟩
+      simp [changed] at hb
+      subst hb
+      have := h.2 a isOpen
+      simp [hp, Phase.posted] at this ⊢
+      simpa [changed] using this
+    · exact ⟨by simpa [unchanged] using h, rfl⟩
+
+theorem inv_forced (s : State) (cur id now : Nat) (result : Consume) (ev : Evidence) (h : Inv s cur) :
+    Inv (step s (.forced id now result ev)).state (tally cur s (.forced id now result ev)) ∧
+    (step s (.forced id now result ev)).posts = 0 := by
+  have key : Inv (step s (.forced id now result ev)).state cur ∧ (step s (.forced id now result ev)).posts = 0 := by
+    simp only [step]
+    split
+    · exact ⟨h, rfl⟩
+    · rename_i a _
+      split
+      · split
+        · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
+        · exact ⟨h, rfl⟩
+      · exact inv_after h a ev now _ ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩
+      · exact inv_after h a ev now _ ⟨h, rfl⟩
+      · exact inv_after h a ev now _ (by split <;> exact ⟨h, rfl⟩)
+      · exact ⟨h, rfl⟩
+  have ht : tally cur s (.forced id now result ev) = cur := by simp only [tally, key.2, Nat.add_zero]
+  rw [ht]
+  exact key
+
+theorem inv_complete (s : State) (cur id now : Nat) (ev : Evidence) (h : Inv s cur) :
+    Inv (step s (.complete id now ev)).state (tally cur s (.complete id now ev)) ∧
+    (step s (.complete id now ev)).posts = 0 := by
+  have key : Inv (step s (.complete id now ev)).state cur ∧ (step s (.complete id now ev)).posts = 0 := by
+    simp only [step]
+    split
+    · exact ⟨h, rfl⟩
+    · split
+      · exact ⟨inv_closed h (by simp [changed, closeWith]), rfl⟩
+      · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
+      · exact ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩
+      · exact ⟨h, rfl⟩
+  have ht : tally cur s (.complete id now ev) = cur := by simp only [tally, key.2, Nat.add_zero]
+  rw [ht]
+  exact key
+
+theorem inv_step (s : State) (cur : Nat) (e : Event) (h : Inv s cur) :
+    Inv (step s e).state (tally cur s e) ∧ ((step s e).posts = 1 → cur = 0) := by
+  cases e with
+  | begin id restart snap ev => have := inv_begin s cur id restart snap ev h; exact ⟨this.1, by simp [this.2]⟩
+  | mark id now gone ev => have := inv_mark s cur id now gone ev h; exact ⟨this.1, by simp [this.2]⟩
+  | preSwitch id now bLive ev => have := inv_preSwitch s cur id now bLive ev h; exact ⟨this.1, by simp [this.2]⟩
+  | send id f => exact inv_send s cur id f h
+  | notSent id => have := inv_notSent s cur id h; exact ⟨this.1, by simp [this.2]⟩
+  | persist id fp now => have := inv_persist s cur id fp now h; exact ⟨this.1, by simp [this.2]⟩
+  | forced id now result ev => have := inv_forced s cur id now result ev h; exact ⟨this.1, by simp [this.2]⟩
+  | complete id now ev => have := inv_complete s cur id now ev h; exact ⟨this.1, by simp [this.2]⟩
+
+theorem runTally_inv (s : State) (cur : Nat) (es : List Event) (h : Inv s cur) :
+    Inv (runTally s cur es).1 (runTally s cur es).2 := by
+  induction es generalizing s cur with
+  | nil => simpa [runTally] using h
+  | cons e es ih => exact ih _ _ (inv_step s cur e h).1
+
+/--
+At most one POST per attempt reaches the provider: from the initial state, every trace keeps the
+current attempt's admitted sends, less its proven no-sends, at one or fewer, and a send is admitted
+only when that count is zero.
+-/
+theorem provider_posts_at_most_one (es : List Event) (e : Event) :
+    (runTally initial 0 es).2 ≤ 1 ∧
+    ((step (runTally initial 0 es).1 e).posts = 1 → (runTally initial 0 es).2 = 0) := by
+  have inv := runTally_inv initial 0 es inv_initial
+  exact ⟨inv.1, (inv_step _ _ e inv).2⟩
 
 theorem findings_code (a : Attempt) (ev : Evidence) (now : Nat) (code : Finding)
     (h : findings a ev now = .found code) : code ≠ .forcedRefreshRefused := by
@@ -668,6 +923,7 @@ theorem forced_refused_needs_sent (s : State) (id now : Nat) (result : Consume) 
       try split at h
       all_goals first
         | (simp [unchanged, closeGap] at h; done)
+        | (rcases hp : a.phase with _ | _ | _ | _ <;> simp [hp, unchanged] at h; done)
         | (rename_i code hf; simp [closeFinding] at h; exact absurd h (findings_code a ev now code hf))
         | simp_all [unchanged]
 

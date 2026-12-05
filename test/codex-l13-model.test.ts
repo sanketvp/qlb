@@ -12,10 +12,12 @@ import {
   c9SendAdmitted,
   classifyForcedRefresh,
   decideL13Receipt,
+  beginRefusal,
   l13Step,
   type L13Attempt,
   type L13AttemptKeys,
-  type L13BeginRefusal,
+  type L13BeginAnswer,
+  type L13BeginSnapshot,
   type L13C9Request,
   type L13Close,
   type L13ConsumeResult,
@@ -34,7 +36,7 @@ type ModelSample = { readStart: number; readEnd: number; valid: boolean; identit
 type ModelObservation = { sessionStartedAt: number; grantFp: number; kind: 'refused' | 'sent'; at: number };
 type ModelEvidence = {
   switchInFlight: boolean; switches: ModelRow[]; stop: StopRule | null; samples: ModelSample[]; aLineage: number[];
-  pi: L13Evidence['pi']; session: ModelObservation[];
+  pi: L13Evidence['pi']; session: ModelObservation[]; sessionCoveredTo: number;
 };
 type EvidenceRef = string | ModelEvidence;
 type ModelKeys = {
@@ -46,13 +48,18 @@ type ModelAttempt =
   | ModelKeys & { phase: 'message-marked'; messageAfterExpAt: number }
   | ModelKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number }
   | ModelKeys & { phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: number | null };
+type ModelSession = { pid: number; holders: number[]; startedAt: number | null; binding: L13Attempt['aSessionBinding'] };
+type ModelSnapshot = Omit<L13BeginSnapshot, 'liveIdentity' | 'activeLogin' | 'liveFp' | 'aSlotFp' | 'sessions'> & {
+  liveIdentity: number | null; activeLogin: number | null; liveFp: number | null; aSlotFp: number | null; sessions: ModelSession[];
+};
 type ModelConsume = { status: CodexConsumeStatus; reason?: string | null; c9Recorded?: boolean; successorFp?: number | null };
 type ModelFacts = { now: number; expectedFp: number; freshFp: number; activeLogin: number | null; liveIdentity: number | null; evidence: EvidenceRef };
 type ModelEvent =
-  | { kind: 'begin'; refusal: L13BeginRefusal | null; restart: boolean; seed: ModelKeys; evidence: EvidenceRef }
+  | { kind: 'begin'; attemptId: number; restart: boolean; snapshot: ModelSnapshot; evidence: EvidenceRef }
   | { kind: 'mark'; attemptId: number; now: number; sessionGone: boolean; evidence: EvidenceRef }
   | { kind: 'pre-switch'; attemptId: number; now: number; bLive: boolean; evidence: EvidenceRef }
   | { kind: 'send'; attemptId: number; facts: ModelFacts }
+  | { kind: 'not-sent'; attemptId: number }
   | { kind: 'persist'; attemptId: number; successorFp: number; now: number }
   | { kind: 'forced'; attemptId: number; now: number; result: ModelConsume; evidence: EvidenceRef }
   | { kind: 'complete'; attemptId: number; now: number; evidence: EvidenceRef };
@@ -63,11 +70,12 @@ type ModelState = { attempt: ModelAttempt | null; closes: ModelClose[]; finding:
 type DecideCase = { rule: 'decide'; name: string; input: { attempt: ModelAttempt | null; evidence: EvidenceRef; now: number }; expected: ModelOutcome };
 type ClassifyCase = { rule: 'classify'; input: { result: ModelConsume; aLineageFp: number }; expected: ModelOutcome };
 type AdmitCase = { rule: 'admit'; input: { attempt: ModelAttempt | null; attemptId: number; facts: ModelFacts }; expected: string | null };
+type BeginCase = { rule: 'begin'; name: string; input: ModelSnapshot; expected: L13BeginAnswer | null };
 type TraceCase = {
   rule: 'trace'; name: string; input: { events: ModelEvent[] };
   expected: { steps: { outcome: ModelOutcome; posts: number }[]; state: ModelState };
 };
-type Case = DecideCase | ClassifyCase | AdmitCase | TraceCase;
+type Case = DecideCase | ClassifyCase | AdmitCase | BeginCase | TraceCase;
 
 const fixture = JSON.parse(readFileSync(join(process.cwd(), 'test/fixtures/codex-l13-model-cases.json'), 'utf8')) as {
   evidence: Record<string, ModelEvidence>;
@@ -94,6 +102,15 @@ function evidence(ref: EvidenceRef): L13Evidence {
     aLineageTs: model.aLineage,
     pi: model.pi,
     session: model.session.map((seen) => ({ ...seen, grantFp: fp(seen.grantFp) })),
+    sessionCoveredTo: model.sessionCoveredTo,
+  };
+}
+
+function snapshot(model: ModelSnapshot): L13BeginSnapshot {
+  return {
+    ...model, liveIdentity: orNull(model.liveIdentity, slot), activeLogin: orNull(model.activeLogin, slot),
+    liveFp: orNull(model.liveFp, fp), aSlotFp: orNull(model.aSlotFp, fp),
+    sessions: model.sessions.map((session) => ({ ...session, holders: session.holders.map(slot) })),
   };
 }
 
@@ -141,18 +158,19 @@ function send(id: number, model: ModelFacts): { c9: L13C9Request; facts: L13Send
 
 function event(model: ModelEvent): L13Event {
   switch (model.kind) {
-    case 'begin': {
-      const common = { kind: 'begin' as const, now: model.seed.beginAt, restart: model.restart, evidence: evidence(model.evidence) };
-      if (model.refusal !== null) return { ...common, refusal: model.refusal };
-      const { beginAt: _beginAt, ...seed } = keys(model.seed);
-      return { ...common, refusal: null, seed };
-    }
+    case 'begin':
+      return {
+        kind: 'begin', attemptId: attemptId(model.attemptId), restart: model.restart, snapshot: snapshot(model.snapshot),
+        evidence: evidence(model.evidence),
+      };
     case 'mark':
       return { kind: 'mark', attemptId: attemptId(model.attemptId), now: model.now, sessionGone: model.sessionGone, evidence: evidence(model.evidence) };
     case 'pre-switch':
       return { kind: 'pre-switch', attemptId: attemptId(model.attemptId), now: model.now, bLive: model.bLive, evidence: evidence(model.evidence) };
     case 'send':
       return { kind: 'send', ...send(model.attemptId, model.facts) };
+    case 'not-sent':
+      return { kind: 'not-sent', attemptId: attemptId(model.attemptId) };
     case 'persist':
       return { kind: 'persist', attemptId: attemptId(model.attemptId), successorFp: fp(model.successorFp), now: model.now };
     case 'forced':
@@ -173,11 +191,11 @@ function state(model: ModelState): L13State {
 
 const outcome = (model: ModelOutcome): L13Outcome => model as L13Outcome;
 
-test('the committed fixture covers every receipt row, consume status, send refusal and step', () => {
+test('the committed fixture covers every receipt row, consume status, send refusal, begin refusal and step', () => {
   const decides = ofRule('decide');
   assert.deepEqual(new Set(decides.map((entry) => entry.expected.code ?? entry.expected.class)), new Set([
     'inert', 'verified', 'reverted-by-codex', 'identity-left-b', 'session-sent-refresh',
-    'switch-in-flight', 'forced-refresh-missing', 'manual-rows-missing', 'watch-open', 'pi-unreadable',
+    'switch-in-flight', 'forced-refresh-missing', 'manual-rows-missing', 'watch-open', 'pi-unreadable', 'session-log-behind',
     'interval-broken', 'verdict-not-quiet', 'order-violated', 'a-session-stale', 'a-session-unbound',
     'session-refusal-unobserved', 'a-rotated-before-switch', 'forced-refresh-not-rotated', 'published-not-successor',
     'identity-unexpected', 'watcher-gap', 'pi-shares-grant',
@@ -193,18 +211,23 @@ test('the committed fixture covers every receipt row, consume status, send refus
   assert.deepEqual(new Set(ofRule('admit').map((entry) => entry.expected)), new Set([
     null, 'attempt-changed', 'not-marked', 'message-too-recent', 'switch-in-flight', 'manual-row-missing', 'interval-ended', 'b-not-live', 'lineage-changed',
   ]));
+  assert.deepEqual(new Set(ofRule('begin').map((entry) => entry.expected?.code ?? null)), new Set([
+    null, 'flag-off', 'stop-latched', 'a-not-live', 'a-not-adopted', 'watch-open', 'fence-set', 'a-window', 'a-spend-held',
+    'no-a-session', 'a-sessions-many', 'a-session-stale', 'a-session-unbound', 'pi-shares-a', 'pi-unreadable',
+  ]));
   const traces = ofRule('trace');
   assert.deepEqual(new Set(traces.flatMap((entry) => entry.input.events.map((step) => step.kind))),
-    new Set(['begin', 'mark', 'pre-switch', 'send', 'persist', 'forced', 'complete']));
+    new Set(['begin', 'mark', 'pre-switch', 'send', 'not-sent', 'persist', 'forced', 'complete']));
   const names = new Set(traces.map((entry) => entry.name));
   for (const name of ['witness: happy', 'witness: reuse answer', 'witness: straddle rowBA', "witness: A inside I' at pre-switch",
     "witness: A inside I' at complete", "witness: A inside I' at restart", 'witness: switch in flight, then recovered',
     'sol: both clients refreshed', 'sol: session sent its refresh', 'sol: session under another CODEX_HOME',
     'sol: B to C between pre-switch and the locked send', 'sol: CAS miss with healthy locks', 'lock lost: restart during the POST',
-    "opus: a fence copy of rowAB's publish keeps the findings"]) {
+    "opus: a fence copy of rowAB's publish keeps the findings", 'sol: a 429 after the send is terminal; the retry makes no POST',
+    'a proven no-send rearms the attempt; the retry makes its one POST', 'sol: --complete with a session log read before the send']) {
     assert.ok(names.has(name), `trace ${name}`);
   }
-  assert.equal(traces.length, 839, 'the named traces, every insertion into and replacement in the happy trace, every pair after a begin');
+  assert.equal(traces.length, 935, 'the named traces, every insertion into and replacement in the happy trace, every pair after a begin');
 });
 
 test('every Lean receipt decision matches decideL13Receipt', () => {
@@ -232,6 +255,12 @@ test('every Lean send check matches c9SendAdmitted', () => {
     const { c9, facts } = send(entry.input.attemptId, entry.input.facts);
     const actual = c9SendAdmitted(attempt(entry.input.attempt), c9, facts);
     assert.equal(actual, entry.expected, JSON.stringify(entry.input));
+  }
+});
+
+test('every Lean begin check matches beginRefusal', () => {
+  for (const entry of ofRule('begin')) {
+    assert.deepEqual(beginRefusal(snapshot(entry.input)), entry.expected, entry.name);
   }
 });
 

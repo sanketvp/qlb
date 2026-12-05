@@ -2,6 +2,9 @@ namespace CodexL13
 
 def maxGapMs : Nat := 10000
 def settleMs : Nat := 60000
+/-- `--begin` admits A's token only while it expires 10 to 45 minutes from now. -/
+def beginMinMs : Nat := 600000
+def beginMaxMs : Nat := 2700000
 
 inductive Verdict where
   | confirmed | late | reverted | other
@@ -71,6 +74,8 @@ structure Evidence where
   pi : Pi
   /-- Every observation of a session's refresh decision since `beginAt`. -/
   session : List Observation
+  /-- The session log read is complete for every time before this one. -/
+  sessionCoveredTo : Nat
   deriving Repr, DecidableEq
 
 inductive Phase where
@@ -114,11 +119,38 @@ inductive Gap where
 inductive NotReady where
   | switchInFlight | forcedRefreshMissing | manualRowsMissing | watchOpen | piUnreadable
   | activeSlot | transient | busy | stopLatched | notMarked | messageTooRecent | bNotLive | c9Unavailable
+  | sessionLogBehind
   deriving Repr, DecidableEq
 
-/-- A `--begin` refusal computed from the snapshot (`beginRefusal`). -/
+/-- A process that may hold Codex credentials, with the accounts it may hold. -/
+structure Session where
+  pid : Nat
+  holders : List Nat
+  startedAt : Option Nat
+  binding : Binding
+  deriving Repr, DecidableEq
+
+/-- What `--begin` reads under the switch and auth locks; A is `activeLogin`. -/
+structure Snapshot where
+  now : Nat
+  flagEnabled : Bool
+  stopLatched : Bool
+  liveIdentity : Option Nat
+  activeLogin : Option Nat
+  liveFp : Option Nat
+  aSlotFp : Option Nat
+  watchOpen : Bool
+  fenceSet : Bool
+  aJwtExp : Nat
+  aGrantAt : Nat
+  aSpendHeld : Bool
+  sessions : List Session
+  pi : Pi
+  deriving Repr, DecidableEq
+
 inductive BeginRefusal where
-  | flagOff | stopLatched | aWindow | aSessionUnbound | piSharesA
+  | flagOff | stopLatched | aNotLive | aNotAdopted | watchOpen | fenceSet | aWindow | aSpendHeld | noASession
+  | aSessionsMany (pids : List Nat) | aSessionStale | aSessionUnbound | piSharesA | piUnreadable
   deriving Repr, DecidableEq
 
 def BeginRefusal.isGate : BeginRefusal → Bool
@@ -138,10 +170,12 @@ inductive Refusal where
   | alreadyMarked | beforeExp
   | notMarked | alreadySent | messageTooRecent | manualRowMissing | bNotLive
   | c9 (reason : C9Refusal)
+  /-- The attempt's one POST reached the provider and failed transiently: only `--begin --restart` goes on. -/
+  | restartRequired
   deriving Repr, DecidableEq
 
 inductive OkCode where
-  | begun | marked | proceed | posted | recorded | refreshed | verified
+  | begun | marked | proceed | posted | released | recorded | refreshed | verified
   deriving Repr, DecidableEq
 
 inductive Outcome where
@@ -287,6 +321,7 @@ def decideReceipt (attempt : Option Attempt) (ev : Evidence) (now : Nat) : Outco
   | some (ba, hi) =>
   if watchOpen ab || watchOpen ba then .notReady .watchOpen
   else if ev.pi = .unknown then .notReady .piUnreadable
+  else if ev.sessionCoveredTo < hi then .notReady .sessionLogBehind
   else receiptGaps a ev ab lo ba hi messageAt sentAt refreshAt successor
 
 inductive Consume where
@@ -389,24 +424,67 @@ structure State where
 
 def initial : State := { attempt := none, closes := [], finding := none, verifiedAt := none }
 
-/-- What `--begin` snapshots for the new attempt; `beginAt` is the command's now. -/
-structure Seed where
-  id : Nat
-  beginAt : Nat
-  aSlot : Nat
-  aLineageFp : Nat
-  aGrantAt : Nat
-  aJwtExp : Nat
-  aSessionStart : Option Nat
-  aSessionBinding : Binding
-  deriving Repr, DecidableEq
+def insertNat (x : Nat) : List Nat → List Nat
+  | [] => [x]
+  | y :: ys => if x ≤ y then x :: y :: ys else y :: insertNat x ys
+
+def sortNat : List Nat → List Nat
+  | [] => []
+  | x :: xs => insertNat x (sortNat xs)
+
+def holdsOnly (a : Nat) (p : Session) : Bool := p.holders.all (· == a)
+
+def holding (a : Nat) (sessions : List Session) : List Session := sessions.filter (·.holders.contains a)
+
+def startedAfter (p : Session) (t : Nat) : Bool :=
+  match p.startedAt with
+  | some start => decide (t < start)
+  | none => false
+
+/-- Models `beginRefusal`: the first `--begin` refusal, or `none`. -/
+def beginRefusal (snap : Snapshot) : Option BeginRefusal :=
+  if !snap.flagEnabled then some .flagOff
+  else if snap.stopLatched then some .stopLatched
+  else match snap.activeLogin with
+  | none => some .aNotLive
+  | some a =>
+  if snap.liveIdentity ≠ some a then some .aNotLive
+  else if snap.liveFp = none ∨ snap.liveFp ≠ snap.aSlotFp then some .aNotAdopted
+  else if snap.watchOpen then some .watchOpen
+  else if snap.fenceSet then some .fenceSet
+  else if !(decide (snap.now + beginMinMs ≤ snap.aJwtExp) && decide (snap.aJwtExp ≤ snap.now + beginMaxMs)) then some .aWindow
+  else if snap.aSpendHeld then some .aSpendHeld
+  else match (holding a snap.sessions).filter (holdsOnly a) with
+  | [] => some .noASession
+  | [p] =>
+    let others := (holding a snap.sessions).filter (fun q => !holdsOnly a q)
+    if others ≠ [] then some (.aSessionsMany (sortNat (others.map (·.pid))))
+    else if !startedAfter p snap.aGrantAt then some .aSessionStale
+    else if p.binding ≠ .bound then some .aSessionUnbound
+    else if snap.pi = .shares then some .piSharesA
+    else if snap.pi = .unknown then some .piUnreadable
+    else none
+  | _ => some (.aSessionsMany (sortNat ((holding a snap.sessions).map (·.pid))))
+
+/-- The attempt an admitted `--begin` opens; `beginAt` is the snapshot's now. -/
+def Snapshot.attempt (snap : Snapshot) (id : Nat) : Attempt :=
+  let a := snap.activeLogin.getD 0
+  let session := ((holding a snap.sessions).filter (holdsOnly a)).head?
+  { id := id, phase := .begun, beginAt := snap.now, aSlot := a, aLineageFp := snap.aSlotFp.getD 0,
+    aGrantAt := snap.aGrantAt, aJwtExp := snap.aJwtExp, aSessionStart := session.bind (·.startedAt),
+    aSessionBinding := (session.map (·.binding)).getD .unknown }
 
 inductive Event where
-  | begin (refusal : Option BeginRefusal) (restart : Bool) (seed : Seed) (ev : Evidence)
+  | begin (id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence)
   | mark (id now : Nat) (sessionGone : Bool) (ev : Evidence)
   | preSwitch (id now : Nat) (bLive : Bool) (ev : Evidence)
   /-- The send check under the locks; an admitted send moves the attempt to `sent` before its POST. -/
   | send (id : Nat) (facts : SendFacts)
+  /--
+  The consume path proved the admitted POST never left (the transport threw before it
+  connected) and, in the transaction that releases the spend hold, moves `sent` back to `marked`.
+  -/
+  | notSent (id : Nat)
   /-- The consume path's persist transaction: writes the receipt keys of a `sent` attempt (the slot write is not modelled). -/
   | persist (id successorFp now : Nat)
   | forced (id now : Nat) (result : Consume) (ev : Evidence)
@@ -439,12 +517,7 @@ def closeFinding (s : State) (a : Attempt) (code : Finding) (now : Nat) : Result
 def closeGap (s : State) (a : Attempt) (code : Gap) (now : Nat) : Result :=
   { state := closeWith s (.gap a.id code now), outcome := .gap code, posts := 0 }
 
-def Seed.attempt (seed : Seed) : Attempt :=
-  { id := seed.id, phase := .begun, beginAt := seed.beginAt, aSlot := seed.aSlot, aLineageFp := seed.aLineageFp,
-    aGrantAt := seed.aGrantAt, aJwtExp := seed.aJwtExp, aSessionStart := seed.aSessionStart,
-    aSessionBinding := seed.aSessionBinding }
-
-def start (s : State) (seed : Seed) : State := { s with attempt := some seed.attempt }
+def start (s : State) (a : Attempt) : State := { s with attempt := some a }
 
 def Attempt.sendAt (a : Attempt) (now : Nat) : Attempt :=
   match a.phase with
@@ -457,12 +530,13 @@ def afterFindings (s : State) (a : Attempt) (ev : Evidence) (now : Nat) (next : 
   | .found code => closeFinding s a code now
   | .clear => next ()
 
-def beginStep (s : State) (refusal : Option BeginRefusal) (restart : Bool) (seed : Seed) (ev : Evidence) : Result :=
+def beginStep (s : State) (id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence) : Result :=
+  let refusal := beginRefusal snap
   let snapshot : Unit → Result := fun _ => match refusal with
     | some reason => unchanged s (.refused (.begin reason))
     | none => changed (start (match s.attempt with
-        | some a => closeWith s (.restarted a.id seed.beginAt)
-        | none => s) seed) .begun
+        | some a => closeWith s (.restarted a.id snap.now)
+        | none => s) (snap.attempt id)) .begun
   if (refusal.map BeginRefusal.isGate).getD false then unchanged s (.refused (.begin (refusal.getD .flagOff)))
   else if s.verifiedAt.isSome then unchanged s (.refused .alreadyVerified)
   else if s.finding.isSome then unchanged s (.refused .findingRecorded)
@@ -470,11 +544,11 @@ def beginStep (s : State) (refusal : Option BeginRefusal) (restart : Bool) (seed
     | none => snapshot ()
     | some a =>
       if !restart then unchanged s (.refused .c9InProgress)
-      else afterFindings s a ev seed.beginAt snapshot
+      else afterFindings s a ev snap.now snapshot
 
 /-- Models `l13Step`: one command's decision and the state it leaves. -/
 def step (s : State) : Event → Result
-  | .begin refusal restart seed ev => beginStep s refusal restart seed ev
+  | .begin id restart snap ev => beginStep s id restart snap ev
   | .mark id now sessionGone ev =>
     match openWith s id with
     | none => unchanged s .inert
@@ -502,6 +576,13 @@ def step (s : State) : Event → Result
     match admit s.attempt id facts with
     | none => { state := { s with attempt := s.attempt.map (·.sendAt facts.now) }, outcome := .ok .posted, posts := 1 }
     | some reason => unchanged s (.refused (.c9 reason))
+  | .notSent id =>
+    match openWith s id with
+    | none => unchanged s .inert
+    | some a =>
+      match a.phase with
+      | .sent messageAt _ => changed { s with attempt := some { a with phase := .marked messageAt } } .released
+      | _ => unchanged s .inert
   | .persist id successorFp now =>
     match openWith s id with
     | none => unchanged s .inert
@@ -521,7 +602,10 @@ def step (s : State) : Event → Result
         | _ => unchanged s .inert
       | .gap code => afterFindings s a ev now fun _ => closeGap s a code now
       | .ok code => afterFindings s a ev now fun _ => unchanged s (.ok code)
-      | .notReady code => afterFindings s a ev now fun _ => unchanged s (.notReady code)
+      | .notReady code => afterFindings s a ev now fun _ =>
+        match a.phase with
+        | .sent _ _ => unchanged s (.refused .restartRequired)
+        | _ => unchanged s (.notReady code)
       | other => unchanged s other
   | .complete id now ev =>
     match openWith s id with
