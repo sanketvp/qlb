@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-import { ClaudeCodeLockTimeout, type CodexAuthLockOptions } from '../cc-locks';
+import { ClaudeCodeLockTimeout } from '../cc-locks';
 import {
   accessExpiry, accessIssuedAt, codexFingerprint, codexIdentity, codexNextRefreshAt, lastRefreshAt, readCodexAuthStable,
   type CodexAuthDocument,
@@ -22,8 +22,7 @@ import {
   readCodexSessionBinding, readCodexSwitchHistory, renewers, sightProcess, startTime, trustedCodexBinary, type CodexPaneLaunch, type CodexProcess,
   type CodexProcessFacts, type CodexSessionExpectation, type LaunchSighting, type ProcessSighting,
 } from '../codex-sessions';
-import { CODEX_SWITCH_COMMAND_ENABLED, withCodexSwitchLocks } from '../codex-switch';
-import { codexSwitchJournalDir } from '../codex-switch-journal';
+import { codexSwitchBinding } from '../codex-switch-binding';
 import { resolveCodexAuthPath } from '../config';
 import { assertAdmitted } from '../lifecycle';
 import type { CommandContext, CommandDefinition } from '../registry';
@@ -679,6 +678,24 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
   return 0;
 }
 
+/** The production deps; the clock, the flag, the journal directory and the locks come from the Codex switch binding. */
+export function productionVerifyL13Deps(ctx: CommandContext): VerifyL13Deps {
+  const binding = codexSwitchBinding(ctx);
+  return {
+    now: binding.now,
+    flagEnabled: binding.flagEnabled,
+    newAttemptId: () => randomBytes(16).toString('hex'),
+    journalDir: binding.journalDir,
+    listProcesses: () => list(),
+    sightProcess: (pid) => sightProcess(pid),
+    inspectProcess: (pid) => inspectCodexProcess(pid),
+    codexBinary: installedCodexBinary(ctx.env.PATH),
+    withLock: binding.withLocks,
+    spawnPane: (binary, args, env) => spawn(binary, [...args], { stdio: 'inherit', env }),
+    paneStopWaitMs: PANE_STOP_WAIT_MS,
+  };
+}
+
 export function createCodexVerifyL13Command(overrides: Partial<VerifyL13Deps> = {}): CommandDefinition {
   return {
     name: 'codex verify-l13',
@@ -688,20 +705,7 @@ export function createCodexVerifyL13Command(overrides: Partial<VerifyL13Deps> = 
         ctx.stderr(USAGE);
         return 2;
       }
-      const deps: VerifyL13Deps = {
-        now: Date.now,
-        flagEnabled: CODEX_SWITCH_COMMAND_ENABLED,
-        newAttemptId: () => randomBytes(16).toString('hex'),
-        journalDir: codexSwitchJournalDir({ env: ctx.env }),
-        listProcesses: () => list(),
-        sightProcess: (pid) => sightProcess(pid),
-        inspectProcess: (pid) => inspectCodexProcess(pid),
-        codexBinary: installedCodexBinary(ctx.env.PATH),
-        withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: ctx.env } satisfies CodexAuthLockOptions }, fn),
-        spawnPane: (binary, args, env) => spawn(binary, [...args], { stdio: 'inherit', env }),
-        paneStopWaitMs: PANE_STOP_WAIT_MS,
-        ...overrides,
-      };
+      const deps: VerifyL13Deps = { ...productionVerifyL13Deps(ctx), ...overrides };
       switch (parsed.action) {
         case 'status':
           return status(parsed.json, ctx, deps);

@@ -159,8 +159,10 @@ describe('the production Codex switch binding (CX4)', () => {
     walk(join(REPO_ROOT, 'src'));
     const source = (file: string): string => readFileSync(join(REPO_ROOT, file), 'utf8');
 
-    // `readLive` and `cswapProcesses` are the two engine fields only a full CodexSwitchDeps builder sets.
-    const builders = files.filter((file) => /\bcswapProcesses\s*:/.test(source(file)) && /\breadLive\s*:/.test(source(file)));
+    // `readLive` and `cswapProcesses` are the two engine fields only a full CodexSwitchDeps builder sets;
+    // the engine module declares them and receives its deps.
+    const builders = files.filter((file) => file !== 'src/codex-switch.ts'
+      && /\bcswapProcesses\s*:/.test(source(file)) && /\breadLive\s*:/.test(source(file)));
     assert.deepEqual(builders, ['src/codex-switch-binding.ts']);
 
     // The binding's consumers take the engine deps, the locks and the journal directory only from it.
