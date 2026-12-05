@@ -1605,3 +1605,30 @@ describe('Claude active refresh orders the live login and the slot by lineage, n
     });
   }
 });
+
+describe('Claude refresh after a replace that died before its commit (H7)', () => {
+  it('keeps the stash that is the last copy of the replaced token once the refresh posts the Keychain login', async () => {
+    const fixture = await refreshFixture();
+    const replaced = credential('slot');
+    const relogin = credential('relogin');
+    const stashId = '2026-10-01T00-00-00Z';
+    const slotItem = qlbKeychainService('anthropic', 'account-a');
+    const prevItem = qlbKeychainService('anthropic', 'account-a:prev');
+    await fixture.slots.stashUnclaimed(stashId, replaced, 'sha256:an-older-token', 'account-a');
+    // `qlb claude add --replace` persisted the live login into both slot items, then died before its SQLite commit.
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', relogin);
+    await fixture.backend.set(prevItem, QLB_KEYCHAIN_ACCOUNT, replaced);
+    await fixture.backend.set(slotItem, QLB_KEYCHAIN_ACCOUNT, relogin);
+
+    const result = await refresh(fixture, {
+      postRefresh: async () => ({ status: 200, body: JSON.stringify({ access_token: 'access-kept', expires_in: 3600 }) }),
+    }, { creds: relogin });
+
+    assert.equal(result.outcome, 'posted');
+    assert.equal(credentialLineage(await fixture.backend.get(slotItem, QLB_KEYCHAIN_ACCOUNT)), credentialLineage(relogin));
+    assert.equal(await fixture.backend.get(prevItem, QLB_KEYCHAIN_ACCOUNT), relogin, 'the slot items no longer hold the replaced token');
+    await assert.rejects(fixture.slots.discardUnclaimed(stashId, 'account-a'), /cannot prove/);
+    const kept = JSON.parse(await fixture.backend.get(qlbKeychainService('anthropic', `unclaimed:${stashId}`), QLB_KEYCHAIN_ACCOUNT)) as { credential: string };
+    assert.equal(kept.credential, replaced);
+  });
+});

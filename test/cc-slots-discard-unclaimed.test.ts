@@ -21,6 +21,8 @@ const credential = (tag: string): string => buildCredential(tag, { expiresAt: 1_
 const sameRefresh = (tag: string, refreshOf: string): string => buildCredential(tag, { refreshToken: `refresh-${refreshOf}`, expiresAt: 5_000 });
 const STASH = '2026-10-01T00-00-00Z';
 const ITEM = `qlb:anthropic:unclaimed:${STASH}`;
+const SLOT_ITEM = 'qlb:anthropic:account-a';
+const PREV_ITEM = 'qlb:anthropic:account-a:prev';
 const DAY = 24 * 60 * 60 * 1_000;
 
 class FlakyBackend implements ClaudeSlotBackend {
@@ -118,6 +120,12 @@ async function withFixture(storage: 'SQLite' | 'memory', run: (fx: Fixture) => P
   }
 }
 
+/** `qlb claude add --replace` wrote both Keychain items, then died before its SQLite commit. */
+async function replaceDiedBeforeCommit(fx: Fixture, login: string): Promise<void> {
+  await fx.backend.inner.set(PREV_ITEM, 'qlb', await fx.backend.inner.get(SLOT_ITEM, 'qlb'));
+  await fx.backend.inner.set(SLOT_ITEM, 'qlb', login);
+}
+
 async function assertKept(fx: Fixture, refusal: RegExp): Promise<void> {
   await assert.rejects(fx.slots.discardUnclaimed(STASH, 'account-a'), refusal);
   assert.equal(await fx.bodyExists(), true, 'the stash body is kept');
@@ -182,6 +190,30 @@ for (const storage of ['SQLite', 'memory'] as const) {
       await fx.backend.inner.set('qlb:anthropic:account-a', 'qlb', credential('relogin'));
       await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
       await assertKept(fx, /cannot prove/);
+    }));
+
+    it('refuses the last copy of a token when a refresh kept the Keychain login that a failed replace left ahead', () => withFixture(storage, async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+      await replaceDiedBeforeCommit(fx, credential('relogin'));
+      await fx.slots.writeSlot('account-a', sameRefresh('kept', 'relogin'), { cause: 'post', evidence: 'post' });
+      assert.equal(await fx.backend.inner.get(PREV_ITEM, 'qlb'), credential('relogin'), 'the slot items no longer hold the stashed token');
+      await assertKept(fx, /cannot prove/);
+    }));
+
+    it('refuses the last copy of a token when a stash adoption kept the Keychain login that a failed replace left ahead', () => withFixture(storage, async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+      await replaceDiedBeforeCommit(fx, credential('relogin'));
+      await fx.slots.stashUnclaimed('2026-10-02T00-00-00Z', sameRefresh('newer', 'relogin'), fx.fp('relogin'), 'account-a');
+      assert.equal((await fx.slots.adoptStashedSuccessor('account-a'))?.credential, sameRefresh('newer', 'relogin'));
+      assert.equal(await fx.backend.inner.get(PREV_ITEM, 'qlb'), credential('relogin'), 'the slot items no longer hold the stashed token');
+      await assertKept(fx, /cannot prove/);
+    }));
+
+    it('discards a token exchanged while the Keychain held a newer copy of that same token', () => withFixture(storage, async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+      await fx.backend.inner.set(SLOT_ITEM, 'qlb', sameRefresh('newer-copy', 'one'));
+      await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+      assert.deepEqual(await fx.slots.discardUnclaimed(STASH, 'account-a'), { proof: 'spent' });
     }));
 
     it('refuses a live successor and points at restore-unclaimed', () => withFixture(storage, async (fx) => {
@@ -310,6 +342,21 @@ describe('discard against adoption (H7)', () => {
       if (discarded.status === 'fulfilled') assert.ok(['held', 'body-gone'].includes(discarded.value.proof), discarded.value.proof);
     }));
   }
+
+  it('rolls back the whole slot write when its Keychain-ahead mark cannot be written', () => withFixture('SQLite', async (fx) => {
+    await replaceDiedBeforeCommit(fx, credential('relogin'));
+    fx.repository.markLineage = () => { throw new Error('fixture mark write failed'); };
+    await assert.rejects(fx.slots.writeSlot('account-a', sameRefresh('kept', 'relogin'), { cause: 'post', evidence: 'post' }), /fixture mark write failed/);
+    assert.equal(await fx.backend.inner.get(SLOT_ITEM, 'qlb'), credential('relogin'));
+    assert.equal(await fx.backend.inner.get(PREV_ITEM, 'qlb'), credential('one'));
+    assert.equal(fx.newSlots().getSlot('account-a')?.fingerprint, fx.fp('one'));
+    const db = new DatabaseSync(fx.dbPath);
+    try {
+      assert.equal((db.prepare(`SELECT count(*) AS n FROM lineage_log WHERE cause IN ('post', 'keychain-ahead')`).get() as { n: number }).n, 0);
+    } finally {
+      db.close();
+    }
+  }));
 
   it('discards a stash left behind by its own adoption as a copy of the slot token', () => withFixture('SQLite', async (fx) => {
     await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');
