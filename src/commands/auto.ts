@@ -9,7 +9,7 @@ import {
   launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
   type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
-import { ClaudeCodeLockTimeout, withClaudeSwitchLock } from '../cc-locks';
+import { ClaudeCodeLockTimeout, ClaudeSwitchLockLost, withClaudeSwitchLock } from '../cc-locks';
 import { readClaudeSlots, type ClaudeSlots } from '../cc-slots';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
@@ -354,16 +354,18 @@ async function stopAgentAndMark(
 
 async function forecastAndMarkUnderSwitchLock(ctx: CommandContext, store: Store, deps: AutoCommandDeps, clock: AgentClock): Promise<Marked> {
   try {
-    return await (deps.withSwitchLock ?? withClaudeSwitchLock)(async (): Promise<Marked> => {
+    return await (deps.withSwitchLock ?? withClaudeSwitchLock)(async (held): Promise<Marked> => {
       // The agent may have switched before it stopped, so forecast again on the state it left.
       const forecast = await forecastDrillFailover(store, clock.now());
       if (!forecast.ready) return { ok: false, refusal: forecastRefusal(forecast) };
+      held.assertHeld();
       const marked = markDrillBegan(store, clock.now());
       if (!marked.ok) return { ok: false, refusal: { code: marked.code ?? 'not-admitted' } };
       return { ok: true, row: marked.row!, failover: forecast.failover };
     }, { home: ctx.home, env: ctx.env });
   } catch (error) {
     if (error instanceof ClaudeCodeLockTimeout) return { ok: false, refusal: { code: 'switch-lock-held' } };
+    if (error instanceof ClaudeSwitchLockLost) return { ok: false, refusal: { code: 'switch-lock-lost' } };
     throw error;
   }
 }
