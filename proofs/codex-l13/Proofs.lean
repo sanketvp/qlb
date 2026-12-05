@@ -453,7 +453,7 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
       (∀ o ∈ ev.session, o.sent = true → some o.sessionStart = a.aSessionStart → o.grantFp = a.aLineageFp →
         ¬(lo ≤ o.at_ ∧ o.at_ < hi)) ∧
       (∀ t ∈ ev.aLineage, ¬(a.beginAt ≤ t ∧ t ≤ lo)) ∧
-      successor ≠ a.aLineageFp ∧ ba.publishedFp = some successor ∧
+      successor ≠ a.aLineageFp ∧ ba.adoptedExternal = false ∧ ba.publishedFp = some successor ∧
       (∀ r ∈ ev.rows, r.outcome = .revertedByCodex → ¬(lo ≤ r.ts ∧ r.ts < hi)) ∧
       (∀ s ∈ ev.samples, s.valid = true → lo ≤ s.readStart → s.readEnd < hi → s.identity = some ab.dst) ∧
       (∀ p ∈ coveragePoints ev.samples lo hi, p + maxGapMs < hi →
@@ -498,6 +498,7 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
   | some succ =>
   simp only at h
   obtain ⟨rotated, h⟩ := ite_gap_ok h
+  obtain ⟨notAdopted, h⟩ := ite_gap_ok h
   obtain ⟨published, h⟩ := ite_gap_ok h
   obtain ⟨noThird, h⟩ := ite_gap_ok h
   obtain ⟨cover, h⟩ := ite_gap_ok h
@@ -513,7 +514,7 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
     List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at cover
   refine ⟨noFlight, messageAt, sentAt, refreshAt, succ, ab, lo, ba, hi, hphase, hab, hba, ?_⟩
   refine ⟨backToA.1.1.1, backToA.1.1.2, backToA.1.2, backToA.2, verdicts.1, verdicts.2, rfl, order.1.1.1.1,
-    order.1.1.1.2, order.1.1.2, order.1.2, order.2, ?_, ?_, ?_, noSent, ?_, rotated, by simpa using published,
+    order.1.1.1.2, order.1.1.2, order.1.2, order.2, ?_, ?_, ?_, noSent, ?_, rotated, by simpa using notAdopted, by simpa using published,
     ?_, ?_, ?_, ?_, by omega⟩
   · cases hstart : a.aSessionStart with
     | none => simp [hstart] at fresh

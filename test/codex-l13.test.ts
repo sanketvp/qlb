@@ -139,6 +139,7 @@ const receiptRows: [string, L13Attempt | null, L13Evidence, L13Outcome][] = [
   ['A\'s forced rotation after rowAB is not a rotation before the switch', refreshed(), evidence({ aLineageTs: [1_066_000] }), verified],
   ['proof-gap forced-refresh-not-rotated: no successor recorded', refreshed({ successorFp: null }), evidence(), gap('forced-refresh-not-rotated')],
   ['proof-gap forced-refresh-not-rotated: the successor is the predecessor', refreshed({ successorFp: FP_A }), evidence({ switches: [rowAB, { ...rowBA, publishedFp: FP_A }] }), gap('forced-refresh-not-rotated')],
+  ['proof-gap published-adopted-external: rowBA landed a Codex rewrite QLB adopted', refreshed(), evidence({ switches: [rowAB, { ...rowBA, adoptedExternal: true }] }), gap('published-adopted-external')],
   ['proof-gap published-not-successor: rowBA published another grant', refreshed(), evidence({ switches: [rowAB, { ...rowBA, publishedFp: 'fp-other' }] }), gap('published-not-successor')],
   ['proof-gap published-not-successor: rowBA recorded no fingerprint', refreshed(), evidence({ switches: [rowAB, { ...rowBA, publishedFp: null }] }), gap('published-not-successor')],
   ['proof-gap identity-unexpected: a sample inside I reads C', refreshed(), evidence({ samples: [...watched, sample(1_035_000, C)] }), gap('identity-unexpected')],

@@ -204,7 +204,7 @@ test('the committed fixture covers every receipt row, consume status, send refus
     'inert', 'verified', 'reverted-by-codex', 'identity-left-b', 'session-sent-refresh',
     'switch-in-flight', 'forced-refresh-missing', 'manual-rows-missing', 'watch-open', 'pi-unreadable', 'session-log-behind',
     'interval-broken', 'verdict-not-quiet', 'order-violated', 'a-session-stale', 'a-session-unbound',
-    'session-refusal-unobserved', 'a-rotated-before-switch', 'forced-refresh-not-rotated', 'published-not-successor',
+    'session-refusal-unobserved', 'a-rotated-before-switch', 'forced-refresh-not-rotated', 'published-adopted-external', 'published-not-successor',
     'identity-unexpected', 'watcher-gap', 'pi-shares-grant',
     'stop-evidence-forced-relogin', 'stop-evidence-half-finished-switch', 'stop-evidence-unconfirmed-switch',
     'stop-evidence-unexplained-refusal', 'stop-evidence-unrecognized-row', 'stop-evidence-recorded-stop',

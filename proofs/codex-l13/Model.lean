@@ -26,6 +26,8 @@ structure Row where
   dst : Nat
   publishedFp : Option Nat
   verdict : Option Verdict
+  /-- The landed grant is a Codex rewrite QLB adopted, not the one it journaled (CX3). -/
+  adoptedExternal : Bool := false
   deriving Repr, DecidableEq
 
 /-- One watcher sample: both stamps, whether the read was stable, the identity read. -/
@@ -120,7 +122,7 @@ inductive DeadReason where
 inductive Gap where
   | intervalBroken | verdictNotQuiet | stopEvidence (rule : StopRule) | orderViolated | aSessionStale
   | aSessionUnbound | sessionRefusalUnobserved
-  | aRotatedBeforeSwitch | forcedRefreshNotRotated | publishedNotSuccessor | identityUnexpected
+  | aRotatedBeforeSwitch | forcedRefreshNotRotated | publishedAdoptedExternal | publishedNotSuccessor | identityUnexpected
   | watcherGap | piSharesGrant
   | forcedRefreshDead (reason : DeadReason) | aSpendHeld | aLineageChanged | successorNotPersisted
   | aSlotRemoved | aSlotMalformed | aSlotSplit
@@ -305,6 +307,7 @@ def receiptGaps (a : Attempt) (ev : Evidence) (ab : Row) (lo : Nat) (ba : Row) (
   | none => .gap .forcedRefreshNotRotated
   | some succ =>
   if succ = a.aLineageFp then .gap .forcedRefreshNotRotated
+  else if ba.adoptedExternal then .gap .publishedAdoptedExternal
   else if ba.publishedFp ≠ some succ then .gap .publishedNotSuccessor
   else if ev.samples.any (fun s => s.valid && inside s lo hi && decide (s.identity ≠ some a.aSlot)
       && decide (s.identity ≠ some ab.dst)) then .gap .identityUnexpected

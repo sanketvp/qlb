@@ -2687,9 +2687,12 @@ describe('reconcileCodexRecovery — C6-20', () => {
       : read;
   };
   const refused = (reason: string) => ({ code: 3, posts: 0, writes: 0, errors: [recoveryMessage(reason)] });
-  const viaJournal = (j: CodexSwitchJournal, outcome: string, detail: string | null, publishedAt: number | null = j.publishedAt) => ({
+  /** CX3: an ok row records the grant that landed (by default the journaled one); every other row records null. */
+  const viaJournal = (j: CodexSwitchJournal, outcome: string, detail: string | null, publishedAt: number | null = j.publishedAt,
+    landed: string | null = outcome === 'ok' ? j.target.fingerprint : null) => ({
     from_account: j.from, to_account: j.to, trigger: j.trigger, outcome, detail, published_at: publishedAt,
-    steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: publishedAt === null ? null : j.target.fingerprint }),
+    steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: landed,
+      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}) }),
   });
 
   it('kill before the rename ⇒ recovery records failed not-published and holderSets open no era for B', async () => {
@@ -2750,7 +2753,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       const j = install(h);
       h.store.commitCodexSwitch({ now: 2, accountId: j.to, setBy: 'journal', fromAccount: j.from, toAccount: j.to, trigger: j.trigger,
         outcome: 'ok', attempt: j.attemptId, via: 'journal', openSessionsJson: '[]', publishedAt: j.publishedAt,
-        publishedFp: j.target.fingerprint, committedAt: 2,
+        published: { fp: j.target.fingerprint, adoptedExternal: false }, committedAt: 2,
         outgoing: j.from, target: j.to, observation: { identity: j.to, lineageFp: j.target.fingerprint },
         decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null } });
       const rows = switchRows(h.db);
@@ -2792,7 +2795,8 @@ describe('reconcileCodexRecovery — C6-20', () => {
         install(h, j);
         assert.deepEqual(await h.recover(), { state: 'clear' }, crash);
         assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM lineage_log WHERE cause = 'adopt' AND account_id = 'b:account'"), 1, crash);
-        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null), crash);
+        // CX3: the row names B′, the grant that landed, and marks it an adopted rewrite.
+        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime)), crash);
         assert.deepEqual(slotFps(h, 'b:account'), { db: codexFingerprint(bPrime), keychain: codexFingerprint(bPrime) }, crash);
         assert.equal((activeLogin(h) as { account_id: string }).account_id, 'b:account', crash);
         assert.equal(onDisk(h).state, 'absent', crash);
@@ -3811,7 +3815,7 @@ describe('Codex watch tick — C6-21', () => {
 
   it('a watch revert or stop row records null', async () => {
     const publishedFps = (h: Harness) => withL13Transaction(h.store.dbPath, join(h.root, 'journal'), () => undefined,
-      (tx) => tx.evidence(0).switches.map((row) => ({ outcome: row.outcome, publishedFp: row.publishedFp })));
+      (tx) => tx.evidence(0).switches.map((row) => ({ outcome: row.outcome, publishedFp: row.publishedFp, adoptedExternal: row.adoptedExternal })));
     for (const [label, written, verdict] of [
       ['revert', observedDocument('a', 'a-prime'), { state: 'reverted' }],
       ['stop', observedDocument('z', 'z-live'), { state: 'stopped', reason: 'unknown-live-identity' }],
@@ -3822,7 +3826,7 @@ describe('Codex watch tick — C6-21', () => {
         codexWrites(h, written);
         assert.deepEqual(await tick(h, watch, 30_000), verdict, label);
         assert.deepEqual(publishedFps(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b), adoptedExternal: false },
-          { outcome: label === 'revert' ? 'reverted-by-codex' : 'failed', publishedFp: null }], label);
+          { outcome: label === 'revert' ? 'reverted-by-codex' : 'failed', publishedFp: null, adoptedExternal: false }], label);
       } finally { close(h); }
     }
   });

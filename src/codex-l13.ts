@@ -298,6 +298,7 @@ function receiptGap(attempt: RefreshedAttempt, evidence: L13Evidence, rowAB: L13
     && seen.grantFp === attempt.aLineageFp && attempt.aJwtExp < seen.at && seen.at < attempt.sentAt)) return 'session-refusal-unobserved';
   if (evidence.aLineageTs.some((ts) => attempt.beginAt <= ts && ts <= from)) return 'a-rotated-before-switch';
   if (attempt.successorFp === null || attempt.successorFp === attempt.aLineageFp) return 'forced-refresh-not-rotated';
+  if (ba.adoptedExternal) return 'published-adopted-external';
   if (ba.publishedFp !== attempt.successorFp) return 'published-not-successor';
   if (validInside(evidence.samples, from, to).some((sample) => sample.identity !== attempt.aSlot && sample.identity !== ab.to)) return 'identity-unexpected';
   if (!coverageOk(evidence.samples, from, to)) return 'watcher-gap';

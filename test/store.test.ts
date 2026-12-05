@@ -330,7 +330,7 @@ describe('Codex switch commit primitive', () => {
       via: 'switch' as const,
       openSessionsJson: '[{"pid":44}]',
       publishedAt: 900,
-      publishedFp: 'sha256:published-to' as string | null,
+      published: { fp: 'sha256:published-to', adoptedExternal: false } as { fp: string; adoptedExternal: boolean } | null,
       committedAt: 1_000,
       detail: 'verified',
       outgoing: 'from:account',
@@ -573,7 +573,7 @@ describe('Codex recovery fence resolution — C6-20', () => {
   function fenceFor(store: ReturnType<typeof openStore>) {
     const id = store.commitCodexSwitch({ now: 100, accountId: 'to:account', setBy: 'manual', fromAccount: 'from:account',
       toAccount: 'to:account', trigger: 'manual', outcome: 'ok', attempt: 'switch-attempt', via: 'switch', openSessionsJson: '[]',
-      publishedAt: 90, publishedFp: 'to-fp', committedAt: 100, outgoing: 'from:account', target: 'to:account',
+      publishedAt: 90, published: { fp: 'to-fp', adoptedExternal: false }, committedAt: 100, outgoing: 'from:account', target: 'to:account',
       observation: { identity: 'to:account', lineageFp: 'to-fp' }, decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null } });
     return { v: 1 as const, switchId: id, attempt: 'fence-attempt', from: 'from:account', to: 'to:account', publishedAt: 90,
       reason: 'slot-split', involvedAccounts: ['from:account', 'to:account'], since: 101 };
