@@ -412,6 +412,26 @@ describe('Claude switch journal reconciliation (G10)', () => {
     assert.equal(journalExists(subject), false);
   });
 
+  it('operator forward of a republish journal ends the republished account\'s wiped episode (T6)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-journal-wipe-'));
+    const store = openStore(join(dir, 'qlb.db'));
+    try {
+      const subject = await fixture(SqliteClaudeSlotRepository.open(store.dbPath));
+      subject.deps.store = store;
+      store.setActiveLogin('anthropic', 'a', 'manual', NOW);
+      store.recordClaudeWipeEpisode({ accountId: 'a', wiped: true, ts: 100 });
+      await install(subject, journal(subject, { from: 'a', to: 'a', republish: true, detail: 'republish', credentialsWrittenHash: digest(subject.outgoing) }));
+
+      assert.equal((await resolveClaudeSwitchJournal(subject.deps, 'forward')).outcome, 'resolved');
+      store.recordClaudeWipeEpisode({ accountId: 'a', wiped: true, ts: 500 });
+
+      const wiped = (new DatabaseSync(store.dbPath).prepare("SELECT ts FROM relogin_events WHERE kind = 'wiped' ORDER BY id").all() as Array<{ ts: number }>).map((row) => row.ts);
+      assert.deepEqual(wiped, [100, 500]);
+    } finally {
+      store.close();
+    }
+  });
+
   it('a failed step-7 forward preserves the outgoing account for a later resplice', async () => {
     const subject = await fixture();
     await install(subject);

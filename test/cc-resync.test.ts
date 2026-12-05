@@ -29,8 +29,8 @@ import { CREDENTIALS_STALENESS_MS, ClaudeCodeLockTimeout, claudeLockPaths, withC
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { openStore } from '../src/store';
 import { listReloginEvents } from '../src/relogin';
+import { openStore } from '../src/store';
 import { sendRefresh } from '../src/gate/anthropic';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
@@ -875,6 +875,24 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
       assert.equal((await fixture.slots.readSlot('account-a')).credential, relogin);
       assert.equal(await readLive(fixture), credential('slot'));
       assert.equal((await stashes(fixture)).length, 1);
+    });
+  }
+
+  for (const outcome of ['posted', 'restored'] as const) {
+    it(`a ${outcome} live login ends the account's wiped episode (T6)`, async () => {
+      const fixture = await refreshFixture();
+      let creds = credential('slot');
+      if (outcome === 'restored') {
+        const fresh = credential('slot', NOW + 60 * 60_000);
+        await fixture.slots.writeSlot('account-a', fresh, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+        creds = JSON.stringify({ claudeAiOauth: { accessToken: 'old', refreshToken: 'old', expiresAt: NOW - 1 } });
+        await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', creds);
+        recordSuccessor(fixture, creds, fresh);
+      }
+      fixture.store.recordClaudeWipeEpisode({ accountId: 'account-a', wiped: true, ts: 100 });
+      assert.equal((await refresh(fixture, {}, { creds })).outcome, outcome);
+      fixture.store.recordClaudeWipeEpisode({ accountId: 'account-a', wiped: true, ts: 500 });
+      assert.deepEqual(listReloginEvents(fixture.store.dbPath).filter((row) => row.kind === 'wiped').map((row) => row.ts), [100, 500]);
     });
   }
 

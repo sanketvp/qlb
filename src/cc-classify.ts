@@ -103,7 +103,7 @@ function sameOrgWhenKnown(left: string | null, right: string | null): boolean {
   return !left || !right || left === right;
 }
 
-function isWipedOauthBlob(credential: string): boolean {
+export function isWipedOauthBlob(credential: string): boolean {
   const oauth = parseCredentialBlob(credential)?.oauth;
   return oauth != null && !oauth.accessToken && !oauth.refreshToken;
 }

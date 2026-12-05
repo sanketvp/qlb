@@ -96,6 +96,7 @@ function isSupersededPoll(
 export const USAGE_DISCREPANCY_TOLERANCE_PCT = 0;
 export const USAGE_DISCREPANCY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const USAGE_DISCREPANCY_MAX_ROWS = 10_000;
+export const CLAUDE_WIPED_EPISODE_KEY = 'auto.anthropic.wipedEpisode';
 
 export type UsageSourceClass = 'provider-direct' | 'local' | 'import' | 'advisory';
 export type UsageDiscrepancyResolution = 'provider-wins-discrepancy' | 'provider-anomaly-unavailable';
@@ -2861,6 +2862,19 @@ export class Store {
     }
   }
 
+  recordClaudeWipeEpisode(input: { accountId: string; wiped: boolean; ts: number }): void {
+    if (!input.wiped && this.getConfig(CLAUDE_WIPED_EPISODE_KEY) === null) return;
+    this.runImmediate(() => {
+      if (!input.wiped) {
+        this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
+        return;
+      }
+      if (this.getConfig(CLAUDE_WIPED_EPISODE_KEY) === input.accountId) return;
+      this.recordRelogin({ ts: input.ts, provider: 'anthropic', accountId: input.accountId, kind: 'wiped', evidence: 'wiped' });
+      this.setConfig(CLAUDE_WIPED_EPISODE_KEY, input.accountId);
+    });
+  }
+
   /** Record one de-duplicated, credential-free observation of the live Codex login. */
   recordCodexObservation(input: {
     identity: string | null;
@@ -2979,6 +2993,7 @@ export class Store {
         this.setOrDeleteConfig('auto.anthropic.leftRecoveryAt', input.decision.leftRecoveryAt);
         this.setOrDeleteConfig('auto.anthropic.leftTrigger', input.decision.leftTrigger);
       }
+      this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
       const switchId = this.recordSwitch({
         ts: input.now,
         provider: 'anthropic',

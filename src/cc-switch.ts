@@ -56,7 +56,7 @@ import { injectionDetail } from './fault-injection';
 import { isSuccessor, lineageOrder } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
-import type { Store } from './store';
+import { CLAUDE_WIPED_EPISODE_KEY, type Store } from './store';
 
 export type ClaudeSwitchPreconditionReason =
   | 'active-login-unset' | 'target-missing' | 'target-dead' | 'target-archived'
@@ -635,7 +635,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             if (stashFailure) return stashFailure;
           } else if (classified.kind === 'wiped') {
             try {
-              recordRelogin(deps.store, { ts: deps.now(), provider: 'anthropic', accountId: from, kind: 'wiped', evidence: 'wiped' });
+              if (deps.store.getConfig(CLAUDE_WIPED_EPISODE_KEY) !== from) recordRelogin(deps.store, { ts: deps.now(), provider: 'anthropic', accountId: from, kind: 'wiped', evidence: 'wiped' });
             } catch (error) {
               return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', writeError(error, 'keychain-write-failed'), state, 5, undefined, classified.kind);
             }
