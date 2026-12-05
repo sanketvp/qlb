@@ -1925,6 +1925,36 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
     });
   }
 
+  it('rollback journals the mark before it removes the v2 claim', async () => {
+    const h = setup();
+    try {
+      const custom = await dualClaim(h);
+      const variant = MALFORMED[0]!;
+      writeFileSync(custom, variant.bytes, { mode: 0o600 });
+      const plain = migrationAt(h, custom);
+      const fsModule = require('node:fs') as typeof import('node:fs');
+      const realUnlink = fsModule.unlinkSync;
+      const killed = mock.method(fsModule, 'unlinkSync', ((path: string) => {
+        if (String(path) === h.ownerPath) throw new Error('fixture crash');
+        realUnlink(path);
+      }) as typeof fsModule.unlinkSync);
+      try {
+        assert.throws(() => plain.rollback(), /fixture crash/);
+      } finally {
+        killed.mock.restore();
+      }
+      assert.equal(existsSync(h.ownerPath), true, 'the kill came at the v2 removal');
+      const detail = JSON.parse(h.store.getMigration(PI_POOL_STORE)!.detail_json) as Record<string, unknown>;
+      assert.equal(detail.customOwnerDocumentLeft, true);
+
+      assert.equal(plain.resume().state, 'VALIDATED');
+      assert.equal(readFileSync(custom, 'utf8'), variant.bytes);
+      assert.equal(existsSync(h.ownerPath), false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('a v1 document QLB cannot open beside a v2 claim fails closed until it can be read', { skip: process.getuid?.() === 0 }, async () => {
     const h = setup();
     const custom = join(h.dir, 'custom-owner.json');
