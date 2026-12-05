@@ -1705,7 +1705,13 @@ export class Migration {
     return withPiAuthLock(join(dirname(this.ownerMapPath), 'auth.json'), (refresh) => this.holdingLock(refresh, fn));
   }
 
-  /** RC: called while the pool rollback holds Pi's configured auth.json lock. */
+  /** Checked before the rollback intent is journaled, and again before R4 on resume. */
+  private assertPoolRollbackPreconditions(): void {
+    if (this.poolRollbackNeedsAuthReconciliation() && !this.poolAuthDirectoryPresent()) throw this.poolAuthDirectoryMissingError();
+    this.assertPoolRollbackOwnerDocumentSafe();
+  }
+
+  /** Runs under Pi's configured auth.json lock whenever that lock can be taken. */
   private assertPoolRollbackOwnerDocumentSafe(): void {
     const legacyProviders = this.poolLegacyOwnerProviders();
     if (!legacyProviders?.includes('anthropic')) return;
@@ -2482,6 +2488,7 @@ export class Migration {
   /** Pi's configured auth.json lock for pool writes. A lock rollback()/resume() already hold is reused: it is not re-entrant. */
   private withPoolRollbackAuthLock<T>(fn: () => T): T {
     if (this.piAuthLockRefresh) return fn();
+    if (!this.poolAuthDirectoryPresent()) throw this.poolAuthDirectoryMissingError();
     return this.withRollbackAuthLock(this.authJsonPath, fn);
   }
 
@@ -2489,9 +2496,17 @@ export class Migration {
     return statSync(dirname(this.authJsonPath), { throwIfNoEntry: false })?.isDirectory() === true;
   }
 
+  private poolAuthDirectoryMissingError(): Error {
+    return Object.assign(
+      new Error(`pi-auth-dir-missing: Pi's auth.json directory ${dirname(this.authJsonPath)} does not exist, so QLB cannot take Pi's auth.json lock. Nothing was changed. Check --auth-json, or restore that directory, then run the same command again`),
+      { code: 'pi-auth-dir-missing', exitCode: 3 },
+    );
+  }
+
   /**
-   * Rollback and resume hold Pi's auth.json lock for the whole command. A pool
-   * whose auth.json directory is missing has no lock to take and runs without one.
+   * Rollback and resume hold Pi's auth.json lock for the whole command. A pool whose
+   * auth.json directory is missing has no lock to take: it runs without one only while
+   * it needs no auth.json write, and refuses pi-auth-dir-missing before one.
    */
   private withRollbackCommandLock<T>(fn: () => T): T {
     if (this.kind === 'single-grant') return this.withSingleGrantRollbackAuthLock(fn);
@@ -3503,7 +3518,7 @@ export class Migration {
 
   private postCommitRollback(): MigrationStatus {
     // Refuse before writing the rollback intent.
-    if (this.kind === 'pool') this.assertPoolRollbackOwnerDocumentSafe();
+    if (this.kind === 'pool') this.assertPoolRollbackPreconditions();
     this.journal(this.journalState(), {
       intent: 'rollback',
     });
@@ -3572,8 +3587,9 @@ export class Migration {
     }
 
     // A resumed (C4) rollback re-checks before R4: a claim another provider
-    // added after the crash must refuse with nothing written.
-    this.assertPoolRollbackOwnerDocumentSafe();
+    // added, or an auth.json directory removed, after the crash must refuse
+    // with nothing written.
+    this.assertPoolRollbackPreconditions();
     const native = this.poolFilePath;
     const retired = preQlbPath(native);
 
@@ -3589,12 +3605,6 @@ export class Migration {
     // or Pi backup, so they do not read auth.json.
     if (existsSync(native)) {
       if (this.poolRollbackNeedsAuthReconciliation()) {
-        const authDir = dirname(this.authJsonPath);
-        if (!existsSync(authDir) || !statSync(authDir).isDirectory()) {
-          const backup = this.readPoolAnthropicBackup();
-          if (backup) throw this.poolRollbackRefusal('Pi auth.json directory is missing');
-          throw this.poolRollbackRefusal('no Anthropic auth backup');
-        }
         this.withPoolRollbackAuthLock(() => {
           this.restorePoolAnthropicAuthIfPlaceholder();
           this.removePoolOwnerEntry();
