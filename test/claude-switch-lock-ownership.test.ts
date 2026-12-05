@@ -9,12 +9,13 @@ import { consumeClaudeSlot } from '../src/cc-consume';
 import { InMemoryCredentialBackend } from '../src/cc-credentials';
 import { withClaudeSwitchLock } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
-import { ProbeVerdictMemo, credentialLineage, refreshActiveLogin } from '../src/cc-resync';
+import { ProbeVerdictMemo, credentialLineage, refreshActiveLogin, resyncRotatedBackup } from '../src/cc-resync';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { CrashSignal, switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { reconcileClaudeSwitch, resolveClaudeSwitchJournal } from '../src/journal';
 import { MockKeychain } from '../src/keychain';
 import { openStore } from '../src/store';
+import { listStashes } from '../src/unclaimed-index';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 
 const NOW = 1_000_000;
@@ -300,5 +301,70 @@ describe('Claude switch lock ownership (L1)', () => {
     assert.equal(backend.listServices().some((service) => service.includes('fixture-stash')), true, 'the stash is kept');
     assert.equal(existsSync(switchLockDir(home)), true);
     await successor!.release();
+  });
+
+  it('a stash discard that loses the switch lock while proving the stash obsolete keeps the stash', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-discard-lock-'));
+    const home = join(root, 'home');
+    const backend = new MockKeychain();
+    const store = openStore(join(root, 'state.sqlite'));
+    const slots = new ClaudeSlots({
+      backend, repository: SqliteClaudeSlotRepository.open(store.dbPath), stashDir: join(root, 'unclaimed'), now: () => NOW,
+      withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home }),
+    });
+    const held = credential('held');
+    await slots.createSlot({ accountId: 'account-a', credential: held, source: 'cswap-import' });
+    await slots.stashUnclaimed('fixture-stash', buildCredential('copy', { refreshToken: 'fixture-refresh-held' }), 'sha256:an-older-token', 'account-a');
+    const lineageBefore = store.listLineageTransitions('anthropic', 'account-a').length;
+    let successor: { release: () => Promise<void> } | undefined;
+    const get = backend.get.bind(backend);
+    backend.get = async (service, account) => {
+      if (successor === undefined && service.includes('fixture-stash') && existsSync(switchLockDir(home))) successor = await takeOverSwitchLock(home);
+      return get(service, account);
+    };
+    try {
+      await assert.rejects(slots.discardUnclaimed('fixture-stash', 'account-a'), { name: 'ClaudeSwitchLockLost' });
+      assert.equal(backend.listServices().some((service) => service.includes('fixture-stash')), true, 'the stash body is kept');
+      assert.deepEqual((await listStashes(join(root, 'unclaimed'), 'anthropic')).map((entry) => entry.stashId), ['fixture-stash'], 'the index row is kept');
+      assert.equal(store.listLineageTransitions('anthropic', 'account-a').length, lineageBefore, 'the discard mark rolled back');
+      assert.equal(existsSync(switchLockDir(home)), true);
+    } finally {
+      await successor?.release();
+      store.close();
+    }
+  });
+
+  it('a rotated-backup resync that loses the switch lock leaves the slot and records no lineage', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-resync-lock-'));
+    const env: NodeJS.ProcessEnv = { QLB_TEST_MODE: '1', HOME: home };
+    const backend = new InMemoryCredentialBackend();
+    const paths = claudePaths({ home, env });
+    const store = openStore(join(home, 'state.sqlite'));
+    const slots = new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(store.dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW });
+    const before = credential('slot');
+    await slots.createSlot({ accountId: 'account-a', credential: before, email: 'a@example.test', orgUuid: 'org-a', source: 'cswap-import' });
+    const served = credential('external');
+    await backend.set(paths.keychainService, 'fixture-user', served);
+    const warnings: string[] = [];
+    let successor: { release: () => Promise<void> } | undefined;
+    try {
+      await resyncRotatedBackup({
+        slots, store, live: { backend, paths, account: 'fixture-user', home, env }, env, verdicts: new ProbeVerdictMemo(), now: () => NOW,
+        readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
+        getProfile: async () => ({ status: 200, body: JSON.stringify({ account: { uuid: 'account-a', email: 'a@example.test' }, organization: { uuid: 'org-a' } }) }),
+        warn: (line) => warnings.push(line),
+        withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home }),
+        withCredentialLocks: async (fn) => { successor = await takeOverSwitchLock(home); return fn({} as never); },
+      }, { accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a', creds: served, slot: await slots.readSlot('account-a', { fresh: true }) });
+
+      assert.equal(successor !== undefined, true, 'the takeover ran under the switch lock');
+      assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, before, 'no slot write after the takeover');
+      assert.equal(store.listLineageTransitions('anthropic', 'account-a').some((row) => row.to_fp === credentialLineage(served)), false);
+      assert.deepEqual(warnings, ['Claude rotated backup resync failed']);
+      assert.equal(existsSync(switchLockDir(home)), true);
+    } finally {
+      await successor?.release();
+      store.close();
+    }
   });
 });
