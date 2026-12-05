@@ -46,7 +46,6 @@ function markDrillDoneInStore(dbPath: string, now: number): LifecycleResult {
 
 type StatusWindow = { generation: number; start: number; end: number; extendedAt: number | null } | 'unknown' | null;
 
-/** The row with its current window: null with no cutover window, "unknown" when the history does not fit the row. */
 function lifecycleStatus(store: Store): LifecycleRow & { window: StatusWindow } {
   const db = (store as unknown as { db: DatabaseSync }).db;
   const row = phaseForConnection(db);

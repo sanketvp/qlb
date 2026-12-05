@@ -554,7 +554,6 @@ export function commitCutover(
   });
 }
 
-/** The one extension runs to 14 days from the current window's start, which is past its 7-day end. */
 export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRow, now: number): LifecycleResult {
   if (measured.state !== 'cutover') return { ok: false, code: `phase=${measured.state}`, row: measured };
   if (measured.extendedAt != null) return { ok: false, code: 'window-already-extended', row: measured };
@@ -568,7 +567,6 @@ export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRo
 }
 
 const REMEASURES_KEY = 'cutover.remeasures';
-/** Q3: a lifecycle's window is replaced at most once. */
 const MAX_REPLACEMENTS = 1;
 
 export interface ReplacedWindow { generation: number; start: number; end: number; replacedAt: number; windowFailing: string[] }
@@ -579,7 +577,6 @@ export type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
 
 const INVALID_WINDOW: CutoverWindow = { ok: false, code: 'window-state-invalid' };
 
-/** The replaced windows of one lifecycle, or null when any entry of the list is unreadable. */
 function readReplacedWindows(raw: string | null, lifecycleId: number): ReplacedWindow[] | null {
   if (raw === null) return [];
   let history: unknown;
@@ -596,10 +593,6 @@ function readReplacedWindows(raw: string | null, lifecycleId: number): ReplacedW
   return replaced;
 }
 
-/**
- * §4.1: generation g starts at cutover_at (g = 0) or at the g-th replacement, and ends at window_end. A history the
- * lifecycle row does not support is `window-state-invalid`, never a guess.
- */
 export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindow {
   if (row.cutoverAt == null || row.windowEnd == null) return INVALID_WINDOW;
   const replaced = readReplacedWindows(configValue(db, REMEASURES_KEY), row.id);
@@ -626,7 +619,6 @@ const DRILL_INJECTED_SUSPENSION_KEY = 'drill.injectedSuspendedUntil';
 
 export interface DrillAttempt {
   lifecycleId: number;
-  /** Null when the drill was aborted while the window history was invalid. */
   generation: number | null;
   beganAt: number | null;
   endedAt: number;
@@ -902,8 +894,7 @@ export function closeLifecycle(store: Store, id: number, note: string, now: numb
     ? after.note : `phase=${after.state}`, row: after };
 }
 
-/** Doctor's advisory rows: the current window, and whether its done drill attempt holds all four facts. */
-export function lifecycleCheck(store: Pick<Store, 'dbPath'>, kind: 'window' | 'drill', now: number = Date.now()): { level: 'PASS' | 'WARN' | 'FAIL'; message: string } {
+export function lifecycleCheck(store: Pick<Store, 'dbPath'>, kind: 'window' | 'drill', now: number = Date.now()): { level: 'PASS' | 'WARN'; message: string } {
   return withDb(store, (db) => {
     const current = phaseForConnection(db);
     if (current.state !== 'cutover') return { level: 'PASS', message: `not applicable in ${current.state}` };

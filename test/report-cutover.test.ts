@@ -1174,7 +1174,6 @@ const REPLACED_GEN0 = {
   outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt: GEN1_START, note: 'a relogin nobody typed',
 };
 
-/** What a remeasure leaves behind (T4d writes it); `history` null leaves the key absent, a string is stored verbatim. */
 function remeasure(subject: ReturnType<typeof fixture>, history: unknown = [REPLACED_GEN0], windowEnd = GEN1_END, extendedAt: number | null = null): void {
   const db = new DatabaseSync(subject.dbPath);
   try {

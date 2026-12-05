@@ -1148,7 +1148,6 @@ describe('T4b: every reader measures the current window generation', () => {
     return store;
   }
 
-  /** What a remeasure leaves behind (T4d writes it), without clearing the drill so the readers must ignore it. */
   function remeasure(store: ReturnType<typeof openStore>, history: unknown = [REPLACED_GEN0], windowEnd = GEN1_END): void {
     const db = (store as unknown as { db: DatabaseSync }).db;
     db.prepare("INSERT INTO config (key, value) VALUES ('cutover.remeasures', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
