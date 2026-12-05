@@ -1,9 +1,9 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, type RmOptions } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
@@ -1814,11 +1814,11 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
     return custom;
   }
 
-  function refusal(run: () => unknown): Error & { next?: unknown; exitCode?: unknown } {
+  function refusal(run: () => unknown): Error & { next?: unknown; exitCode?: unknown; code?: unknown } {
     try {
       run();
     } catch (error) {
-      return error as Error & { next?: unknown; exitCode?: unknown };
+      return error as Error & { next?: unknown; exitCode?: unknown; code?: unknown };
     }
     assert.fail('expected a refusal');
   }
@@ -1882,7 +1882,7 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
       const plain = migrationAt(h, custom);
       const authBefore = readFileSync(h.authPath);
 
-      const error = refusal(() => plain.commit()) as Error & { code?: unknown; exitCode?: unknown };
+      const error = refusal(() => plain.commit());
       assert.equal(error.message, `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then run the same command again`);
       assert.equal(error.code, 'owner-file-unreadable');
       assert.equal(error.exitCode, 3);
@@ -1896,6 +1896,111 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
       h.cleanup();
     }
   });
+
+  for (const variant of MALFORMED) {
+    it(`${variant.name}: a rollback killed right after it removed the v2 claim still finishes on resume`, async () => {
+      const h = setup();
+      try {
+        const custom = await dualClaim(h);
+        writeFileSync(custom, variant.bytes, { mode: 0o600 });
+        const plain = migrationAt(h, custom);
+        const backup = piAuthBackupPath(h.authPath, 'anthropic');
+        const fsModule = require('node:fs') as typeof import('node:fs');
+        const realRm = fsModule.rmSync;
+        const killed = mock.method(fsModule, 'rmSync', ((path: string, options?: RmOptions) => {
+          if (String(path) === backup) throw new Error('fixture crash');
+          realRm(path, options);
+        }) as typeof fsModule.rmSync);
+        try {
+          assert.throws(() => plain.rollback(), /fixture crash/);
+        } finally {
+          killed.mock.restore();
+        }
+        assert.equal(existsSync(h.ownerPath), false, 'the kill came after the v2 claim was removed');
+
+        assert.equal(plain.resume().state, 'VALIDATED');
+        assert.equal(readFileSync(custom, 'utf8'), variant.bytes, 'a document QLB cannot read is not QLB\'s to remove');
+        assert.equal(existsSync(backup), false);
+        assert.equal(plain.status().resumeAction, variant.after(custom));
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
+
+  it('a v1 document QLB cannot open beside a v2 claim fails closed until it can be read', { skip: process.getuid?.() === 0 }, async () => {
+    const h = setup();
+    const custom = join(h.dir, 'custom-owner.json');
+    try {
+      await dualClaim(h);
+      chmodSync(custom, 0o000);
+      const plain = migrationAt(h, custom);
+      const status = plain.status();
+      assert.equal(status.resumeAction, `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then re-run`);
+      assert.equal(status.next, undefined);
+      const world = () => ({ owner: readFileSync(h.ownerPath), auth: readFileSync(h.authPath), row: h.store.getMigration(PI_POOL_STORE) });
+      for (const command of [() => plain.rollback(), () => plain.resume(), () => plain.commit()]) {
+        const before = world();
+        const error = refusal(command);
+        assert.equal(error.message, `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then run the same command again`);
+        assert.equal(error.code, 'owner-file-unreadable');
+        assert.equal(error.exitCode, 3);
+        assert.deepEqual(world(), before, 'nothing changed');
+      }
+
+      chmodSync(custom, 0o600);
+      assert.equal(plain.rollback().state, 'VALIDATED');
+      assert.equal(existsSync(custom), false, 'QLB\'s own v1 claim goes with its v2 claim');
+      assert.equal(existsSync(h.ownerPath), false);
+    } finally {
+      if (existsSync(custom)) chmodSync(custom, 0o600);
+      h.cleanup();
+    }
+  });
+
+  const BEFORE_PUBLICATION: { name: string; bytes: string; refusal: (custom: string) => string }[] = [
+    {
+      name: 'unparseable',
+      bytes: MALFORMED[0]!.bytes,
+      refusal: (custom) => `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then run the same command again`,
+    },
+    {
+      name: 'an entry that names no provider',
+      bytes: MALFORMED[1]!.bytes,
+      refusal: (custom) => `owner-file-legacy-v1: ${custom} has an entry that names no provider; fix or remove that entry, then run the same command again`,
+    },
+    {
+      name: 'not a QLB document',
+      bytes: MALFORMED[2]!.bytes,
+      refusal: (custom) => `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then run the same command again`,
+    },
+  ];
+
+  for (const variant of BEFORE_PUBLICATION) {
+    it(`${variant.name}, written before the v2 claim is published: commit names the repair, then the same commit finishes`, async () => {
+      const h = setup();
+      try {
+        writeFileSync(h.authPath, JSON.stringify({ anthropic: NATIVE }, null, 2) + '\n', { mode: 0o600 });
+        h.mig.stage();
+        await h.mig.rehearse(mockRehearse([]));
+        const custom = join(h.dir, 'custom-owner.json');
+        const valid = JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'anthropic' }] }) + '\n';
+        writeFileSync(custom, valid, { mode: 0o600 });
+        const raced = migrationAt(h, custom, { afterWrite: (point) => { if (point === 'backup') writeFileSync(custom, variant.bytes, { mode: 0o600 }); } });
+        const error = refusal(() => raced.commit());
+        assert.equal(error.message, variant.refusal(custom));
+        assert.equal(error.exitCode, 3);
+        assert.equal(error.next, undefined, 'nothing was published, so there is nothing to roll back');
+        assert.equal(existsSync(h.ownerPath), false, 'nothing was published');
+
+        writeFileSync(custom, valid, { mode: 0o600 });
+        assert.equal(migrationAt(h, custom).commit().state, 'QLB_OWNED');
+        assert.equal(existsSync(custom), false, 'the converted v1 document is retired');
+      } finally {
+        h.cleanup();
+      }
+    });
+  }
 });
 
 describe('TB-C11: a pool command whose auth.json directory is missing refuses exit 3 before any write', () => {
@@ -1949,6 +2054,27 @@ describe('TB-C11: a pool command whose auth.json directory is missing refuses ex
     assert.deepEqual(world(h, dir), before, `${command}: nothing changed`);
     assert.equal(before.missingDir, false);
   }
+
+  it('commit, with a file where the auth.json directory should be', async () => {
+    const h = setup();
+    try {
+      await staged(h);
+      const file = join(h.dir, 'not-a-directory');
+      writeFileSync(file, 'not a directory\n');
+      const migration = new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, { authJsonPath: join(file, 'auth.json') } as MigrationConfig);
+      const before = world(h, file);
+      assert.throws(() => migration.commit(), (error: Error & { exitCode?: unknown; code?: unknown }) => {
+        assert.equal(error.code, 'pi-auth-dir-missing');
+        assert.equal(error.exitCode, 3);
+        assert.doesNotMatch(error.message, /ENOTDIR/);
+        return true;
+      });
+      assert.deepEqual(world(h, file), before, 'nothing changed');
+      assert.equal(h.mig.commit().state, 'QLB_OWNED');
+    } finally {
+      h.cleanup();
+    }
+  });
 
   it('commit', async () => {
     const h = setup();
