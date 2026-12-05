@@ -487,6 +487,39 @@ While a stage run is open, a new Codex doctor warning is a stop too. A run is op
 
 A clear does not start a stage: no run is active, and automatic switching stays out of scope, until the next `qlb codex stage start`. It is admitted in `cutting-over`, `cutover` and `retired`; other phases refuse with the lifecycle's own code (`phase=<state>`, or `undo-in-progress` while undoing). It does not need `CODEX_SWITCH_COMMAND_ENABLED`, so a dark build can clear a stop. `codex-lock-busy` means a Codex switch, refresh or `codex add` holds a lock: no clear or initialize row was recorded, though recovery or a watch verdict may have been, so retry. Exit `0` on success or a probe, `3` on a refusal, `2` on a usage error; an error from recovery or the watch runner other than a busy lock is thrown. Flags: `[--json]` (prints the outcome object).
 
+## `qlb codex verify-l13`
+
+Run the owner's attended C9 rehearsal: prove that a Codex session left on account A, after A's access token expires, does not refresh A's grant while QLB has switched to account B. **Live state:** `--begin` and `--mark-message` write `~/.qlb/qlb.db`; run them only on the owner's machine, never from an agent session. No form sends a refresh request or switches an account. `--watch` and `--complete` are not built yet and refuse with `not-implemented`.
+
+```console
+$ qlb codex verify-l13 --status
+attempt: none
+last close: none
+finding: none
+receipt: none
+live login: user-a:account-a; access token expires 2031-03-05T12:30:00.000Z, issued 2031-03-05T11:30:00.000Z, lifetime 60 min; last_refresh 2031-03-05T11:30:00.000Z; Codex refreshes it on use from 2031-03-05T12:25:00.000Z
+--begin window: 2031-03-05T11:45:00.000Z to 2031-03-05T12:20:00.000Z
+procedure: short
+session observation: unobserved; Codex session evidence unavailable (rows-untied, retention-unproven, idle-refusal-unproven, log-unreadable, coverage-unproven)
+next: make A live, start one fresh codex --no-daemon session on A in pane 1, then run --begin in the window
+$ qlb codex verify-l13 --begin
+C9 attempt 5f0c...e1 begun: A user-a:account-a, pane 1 pid 4242
+```
+
+- `--status [--json]` reads the store read-only and the live Codex `auth.json`, and writes nothing. It prints the open attempt and its phase, the last closed attempt, any recorded finding or receipt, the live access token's expiry, issue time, lifetime and `last_refresh`, the `--begin` window (45 to 10 minutes before the token expires), and the procedure the token allows:
+  - `short`, `long` (with a pane deadline of `last_refresh` plus 8 days) or `blackout`: when and how to start pane 1;
+  - `next-cycle`: this token cannot be used; let A refresh once, run `qlb codex import-active`, then check again;
+  - `unreachable`: the token lives under 20 minutes;
+  - `spend-held`: A's current refresh token is held after a refresh whose outcome is unknown. It prints the recovery commands in order, `qlb codex refresh <A> --force` (adopts a stashed successor, if one was already issued, without sending a request) and then `qlb codex add --replace <A>`. QLB never resends the held token.
+
+  It also names the Codex session evidence for the installed Codex version. While that evidence is `unavailable`, the rehearsal cannot pass, and automatic switching stays off. It never creates or migrates the database: it refuses with `no-store`, `store-unreadable`, `schema-newer`, `schema-migration-required` or `attempt-unreadable`, and `--json` then prints `{"ok":false,"reason":...}`.
+- `--begin [--restart]` opens an attempt for the active login A. It needs `CODEX_SWITCH_COMMAND_ENABLED` (refused with `flag-off` before the store is opened) and the `cutover` lifecycle phase. It refuses, writing nothing, with: `stop-latched`, `a-not-live` (the live login is not the active one), `a-not-adopted` (run `qlb codex import-active`), `watch-open`, `fence-set`, `a-window` (outside the window above), `a-spend-held` (prints the recovery commands), `no-a-session`, `a-sessions-many (pids …)` (more than one Codex process may hold A; close the others), `a-session-stale` (pane 1 started before A's current grant), `a-session-unbound` (pane 1 is not the installed Codex binary run with `--no-daemon` on the Codex home QLB watches; QLB reads this through `ps` and the `codex-tui.log` the process holds open, never through its environment), `pi-shares-a` or `pi-unreadable`, `c9-in-progress` (an attempt is open; pass `--restart`), `already-verified` or `finding-recorded`.
+- `--mark-message` records that you sent the one pane-1 message after A expired. It refuses with `before-exp` or `already-marked`, and closes the attempt as `PROOF-GAP a-session-gone` when pane 1 is no longer the process `--begin` recorded.
+
+Both writers run under the Codex switch and auth locks, inside one SQLite write transaction that rereads the attempt. They write only when it is still the attempt they read: otherwise they refuse with `attempt-changed`, and an attempt id already used is refused with `attempt-id-reused`. `codex-lock-busy` means a Codex switch, refresh or `codex add` holds a lock, and `attempt-unreadable` means a stored attempt row is invalid; neither writes anything.
+
+Exit `0` on success or a status report, `1` on a `FINDING <code>` or `PROOF-GAP <code>`, `3` on a refusal, `2` on a usage error.
+
 ## `qlb export`
 
 Emit the last persisted usage readings as JSON without loading provider adapters or credential stores, making network requests, or migrating the database. The SQLite database is opened read-only and is never created when absent. This is the cache-only interface for status consumers; unlike `qlb status`, it does not refresh readings.

@@ -807,6 +807,31 @@ export function readOnlySchemaRefusal(db: DatabaseSync): 'schema-migration-requi
     : null;
 }
 
+export type ReadOnlyStoreRefusal = 'no-store' | 'store-unreadable' | 'schema-newer' | 'schema-migration-required';
+
+/** Opens the store read-only, or names why it cannot be read; never creates or migrates it. */
+export function openReadOnlyStore(dbPath: string): { db: DatabaseSync } | { ok: false; reason: ReadOnlyStoreRefusal } {
+  // A read-only open of a missing file would fail; never create one.
+  if (!existsSync(dbPath)) return { ok: false, reason: 'no-store' };
+  let db: DatabaseSync;
+  try {
+    db = openStoreConnection(dbPath, true);
+  } catch {
+    // The SQLite error can carry the absolute path; callers name the refusal only.
+    return { ok: false, reason: 'store-unreadable' };
+  }
+  let reason: ReadOnlyStoreRefusal | null;
+  try {
+    // A newer schema is a refusal here, where the migrating store would throw.
+    reason = readUserVersion(db) > SCHEMA_VERSION ? 'schema-newer' : readOnlySchemaRefusal(db);
+  } catch {
+    reason = 'store-unreadable';
+  }
+  if (reason === null) return { db };
+  db.close();
+  return { ok: false, reason };
+}
+
 /** Applies the one-time legacy relogin scrub without writing the store. */
 export function scrubReloginFields(row: { detail: unknown; evidence: unknown }): {
   detail: string | null;

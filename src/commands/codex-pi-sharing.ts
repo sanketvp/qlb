@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 
 import { codexFingerprint, codexIdentity, codexSlotIdFromAccessToken, readCodexAuthStable, type CodexAuthDocument } from '../codex-auth';
 import { resolveCodexAuthPath } from '../config';
@@ -25,7 +26,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-type PiCredential = { access: string; refresh: string; accountId?: string };
+export type PiCredential = { access: string; refresh: string; accountId?: string };
 type PiCredentialRead = { text: string; credential: PiCredential } | null;
 
 /** Read one Pi credential without ever exposing its parsed contents in an error. */
@@ -88,7 +89,7 @@ function readPiCredentialOnce(path: string): PiCredentialRead {
 }
 
 /** Fails closed if the Pi credential changes between observations. */
-function readPiCredentialStable(path: string): PiCredential | null {
+export function readPiCredentialStable(path: string): PiCredential | null {
   const first = readPiCredentialOnce(path);
   const second = readPiCredentialOnce(path);
   if (first === null && second === null) return null;
@@ -96,10 +97,15 @@ function readPiCredentialStable(path: string): PiCredential | null {
   return first.credential;
 }
 
-function fingerprintPiCredential(credential: PiCredential): string {
+export function fingerprintPiCredential(credential: PiCredential): string {
   // codexFingerprint intentionally hashes only this field. Supplying no other
   // token value ensures this command never retains or formats credential text.
   return codexFingerprint({ tokens: { refresh_token: credential.refresh } } as CodexAuthDocument);
+}
+
+/** Whether Pi's Codex grant is in the C9 attempt's A or B lineage chain. */
+export function piSharesAttemptGrant(piFp: string, chainA: readonly string[], chainB: readonly string[]): boolean {
+  return chainA.includes(piFp) || chainB.includes(piFp);
 }
 
 /**
@@ -112,38 +118,43 @@ function listCodexSlotLineageChains(dbPath: string): CodexSlotLineageChainRow[] 
   // opener uses a read-only connection and performs no migrations or writes.
   const db = openStoreConnection(dbPath, true);
   try {
-    const slots = db.prepare(`SELECT account_id AS accountId, source, fingerprint, prev_fingerprint AS prevFingerprint
-      FROM codex_slots ORDER BY account_id`).all() as Array<{
-      accountId: string; source: string | null; fingerprint: string | null; prevFingerprint: string | null;
-    }>;
-    const transitions = db.prepare(`SELECT account_id AS accountId, from_fp AS fromFp, to_fp AS toFp
-      FROM lineage_log WHERE provider = 'openai-codex' ORDER BY id`).all() as Array<{
-      accountId: string; fromFp: string | null; toFp: string;
-    }>;
-    return slots.map((slot) => {
-      const lineages = new Set<string>();
-      if (slot.fingerprint) lineages.add(slot.fingerprint);
-      if (slot.prevFingerprint) lineages.add(slot.prevFingerprint);
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const edge of transitions) {
-          if (edge.accountId !== slot.accountId) continue;
-          if (edge.fromFp && lineages.has(edge.fromFp) && !lineages.has(edge.toFp)) {
-            lineages.add(edge.toFp);
-            changed = true;
-          }
-          if (edge.fromFp && lineages.has(edge.toFp) && !lineages.has(edge.fromFp)) {
-            lineages.add(edge.fromFp);
-            changed = true;
-          }
-        }
-      }
-      return { accountId: slot.accountId, source: slot.source, lineages: [...lineages] };
-    });
+    return codexSlotLineageChainsFrom(db);
   } finally {
     db.close();
   }
+}
+
+/** Every Codex slot's lineage chain, read on the caller's connection. */
+export function codexSlotLineageChainsFrom(db: DatabaseSync): CodexSlotLineageChainRow[] {
+  const slots = db.prepare(`SELECT account_id AS accountId, source, fingerprint, prev_fingerprint AS prevFingerprint
+    FROM codex_slots ORDER BY account_id`).all() as Array<{
+    accountId: string; source: string | null; fingerprint: string | null; prevFingerprint: string | null;
+  }>;
+  const transitions = db.prepare(`SELECT account_id AS accountId, from_fp AS fromFp, to_fp AS toFp
+    FROM lineage_log WHERE provider = 'openai-codex' ORDER BY id`).all() as Array<{
+    accountId: string; fromFp: string | null; toFp: string;
+  }>;
+  return slots.map((slot) => {
+    const lineages = new Set<string>();
+    if (slot.fingerprint) lineages.add(slot.fingerprint);
+    if (slot.prevFingerprint) lineages.add(slot.prevFingerprint);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const edge of transitions) {
+        if (edge.accountId !== slot.accountId) continue;
+        if (edge.fromFp && lineages.has(edge.fromFp) && !lineages.has(edge.toFp)) {
+          lineages.add(edge.toFp);
+          changed = true;
+        }
+        if (edge.fromFp && lineages.has(edge.toFp) && !lineages.has(edge.fromFp)) {
+          lineages.add(edge.fromFp);
+          changed = true;
+        }
+      }
+    }
+    return { accountId: slot.accountId, source: slot.source, lineages: [...lineages] };
+  });
 }
 
 function fingerprintPrefix(fingerprint: string): string {
