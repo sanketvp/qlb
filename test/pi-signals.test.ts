@@ -210,6 +210,16 @@ describe('qlb pi signals (SAN-324)', () => {
     });
   });
 
+  it('treats a stored time past the last printable date as malformed in both views', () => {
+    seed(defaultDb, { 'pi.xai.lastServedAt': '8640000000000001' });
+    const result = qlb(['pi', 'signals', '--provider', 'xai', '--since', '0']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^xai: served value malformed, after --since: unknown, fingerprint: absent$/m);
+    const row = provider(json(['pi', 'signals', '--since', '0']), 'xai');
+    assert.equal(row.lastServedAtValid, false);
+    assert.equal(row.servedAfterSince, null);
+  });
+
   it('never prints a fingerprint, a token or a raw stored value', () => {
     seed(defaultDb, {
       'pi.xai.lastServedAt': String(SERVED),
@@ -235,7 +245,8 @@ describe('qlb pi signals (SAN-324)', () => {
   it('rejects bad arguments with exit 2 and touches nothing', () => {
     for (const args of [
       ['--bogus'], ['--provider'], ['--provider', 'nope'], ['--since'], ['--since', '12abc'], ['--since', '2026-12-05T10:00:00'],
-      ['--since', '-5'], ['--json', '--json'], ['--provider', 'xai', '--provider', 'xai'], ['extra'],
+      ['--since', '-5'], ['--since', '8640000000000001'], ['--since', '2026-02-30T10:00:00Z'], ['--since', '2026-12-05T24:00:00Z'],
+      ['--since', '2026-12-05T10:60:00Z'], ['--json', '--json'], ['--provider', 'xai', '--provider', 'xai'], ['extra'],
     ]) {
       const result = qlb(['pi', 'signals', ...args]);
       assert.equal(result.status, 2, `${args.join(' ')}: ${result.stderr}`);
