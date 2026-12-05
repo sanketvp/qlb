@@ -269,11 +269,19 @@ function parseResetAt(value: unknown): number | undefined {
   return undefined;
 }
 
-function rateLimitRoots(body: JsonObject): JsonObject[] {
-  const roots: JsonObject[] = [body];
-  for (const key of ['rate_limits', 'rateLimits', 'limits']) {
+/** Where a usage bucket was found: the body itself or one of its rate-limit objects. */
+export type UsageRoot = 'body' | 'rate_limits' | 'rateLimits' | 'limits';
+
+export interface UsageWindowMatch {
+  window: UsageWindow;
+  root: UsageRoot;
+}
+
+function rateLimitRoots(body: JsonObject): Array<[UsageRoot, JsonObject]> {
+  const roots: Array<[UsageRoot, JsonObject]> = [['body', body]];
+  for (const key of ['rate_limits', 'rateLimits', 'limits'] as const) {
     const value = body[key];
-    if (isObject(value)) roots.push(value);
+    if (isObject(value)) roots.push([key, value]);
   }
   return roots;
 }
@@ -340,15 +348,22 @@ export function parseUsage(
   const topLevelKeys = isObject(body) ? safeTopLevelKeys(body) : [];
   if (!isObject(body)) return { kind: 'unknown', status, topLevelKeys };
 
-  const windows: UsageWindow[] = [];
+  const windows = usageWindowMatches(body).map((match) => match.window);
+  return windows.length > 0 ? windows : { kind: 'unknown', status, topLevelKeys };
+}
+
+/** The gauges `parseUsage` reads from a 2xx body, each with the root it came from. */
+export function usageWindowMatches(body: unknown): UsageWindowMatch[] {
+  if (!isObject(body)) return [];
+  const matches: UsageWindowMatch[] = [];
   for (const bucket of ['primary', 'secondary'] as const) {
-    for (const root of rateLimitRoots(body)) {
-      const window = parseWindow(root, bucket);
+    for (const [root, object] of rateLimitRoots(body)) {
+      const window = parseWindow(object, bucket);
       if (window) {
-        windows.push(window);
+        matches.push({ window, root });
         break;
       }
     }
   }
-  return windows.length > 0 ? windows : { kind: 'unknown', status, topLevelKeys };
+  return matches;
 }

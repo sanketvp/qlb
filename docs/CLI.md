@@ -336,9 +336,16 @@ $ qlb usage probe kimi-coding --json --source pi-auth
 {"status":200,"source":"kimi-api","credentialSource":"pi-auth","keys":["usage","limits"]}
 ```
 
-`qlb usage probe kimi-coding --json` uses QLB's managed Kimi credential. Add `--source pi-auth` to instead use the `kimi-coding` entry from the configured `piAuthJsonPath` (including `--pi-auth-json-path`, `QLB_PI_AUTH_JSON_PATH`, or the config file). This mode is read-only: it never modifies Pi's `auth.json`. If that entry is missing, unreadable, the QLB placeholder, or has no non-empty `access` token, it makes no request, prints `status: null`, and exits `1`. It is accepted only for `kimi-coding`; `openai-codex` accepts only `qlb usage probe openai-codex --json`.
+`qlb usage probe kimi-coding --json` uses QLB's managed Kimi credential. Add `--source pi-auth` to instead use the `kimi-coding` entry from the configured `piAuthJsonPath` (including `--pi-auth-json-path`, `QLB_PI_AUTH_JSON_PATH`, or the config file). This mode is read-only: it never modifies Pi's `auth.json`. If that entry is missing, unreadable, the QLB placeholder, or has no non-empty `access` token, it makes no request, prints `status: null`, and exits `1`. It is accepted only for `kimi-coding`; `openai-codex` accepts `qlb usage probe openai-codex --json` and the evidence mode below.
 
 The probe deliberately never prints a credential, request headers, or a response body. Any completed provider response, including an HTTP error response, exits `0`, so callers must inspect `status`. Pi-auth mode exits `1` when credential selection or the request fails and its result has `status: null`; the default preserves its historical exit `0` in that case.
+
+`qlb usage probe openai-codex --json --evidence` (or `--evidence` alone for a text report) shows whether Codex's usage response parses a `primary` gauge. It makes the same read-only requests and writes nothing. It prints `status`, `source`, `keys`, the diagnostic's `endpoint`, `httpStatus`, `classification` and `fallbackAttempted`, `parsed: {primary, secondary}` and, per bucket, `{root, usedPct, clamped, resetAtPresent, windowMin}` or `"not parsed"`, all for the last HTTP response. `attempts` lists each HTTP request with its `endpoint`, `httpStatus` and a value-free `shape` of the response: allowlisted key names, `<other-1>`, `<other-2>`, … for any other key (numbered in key order within each object), type names (`string`, `number`, `boolean`, `null`) for scalars, `{array: <length>, items: [<first three shapes>]}` for arrays, and `empty`, `non-json` or `no-response` when there is no JSON body. `keys` uses the same placeholders. No response value, token, account id or email is printed, so the output can be pasted into an issue. It exits `0` only when `source` is `wham` or `codex-api` and `parsed.primary` is true; a primary that only a local rollout supplies exits `1`.
+
+```console
+$ qlb usage probe openai-codex --json --evidence
+{"status":200,"source":"wham","keys":["plan_type","rate_limits"],"endpoint":"wham","httpStatus":200,"classification":"provider-gauge","fallbackAttempted":false,"parsed":{"primary":true,"secondary":false},"buckets":{"primary":{"root":"rate_limits","usedPct":42,"clamped":false,"resetAtPresent":true,"windowMin":300},"secondary":"not parsed"},"attempts":[{"endpoint":"wham","httpStatus":200,"shape":{"plan_type":"string","rate_limits":{"primary":{"used_percent":"number","window_minutes":"number","resets_at":"number"}}}}]}
+```
 
 ## `qlb native-resync`
 

@@ -45,7 +45,7 @@ describe('usage probe command', () => {
     );
 
     assert.equal(code, 1);
-    assert.deepEqual(errors, ['qlb usage probe: expected openai-codex|kimi-coding --json [--source pi-auth (kimi-coding only)]']);
+    assert.deepEqual(errors, ['qlb usage probe: expected openai-codex|kimi-coding --json [--source pi-auth (kimi-coding only)], or openai-codex [--json] --evidence']);
   });
 
   it('uses the configured Pi auth path when executing --source pi-auth', async () => {
