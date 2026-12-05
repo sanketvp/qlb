@@ -301,10 +301,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       }
       if (!degraded) {
         try {
-          deps.store.observeClaudeLiveLogin({ accountId: active.accountId, wiped: isWipedOauthBlob(creds), ts: nowS * 1000 });
-        } catch {
-          // An unrecorded wipe leaves its episode open, so the next poll records it.
-        }
+          deps.store.recordClaudeWipeEpisode({ accountId: active.accountId, wiped: isWipedOauthBlob(creds), ts: nowS * 1000 });
+        } catch {}
       }
       const result = await fetchActiveUsage({
         ...deps.fetchActiveDeps, slots: deps.slots, store: deps.store, getUsage: deps.getUsage,

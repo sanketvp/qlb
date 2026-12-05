@@ -2862,8 +2862,7 @@ export class Store {
     }
   }
 
-  /** S69: one `wiped` relogin per contiguous wiped episode of the live Claude login; a readable login ends the episode. */
-  observeClaudeLiveLogin(input: { accountId: string; wiped: boolean; ts: number }): void {
+  recordClaudeWipeEpisode(input: { accountId: string; wiped: boolean; ts: number }): void {
     if (!input.wiped && this.getConfig(CLAUDE_WIPED_EPISODE_KEY) === null) return;
     this.runImmediate(() => {
       if (!input.wiped) {
@@ -2993,6 +2992,7 @@ export class Store {
         this.setOrDeleteConfig('auto.anthropic.leftHeadroom', input.decision.leftHeadroom);
         this.setOrDeleteConfig('auto.anthropic.leftRecoveryAt', input.decision.leftRecoveryAt);
         this.setOrDeleteConfig('auto.anthropic.leftTrigger', input.decision.leftTrigger);
+        this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
       }
       const switchId = this.recordSwitch({
         ts: input.now,
