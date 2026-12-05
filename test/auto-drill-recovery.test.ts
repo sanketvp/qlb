@@ -344,6 +344,18 @@ function injectBreakerRows(f: Fixture, store: Store, slots: ClaudeSlots, options
   });
 }
 
+/** Three genuine failovers just before `now`, then a live tick whose third unknown reading trips the breaker. */
+async function tripGenuineSuspension(store: Store, slots: ClaudeSlots, now: number): Promise<string | null> {
+  for (const offset of [3, 2, 1]) realFailover(store, now - offset);
+  freshReadings(store, now);
+  store.setConfig('auto.anthropic.unhealthyTicks', '2');
+  store.setConfig('auto.anthropic.healthAccount', 'active');
+  store.setConfig('auto.anthropic.healthTickAt', String(now));
+  const tripped = await anthropicTick({ store, slots, now: () => now, activeUsageUnknown: true });
+  assert.equal((tripped.decision as { reason: string }).reason, 'breaker');
+  return suspension(store);
+}
+
 function suspension(store: Store): string | null {
   const value = store.getConfig('auto.anthropic.suspendedUntil');
   return value === '' ? null : value;
@@ -1040,6 +1052,20 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     } finally { f.cleanup(); }
   });
 
+  it('P1c: a lifecycle that cannot be read right before the bootstrap skips it and reports drill-state-unknown', async () => {
+    const f = fresh();
+    f.machine.bootout = 'timeout';
+    f.machine.onLock = (name) => { if (name === 'auto.lock') sql(f.dbPath, 'DROP TABLE lifecycle'); };
+    try {
+      assert.equal(await begin(f), 1);
+      const out = lastJson(f);
+      assert.equal(out.code, 'drill-state-unknown');
+      assert.equal(out.refusal, 'bootout-timeout');
+      assert.deepEqual(out.agent, { state: 'unloaded' });
+      assert.equal(f.machine.count('bootstrap'), 0);
+    } finally { f.cleanup(); }
+  });
+
   it('P2: an expired pre-drill suspension is never put back, so a genuine failover recorded during the drill still counts', async () => {
     const f = fresh();
     const store = openStore(f.dbPath);
@@ -1081,15 +1107,29 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       const slots = seedAccounts(f, store, WALL0);
       await begun(f);
       await f.machine.sleep(MINUTE);
-      for (const offset of [3, 2, 1]) realFailover(store, f.machine.wall - offset);
-      freshReadings(store, f.machine.wall);
-      store.setConfig('auto.anthropic.unhealthyTicks', '2');
-      store.setConfig('auto.anthropic.healthAccount', 'active');
-      store.setConfig('auto.anthropic.healthTickAt', String(f.machine.wall));
-      const tripped = await anthropicTick({ store, slots, now: () => f.machine.wall, activeUsageUnknown: true });
-      assert.equal((tripped.decision as { reason: string }).reason, 'breaker');
-      const genuine = suspension(store);
+      const genuine = await tripGenuineSuspension(store, slots, f.machine.wall);
       assert.equal(genuine, String(f.machine.wall + 60 * MINUTE));
+      assert.equal(await abort(f), 0, f.stderr.join('\n'));
+      assert.equal(suspension(store), genuine);
+    } finally {
+      store.close();
+      f.cleanup();
+    }
+  });
+
+  it('P2c: a pre-drill suspension still in force never shortens a later one genuine failovers tripped during the drill', async () => {
+    const f = fresh();
+    const store = openStore(f.dbPath);
+    try {
+      const slots = seedAccounts(f, store, WALL0);
+      const preDrill = String(WALL0 + 30 * MINUTE);
+      store.setConfig('auto.anthropic.suspendedUntil', preDrill);
+      await begun(f);
+      await f.machine.sleep(MINUTE);
+      assert.equal(await runAutoCommand(['resume', 'anthropic', '--json'], f.ctx, f.deps()), 0);
+      await f.machine.sleep(MINUTE);
+      const genuine = await tripGenuineSuspension(store, slots, f.machine.wall);
+      assert.ok(Number(genuine) > Number(preDrill));
       assert.equal(await abort(f), 0, f.stderr.join('\n'));
       assert.equal(suspension(store), genuine);
     } finally {
@@ -1121,7 +1161,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       assert.equal(suspension(store), null);
       const injected = new DatabaseSync(f.dbPath, { readOnly: true });
       try {
-        assert.deepEqual(injected.prepare("SELECT COUNT(*) AS n FROM switch_log WHERE detail LIKE 'fault-injection:breaker-rows%'").get(), { n: 0 });
+        assert.equal((injected.prepare("SELECT COUNT(*) AS n FROM switch_log WHERE detail LIKE 'fault-injection:breaker-rows%'").get() as { n: number }).n, 0);
       } finally { injected.close(); }
     } finally {
       store.close();
