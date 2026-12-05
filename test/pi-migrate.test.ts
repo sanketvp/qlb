@@ -1464,6 +1464,24 @@ describe('Pi migration S58 credential-first barrier', () => {
     }
   });
 
+  it('takes a QLB lock whose recorded owner is dead only once it is older than the default 10 s', () => {
+    for (const { ageMs, enters } of [{ ageMs: 9_999, enters: false }, { ageMs: 10_000, enters: false }, { ageMs: 10_001, enters: true }]) {
+      const h = setup();
+      try {
+        const lock = `${h.paths.authJsonPath}.lock`;
+        const abandonedAt = Math.floor(Date.now() / 1_000) * 1_000;
+        mkdirSync(lock);
+        writeFileSync(join(lock, 'qlb-lock-owner.999999.dead'), '');
+        utimesSync(lock, new Date(abandonedAt), new Date(abandonedAt));
+        let entered = false;
+        try {
+          withPiAuthLock(h.paths.authJsonPath, () => { entered = true; }, { retries: 0, retryMs: 1, now: () => abandonedAt + ageMs });
+        } catch (error) { if ((error as { code?: unknown }).code !== 'pi-auth-locked') throw error; }
+        assert.equal(entered, enters, `${ageMs} ms old`);
+      } finally { h.cleanup(); }
+    }
+  });
+
   it('neither enters nor removes the lock Pi makes when Pi takes over the same stale lock mid-takeover, even on a reused inode', () => {
     const fs = require('node:fs') as Record<string, (...args: any[]) => any>;
     const mutators = ['rmdirSync', 'unlinkSync', 'writeFileSync', 'utimesSync', 'renameSync', 'rmSync'];
