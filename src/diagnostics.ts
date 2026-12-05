@@ -88,7 +88,8 @@ import { claudeVersionDriftCheck } from './checks/version-drift';
 import type { ClaudeVersionRunner } from './claude-version';
 import { codexSlotsCheck } from './checks/codex-slots';
 import { codexRefreshHoldCheck } from './checks/codex-refresh-hold';
-import { codexFirstSwitchCheck } from './checks/codex-first-switch';
+import { codexFirstSwitchDoctorCheck } from './checks/codex-first-switch';
+import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { codexStopLatchCheck } from './checks/codex-stop-latch';
 import { undoIncompleteCheck } from './checks/undo-incomplete';
 import { undoLineageMatchCheck } from './checks/undo-lineage-match';
@@ -978,7 +979,7 @@ export async function doctorQlb(
     claudeSlotsCheck(config.dbPath, phase),
     codexSlotsCheck(config.dbPath, phase),
     codexRefreshHoldCheck(config.dbPath, phase),
-    codexFirstSwitchCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
+    codexFirstSwitchDoctorCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now(), CODEX_SWITCH_COMMAND_ENABLED),
     codexStopLatchCheck(config.dbPath),
     undoIncompleteCheck(config.dbPath, lifecycle),
     await undoLineageMatchCheck(config.dbPath, lifecycle, options.keychain ?? platformKeychain, dirname(config.cswapSequencePath)),
