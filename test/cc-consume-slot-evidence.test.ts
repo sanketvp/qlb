@@ -68,6 +68,7 @@ describe('a Claude slot whose Keychain item is missing', () => {
     const result = await consumeClaudeSlotOrStash({
       ...f.deps,
       stashAdoption: async () => ({ kind: 'later' }),
+      loginExpired: () => false,
       withCredentialLocks: async (fn) => fn(),
     }, { accountId: ACCOUNT, snapshot: f.snapshot });
     assert.equal(result.kind, 'slot-removed');

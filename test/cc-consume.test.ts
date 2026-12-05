@@ -1039,6 +1039,7 @@ describe('Claude stash rescue with a redirected refresh (SAN-253)', () => {
         const result = await consumeClaudeSlotOrStash({
           ...deps,
           postRefresh: (request) => productionRequest({ ...request, url: server.url }),
+          loginExpired: () => false,
           stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
           withCredentialLocks: (fn) => fn(),
         }, { accountId: 'account-a', snapshot: credential('slot') });

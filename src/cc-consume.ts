@@ -37,6 +37,7 @@ export type ConsumeGateKind =
   | 'stash-unreadable'
   | 'slot-removed'
   | 'dead'
+  | 'login-expired'
   | 'systemic'
   | 'consume-gate-unpersisted';
 
@@ -305,7 +306,12 @@ export type StashAdoption =
   | { kind: 'later' | 'needs-owner' };
 
 export async function consumeClaudeSlotOrStash(
-  deps: ConsumeGateDeps & { stashAdoption: (credential: string) => Promise<StashAdoption>; withCredentialLocks: GateLock },
+  deps: ConsumeGateDeps & {
+    stashAdoption: (credential: string) => Promise<StashAdoption>;
+    withCredentialLocks: GateLock;
+    /** Whether the stored login date of the credential about to be spent passed with no refresh after it. */
+    loginExpired: (credential: string) => boolean;
+  },
   input: Pick<ConsumeClaudeSlotInput, 'accountId' | 'snapshot'>,
 ): Promise<ConsumeGateResult> {
   const consumeLock = deps.withConsumeLock ?? ((fn) => withClaudeConsumeLock(input.accountId, fn));
@@ -319,8 +325,9 @@ export async function consumeClaudeSlotOrStash(
       return spendClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld }, {
         ...input,
         postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
-        beforePost: async (_credential, consumedFp) => {
+        beforePost: async (credential, consumedFp) => {
           if (rejectedLineages.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
+          if (deps.loginExpired(credential)) return { kind: 'login-expired', consumedFp };
           return await loginUnchanged() ? null : { kind: 'busy', consumedFp };
         },
       });
@@ -328,8 +335,10 @@ export async function consumeClaudeSlotOrStash(
   try {
     let result = await spendClaudeSlot(deps, {
       ...input,
-      beforePost: async (credential, consumedFp) => deps.slots.identityAdopted(input.accountId, consumedFp)
-        ? { kind: 'busy', consumedFp, credential } : null,
+      beforePost: async (credential, consumedFp) => {
+        if (deps.loginExpired(credential)) return { kind: 'login-expired', consumedFp };
+        return deps.slots.identityAdopted(input.accountId, consumedFp) ? { kind: 'busy', consumedFp, credential } : null;
+      },
     });
     if (result.kind === 'busy' && result.credential !== undefined) {
       const adoption = await deps.stashAdoption(result.credential);

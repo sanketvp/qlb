@@ -129,7 +129,7 @@ function slotReadFailure(error: unknown): 'slot-removed' | 'slot-unreadable' {
 
 function isHardUsageFailure(status: string | null | undefined): boolean {
   return status === 'foreign-credential' || status === 'live-unattributed' || status === 'no-credentials'
-    || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'slot-removed' || status === 'relogin-needed'
+    || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'slot-removed' || status === 'relogin-needed' || status === 'login-expired'
     || status === 'consume-held' || status === 'refresh-held'
     || status === 'http-401' || status === 'http-403';
 }
@@ -363,6 +363,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
           const consumed = await consumeClaudeSlotOrStash({
             ...deps.consumeDeps, slots: deps.slots, now: () => nowS * 1000,
             stashAdoption: (stash) => stashAdoption(inactiveId, stash),
+            // Only Anthropic's answer strikes a login dead; a passed date only withholds the refresh.
+            loginExpired: (spend) => expiredClaudeLogin(spend, nowS * 1000, () => deps.store.latestClaudeRefreshAt(inactiveId)) !== null,
             withCredentialLocks: deps.fetchActiveDeps.withCredentialLocks ?? ((fn) => withClaudeCredentialLocks({
               configDir: (liveOptions.paths ?? claudePaths(liveOptions)).configHome, env: liveOptions.env,
             }, fn)),
@@ -377,7 +379,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
             record(inactiveId, previous, null, undefined, `consume-${consumed.kind}`, false, false, 3600);
             skipped = true;
           } else if (consumed.kind !== 'refreshed' && consumed.kind !== 'current') {
-            record(inactiveId, previous, null, undefined, consumed.kind === 'systemic' ? 'invalid_client' : `consume-${consumed.kind}`, false);
+            const status = consumed.kind === 'systemic' ? 'invalid_client' : consumed.kind === 'login-expired' ? 'login-expired' : `consume-${consumed.kind}`;
+            record(inactiveId, previous, null, undefined, status, false);
             skipped = true;
           } else {
             credential = consumed.credential ?? null;
