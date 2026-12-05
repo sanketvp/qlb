@@ -825,6 +825,27 @@ describe('CX7 qlb codex verify-l13 --status', () => {
     assert.deepEqual(report.session, { observation: 'unobserved', evidence: { status: 'unavailable', gaps: ['version-unpinned'] } });
   }));
 
+  it('--status says pane binding is unavailable in this build and that --begin refuses a-session-unbound', async () => {
+    const unbound = /pane binding is unavailable in this build.*--begin refuses a-session-unbound/;
+    const lastRefresh = T - 9 * DAY_MS;
+    const blackout = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(lastRefresh).toISOString() });
+    const long = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(T - 7 * DAY_MS).toISOString() });
+    for (const doc of [null, long, blackout]) {
+      await withRig(async (r) => {
+        if (doc !== null) writeFileSync(r.authPath, JSON.stringify(doc));
+        const report = await statusJson(r);
+        assert.equal(report.binding, 'unavailable-in-this-build');
+        assert.match(report.next, unbound);
+        assert.match(report.procedure.steps, unbound);
+        assert.doesNotMatch(report.next, /then (run )?--begin/);
+        r.out.length = 0;
+        assert.equal(await r.run(['--status']), 0);
+        assert.ok(r.out.includes('pane binding: unavailable-in-this-build; --begin refuses a-session-unbound'), r.out.join('\n'));
+        assert.match(r.out.at(-1)!, unbound);
+      });
+    }
+  });
+
   it('--status names the long procedure and its pane deadline when last_refresh + 8 d comes before the window', async () => withRig(async (r) => {
     const lastRefresh = T - 7 * DAY_MS;
     writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(lastRefresh).toISOString() })));
