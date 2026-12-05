@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -392,6 +392,58 @@ describe('qlb auto ready (T2a)', () => {
       assert.deepEqual(run.stdout, ['agent not ready: probe-failed (start-record-malformed)']);
     } finally { store.close(); h.close(); }
   });
+
+  it('a dangling store link at start never makes it ready, even after its target returns with a pre-start tick', async () => {
+    const h = harness();
+    const target = join(h.root, 'target.db');
+    const away = join(h.root, 'away.db');
+    const store = openStore(target);
+    try {
+      store.setConfig('auto.agentTick', JSON.stringify({ pid: P, seq: 7, at: START - 30_000 }));
+      store.close();
+      renameSync(target, away);
+      mkdirSync(dirname(h.config.dbPath), { recursive: true });
+      symlinkSync(target, h.config.dbPath);
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async () => {
+        if (existsSync(away)) renameSync(away, target);
+      });
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'probe-failed', reason: 'start-record-unreadable' }]);
+    } finally { h.close(); }
+  });
+
+  it('a dangling store link at start is not ready', async () => {
+    const h = harness();
+    try {
+      openStore(h.config.dbPath).close();
+      rmSync(h.config.dbPath);
+      symlinkSync(join(h.root, 'missing.db'), h.config.dbPath);
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'probe-failed', reason: 'start-record-unreadable' }]);
+    } finally { h.close(); }
+  });
+
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    it(`a missing store whose ${suffix} file exists at start never makes it ready, even after the store returns with a pre-start tick`, async () => {
+      const h = harness();
+      const away = join(h.root, 'away.db');
+      const sidecar = `${h.config.dbPath}${suffix}`;
+      const store = openStore(h.config.dbPath);
+      try {
+        store.setConfig('auto.agentTick', JSON.stringify({ pid: P, seq: 7, at: START - 30_000 }));
+        store.close();
+        renameSync(h.config.dbPath, away);
+        writeFileSync(sidecar, '');
+        const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async () => {
+          if (existsSync(away)) { rmSync(sidecar); renameSync(away, h.config.dbPath); }
+        });
+        assert.equal(run.code, 1);
+        assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'probe-failed', reason: 'start-record-unreadable' }]);
+        assert.match(run.stderr.join('\n'), new RegExp(`${suffix}\\b`));
+      } finally { h.close(); }
+    });
+  }
 
   it('a store that does not exist at start is ready on the agent\'s first tick', async () => {
     const h = harness();
