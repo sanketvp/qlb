@@ -8,6 +8,7 @@
 // Gate lock order is consume → switch; the switch lock is not reentrant.
 // Never acquire a consume lock while holding the switch lock.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, readdir, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
@@ -163,7 +164,8 @@ export async function withClaudeConsumeLock<T>(
 export class ClaudeSwitchLockLost extends Error {
   readonly code = 'claude-switch-lock-lost';
 
-  constructor(cause?: unknown) {
+  /** `wrote` is true when this holder had already landed a durable write. */
+  constructor(cause?: unknown, readonly wrote = false) {
     super('Another QLB process took over the Claude switch lock (switch-anthropic.lock), so this one stopped before its next write.', { cause });
     this.name = 'ClaudeSwitchLockLost';
   }
@@ -197,9 +199,26 @@ export class ClaudeSwitchWriteFence {
     this.writes += 1;
   };
 
+  /** Whether this holding lost its lock, counting a loss a wrapped method found inside itself. */
+  lostBy(error: unknown): boolean {
+    if (!this.lost && this.held && error instanceof ClaudeSwitchLockLost) this.lost = error;
+    return this.lost !== undefined;
+  }
+
   wrap<T extends object>(target: T, writes: readonly (keyof T & string)[]): T {
     return this.held ? checkedWrites(target, writes, this.beforeWrite) : target;
   }
+}
+
+const switchLockHolding = new AsyncLocalStorage<HeldClaudeSwitchLock>();
+
+/**
+ * Inside a withClaudeSwitchLock callback, throws ClaudeSwitchLockLost once
+ * another process owns the lock; elsewhere a no-op. For writes that follow a
+ * blocking read inside one call, such as a slot write's Keychain reads.
+ */
+export function assertSwitchLockStillHeld(): void {
+  switchLockHolding.getStore()?.assertHeld();
 }
 
 /**
@@ -217,15 +236,18 @@ export async function withClaudeSwitchLock<T>(
     stalenessMs: options.stalenessMs ?? CREDENTIALS_STALENESS_MS,
     // Opt into an owner token; assertHeld reports the loss to the holder.
     onCompromised: () => {},
-  }, (proper) => fn({
-    assertHeld: () => {
-      try {
-        proper.assertNotCompromised();
-      } catch (error) {
-        throw new ClaudeSwitchLockLost(error);
-      }
-    },
-  }));
+  }, (proper) => {
+    const held: HeldClaudeSwitchLock = {
+      assertHeld: () => {
+        try {
+          proper.assertNotCompromised();
+        } catch (error) {
+          throw new ClaudeSwitchLockLost(error);
+        }
+      },
+    };
+    return switchLockHolding.run(held, () => fn(held));
+  });
 }
 
 /** Options for QLB's lock around a live Codex auth.json attribution/publish flow. */
@@ -492,24 +514,24 @@ export async function withProperLockfile<T>(
     }
     return compromised;
   };
+  // Still the directory this holder created: the same dev:ino and, because Linux
+  // may immediately recycle a removed directory's dev/ino pair, its owner token
+  // and no other opt-in owner's token when it wrote one.
+  const ownsLockDir = (): boolean => {
+    try {
+      if (!sameLockIdentity(acquiredIdentity, lockIdentity(lockDir))) return false;
+      if (!acquiredOwnerToken) return true;
+      const entries = readdirSync(lockDir);
+      return entries.includes(acquiredOwnerToken)
+        && !entries.some((entry) => QLB_OWNER_TOKEN.test(entry) && entry !== acquiredOwnerToken);
+    } catch {
+      return false;
+    }
+  };
   const held: HeldProperLockfile = {
     assertNotCompromised: () => {
       if (compromised) throw compromised;
-      try {
-        if (!sameLockIdentity(acquiredIdentity, lockIdentity(lockDir))) throw markCompromised();
-        // Linux may immediately recycle a removed directory's dev/ino pair.
-        // A missing token or any other opt-in owner's token is compromised.
-        if (acquiredOwnerToken) {
-          const entries = readdirSync(lockDir);
-          if (!entries.includes(acquiredOwnerToken) ||
-            entries.some((entry) => QLB_OWNER_TOKEN.test(entry) && entry !== acquiredOwnerToken)) {
-            throw markCompromised();
-          }
-        }
-      } catch (error) {
-        if (error instanceof ProperLockfileCompromised) throw error;
-        throw markCompromised();
-      }
+      if (!ownsLockDir()) throw markCompromised();
     },
   };
 
@@ -529,10 +551,14 @@ export async function withProperLockfile<T>(
   } finally {
     clearInterval(timer);
     await touchInFlight;
-    // Release only the directory this holder created; a successor's stays.
-    try { held.assertNotCompromised(); } catch { /* reported below */ }
-    if (compromised) console.warn(`Lock ${lockDir} was removed or taken over while held; left it in place`);
-    else await releaseHeldLock(lockDir, acquiredOwnerToken);
+    // Release only the directory this holder created, even after a failed
+    // touch stopped its writes; a successor's stays.
+    if (ownsLockDir()) {
+      await releaseHeldLock(lockDir, acquiredOwnerToken);
+    } else {
+      markCompromised();
+      console.warn(`Lock ${lockDir} was removed or taken over while held; left it in place`);
+    }
   }
 }
 

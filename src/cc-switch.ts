@@ -28,7 +28,7 @@ import {
   writeLiveClaudeCredentials,
   type ClaudeCredentialsOptions,
 } from './cc-credentials';
-import { ClaudeCodeLockTimeout, ClaudeSwitchWriteFence, ProperLockfileCompromised, assertClaudeConfigLockHeld, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock, type HeldClaudeConfigLock, type HeldClaudeCredentialLocks } from './cc-locks';
+import { ClaudeCodeLockTimeout, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, ProperLockfileCompromised, assertClaudeConfigLockHeld, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock, type HeldClaudeConfigLock, type HeldClaudeCredentialLocks } from './cc-locks';
 import { claudePaths } from './cc-paths';
 import { consumeClaudeSlot, defaultStashTimestamp, type ConsumeGateDeps } from './cc-consume';
 import {
@@ -338,6 +338,7 @@ function isCrash(error: unknown): error is CrashSignal { return error instanceof
 export function classifySwitchError(error: unknown): string {
   if (isSecurityTimeout(error)) return 'keychain-timeout';
   if (error instanceof ClaudeCodeLockTimeout || error instanceof ProperLockfileCompromised) return 'lock-timeout';
+  if (error instanceof ClaudeSwitchLockLost) return 'lock-lost';
   if (error instanceof ClaudeConfigFileError) return 'config-write-failed';
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (message.includes('sqlite') || message.includes('database')) return 'sqlite-error';
@@ -815,9 +816,11 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
       }
         });
       } catch (error) {
-        if (!fence.lost) throw error;
+        if (!fence.lostBy(error)) throw error;
       }
-      return fence.lost ? switchLockLost(unfenced, input, attempt, fence.writes, state, options) : outcome!;
+      // An ok outcome committed before the loss; its cleanup names lock-lost.
+      if (!fence.lost || outcome?.outcome === 'ok') return outcome!;
+      return switchLockLost(unfenced, input, attempt, fence.writes, state, options);
     }, { home: deps.home, env: deps.env });
     if (result.outcome === 'ok') {
       if (result.steps?.cleanup.length) warn(deps, `Claude switch completed with cleanup warnings: ${result.steps.cleanup.join(', ')}`);

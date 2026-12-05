@@ -22,7 +22,7 @@ import {
 } from '../cswap-undo';
 import { claudePaths } from '../cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../cc-slots';
-import { CREDENTIALS_STALENESS_MS, withClaudeCredentialLocks, withClaudeSwitchLock } from '../cc-locks';
+import { CREDENTIALS_STALENESS_MS, ClaudeSwitchLockLost, withClaudeCredentialLocks, withClaudeSwitchLock } from '../cc-locks';
 import { cacheProfileVerdict, credentialLineage, liveIdentity, ProbeVerdictMemo, resyncUnderHeldLocks, type ResyncProfileResponse } from '../cc-resync';
 import { productionLaunchctlCswapAgent, productionTryAcquireLock, unavailableCswapAgent, type CswapAgent } from '../cswap-agent';
 import type { CredentialBackend } from '../credential-backends';
@@ -587,6 +587,10 @@ export async function runUndoCswapCommand(
     }
     if (error instanceof CswapUndoVerificationError) {
       ctx.stderr(`qlb undo cswap: verification failed for slot ${error.accountNumber}`);
+      return 1;
+    }
+    if (error instanceof ClaudeSwitchLockLost) {
+      ctx.stderr('qlb undo cswap: hand-back stopped: another QLB process took over the Claude switch lock; run qlb undo cswap --resume');
       return 1;
     }
     if (error instanceof CswapUndoActiveLoginError) {

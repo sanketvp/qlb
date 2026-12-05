@@ -5,6 +5,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
+import { assertSwitchLockStillHeld } from './cc-locks';
 import type { ClaudeSlotBackend } from './cc-slots';
 import { isCredentialNotFound } from './credential-backends';
 import { openStoreConnection, readOnlySchemaRefusal } from './store';
@@ -601,8 +602,14 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
       // Attribute any locked live rotation before exporting. If it cannot be
       // attributed, resyncActive fails closed rather than handing back a spent slot.
       if (live) await deps.resyncActive?.(active.accountId, live.credential);
+      // Each hand-back write under the switch lock stops once another QLB process owns it.
+      assertSwitchLockStillHeld();
       if (!await exportSlot(deps, active)) skipped += 1;
-      for (const path of encFor(active)) await deps.deleteEnc(path);
+      for (const path of encFor(active)) {
+        assertSwitchLockStillHeld();
+        await deps.deleteEnc(path);
+      }
+      assertSwitchLockStillHeld();
       await deps.setActiveAccountNumber?.(plan.activeAccountNumber, active.source === 'qlb-add' ? active : undefined);
     }));
   } else if (plan.activeAccountNumber !== null) {

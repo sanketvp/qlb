@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { ClaudeSwitchLockLost } from '../src/cc-locks';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
 import { claudeUnclaimedCheck } from '../src/checks/claude-unclaimed';
 import { runClaudeDiscardUnclaimedCommand } from '../src/commands/claude-discard-unclaimed';
@@ -483,5 +484,13 @@ describe('qlb claude discard-unclaimed command (H7)', () => {
       `discarded unclaimed Claude stash ${STASH}: its refresh token was already sent`,
       'ERR:qlb claude discard-unclaimed: unclaimed stash may be the live successor of this slot; use qlb claude restore-unclaimed',
     ]);
+  });
+
+  it('exits 1 with the rerun step when the switch lock is lost after the discard proof was written', async () => {
+    const output: string[] = [];
+    assert.equal(await runClaudeDiscardUnclaimedCommand([STASH, 'account-a'], context(output), {
+      discard: async () => { throw new ClaudeSwitchLockLost(undefined, true); },
+    }), 1);
+    assert.match(output.join('\n'), /^ERR:qlb claude discard-unclaimed: .*switch lock.* Run the same command again to finish the discard\.$/);
   });
 });

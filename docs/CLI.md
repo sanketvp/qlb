@@ -1168,7 +1168,7 @@ It refuses, and deletes nothing, when:
 - no proof holds. A newer `qlb claude add --replace` is not a proof: a new login does not revoke the old one;
 - a copy cannot be read, belongs to another account, or the slot does not exist.
 
-Before it deletes anything it appends a `stash-discard` row to `lineage_log` with the token's fingerprint, never the token. Doctor rows that clear on a later lineage change ignore that row. When `qlb claude restore-unclaimed` refuses with `unclaimed lineage mismatch`, it names this command for the same stash. If the index row outlives its body (a run stopped between the two deletes), a rerun removes the row. Exit codes: `0` discarded, `2` usage, `3` refused or failed.
+Before it deletes anything it appends a `stash-discard` row to `lineage_log` with the token's fingerprint, never the token. Doctor rows that clear on a later lineage change ignore that row. When `qlb claude restore-unclaimed` refuses with `unclaimed lineage mismatch`, it names this command for the same stash. If the index row outlives its body (a run stopped between the two deletes), a rerun removes the row. Exit codes: `0` discarded, `1` stopped part-way because another QLB process took over the switch lock after the `stash-discard` row was written (run the same command again), `2` usage, `3` refused or failed.
 
 ## `qlb setup`
 
