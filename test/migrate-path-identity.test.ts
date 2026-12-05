@@ -7,7 +7,7 @@ import { afterEach, describe, it, mock } from 'node:test';
 import { exitCodeForError, parseArgs, prepareCommandArgv, runMigrate } from '../src/app';
 import { config } from '../src/config';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { MigratePathError } from '../src/migrate-paths';
+import { MigratePathError, planMigratePath } from '../src/migrate-paths';
 import { createSingleGrantMigration, PI_POOL_STORE, stagingOwnerPath } from '../src/migration';
 import { legacyPiAuthBackupPath, piAuthBackupPath, piAuthBackupRoot } from '../src/pi-auth-backup';
 import { openStoreConnection } from '../src/store';
@@ -147,6 +147,32 @@ describe('TB-C12 (P7g-4): a changed durable path identity refuses before any wri
     assert.equal(a.f.store.getMigration('pi-xai')?.state, 'VALIDATED');
   });
 
+  it('a directory link re-pointed between stage and rehearse refuses rehearse before its probe', async () => {
+    const a = aliasedFixture();
+    assert.equal(await cli(a.f, ['migrate', 'stage', '--provider', 'xai', '--auth-json', a.auth, '--owner-file', a.owner]), 0);
+    const elsewhere = join(a.root, 'elsewhere');
+    cpSync(a.f.agentDir, elsewhere, { recursive: true });
+    rmSync(a.alias);
+    symlinkSync(elsewhere, a.alias);
+    const before = world(a);
+    const owner = planMigratePath(a.owner, { flag: '--owner-file', entryLeaf: true });
+    const pathPlan = {
+      owner,
+      ownerMapAuth: planMigratePath(join(dirname(owner.physical), 'auth.json'), { flag: 'owner-map auth.json' }),
+      native: planMigratePath(a.auth, { flag: '--auth-json' }),
+    };
+    const migration = createSingleGrantMigration(a.f.store, platformKeychain, 'xai', pathPlan.native.physical, owner.physical, 'xai', { pathPlan });
+    let probes = 0;
+
+    const error = await Promise.resolve()
+      .then(() => migration.rehearse(async () => { probes += 1; return { ok: true }; }))
+      .then(() => assert.fail('expected a refusal'), (caught: unknown) => caught as Error);
+    assert.match(error.message, IDENTITY_REFUSAL);
+    assert.equal(probes, 0);
+    assert.deepEqual(world(a), before);
+    assert.equal(a.f.store.getMigration('pi-xai')?.state, 'MIRRORED');
+  });
+
   it('the same physical paths continue the migration they recorded', async () => {
     const a = aliasedFixture();
     const physicalAgent = realpathSync(a.f.agentDir);
@@ -283,6 +309,19 @@ describe('TB-C13 (P7g-3, P7b5-39): migration executes only the prepared path pla
       assert.equal(readFileSync(lock, 'utf8'), 'not a lock\n');
     });
   }
+
+  it('stage refuses an unsafe derived entry before it takes any lock', async () => {
+    const a = aliasedFixture();
+    symlinkSync(join(protectedDir(), 'planted.json'), `${a.f.ownerPath}.xai.staging`);
+    const before = world(a);
+
+    const { result: error, locks } = await locksTaken(() => cliRefusal(a.f, [
+      'migrate', 'stage', '--provider', 'xai', '--auth-json', a.f.authJsonPath, '--owner-file', a.f.ownerPath,
+    ]));
+    assertPathRefusal(error, /symlinked derived entry/);
+    assert.deepEqual(locks, []);
+    assert.deepEqual(world(a), before);
+  });
 
   it('26 (adapted) migration writes never follow a planted temp name beside its targets', async () => {
     // Migration now publishes through fsutil's random O_EXCL temps; the old
