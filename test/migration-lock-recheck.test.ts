@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { describe, it, mock } from 'node:test';
@@ -23,7 +23,7 @@ import {
   type MigrationConfig,
 } from '../src/migration';
 import { piAuthBackupPath } from '../src/pi-auth-backup';
-import { PI_AUTH_LOCK_STALE_MS, withPiAuthLock } from '../src/pi-migrate';
+import { PI_AUTH_LOCK_STALE_MS, PiOwnerLegacyError, withPiAuthLock } from '../src/pi-migrate';
 import { isPiPlaceholder } from '../src/pi-placeholder';
 import { sharedSingleGrantCoords } from '../src/single-grant-ownership';
 import { openStore, openStoreConnection, type Store } from '../src/store';
@@ -490,8 +490,23 @@ async function legacyStaged(run: Run): Promise<void> {
   run.kc.setSync(qlbKeychainService('xai', ADAPTER_ACCOUNT_IDS.xai), ADAPTER_ACCOUNT_LABELS.xai, staged);
 }
 
-function writeV1PoolOwner(run: Run): void {
-  writeFileSync(run.ownerPath, JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'anthropic' }] }) + '\n', { mode: 0o600 });
+function writeV1PoolOwner(run: Run, providers: string[] = ['anthropic']): void {
+  writeFileSync(run.ownerPath, JSON.stringify({ owner: 'qlb', accounts: providers.map((provider) => ({ provider })) }) + '\n', { mode: 0o600 });
+}
+
+/** A pre-P7b8 cutover (v1 owner document, retired pool, no Pi auth state) whose rollback crashed after journaling its intent. */
+async function legacyRollbackCrashedAtS1(run: Run): Promise<void> {
+  writeV1PoolOwner(run);
+  renameSync(poolPath(run), preQlbPath(poolPath(run)));
+  run.f.store.upsertMigration(PI_POOL_STORE, 'QLB_OWNED', '{}');
+  crashAt(run, 'S1', (migration) => migration.rollback(), 'afterStep');
+}
+
+/** A v2 cutover that also carries a custom v1 document, whose rollback crashed after journaling its intent. */
+async function dualClaimRollbackCrashedAtS1(run: Run): Promise<void> {
+  await cutOver(run);
+  writeV1PoolOwner(run);
+  crashAt(run, 'S1', (migration) => migration.rollback(), 'afterStep');
 }
 
 const FLOWS: Flow[] = [
@@ -636,9 +651,14 @@ const FLOWS: Flow[] = [
       crashAt(run, 'S1', (migration) => migration.rollback(), 'afterStep');
     },
   },
+  { name: 'TB-C6 legacy v1 pool rollback continues after a crash at S1', provider: 'anthropic', command: 'rollback', prepare: legacyRollbackCrashedAtS1 },
+  { name: 'TB-C6 legacy v1 pool resume continues a rollback that crashed at S1', provider: 'anthropic', command: 'resume', prepare: legacyRollbackCrashedAtS1 },
+  { name: 'TB-C6 pool rollback of a dual claim continues after a crash at S1', provider: 'anthropic', command: 'rollback', customOwnerFile: true, prepare: dualClaimRollbackCrashedAtS1 },
+  { name: 'TB-C6 pool resume of a dual claim continues a rollback that crashed at S1', provider: 'anthropic', command: 'resume', customOwnerFile: true, prepare: dualClaimRollbackCrashedAtS1 },
+  { name: 'TB-C6 pool pre-commit rollback', provider: 'anthropic', command: 'rollback', prepare: rehearsed },
 ];
 
-interface Reference { writes: string[]; points: ArmPoint[]; end: unknown }
+interface Reference { writes: string[]; unlocked: string[]; points: ArmPoint[]; end: unknown }
 
 async function reference(flow: Flow): Promise<Reference> {
   const run = await prepare(flow);
@@ -652,7 +672,8 @@ async function reference(flow: Flow): Promise<Reference> {
     }
     const writes = trace.all.filter((event) => event.kind === 'write')
       .map((event) => `${event.what}${event.locks.length > 0 ? ` [${event.locks.map((lock) => relative(run.root, lock)).join(', ')}]` : ''}`);
-    return { writes, points: trace.armPoints(), end: project(run) };
+    const unlocked = trace.all.filter((event) => event.kind === 'write' && event.locks.length === 0).map((event) => event.what);
+    return { writes, unlocked, points: trace.armPoints(), end: project(run) };
   } finally {
     run.close();
   }
@@ -698,6 +719,7 @@ describe('P7a-rb: a lost Pi lock stops a migration before its next write', () =>
       const ref = await reference(flow);
       t.diagnostic(`writes: ${ref.writes.join(' -> ')}`);
       assert.ok(ref.points.length > 0, 'the flow writes under a Pi lock');
+      if (flow.provider === 'anthropic') assert.deepEqual(ref.unlocked, [], 'TB-C6: every pool write lands while Pi\'s auth lock is held');
       let cases = 0;
       for (const point of ref.points) {
         for (let lockIndex = 0; lockIndex < point.locks.length; lockIndex += 1) {
@@ -709,6 +731,69 @@ describe('P7a-rb: a lost Pi lock stops a migration before its next write', () =>
       }
       t.diagnostic(`${cases} takeover cases`);
     });
+  }
+});
+
+describe('TB-C6: a resumed pool rollback holds Pi\'s auth lock and refuses a foreign claim before any write', () => {
+  const RESUMED = [
+    { shape: 'legacy v1 document only', customOwnerFile: undefined, prepare: legacyRollbackCrashedAtS1 },
+    { shape: 'v2 entry and custom v1 document', customOwnerFile: true as const, prepare: dualClaimRollbackCrashedAtS1 },
+  ];
+
+  for (const command of ['rollback', 'resume'] as const) {
+    it(`${command}: the legacy v1 document is re-read and unlinked within one hold of Pi's auth lock`, async () => {
+      const run = await prepare({ name: 'spy', provider: 'anthropic', command, prepare: legacyRollbackCrashedAtS1 });
+      try {
+        const lock = `${run.f.authJsonPath}${LOCK_SUFFIX}`;
+        const holder = (): string | null => {
+          if (!existsSync(lock)) return null;
+          return readdirSync(lock).find((name) => name.startsWith(OWN_RECORD)) ?? null;
+        };
+        const events: Array<{ op: 'read' | 'unlink'; holder: string | null }> = [];
+        const read = fs.readFileSync;
+        const rm = fs.rmSync;
+        const spies = [
+          mock.method(fs, 'readFileSync', ((path: string, options?: unknown) => {
+            if (String(path) === run.ownerPath) events.push({ op: 'read', holder: holder() });
+            return read(path, options as never);
+          }) as never),
+          mock.method(fs, 'rmSync', ((path: string, options?: object) => {
+            if (String(path) === run.ownerPath) events.push({ op: 'unlink', holder: holder() });
+            return rm(path, options);
+          }) as never),
+        ];
+        try {
+          runCommand(run.migration(), command);
+        } finally {
+          for (const spy of spies) spy.mock.restore();
+        }
+        const unlink = events.findIndex((event) => event.op === 'unlink');
+        assert.ok(unlink > 0, `the v1 document is read, then unlinked: ${JSON.stringify(events)}`);
+        assert.ok(events[unlink]!.holder, 'the unlink happens while this run holds Pi\'s auth lock');
+        assert.equal(events[unlink - 1]!.op, 'read');
+        assert.equal(events[unlink - 1]!.holder, events[unlink]!.holder, 'the re-read and the unlink share one lock hold');
+        assert.equal(existsSync(run.ownerPath), false);
+        assert.equal(run.f.store.getMigration(PI_POOL_STORE)?.state, 'VALIDATED');
+      } finally {
+        run.close();
+      }
+    });
+
+    for (const { shape, customOwnerFile, prepare: crashed } of RESUMED) {
+      it(`${command}: a foreign claim added after a crash at S1 (${shape}) refuses with exit 3 and changes nothing`, async () => {
+        const run = await prepare({ name: 'foreign', provider: 'anthropic', command, customOwnerFile, prepare: crashed });
+        try {
+          writeV1PoolOwner(run, ['anthropic', 'xai']);
+          const before = world(run);
+          assert.throws(() => runCommand(run.migration(), command), (error: unknown) => error instanceof PiOwnerLegacyError
+            && exitCodeForError(error) === 3 && /also claims xai/.test(error.message));
+          assert.deepEqual(world(run), before, 'auth.json, owner documents, pool file, both extension dirs and the journal are byte-identical');
+          assert.equal(existsSync(`${run.f.authJsonPath}${LOCK_SUFFIX}`), false, 'the lock is released');
+        } finally {
+          run.close();
+        }
+      });
+    }
   }
 });
 
