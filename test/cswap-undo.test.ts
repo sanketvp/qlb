@@ -140,7 +140,7 @@ function snapshot(path: string, relative = ''): Map<string, Buffer> {
 }
 
 async function dryRun(f: Fixture): Promise<number> {
-  return runUndoCswapCommand(['--dry-run', '--json'], context(f), { keychain: f.keychain, backupDir: f.backup });
+  return runUndoCswapCommand(['--dry-run', '--json'], context(f), { keychain: f.keychain, backupDir: f.backup, validateActiveSequence: async () => undefined });
 }
 
 function close(f: Fixture): void {

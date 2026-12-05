@@ -14,6 +14,7 @@ import {
   executeHandBack,
   planHandBack,
   readPlanState,
+  validatePlannedActiveSequence,
   type ExecuteHandBackDependencies,
   type HandBackPlan,
   type HandBackSlotPlan,
@@ -484,9 +485,11 @@ export async function runUndoCswapCommand(
     readSlotCredential: (accountId) => keychain.get(`qlb:anthropic:${accountId}`, 'qlb'),
     qlbAddArtifacts,
   };
+  const validateActiveSequence = dependencies.validateActiveSequence ?? cswapValidateActiveSequence(ctx.config.cswapSequencePath);
   try {
     if (options.dryRun) {
       const plan = await (dependencies.plan ?? planHandBack)(base);
+      await validatePlannedActiveSequence(validateActiveSequence, plan);
       if (options.recordDrill) {
         const store = openStore(ctx.config.dbPath);
         let admissionRefusal: string | null = null;
@@ -564,7 +567,7 @@ export async function runUndoCswapCommand(
       )),
       readBack: dependencies.readBack ?? defaultReadBack(base.backupDir, keychain as ExecuteHandBackDependencies['keychain']),
       qlbAddArtifacts,
-      validateActiveSequence: dependencies.validateActiveSequence ?? cswapValidateActiveSequence(ctx.config.cswapSequencePath),
+      validateActiveSequence,
       setActiveAccountNumber: dependencies.setActiveAccountNumber ?? cswapSetActiveAccountNumber(ctx.config.cswapSequencePath),
     }, options.resume);
     const finished = await finishHandBack(ctx, dependencies, now());

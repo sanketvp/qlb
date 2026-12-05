@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { productionTryAcquireLock } from './cswap-agent';
 import {
   CswapUndoSequenceError,
+  refuseConflict,
   sameCswapAccount,
   type CswapArtifactState,
   type ExecuteHandBackDependencies,
@@ -55,11 +56,12 @@ export function cswapValidateActiveSequence(sequencePath: string): ExecuteHandBa
 }
 
 export function cswapSetActiveAccountNumber(sequencePath: string): ExecuteHandBackDependencies['setActiveAccountNumber'] {
-  return async (accountNumber) => {
+  return async (accountNumber, expected) => {
     if (accountNumber === null) return;
     requireAccount(readSequence(sequencePath), accountNumber);
     await updateSequence(sequencePath, (current) => {
       requireAccount(current, accountNumber);
+      if (expected) refuseConflict(expected, 'sequence-member-conflict', memberState(current, expected));
       return current.activeAccountNumber === accountNumber ? null : { ...current, activeAccountNumber: accountNumber };
     });
   };

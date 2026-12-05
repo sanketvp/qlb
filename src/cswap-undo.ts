@@ -270,10 +270,16 @@ async function optionalCswapCredential(
   }
 }
 
+/**
+ * C-swap names a fallback by number and email. An imported slot's number is its
+ * own C-swap number, so every fallback there is its own; a qlb-add slot's number
+ * may still hold another account's fallback, so only `exactEmail`'s file is its own.
+ */
 function encryptedCredentials(
   listCredentials: (path: string) => string[],
   backupDir: string,
   accountNumber: number,
+  exactEmail: string | null,
 ): string[] {
   const directory = join(backupDir, 'credentials');
   let names: string[];
@@ -289,7 +295,7 @@ function encryptedCredentials(
       // Names from a directory are untrusted input. Do not turn a terminal
       // escape/control character into either output or a deletion path.
       if (/[\x00-\x1f\x7f]/.test(name)) throw new Error('C-swap encrypted credential name is invalid');
-      return name.startsWith(prefix) && name.endsWith('.enc');
+      return exactEmail === null ? name.startsWith(prefix) && name.endsWith('.enc') : name === `${prefix}${exactEmail}.enc`;
     })
     .sort()
     .map((name) => join(directory, name));
@@ -391,7 +397,7 @@ export async function planHandBack(deps: PlanHandBackDependencies): Promise<Hand
     } else {
       plans.push({ ...fields, action: destinationState === 'match' ? 'noop' : 'update' });
     }
-    deleteEnc.push(...encryptedCredentials(listCredentials, deps.backupDir, accountNumber));
+    deleteEnc.push(...encryptedCredentials(listCredentials, deps.backupDir, accountNumber, added ? email : null));
   }
 
   return {
@@ -439,8 +445,11 @@ export interface ExecuteHandBackDependencies extends PlanHandBackDependencies {
   qlbAddArtifacts: QlbAddArtifacts;
   /** Refuses a missing or malformed C-swap sequence before any hand-back write. */
   validateActiveSequence?: (accountNumber: number | null, options?: { memberPlanned: boolean }) => Promise<void>;
-  /** Validates and atomically advances C-swap's activeAccountNumber. */
-  setActiveAccountNumber?: (accountNumber: number | null) => Promise<void>;
+  /**
+   * Validates and atomically advances C-swap's activeAccountNumber. For a qlb-add
+   * active slot, the member at that number must still be `expected`'s account.
+   */
+  setActiveAccountNumber?: (accountNumber: number | null, expected?: QlbAddTarget) => Promise<void>;
 }
 
 export interface HandBackResult {
@@ -461,7 +470,7 @@ async function writeSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPl
   return true;
 }
 
-function refuseConflict(
+export function refuseConflict(
   slot: Pick<QlbAddTarget, 'accountNumber' | 'email'>,
   code: 'qlb-add-config-conflict' | 'sequence-member-conflict',
   state: CswapArtifactState,
@@ -505,6 +514,17 @@ async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan)
   }
 }
 
+/** The plan's own active-sequence check, which a dry run must pass exactly as a real run does. */
+export async function validatePlannedActiveSequence(
+  validate: ExecuteHandBackDependencies['validateActiveSequence'],
+  plan: HandBackPlan,
+): Promise<void> {
+  await validate?.(plan.activeAccountNumber, {
+    memberPlanned: plan.slots.some((slot) => slot.source === 'qlb-add'
+      && slot.accountNumber === plan.activeAccountNumber && slot.writes.includes('member')),
+  });
+}
+
 async function waitForDrain(deps: ExecuteHandBackDependencies): Promise<void> {
   const deadline = deps.now() + 60_000;
   for (;;) {
@@ -540,10 +560,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
   // Resume repeats these checks only after the agent is stopped and the drain
   // has cleared; the plan always obtains fresh readonly state.
   const plan = await (deps.plan ?? (() => planHandBack(deps)))();
-  await deps.validateActiveSequence?.(plan.activeAccountNumber, {
-    memberPlanned: plan.slots.some((slot) => slot.source === 'qlb-add'
-      && slot.accountNumber === plan.activeAccountNumber && slot.writes.includes('member')),
-  });
+  await validatePlannedActiveSequence(deps.validateActiveSequence, plan);
   const stash = await deps.pendingStash();
   if (stash !== null) throw new CswapUndoPendingStashError(stash);
   await refuseQlbAddConflicts(deps, plan);
@@ -568,7 +585,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
       if (live) await deps.resyncActive?.(active.accountId, live.credential);
       if (!await exportSlot(deps, active)) skipped += 1;
       for (const path of encFor(active)) await deps.deleteEnc(path);
-      await deps.setActiveAccountNumber?.(plan.activeAccountNumber);
+      await deps.setActiveAccountNumber?.(plan.activeAccountNumber, active.source === 'qlb-add' ? active : undefined);
     }));
   } else if (plan.activeAccountNumber !== null) {
     // A dead active slot has no export row, but C-swap must still receive its
