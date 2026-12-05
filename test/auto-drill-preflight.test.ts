@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -108,7 +108,7 @@ interface Fixture {
   cleanup(): void;
 }
 
-interface Account { id: string; pct?: number; ageMs?: number; config?: string; buckets?: Record<string, number> }
+interface Account { id: string; pct?: number; ageMs?: number; resetInMs?: number; config?: string; buckets?: Record<string, number> }
 
 /**
  * A cutover with the active account `a0` and peers, every reading fresh. Peers are scheduled not due, so an injected
@@ -135,7 +135,8 @@ function fixture(peers: Account[] = [{ id: 'c1', pct: 10 }], active: Account = {
     for (const account of [active, ...peers]) {
       const fetchedAt = WALL0 - (account.ageMs ?? MINUTE);
       for (const [label, usedPct] of Object.entries(account.buckets ?? (account.pct === undefined ? {} : { '5h': account.pct }))) {
-        store.upsertSnapshot(account.id, label, { usedPct, fetchedAt, source: 'provider-poll', confidence: 'authoritative' });
+        store.upsertSnapshot(account.id, label, { usedPct, fetchedAt, source: 'provider-poll', confidence: 'authoritative',
+          ...(account.resetInMs === undefined ? {} : { resetAt: WALL0 + account.resetInMs }) });
       }
     }
     const nowS = Math.floor(WALL0 / 1000);
@@ -411,6 +412,22 @@ describe('qlb auto drill-begin failover preflight (T2c)', () => {
     try { await assertRefused(peer, 'a', 'target-invalid'); } finally { peer.cleanup(); }
     const rollback = fixture([{ id: 'c1', pct: 10 }], { id: 'a0', pct: 20, config: oauthConfig('a0', 'account_id') });
     try { await assertRefused(rollback, 'b', 'rollback-target-unusable'); } finally { rollback.cleanup(); }
+  });
+
+  it('a target that changes within the 120 s margin refuses target-changes, as the injected ticks could switch to either', async () => {
+    const f = fixture([{ id: 'c1', pct: 5, resetInMs: MINUTE }, { id: 'c2', pct: 40 }]);
+    try { await assertRefused(f, 'a', 'target-changes'); } finally { f.cleanup(); }
+  });
+
+  it('--check with no store refuses no-store and creates nothing', async () => {
+    const f = fixture();
+    try {
+      rmSync(f.dbPath);
+      const checked = await check(f, false);
+      assert.equal(checked.code, 3);
+      assert.deepEqual(checked.json, { ok: false, code: 'no-store' });
+      assert.equal(existsSync(f.dbPath), false);
+    } finally { f.cleanup(); }
   });
 
   it('a usage error names --check', async () => {
