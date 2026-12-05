@@ -161,7 +161,14 @@ qlb migrate status --provider "$p" --json | jq -e '.state == "QLB_OWNED" and .ow
 
 Expect exit 0, then `true`.
 
-If commit says `native entry changed since stage; re-run stage`, Pi refreshed its login after stage. Do not run stage over the item. Roll back as for an expired token in [Step 4: Rehearse](#step-4-rehearse), run the [before-commit end-state check](#end-state-before-commit), then repeat from the [destination check](#destination-keychain-item).
+If commit says `native entry changed since stage; re-run stage`, do not run stage over the item. Commit also says this when Pi's entry for the provider is gone or has no refresh token, and a rollback before commit deletes `qlb:<provider>:default` without reading Pi's `auth.json`. Check whether Pi still holds a login. The command prints only `true` or `false`, never the login:
+
+```sh
+jq -e --arg p "$p" '.[$p].refresh | type == "string" and length > 0' ~/.pi/agent/auth.json
+```
+
+- `true`: Pi refreshed its login after stage. Roll back as for an expired token in [Step 4: Rehearse](#step-4-rehearse), run the [before-commit end-state check](#end-state-before-commit), then repeat from the [destination check](#destination-keychain-item).
+- Any other result, `false` or an error included, is a stop. Do not roll back and do not run stage. The item `qlb:<provider>:default` holds the only copy of the login. Keep Pi drained and leave everything as it is. The build that adds the stage guard handles this state, so wait for it. Bring the commit message and this result to the owner.
 
 ### Step 6: Smoke
 
@@ -216,7 +223,7 @@ Expect `exit 3`, then `refused-ok`. With no terminal on stdin, stdout or stderr,
 Stop the sitting at the first check that does not give the expected result.
 
 - **Before stage:** nothing to roll back. Reopen Pi sessions.
-- **After stage, before commit:** roll back. The provider stays on Pi's own login.
+- **After stage, before commit:** roll back. The provider stays on Pi's own login. The one exception is the stop in [Step 5: Commit](#step-5-commit) when Pi no longer holds a login. Do not roll back there.
 - **After commit:** roll back unless the failed check is the step 8 doctor test with an unrelated FAIL. In that case leave the provider owned and bring the FAIL to the owner.
 
 Do not retry a failed step more than once in one sitting. The next attempt is a new sitting on another day.

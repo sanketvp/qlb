@@ -16,12 +16,14 @@ import { discoverCommands, resolveCommand } from '../src/registry';
 import { openStore } from '../src/store';
 import {
   DRILL_PROVIDERS,
+  PLACEHOLDER,
   ROLLBACK_SCENARIOS,
   createDrillFixture,
   cutOver,
   dropQlbRestoreSources,
   gate,
   nativeGrant,
+  readJson,
   refusal,
   stageAndRehearse,
   statusJson,
@@ -512,6 +514,60 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
         fx.close();
         fx = createDrillFixture();
         assert.equal(goesOn(provider), true, `${provider}: never staged`);
+      }
+    });
+
+    it('a commit drift rolls back only while Pi holds a login, because a pre-commit rollback deletes the staged item unread', async () => {
+      const message = 'native entry changed since stage; re-run stage';
+      const body = section('Step 5: Commit');
+      assert.ok(body.includes(`If commit says \`${message}\``));
+      const checks = shLines(body).filter((line) => line.startsWith('jq '));
+      assert.equal(checks.length, 1);
+      const outcomes = body.split('\n').filter((line) => line.startsWith('- '));
+      const rollsBack = (line: string): boolean => /\bRoll back\b/.test(line) && !/\bDo not roll back\b/.test(line);
+      assert.deepEqual(outcomes.filter(rollsBack).map((line) => line.slice(0, 9)), ['- `true`:'], 'only `true` rolls back');
+      const otherwise = outcomes.filter((line) => line.startsWith('- Any other result'));
+      assert.equal(otherwise.length, 1);
+      const runbookBranch = (provider: OAuthProvider): string => {
+        const [words] = shellSegments(checks[0]!, { p: provider }).map(command);
+        assert.equal(words!.at(-1), '~/.pi/agent/auth.json');
+        const result = spawnSync('jq', [...words!.slice(1, -1), fx.authJsonPath], { encoding: 'utf8' });
+        const printed = result.stdout.trim();
+        return outcomes.find((line) => result.status === 0 && line.startsWith(`- \`${printed}\`:`)) ?? otherwise[0]!;
+      };
+      const login = (provider: OAuthProvider): unknown => (readJson(fx.authJsonPath)[provider] as { refresh?: unknown } | undefined)?.refresh;
+      const { refresh: _dropped, ...noRefresh } = nativeGrant('xai');
+      const drifts: Array<{ name: string; entry: (provider: OAuthProvider) => unknown; stop: boolean }> = [
+        { name: 'Pi refreshed its login', entry: (provider) => nativeGrant(provider, 'refreshed'), stop: false },
+        { name: 'entry removed', entry: () => undefined, stop: true },
+        { name: 'refresh removed', entry: () => noRefresh, stop: true },
+        { name: 'placeholder', entry: () => PLACEHOLDER, stop: true },
+      ];
+      for (const provider of ['xai', 'kimi-coding'] as const) {
+        for (const drift of drifts) {
+          const label = `${provider} / ${drift.name}`;
+          fx.close();
+          fx = createDrillFixture();
+          await stageAndRehearse(fx.migration(provider));
+          const staged = qlbItem(provider);
+          assert.notEqual(staged, null, label);
+          writeAuthEntry(fx, provider, drift.entry(provider));
+          assert.equal(refusal(() => fx.migration(provider).commit()).message, message, label);
+
+          const branchText = runbookBranch(provider);
+          assert.equal(!rollsBack(branchText), drift.stop, `${label}: ${branchText}`);
+          if (rollsBack(branchText)) fx.migration(provider).rollback();
+          if (!drift.stop) {
+            assert.equal(login(provider), `${provider}-refreshed-refresh`, `${label}: Pi keeps the login the rollback relies on`);
+            continue;
+          }
+          assert.equal(qlbItem(provider), staged, `${label}: the stop leaves the staged item in place`);
+          // The stop is load-bearing on today's code: a rollback here deletes
+          // the only copy of the grant.
+          fx.migration(provider).rollback();
+          assert.equal(qlbItem(provider), null, `${label}: rollback deleted the staged item`);
+          assert.ok(!(typeof login(provider) === 'string' && login(provider) !== ''), `${label}: Pi holds no login either`);
+        }
       }
     });
 
