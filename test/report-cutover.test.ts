@@ -1166,3 +1166,178 @@ test('T4a-7: the finalize raises cutover.rowFloor to max(now, end + 1) and never
     } finally { subject.close(); }
   }
 });
+
+const GEN1_START = NOW - 8 * DAY;
+const GEN1_END = GEN1_START + 7 * DAY;
+const REPLACED_GEN0 = {
+  lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: WINDOW_END, extendedAt: null, drillBeganAt: null, drillDoneAt: null,
+  outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt: GEN1_START, note: 'a relogin nobody typed',
+};
+
+/** What a remeasure leaves behind (T4d writes it); `history` null leaves the key absent, a string is stored verbatim. */
+function remeasure(subject: ReturnType<typeof fixture>, history: unknown = [REPLACED_GEN0], windowEnd = GEN1_END, extendedAt: number | null = null): void {
+  const db = new DatabaseSync(subject.dbPath);
+  try {
+    if (history !== null) {
+      db.prepare(`INSERT INTO config (key, value) VALUES ('cutover.remeasures', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+        .run(typeof history === 'string' ? history : JSON.stringify(history));
+    }
+    db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = ?').run(windowEnd, extendedAt);
+  } finally { db.close(); }
+}
+
+function reportRow(report: { rows: CutoverReportRowJson[] }, name: string): CutoverReportRowJson | undefined {
+  return report.rows.find((value) => value.name === name);
+}
+type CutoverReportRowJson = { group: string; name: string; status: string; code?: string; message: string };
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+test('T4b-1..5: a generation-1 report counts only the new window, extends from its start and lists the replaced window as INFO', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true, drill: true });
+    const db = new DatabaseSync(subject.dbPath);
+    try {
+      const replaced = CUTOVER_AT + DAY;
+      db.prepare(`INSERT INTO relogin_events (ts, provider, kind, detail, evidence)
+        VALUES (?, 'anthropic', 'external-login', 'sha256:1111111111111111', 'login-expiry-jump')`).run(replaced);
+      db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', 'x', 'failover', 'failed', 0)`).run(replaced);
+      db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '["slot-dead"]')`).run(replaced);
+      db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(GEN1_START + 1);
+    } finally { db.close(); }
+    remeasure(subject);
+    assert.equal(await run(subject), 1);
+    const report = JSON.parse(subject.output[0]!) as { lifecycle: unknown; rows: CutoverReportRowJson[] };
+    assert.deepEqual(report.lifecycle, {
+      id: 1, state: 'cutover', cutoverAt: CUTOVER_AT, generation: 1, start: GEN1_START, windowEnd: GEN1_START + 14 * DAY, extendedAt: NOW,
+    });
+    for (const name of ['AC19:anthropic-switches', 'AC21:dead-slots', 'AC18:relogins']) assert.equal(reportRow(report, name)?.status, 'PASS', name);
+    assert.deepEqual(reportRow(report, 'AC21:health-log'), { group: 'correctness', name: 'AC21:health-log', status: 'PASS', message: '1 health log row(s) in cutover window' });
+    const coverage = reportRow(report, 'anthropic:automatic-switches')!;
+    assert.deepEqual([coverage.status, coverage.message.split(' ')[0]], ['EXTEND', '0/10']);
+    assert.deepEqual([reportRow(report, 'drill:four-facts')?.status, reportRow(report, 'drill:four-facts')?.code], ['FAIL', 'drill-not-recorded']);
+    for (const name of ['codex:L13-switch', 'pi:anthropic', 'pi:openrouter']) assert.equal(reportRow(report, name)?.status, 'DEFERRED', name);
+    assert.deepEqual(reportRow(report, 'history:window-0'), {
+      group: 'history', name: 'history:window-0', status: 'INFO',
+      message: `window 0 ${iso(CUTOVER_AT)} to ${iso(WINDOW_END)}, replaced at ${iso(GEN1_START)}; failing: AC18:relogins`,
+    });
+    assert.deepEqual(lifecycleRow(subject), { window_end: GEN1_START + 14 * DAY, extended_at: NOW });
+    assert.deepEqual(lastOutcome(subject), {
+      lifecycleId: 1, generation: 1, start: GEN1_START, end: GEN1_END, outcome: 'EXTEND',
+      windowFailing: ['drill:four-facts'], receiptFailing: [], at: NOW,
+    });
+  } finally { subject.close(); }
+});
+
+test('T4b-1: a generation-1 window passes on its own rows, and only a marker bound to generation 1 counts as the undo fact', async () => {
+  const cases: Array<[number, number]> = [[1, 0], [0, 1]];
+  for (const [markerGeneration, exit] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true });
+      remeasure(subject);
+      const db = new DatabaseSync(subject.dbPath);
+      try {
+        db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(GEN1_START + 1);
+        for (let index = 0; index < 10; index++) {
+          db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`)
+            .run(GEN1_START + 2 + index, `g1-${index}`);
+        }
+      } finally { db.close(); }
+      seedDrillAttempt(subject, {
+        beganAt: GEN1_START + 1_000, doneAt: GEN1_START + 3_000, markerAt: GEN1_START + 2_000,
+        facts: { 'usage-5xx': GEN1_START + 2_000, 'fail-step-8': GEN1_START + 2_000, 'breaker-rows': GEN1_START + 2_000 },
+        marker: (id, ts) => `${id}:${markerGeneration}:attempt-1:${ts}`,
+      });
+      assert.equal(await run(subject), exit, `marker generation ${markerGeneration}`);
+      const report = JSON.parse(subject.output[0]!) as { ok: boolean; rows: CutoverReportRowJson[] };
+      assert.equal(reportRow(report, 'history:window-0')?.status, 'INFO');
+      const drill = reportRow(report, 'drill:four-facts')!;
+      if (markerGeneration === 1) {
+        assert.equal(report.ok, true);
+        assert.equal(drill.status, 'PASS');
+      } else {
+        assert.deepEqual([drill.status, drill.message], ['FAIL', 'missing fire-drill facts: undo-dry-run']);
+      }
+    } finally { subject.close(); }
+  }
+});
+
+test('T4b: the text header prints the generation and its start', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true });
+    remeasure(subject);
+    assert.equal(await runText(subject), 1);
+    assert.match(subject.output[0]!, new RegExp(`^lifecycle cutoverAt=${iso(CUTOVER_AT)} generation=1 start=${iso(GEN1_START)} windowEnd=`));
+    assert.equal(subject.output.some((line) => line.startsWith('INFO history history:window-0: window 0 ')), true);
+  } finally { subject.close(); }
+});
+
+test('T4b-6/7: a history the lifecycle row does not support refuses window-state-invalid and publishes nothing', async () => {
+  const cases: Array<[string, unknown, number?, (number | null)?]> = [
+    ['a generation out of order', [{ ...REPLACED_GEN0, generation: 1 }]],
+    ['a generation-0 start that is not cutover_at', [{ ...REPLACED_GEN0, start: CUTOVER_AT + 1 }]],
+    ['an end before its start', [{ ...REPLACED_GEN0, end: CUTOVER_AT - 1 }]],
+    ['a replacement before the end', [{ ...REPLACED_GEN0, replacedAt: WINDOW_END - 1 }], WINDOW_END - 1 + 7 * DAY],
+    ['two entries', [REPLACED_GEN0, { ...REPLACED_GEN0, generation: 1, start: GEN1_START, end: GEN1_START, replacedAt: GEN1_START + 1 }], GEN1_START + 1 + 7 * DAY],
+    ['a current window of 9 days', [REPLACED_GEN0], GEN1_START + 9 * DAY],
+    ['a generation-0 window of 9 days', null, CUTOVER_AT + 9 * DAY],
+    ['14 days without an extension', [REPLACED_GEN0], GEN1_START + 14 * DAY],
+    ['7 days marked extended', [REPLACED_GEN0], GEN1_END, NOW - 1],
+    ['malformed JSON', '[{"generation":'],
+    ['an object, not an array', { ...REPLACED_GEN0 }],
+    ['an entry that is not an object', [7]],
+    ['a bound that is not a number', [{ ...REPLACED_GEN0, end: String(WINDOW_END) }]],
+    ['an entry with no lifecycle id', [{ ...REPLACED_GEN0, lifecycleId: undefined }]],
+    ['failing names that are not strings', [{ ...REPLACED_GEN0, windowFailing: [1] }]],
+  ];
+  for (const [name, history, windowEnd = GEN1_END, extendedAt = null] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, drill: true });
+      remeasure(subject, history, windowEnd, extendedAt);
+      const before = seedPublished(subject);
+      assert.equal(await run(subject), 3, name);
+      assert.deepEqual(subject.output, ['report cutover refused: window-state-invalid'], name);
+      assert.deepEqual(published(subject), before, name);
+      assert.deepEqual(lifecycleRow(subject), { window_end: windowEnd, extended_at: extendedAt }, name);
+    } finally { subject.close(); }
+  }
+});
+
+test('T4b: history entries of another lifecycle leave this one at generation 0', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true, drill: true });
+    remeasure(subject, [{ ...REPLACED_GEN0, lifecycleId: 2 }], WINDOW_END);
+    assert.equal(await run(subject), 0);
+    assert.equal(reportRow(JSON.parse(subject.output[0]!), 'history:window-0'), undefined);
+    assert.deepEqual(lastOutcome(subject), {
+      lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: WINDOW_END, outcome: 'PASS', windowFailing: [], receiptFailing: [], at: NOW,
+    });
+  } finally { subject.close(); }
+});
+
+test('T4b: a history changed during the doctor await refuses and publishes nothing, even with the row unchanged', async () => {
+  const sameStart = [{ ...REPLACED_GEN0, end: CUTOVER_AT, replacedAt: CUTOVER_AT }];
+  const cases: Array<[string, string, string]> = [
+    ['a new generation with the same start and end', JSON.stringify(sameStart), 'window-changed'],
+    ['an unreadable history', '{', 'window-state-invalid'],
+  ];
+  for (const [name, history, code] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, drill: true });
+      const before = seedPublished(subject);
+      const doctor = changeDuringDoctor(subject, (db) => db.prepare(`INSERT INTO config (key, value) VALUES ('cutover.remeasures', ?)`).run(history));
+      assert.equal(await run(subject, { doctor }), 3, name);
+      assert.match(subject.output.join('\n'), new RegExp(`report cutover refused: ${code}`), name);
+      assert.deepEqual(published(subject), before, name);
+      assert.deepEqual(lifecycleRow(subject), { window_end: WINDOW_END, extended_at: null }, name);
+    } finally { subject.close(); }
+  }
+});
