@@ -565,7 +565,7 @@ function refusalWithNext(message: string, next: MigrateNextStep, fields: { exitC
 }
 
 function pathIdentityDiffers(detail: string): MigratePathError {
-  return new MigratePathError('', `recorded migration path identity differs; explicit recovery required: ${detail}. Nothing was changed. If a directory or link moved, put it back and run the same command again`);
+  return new MigratePathError('', `recorded migration path identity differs; explicit recovery required: ${detail}. Nothing was changed. Run the command with the paths the migration recorded; if those now resolve elsewhere, a directory or link moved, so put it back. A migration recorded through a link before this check cannot continue from any spelling and needs a manual recovery`);
 }
 
 function lockLostRefusal(command: MigrateNextStep, wrote: boolean, cause: unknown): Error {
