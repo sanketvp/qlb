@@ -337,6 +337,8 @@ export type PlannedMigratePath = ResolvedMigratePath & {
 /** Resolved once before the store opens; the migration reads, writes and locks only these physical paths. */
 export type MigratePathPlan = {
   owner: PlannedMigratePath;
+  /** `auth.json` beside the owner map; its lock guards the owner map. */
+  ownerMapAuth: PlannedMigratePath;
   /** The pool file (anthropic) or auth.json (single-grant); static-key has none. */
   native?: PlannedMigratePath;
   /** Pi's auth.json for the anthropic pool. */
@@ -349,6 +351,48 @@ export function planMigratePath(
 ): PlannedMigratePath {
   const { flag, entryLeaf = false } = options;
   return { ...resolveMigratePath(supplied, { ...options, kind: 'file', entryLeaf }), flag, supplied, entryLeaf };
+}
+
+/**
+ * Re-resolve a planned path. A different physical path means a directory or
+ * link changed after preparation; this detects that, it cannot prevent it.
+ */
+export function assertPlannedPathUnchanged(planned: PlannedMigratePath, consequence: string): void {
+  const now = planMigratePath(planned.supplied, { flag: planned.flag, entryLeaf: planned.entryLeaf }).physical;
+  if (now !== planned.physical) {
+    pathError(planned.flag, `now resolves to ${now}, not the prepared ${planned.physical}; a directory or link changed during this run. ${consequence}`);
+  }
+}
+
+/**
+ * An entry a migration may create, replace, rename, lock or remove. Absent is
+ * fine. Present, it must be what QLB would put there: never a link (dangling
+ * included), a directory for a lock, otherwise a regular file with one link so
+ * an in-place change cannot reach another name.
+ */
+export function assertMigrateEntry(path: string, kind: 'file' | 'lock'): void {
+  let metadata: nodeFs.Stats;
+  try {
+    metadata = nodeFs.lstatSync(path);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return;
+    return lookupFailure(path, error);
+  }
+  if (metadata.isSymbolicLink()) pathError(path, 'symlinked derived entry');
+  if (kind === 'lock') {
+    if (!metadata.isDirectory()) pathError(path, 'lock entry is not a directory');
+    return;
+  }
+  if (!metadata.isFile()) pathError(path, 'entry is not a regular file');
+  if (metadata.nlink > 1) pathError(path, 'multiply-linked file');
+}
+
+/** A value interpolated into a file name must stay one name. */
+export function assertFileNameComponent(value: string, flag: string): void {
+  assertWellFormed(value, flag);
+  if (value.length === 0 || value === '.' || value === '..' || value.includes('/') || value.includes('\0')) {
+    pathError(flag, `${JSON.stringify(value)} is not a single file name`);
+  }
 }
 
 /** Migration path protection intentionally supports only POSIX filesystem semantics. */

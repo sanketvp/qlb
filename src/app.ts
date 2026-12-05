@@ -1179,15 +1179,17 @@ function prepareMigratePathAdmission(opts: MigrateOpts): MigratePathAdmission | 
     flag: 'QLB_PI_AUTH_JSON_PATH', cwd,
   });
   const owner = planMigratePath(opts.ownerFile, { flag: '--owner-file', entryLeaf: true });
+  // The owner-map lock follows a symlinked auth.json leaf like the auth lock does.
+  const ownerMapAuth = planMigratePath(join(dirname(owner.physical), 'auth.json'), { flag: 'owner-map auth.json' });
   if (opts.provider === 'anthropic') {
     const native = planMigratePath(opts.poolFile, { flag: '--pool-file', entryLeaf: true });
     const auth = planMigratePath(opts.authJson, { flag: '--auth-json' });
-    return { protectedRoot, plan: { owner, native, auth } };
+    return { protectedRoot, plan: { owner, ownerMapAuth, native, auth } };
   }
   if (isSingleGrantProvider(opts.provider)) {
-    return { protectedRoot, plan: { owner, native: planMigratePath(opts.authJson, { flag: '--auth-json' }) } };
+    return { protectedRoot, plan: { owner, ownerMapAuth, native: planMigratePath(opts.authJson, { flag: '--auth-json' }) } };
   }
-  return { protectedRoot, plan: { owner } };
+  return { protectedRoot, plan: { owner, ownerMapAuth } };
 }
 
 /** Keep the cswap ownership refusal ahead of the explicit real-cutover policy. */

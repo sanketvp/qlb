@@ -158,7 +158,7 @@ import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import type { KeychainBackend } from './keychain';
 import { openRouterMissingKeyMessage, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey } from './keychain';
-import { MigratePathError, type MigratePathPlan } from './migrate-paths';
+import { assertFileNameComponent, assertMigrateEntry, assertPlannedPathUnchanged, MigratePathError, type MigratePathPlan } from './migrate-paths';
 import { legacyPiAuthBackupPath, piAuthBackupPath, piAuthBackupRoot, readPiAuthBackup, restorePiAuthEntryLocked, writePiAuthBackup, type PiAuthBackup } from './pi-auth-backup';
 import { canonicalDigest, fencedGeneration, handbackVerdict, isValidEntry, keychainDigest, NoSingleGrantRestoreSourceError, rankSingleGrantSource, restoreRecordFor } from './pi-handback-source';
 import {
@@ -983,6 +983,9 @@ export class Migration {
   readonly authJsonKey: string | undefined;
   private readonly authJsonPath: string;
   private readonly pathPlan: MigratePathPlan | undefined;
+  /** The auth.json whose lock guards the owner map. */
+  private readonly ownerMapLockBasis: string;
+  private commandWritesBefore = 0;
   private readonly readNativeKey: (() => string) | undefined;
   private readonly beforePoolCommitLock: (() => void) | undefined;
   private readonly beforeFinalPublicationAdmission: (() => void) | undefined;
@@ -1024,6 +1027,7 @@ export class Migration {
     this.authJsonKey = config.authJsonKey ?? config.provider;
     this.authJsonPath = config.authJsonPath ?? DEFAULT_AUTH_JSON;
     this.pathPlan = config.pathPlan;
+    this.ownerMapLockBasis = config.pathPlan?.ownerMapAuth.physical ?? join(dirname(this.ownerMapPath), 'auth.json');
     this.readNativeKey = config.readNativeKey;
     this.beforePoolCommitLock = config.beforePoolCommitLock;
     this.beforeFinalPublicationAdmission = config.beforeFinalPublicationAdmission;
@@ -1044,12 +1048,61 @@ export class Migration {
   }
 
   /**
+   * Every mutating command starts here, before any lock or write: the
+   * recorded identity (P7g-4), then the prepared plan and its footprint (P7g-3).
+   */
+  private admitPathPlan(startsMigration: boolean): void {
+    this.commandWritesBefore = this.durableWrites;
+    if (this.pathPlan === undefined) return;
+    if (!startsMigration) this.assertRecordedPathIdentity();
+    this.assertPathPlanHolds();
+  }
+
+  /** Also run before every durable write, so a swap during the lock wait stops the run. */
+  private assertPathPlanHolds(): void {
+    const plan = this.pathPlan;
+    if (plan === undefined) return;
+    const consequence = this.durableWrites > this.commandWritesBefore
+      ? 'The migration stopped part-way, before its next write; put it back, then run `qlb migrate status`'
+      : 'Nothing was changed; put it back, then run the same command again';
+    for (const planned of [plan.owner, plan.ownerMapAuth, plan.native, plan.auth]) {
+      if (planned !== undefined) assertPlannedPathUnchanged(planned, consequence);
+    }
+    for (const [path, kind] of this.pathFootprint()) assertMigrateEntry(path, kind);
+  }
+
+  /** Every entry this migration may create, replace, rename, lock or remove. */
+  private pathFootprint(): Array<[string, 'file' | 'lock']> {
+    const staging = this.stagingPath();
+    const files = [this.ownerFilePath, this.ownerMapPath, staging, `${staging}.rollback`];
+    const locks = [this.ownerMapLockBasis];
+    const legacySidecar = this.legacySidecarPath();
+    if (legacySidecar !== null) files.push(legacySidecar);
+    if (this.kind !== 'static-key') {
+      const auth = this.kind === 'pool' ? this.authJsonPath : this.poolFilePath;
+      const key = this.kind === 'pool' ? 'anthropic' : this.singleGrantAuthKey();
+      files.push(
+        this.poolFilePath,
+        preQlbPath(this.poolFilePath),
+        sidecarPath(this.poolFilePath),
+        auth,
+        piAuthBackupPath(auth, key),
+        legacyPiAuthBackupPath(auth, key),
+      );
+      locks.push(auth);
+    }
+    return [
+      ...files.map((path): [string, 'file'] => [path, 'file']),
+      ...locks.map((path): [string, 'lock'] => [`${path}.lock`, 'lock']),
+    ];
+  }
+
+  /**
    * P7g-4: a migration continues only on the path identity its first run
    * recorded. A prepared plan naming other physical paths (a moved link, or a
    * spelling recorded before path plans) refuses before any lock or write.
    */
   private assertRecordedPathIdentity(): void {
-    if (this.pathPlan === undefined) return;
     const row = this.store.getMigration(this.storeName);
     if (!row) return;
     const detail = parseDetail(row.detail_json);
@@ -1774,7 +1827,7 @@ export class Migration {
   }
 
   private withOwnerMapLock<T>(fn: () => T): T {
-    return withPiAuthLock(join(dirname(this.ownerMapPath), 'auth.json'), (refresh) => this.holdingLock(refresh, fn));
+    return withPiAuthLock(this.ownerMapLockBasis, (refresh) => this.holdingLock(refresh, fn));
   }
 
   private assertPoolRollbackPreconditions(): void {
@@ -1894,7 +1947,7 @@ export class Migration {
   private withOwnerMapLockUnlessHeld<T>(fn: () => T): T {
     if (this.ownerMapLockDepth > 0) return fn();
     const heldAuthPath = this.kind === 'pool' ? this.authJsonPath : this.poolFilePath;
-    if (resolve(dirname(this.ownerMapPath), 'auth.json') === resolve(heldAuthPath)) return fn();
+    if (resolve(this.ownerMapLockBasis) === resolve(heldAuthPath)) return fn();
     this.ownerMapLockDepth += 1;
     try {
       return this.withOwnerMapLock(fn);
@@ -2157,7 +2210,7 @@ export class Migration {
    */
   stage(): MigrationStatus {
     // A stage from NATIVE starts a migration and records this run's paths.
-    if (this.journalState() !== 'NATIVE') this.assertRecordedPathIdentity();
+    this.admitPathPlan(this.journalState() === 'NATIVE');
     return this.stopOnLostLock('stage', () => {
       // D-B68 / OD-10: stage's P7a ownership check and first write share
       // Pi's auth.json lock with `qlb pi migrate`'s started journal write.
@@ -2260,7 +2313,7 @@ export class Migration {
     poolTransport?: AnthropicPoolTransport,
     initialActive?: string,
   ): Promise<MigrationStatus> {
-    this.assertRecordedPathIdentity();
+    this.admitPathPlan(false);
     if (this.kind === 'pool') {
       return this.rehearseAnthropicPool(poolTransport, initialActive ?? this.initialActiveAlias);
     }
@@ -2451,7 +2504,7 @@ export class Migration {
   }
 
   commit(): MigrationStatus {
-    this.assertRecordedPathIdentity();
+    this.admitPathPlan(false);
     return this.stopOnLostLock('commit', () => (this.kind === 'single-grant'
       ? withPiAuthLock(resolve(this.poolFilePath), (refresh) => this.holdingLock(refresh, () => this.commitUnlocked()))
       : this.commitUnlocked()));
@@ -2588,7 +2641,7 @@ export class Migration {
   }
 
   rollback(): MigrationStatus {
-    this.assertRecordedPathIdentity();
+    this.admitPathPlan(false);
     return this.stopOnLostLock('rollback', () => this.withPiAuthLockWhenTakeable(() => this.rollbackUnlocked()));
   }
 
@@ -2648,7 +2701,7 @@ export class Migration {
    *   - MIRRORED / staging leftovers         → preCommitRollback
    */
   resume(): MigrationStatus {
-    this.assertRecordedPathIdentity();
+    this.admitPathPlan(false);
     return this.stopOnLostLock('resume', () => this.withPiAuthLockWhenTakeable(() => this.resumeUnlocked()));
   }
 
@@ -3431,6 +3484,8 @@ export class Migration {
       if (this.authJsonKey && this.authJsonKey !== this.provider && this.authJsonKey !== journalKey) {
         throw new Error('single-grant rollback auth.json key mismatch');
       }
+      // Backup file names interpolate the key, so a journal value must stay one name.
+      assertFileNameComponent(journalKey, 'journal authJsonKey');
       return journalKey;
     }
     const key = this.authJsonKey ?? this.provider;
@@ -3902,6 +3957,7 @@ export class Migration {
   }
 
   private beforeDurableWrite(): void {
+    this.assertPathPlanHolds();
     try {
       for (const refresh of this.heldLockRefreshes) refresh();
     } catch (error) {
