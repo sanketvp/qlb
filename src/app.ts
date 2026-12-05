@@ -1195,8 +1195,9 @@ function prepareMigratePathAdmission(opts: MigrateOpts): MigratePathAdmission | 
 /** Keep the cswap ownership refusal ahead of the explicit real-cutover policy. */
 function assertNoUnconfirmedRealCutover(opts: MigrateOpts, paths: MigratePathAdmission | undefined): void {
   if (paths === undefined) return;
-  const { owner, native, auth } = paths.plan;
-  const real = [owner, native, auth].some((path) => path !== undefined && isInsideProtectedRoot(path, paths.protectedRoot));
+  const { owner, ownerMapAuth, native, auth } = paths.plan;
+  // ownerMapAuth counts too: a linked owner-directory auth.json puts the owner-map lock in Pi's directory.
+  const real = [owner, ownerMapAuth, native, auth].some((path) => path !== undefined && isInsideProtectedRoot(path, paths.protectedRoot));
   if (real && !opts.confirmRealCutover) {
     console.error(
       'REFUSED: resolved native / owner path is inside ~/.pi/agent/.\n' +
