@@ -2827,3 +2827,83 @@ describe('Pi migration S58 credential-first barrier', () => {
     } finally { h.cleanup(); rmSync(target, { recursive: true, force: true }); }
   });
 });
+
+describe('TB-C9 (P7-5r): anthropic rollback entry rules and the DQ-6 fail-closed owner path', () => {
+  it('anthropic rollback refuses a present entry that is not a Pi OAuth login, even when it carries access, refresh and expires', () => {
+    const cases: Array<{ name: string; current: unknown }> = [
+      { name: 'OAuth-shaped entry with no type', current: { access: 'access-untyped', refresh: 'refresh-untyped', expires: 1 } },
+      { name: 'OAuth-shaped entry typed api-key', current: { type: 'api-key', access: 'access-typed', refresh: 'refresh-typed', expires: 1 } },
+      { name: 'null entry', current: null },
+      { name: 'string entry', current: 'malformed' },
+    ];
+    for (const fixture of cases) {
+      const h = setupAnthropicRollback();
+      try {
+        writeFileSync(h.paths.authJsonPath, JSON.stringify({ anthropic: fixture.current }));
+        writePiJournal(h.paths, 'anthropic', 'published');
+        expectRefusal(h, 'anthropic', 'unrecognised-anthropic-entry', () => rollbackPiSingleProvider('anthropic', h.paths, { keychain: h.keychain, store: h.store, enabledProviders: ALL }));
+        assert.ok(lstatPresent(h.disabledPool), `${fixture.name}: the pool extension stays disabled`);
+      } finally { h.cleanup(); }
+    }
+  });
+
+  it('anthropic rollback refuses pi-not-migrated when a journal exists but the provider state is not-applicable', () => {
+    const h = setupAnthropicRollback();
+    try {
+      writePiJournal(h.paths, 'anthropic', 'published');
+      h.store.setConfig('pi.anthropic.state', 'not-applicable');
+      expectRefusal(h, 'anthropic', 'pi-not-migrated', () => rollbackPiSingleProvider('anthropic', h.paths, { keychain: h.keychain, store: h.store, enabledProviders: ALL }));
+    } finally { h.cleanup(); }
+  });
+
+  // DQ-6 (owner, 2026-11-21): keep fail-closed for every provider. A dangling
+  // qlb-owner.json symlink is not read as "no owner file".
+  for (const provider of ['xai', 'kimi-coding', 'openrouter', 'openai-codex'] as const) {
+    const deps = (h: ReturnType<typeof setup>) => ({
+      keychain: h.keychain,
+      store: h.store,
+      enabledProviders: ALL,
+      readNativeOpenRouterKey: () => 'fixture-openrouter-key',
+    });
+    const world = (h: ReturnType<typeof setup>) => ({
+      auth: readFileSync(h.paths.authJsonPath, 'utf8'),
+      owner: readlinkSync(h.paths.ownerPath),
+      ownerDangling: !existsSync(h.paths.ownerPath),
+      journal: snapshotDirectory(h.paths.journalPath),
+      baseline: snapshotDirectory(h.paths.baselineDir),
+      keychain: [...(h.keychain as unknown as { items: Map<string, string> }).items].sort(([left], [right]) => left.localeCompare(right)),
+      state: h.store.getConfig(`pi.${provider}.state`),
+      migratedAt: h.store.getConfig(`pi.${provider}.migratedAt`),
+    });
+    const setupFor = (name: typeof provider) => {
+      const h = setup(name === 'kimi-coding' ? name : 'xai');
+      if (name === 'openai-codex') writeFileSync(h.paths.authJsonPath, JSON.stringify({ [name]: oauth('native') }), { mode: 0o600 });
+      return h;
+    };
+    const danglingOwner = (h: ReturnType<typeof setup>) => {
+      rmSync(h.paths.ownerPath, { force: true });
+      symlinkSync(join(h.dir, 'missing-owner'), h.paths.ownerPath);
+    };
+
+    it(`${provider}: pi migrate over a dangling qlb-owner.json symlink fails closed and changes nothing`, () => {
+      const h = setupFor(provider);
+      try {
+        danglingOwner(h);
+        const before = world(h);
+        assert.throws(() => migratePiSingleProvider(provider, h.paths, deps(h)));
+        assert.deepEqual(world(h), before);
+      } finally { h.cleanup(); }
+    });
+
+    it(`${provider}: pi rollback over a dangling qlb-owner.json symlink fails closed and changes nothing`, () => {
+      const h = setupFor(provider);
+      try {
+        assert.equal(migratePiSingleProvider(provider, h.paths, deps(h)).state, 'migrated');
+        danglingOwner(h);
+        const before = world(h);
+        assert.throws(() => rollbackPiSingleProvider(provider, h.paths, deps(h)));
+        assert.deepEqual(world(h), before);
+      } finally { h.cleanup(); }
+    });
+  }
+});
