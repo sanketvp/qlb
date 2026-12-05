@@ -1703,7 +1703,8 @@ function shellWord(word: string): string {
 
 /** The caller's own migrate command with only the subcommand changed, so the advice targets the same files. */
 function migrateCommand(opts: MigrateOpts, sub: MigrateNextStep): string {
-  const words = ['qlb', ...configArgs(process.argv), 'migrate', sub, '--provider', opts.provider, '--pool-file', resolve(opts.poolFile), '--auth-json', resolve(opts.authJson), '--owner-file', resolve(opts.ownerFile)];
+  const provider = opts.providerExplicit ? ['--provider', opts.provider] : [];
+  const words = ['qlb', ...configArgs(process.argv), 'migrate', sub, ...provider, '--pool-file', resolve(opts.poolFile), '--auth-json', resolve(opts.authJson), '--owner-file', resolve(opts.ownerFile)];
   if (opts.db !== undefined) words.push('--db', resolve(opts.db));
   if (opts.confirmRealCutover) words.push('--confirm-real-cutover');
   return words.map(shellWord).join(' ');
