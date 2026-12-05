@@ -93,7 +93,6 @@ export interface CodexSwitchDeps {
   observationBeforeSave?: AttributeLiveDocumentInput['beforeSave'];
   observationBeforeSaveCommit?: AttributeLiveDocumentInput['beforeSaveCommit'];
   list?: () => Promise<CodexProcess[]>;
-  /** C6-23 test seam; production verifies the pid/lstart pair with `ps`. */
   sameProcess?: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<boolean>;
   transport?: CodexConsumeOptions['transport'];
   journalDir?: string;
@@ -1658,9 +1657,6 @@ export interface CodexOldAccountSession {
 
 function identitiesHeldAt(process: CodexProcess, sets: ReturnType<typeof holderSets>): string[] {
   const startedAt = Date.parse(`${process.lstart} UTC`);
-  // An unparseable start time is conservatively ambiguous, just as renewers()
-  // treats it: do not suppress an old-account warning merely because the clock
-  // evidence cannot locate the process in a single holder interval.
   const applicable = Number.isFinite(startedAt)
     ? sets.filter((set) => (set.startsAt === null || startedAt >= set.startsAt)
       && (set.endsAt === null || startedAt < set.endsAt))

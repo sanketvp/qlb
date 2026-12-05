@@ -43,7 +43,6 @@ function fixture() {
   return { root, stashDir, store, db, deps };
 }
 
-/** The production `sameProcess` with `ps` stubbed to report `lstart` for any pid. */
 const psReportsLstart = (lstart: string) => (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) =>
   stillTheSameProcess(recorded, { runPs: async () => `${lstart}\n` });
 
