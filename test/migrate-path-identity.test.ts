@@ -102,6 +102,7 @@ describe('TB-C12 (P7g-4): a changed durable path identity refuses before any wri
       assert.match(error.message, IDENTITY_REFUSAL, sub);
       assert.ok(error.message.includes(a.owner), `${sub}: names the recorded spelling: ${error.message}`);
       assert.ok(error.message.includes(join(realpathSync(a.f.agentDir), 'qlb-owner.json')), `${sub}: names the prepared path: ${error.message}`);
+      assert.match(error.message, /recorded through a link before this check .* needs a manual recovery/, `${sub}: names the case no spelling can continue`);
       assert.equal(exitCodeForError(error), 2, sub);
       assert.deepEqual(world(a), before, `${sub}: journal, backup, owner, auth.json, accounts and Keychain are unchanged`);
     }
@@ -145,6 +146,23 @@ describe('TB-C12 (P7g-4): a changed durable path identity refuses before any wri
     assert.equal(exitCodeForError(error), 2);
     assert.deepEqual(world(a), before, 'neither the staged directory nor the new link target changed');
     assert.equal(a.f.store.getMigration('pi-xai')?.state, 'VALIDATED');
+  });
+
+  it('a directory link re-pointed between two stages refuses the second stage', async () => {
+    const a = aliasedFixture();
+    const args = ['migrate', 'stage', '--provider', 'xai', '--auth-json', a.auth, '--owner-file', a.owner];
+    assert.equal(await cli(a.f, args), 0);
+    const elsewhere = join(a.root, 'elsewhere');
+    cpSync(a.f.agentDir, elsewhere, { recursive: true });
+    rmSync(a.alias);
+    symlinkSync(elsewhere, a.alias);
+    const before = world(a);
+
+    const error = await cliRefusal(a.f, args);
+    assert.match(error.message, IDENTITY_REFUSAL);
+    assert.equal(exitCodeForError(error), 2);
+    assert.deepEqual(world(a), before);
+    assert.equal(a.f.store.getMigration('pi-xai')?.state, 'MIRRORED');
   });
 
   it('a directory link re-pointed between stage and rehearse refuses rehearse before its probe', async () => {
