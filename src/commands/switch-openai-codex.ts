@@ -144,7 +144,7 @@ export function defaultSwitchDeps(
     journalDir: codexSwitchJournalDir({ env: ctx.env }),
     admitted: (trigger) => {
       const admission = assertAdmitted(store, trigger === 'manual' ? 'switch:manual' : 'switch:auto');
-      return { ok: admission.ok, reason: admission.code };
+      return { ok: admission.ok, reason: admission.code?.replace(/^phase=/, 'phase-') };
     },
     journalOwner: { pid: process.pid, lstart: '' },
     flagEnabled: commandDeps.enabled ?? CODEX_SWITCH_COMMAND_ENABLED,

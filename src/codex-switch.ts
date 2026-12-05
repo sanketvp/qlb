@@ -983,9 +983,7 @@ function withRecordedFrom(
   result: Omit<CodexSwitchResult, 'from'>,
   from: string | null,
 ): CodexSwitchResult {
-  // Keep this additive receipt field out of legacy structural result comparisons.
-  Object.defineProperty(result, 'from', { value: from, enumerable: false });
-  return result as CodexSwitchResult;
+  return { ...result, from };
 }
 
 const switchResult = (from: string | null, reason: string, message?: string): CodexSwitchResult =>
@@ -1715,6 +1713,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
   recordedFrom = deps.store.getCodexActiveLogin();
   if (recovery.state === 'fenced') return switchResult(recordedFrom, recovery.reason, recovery.message);
   const preflight = await preflightCodexLive(deps);
+  recordedFrom = deps.store.getCodexActiveLogin();
   if (preflight.kind === 'refused') return switchResult(recordedFrom, preflight.reason);
   const preconditions = checkCodexSwitchPreconditions(deps, input);
   if (preconditions.kind === 'refused') return switchResult(recordedFrom, preconditions.reason);
