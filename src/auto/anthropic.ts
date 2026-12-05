@@ -129,7 +129,7 @@ function slotReadFailure(error: unknown): 'slot-removed' | 'slot-unreadable' {
 
 function isHardUsageFailure(status: string | null | undefined): boolean {
   return status === 'foreign-credential' || status === 'live-unattributed' || status === 'no-credentials'
-    || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'slot-removed' || status === 'relogin-needed'
+    || status === 'keychain-unavailable' || status === 'slot-unreadable' || status === 'slot-removed' || status === 'relogin-needed' || status === 'login-expired'
     || status === 'consume-held' || status === 'refresh-held'
     || status === 'http-401' || status === 'http-403';
 }
@@ -350,8 +350,13 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     if (!credential) record(inactiveId, previous, null, undefined, readFailure, false);
     else {
       let skipped = false;
-      const expiresAt = parseCredentialBlob(credential)?.oauth?.expiresAt;
-      if (isOAuthTokenExpired(expiresAt, nowS * 1000)) {
+      const accessExpired = isOAuthTokenExpired(parseCredentialBlob(credential)?.oauth?.expiresAt, nowS * 1000);
+      if (accessExpired
+        && expiredClaudeLogin(credential, nowS * 1000, () => deps.store.latestClaudeRefreshAt(inactiveId)) !== null) {
+        // Only Anthropic's answer strikes a login dead; the passed date only withholds the refresh.
+        record(inactiveId, previous, null, undefined, 'login-expired', false);
+        skipped = true;
+      } else if (accessExpired) {
         // The active row and Claude Code's live lineage can change between the
         // candidate selection above and a refresh POST. Re-check both at spend time.
         const login = await otherActiveLogin(inactiveId);

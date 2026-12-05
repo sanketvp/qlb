@@ -1,4 +1,5 @@
-import { loginExpiryField, parseCredentialBlob } from '../anthropic-oauth';
+import { expiredClaudeLogin, loginExpiryField, parseCredentialBlob } from '../anthropic-oauth';
+import { LATEST_CLAUDE_REFRESH_SQL } from '../claude-login-expiry';
 import { isCredentialNotFound } from '../credential-backends';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../keychain';
 import { redactError } from '../redact';
@@ -35,12 +36,10 @@ export function claudeLoginExpiryCheck(
     const db = openStoreConnection(dbPath, true);
     let rows: SlotRow[];
     try {
-      // A `post` lineage row is written only after Anthropic accepted a refresh
-      // QLB sent for this slot. A usage poll proves only the access token.
-      rows = db.prepare(`SELECT s.account_id AS accountId, s.dead AS dead,
-          (SELECT MAX(l.ts) FROM lineage_log l WHERE l.provider = 'anthropic'
-            AND l.account_id = s.account_id AND l.cause = 'post') AS refreshedAt
-        FROM claude_slots s WHERE s.archived_at IS NULL ORDER BY s.account_id`).all() as unknown as SlotRow[];
+      const latestRefresh = db.prepare(LATEST_CLAUDE_REFRESH_SQL);
+      rows = (db.prepare(`SELECT account_id AS accountId, dead FROM claude_slots
+        WHERE archived_at IS NULL ORDER BY account_id`).all() as unknown as Array<Omit<SlotRow, 'refreshedAt'>>)
+        .map((row) => ({ ...row, refreshedAt: (latestRefresh.get(row.accountId) as { ts: number | null } | undefined)?.ts ?? null }));
     } finally {
       db.close();
     }
@@ -65,9 +64,9 @@ export function claudeLoginExpiryCheck(
         if (expiry === null) return { accountId, kind: 'not-reported' };
         const expiresAt = new Date(expiry).getTime();
         if (expiresAt <= now) {
-          return refreshedAt !== null && refreshedAt > expiresAt
-            ? { accountId, kind: 'expired-refreshed', expiresAt: expiry, refreshedAt: isoSeconds(refreshedAt) }
-            : { accountId, kind: 'expired', expiresAt: expiry };
+          return expiredClaudeLogin(credential, now, () => refreshedAt) !== null
+            ? { accountId, kind: 'expired', expiresAt: expiry }
+            : { accountId, kind: 'expired-refreshed', expiresAt: expiry, refreshedAt: isoSeconds(refreshedAt!) };
         }
         if (expiresAt - now <= SEVEN_DAYS_MS) return { accountId, kind: 'expiring', expiresAt: expiry };
         return { accountId, kind: 'valid', expiresAt: expiry };
