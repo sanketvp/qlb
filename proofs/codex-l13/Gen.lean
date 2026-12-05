@@ -60,6 +60,11 @@ private def bindingName : Binding → String
   | .foreign => "foreign"
   | .unknown => "unknown"
 
+private def transportJson : Transport → String
+  | .notSent => obj [("kind", q "not-sent")]
+  | .reached status => obj [("kind", q "reached"), ("status", num status)]
+  | .unknown => obj [("kind", q "unknown")]
+
 private def attemptJson (a : Attempt) : String :=
   let base := [("id", num a.id), ("beginAt", num a.beginAt), ("aSlot", num a.aSlot),
     ("aLineageFp", num a.aLineageFp), ("aGrantAt", num a.aGrantAt), ("aJwtExp", num a.aJwtExp),
@@ -67,7 +72,8 @@ private def attemptJson (a : Attempt) : String :=
   obj (match a.phase with
     | .begun => ("phase", q "begun") :: base
     | .marked messageAt => ("phase", q "message-marked") :: base ++ [("messageAfterExpAt", num messageAt)]
-    | .sent messageAt sentAt => ("phase", q "sent") :: base ++ [("messageAfterExpAt", num messageAt), ("sentAt", num sentAt)]
+    | .sent messageAt sentAt outcome => ("phase", q "sent") :: base ++
+        [("messageAfterExpAt", num messageAt), ("sentAt", num sentAt), ("transport", opt transportJson outcome)]
     | .refreshed messageAt sentAt refreshAt successor => ("phase", q "refreshed") :: base ++
         [("messageAfterExpAt", num messageAt), ("sentAt", num sentAt), ("forcedRefreshAt", num refreshAt),
           ("successorFp", opt num successor)])
@@ -171,6 +177,7 @@ private def refusalName : Refusal → String
   | .bNotLive => "b-not-live"
   | .c9 reason => c9Name reason
   | .restartRequired => "restart-required"
+  | .noPendingSend => "no-pending-send"
 
 private def okName : OkCode → String
   | .begun => "begun"
@@ -178,6 +185,7 @@ private def okName : OkCode → String
   | .proceed => "proceed"
   | .posted => "posted"
   | .released => "released"
+  | .outcomeRecorded => "outcome-recorded"
   | .recorded => "recorded"
   | .refreshed => "refreshed"
   | .verified => "verified"
@@ -267,7 +275,7 @@ private def factsJson (f : SendFacts) : String := obj [
 private def eventJson : Event → String
   | .begin id restart snap ev => obj [("kind", q "begin"), ("attemptId", num id), ("restart", jbool restart),
       ("snapshot", snapshotJson snap), ("evidence", evRef ev)]
-  | .notSent id => obj [("kind", q "not-sent"), ("attemptId", num id)]
+  | .transport id outcome => obj [("kind", q "transport"), ("attemptId", num id), ("transport", transportJson outcome)]
   | .mark id now gone ev => obj [("kind", q "mark"), ("attemptId", num id), ("now", num now),
       ("sessionGone", jbool gone), ("evidence", evRef ev)]
   | .preSwitch id now bLive ev => obj [("kind", q "pre-switch"), ("attemptId", num id), ("now", num now),
@@ -337,7 +345,9 @@ private def decideCases : List (String × Option Attempt × Evidence × Nat) :=
     ("session sent inside I, then refused", a, withSession full [sentBy 1068000, refusal], completeAt),
     ("attempt begun", some (begunAttempt 1), full, completeAt),
     ("attempt marked", some { refreshedAttempt with phase := .marked markAt }, full, completeAt),
-    ("attempt sent, not yet refreshed", some { refreshedAttempt with phase := .sent markAt sendAt }, full, completeAt),
+    ("attempt sent, not yet refreshed", some { refreshedAttempt with phase := .sent markAt sendAt none }, full, completeAt),
+    ("attempt sent, its 429 recorded", some { refreshedAttempt with phase := .sent markAt sendAt (some (.reached 429)) }, full,
+      completeAt),
     ("no rows", a, { full with rows := [] }, completeAt),
     ("no rows, attempt begun", some (begunAttempt 1), { full with rows := [] }, completeAt),
     ("rowBA absent", a, { full with rows := [rowAB] }, completeAt),
@@ -436,7 +446,8 @@ private def classifyCaseJson (result : Consume) : String :=
 
 private def sendAttempts : List (Option Attempt) :=
   [none, some (begunAttempt 1), some { begunAttempt 1 with phase := .marked markAt },
-    some { begunAttempt 1 with phase := .sent markAt sendAt }, some refreshedAttempt,
+    some { begunAttempt 1 with phase := .sent markAt sendAt none },
+    some { begunAttempt 1 with phase := .sent markAt sendAt (some (.reached 429)) }, some refreshedAttempt,
     some { begunAttempt 2 with phase := .marked markAt }]
 
 private def sendVariants : List SendFacts :=
@@ -473,7 +484,7 @@ inductive Template where
   | begin | restart | restartFinding | beginGate | beginSnapshot
   | mark | markEarly | markGone | markGoneFinding | markStale
   | preSwitch | preFinding | preInFlight | preNotLive | preEarly
-  | send | sendActiveA | sendEnded | sendStale | notSent
+  | send | sendActiveA | sendEnded | sendStale | notSent | reached | unknown
   | persist | persistStale
   | forcedOk | forcedReuse | forcedTransient | forcedInvalidGrant | forcedGapFinding | forcedUnrecorded | forcedEnded
   | complete | completeWatchOpen | completeFinding | completeInFlight | completeStale
@@ -482,6 +493,7 @@ inductive Template where
 private def templates : List Template :=
   [.begin, .restart, .restartFinding, .beginGate, .beginSnapshot, .mark, .markEarly, .markGone, .markGoneFinding, .markStale,
     .preSwitch, .preFinding, .preInFlight, .preNotLive, .preEarly, .send, .sendActiveA, .sendEnded, .sendStale, .notSent,
+    .reached, .unknown,
     .persist, .persistStale, .forcedOk, .forcedReuse, .forcedTransient, .forcedInvalidGrant, .forcedGapFinding, .forcedUnrecorded,
     .forcedEnded, .complete, .completeWatchOpen, .completeFinding, .completeInFlight, .completeStale]
 
@@ -513,7 +525,9 @@ private def resolve (s : State) (events : List Event) : Template → Event
   | .sendActiveA => .send (current s events) { sendFacts with activeLogin := some slotA }
   | .sendEnded => .send (current s events) (sendFacts { evPre with rows := [rowAB, rowBC] })
   | .sendStale => .send (current s events + 50) sendFacts
-  | .notSent => .notSent (current s events)
+  | .notSent => .transport (current s events) .notSent
+  | .reached => .transport (current s events) (.reached 429)
+  | .unknown => .transport (current s events) .unknown
   | .persist => .persist (current s events) fpSuccessor refreshAt
   | .persistStale => .persist (current s events + 50) fpSuccessor refreshAt
   | .forcedOk => .forced (current s events) forcedAt (.refreshed true (some fpSuccessor)) evPre
@@ -558,7 +572,10 @@ private def scenarioTraces : List (String × List Event) := [
   ("lock lost: restart during the POST", casMissLockLost),
   ("opus: a fence copy of rowAB's publish keeps the findings", fenceCopyKeepsFindings),
   ("sol: a 429 after the send is terminal; the retry makes no POST", httpTransientThenRetry),
+  ("sol: a not-sent after the 429's restart-required is refused", notSentAfterRestartRequired),
+  ("a not-sent after a recorded 429 is refused", notSentAfterReached),
   ("a proven no-send rearms the attempt; the retry makes its one POST", notSentThenRetry),
+  ("an unknown outcome, then spend-held: the token is never resent", unknownThenSpendHeld),
   ("sol: --complete with a session log read before the send", staleSessionLog)]
 
 private def insertAt (xs : List Template) (i : Nat) (t : Template) : List Template := xs.take i ++ [t] ++ xs.drop i
@@ -568,7 +585,7 @@ private def templateName (t : Template) : String := (reprStr t).replace "Templat
 
 private def pairStarts : List Template :=
   [.begin, .restart, .beginGate, .mark, .markGone, .preFinding, .send, .persist, .forcedReuse, .completeFinding,
-    .forcedTransient, .notSent]
+    .forcedTransient, .notSent, .reached]
 
 private def enumeratedTraces : List (String × List Event) :=
   let inserts := (List.range (happyTemplates.length + 1)).flatMap fun i => templates.map fun t =>

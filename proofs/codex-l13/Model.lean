@@ -78,11 +78,22 @@ structure Evidence where
   sessionCoveredTo : Nat
   deriving Repr, DecidableEq
 
+/--
+What the transport did with one admitted send. `sendCodexRefresh` throws `CodexRefreshNotSent` only
+when the socket never connected; a response is `reached`, with its HTTP status; any other throw may
+have sent the request (consume keeps the spend held), so it is `unknown`.
+-/
+inductive Transport where
+  | notSent
+  | reached (status : Nat)
+  | unknown
+  deriving Repr, DecidableEq
+
 inductive Phase where
   | begun
   | marked (messageAt : Nat)
-  /-- The send check admitted the attempt's one C9 POST at `sentAt`. -/
-  | sent (messageAt sentAt : Nat)
+  /-- The send check admitted the attempt's one C9 POST at `sentAt`; `outcome` is its transport outcome, once recorded. -/
+  | sent (messageAt sentAt : Nat) (outcome : Option Transport)
   | refreshed (messageAt sentAt refreshAt : Nat) (successorFp : Option Nat)
   deriving Repr, DecidableEq
 
@@ -170,12 +181,14 @@ inductive Refusal where
   | alreadyMarked | beforeExp
   | notMarked | alreadySent | messageTooRecent | manualRowMissing | bNotLive
   | c9 (reason : C9Refusal)
-  /-- The attempt's one POST reached the provider and failed transiently: only `--begin --restart` goes on. -/
+  /-- The attempt's one POST may have reached the provider and did not refresh A: only `--begin --restart` goes on. -/
   | restartRequired
+  /-- A transport outcome for an attempt with no admitted send awaiting one. -/
+  | noPendingSend
   deriving Repr, DecidableEq
 
 inductive OkCode where
-  | begun | marked | proceed | posted | released | recorded | refreshed | verified
+  | begun | marked | proceed | posted | released | outcomeRecorded | recorded | refreshed | verified
   deriving Repr, DecidableEq
 
 inductive Outcome where
@@ -311,7 +324,7 @@ def decideReceipt (attempt : Option Attempt) (ev : Evidence) (now : Nat) : Outco
   match a.phase with
   | .begun => .notReady .forcedRefreshMissing
   | .marked _ => .notReady .forcedRefreshMissing
-  | .sent _ _ => .notReady .forcedRefreshMissing
+  | .sent _ _ _ => .notReady .forcedRefreshMissing
   | .refreshed messageAt sentAt refreshAt successor =>
   match selectAB a ev.rows with
   | none => .notReady .manualRowsMissing
@@ -481,10 +494,11 @@ inductive Event where
   /-- The send check under the locks; an admitted send moves the attempt to `sent` before its POST. -/
   | send (id : Nat) (facts : SendFacts)
   /--
-  The consume path proved the admitted POST never left (the transport threw before it
-  connected) and, in the transaction that releases the spend hold, moves `sent` back to `marked`.
+  The transport outcome of the attempt's admitted send, accepted once and only while that send has
+  none. `notSent` moves `sent` back to `marked` in the transaction that releases the spend hold; any
+  other outcome keeps the attempt `sent`.
   -/
-  | notSent (id : Nat)
+  | transport (id : Nat) (outcome : Transport)
   /-- The consume path's persist transaction: writes the receipt keys of a `sent` attempt (the slot write is not modelled). -/
   | persist (id successorFp now : Nat)
   | forced (id now : Nat) (result : Consume) (ev : Evidence)
@@ -506,6 +520,18 @@ def openWith (s : State) (id : Nat) : Option Attempt :=
   | some a => if a.id = id then some a else none
   | none => none
 
+/-- A forced-refresh answer ends the transport: a send with no recorded outcome is `unknown` from then on. -/
+def Attempt.settle (a : Attempt) : Attempt :=
+  match a.phase with
+  | .sent messageAt sentAt none => { a with phase := .sent messageAt sentAt (some .unknown) }
+  | _ => a
+
+/-- `Attempt.settle` on the open attempt `id`, if there is one. -/
+def State.settle (s : State) (id : Nat) : State :=
+  match openWith s id with
+  | some a => { s with attempt := some a.settle }
+  | none => s
+
 def closeWith (s : State) (c : Close) : State := { s with attempt := none, closes := s.closes ++ [c] }
 
 def closeFinding (s : State) (a : Attempt) (code : Finding) (now : Nat) : Result :=
@@ -521,7 +547,7 @@ def start (s : State) (a : Attempt) : State := { s with attempt := some a }
 
 def Attempt.sendAt (a : Attempt) (now : Nat) : Attempt :=
   match a.phase with
-  | .marked messageAt => { a with phase := .sent messageAt now }
+  | .marked messageAt => { a with phase := .sent messageAt now none }
   | _ => a
 
 def afterFindings (s : State) (a : Attempt) (ev : Evidence) (now : Nat) (next : Unit → Result) : Result :=
@@ -570,41 +596,44 @@ def step (s : State) : Event → Result
           else if (selectAB a ev.rows).isNone then unchanged s (.refused .manualRowMissing)
           else if !bLive then unchanged s (.refused .bNotLive)
           else unchanged s (.ok .proceed)
-        | .sent _ _ => unchanged s (.refused .alreadySent)
+        | .sent _ _ _ => unchanged s (.refused .alreadySent)
         | _ => unchanged s (.refused .notMarked)
   | .send id facts =>
     match admit s.attempt id facts with
     | none => { state := { s with attempt := s.attempt.map (·.sendAt facts.now) }, outcome := .ok .posted, posts := 1 }
     | some reason => unchanged s (.refused (.c9 reason))
-  | .notSent id =>
+  | .transport id outcome =>
     match openWith s id with
     | none => unchanged s .inert
     | some a =>
-      match a.phase with
-      | .sent messageAt _ => changed { s with attempt := some { a with phase := .marked messageAt } } .released
-      | _ => unchanged s .inert
+      match a.phase, outcome with
+      | .sent messageAt _ none, .notSent => changed { s with attempt := some { a with phase := .marked messageAt } } .released
+      | .sent messageAt sentAt none, _ =>
+        changed { s with attempt := some { a with phase := .sent messageAt sentAt (some outcome) } } .outcomeRecorded
+      | _, _ => unchanged s (.refused .noPendingSend)
   | .persist id successorFp now =>
     match openWith s id with
     | none => unchanged s .inert
     | some a =>
       match a.phase with
-      | .sent messageAt sentAt =>
+      | .sent messageAt sentAt _ =>
         changed { s with attempt := some { a with phase := .refreshed messageAt sentAt now (some successorFp) } } .recorded
       | _ => unchanged s .inert
   | .forced id now result ev =>
+    let s := s.settle id
     match openWith s id with
     | none => unchanged s .inert
     | some a =>
       match classify result a.aLineageFp with
       | .finding code =>
         match a.phase with
-        | .sent _ _ => closeFinding s a code now
+        | .sent _ _ _ => closeFinding s a code now
         | _ => unchanged s .inert
       | .gap code => afterFindings s a ev now fun _ => closeGap s a code now
       | .ok code => afterFindings s a ev now fun _ => unchanged s (.ok code)
       | .notReady code => afterFindings s a ev now fun _ =>
         match a.phase with
-        | .sent _ _ => unchanged s (.refused .restartRequired)
+        | .sent _ _ _ => unchanged s (.refused .restartRequired)
         | _ => unchanged s (.notReady code)
       | other => unchanged s other
   | .complete id now ev =>

@@ -24,6 +24,7 @@ import {
   type L13SessionObservation,
   type L13State,
   type L13SwitchRow,
+  type L13Transport,
 } from '../src/codex-l13';
 
 const A = 'acct-a';
@@ -67,7 +68,7 @@ const keys: L13AttemptKeys = {
 const begun: L13Attempt = { ...keys, phase: 'begun' };
 const marked: L13Attempt = { ...keys, phase: 'message-marked', messageAfterExpAt: 1_005_000 };
 const SENT_AT = 1_065_500;
-const sent: L13Attempt = { ...keys, phase: 'sent', messageAfterExpAt: 1_005_000, sentAt: SENT_AT };
+const sent: L13Attempt = { ...keys, phase: 'sent', messageAfterExpAt: 1_005_000, sentAt: SENT_AT, transport: null };
 const refreshed = (over: Partial<Extract<L13Attempt, { phase: 'refreshed' }>> = {}): L13Attempt => ({
   ...keys, phase: 'refreshed', messageAfterExpAt: 1_005_000, sentAt: SENT_AT, forcedRefreshAt: 1_066_000, successorFp: FP_NEXT, ...over,
 });
@@ -414,7 +415,7 @@ test('l13Step: an admitted send counts one POST and moves the attempt to sent; n
   const opened = openMarked();
   const posted = l13Step(opened, sendEvent());
   assert.deepEqual(posted, {
-    state: { ...opened, attempt: { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT } as L13Attempt }, outcome: { class: 'ok', code: 'posted' }, posts: 1,
+    state: { ...opened, attempt: { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT, transport: null } as L13Attempt }, outcome: { class: 'ok', code: 'posted' }, posts: 1,
   });
   assert.deepEqual(l13Step(posted.state, sendEvent()), { state: posted.state, outcome: { class: 'refused', code: 'not-marked' }, posts: 0 });
   assert.deepEqual(l13Step(posted.state, { kind: 'pre-switch', attemptId: 'attempt-1', now: 1_066_000, bLive: true, evidence: evPre }).outcome,
@@ -482,34 +483,121 @@ test('l13Step: an event whose now is not a time changes nothing', () => {
     { state: L13_INITIAL_STATE, outcome: { class: 'refused', code: 'time-invalid' }, posts: 0 });
 });
 
+const transportEvent = (transport: L13Transport, attemptId = 'attempt-1'): L13Event => ({ kind: 'transport', attemptId, transport });
+const NOT_SENT: L13Transport = { kind: 'not-sent' };
+const reached = (status: number): L13Transport => ({ kind: 'reached', status });
+const forcedEvent = (result: L13ConsumeResult, now = 1_067_000): L13Event => ({ kind: 'forced', attemptId: 'attempt-1', now, result, evidence: evPre });
+const posts = (results: { posts: number }[]) => results.reduce((sum, result) => sum + result.posts, 0);
+
 test('l13Step: a proven no-send moves sent back to marked, and the retry makes the attempt\'s one provider POST', () => {
   const opened = openMarked();
-  const { state, outcomes } = run([sendEvent(), { kind: 'not-sent', attemptId: 'attempt-1' }, sendEvent()], opened);
+  const { state, outcomes } = run([sendEvent(), transportEvent(NOT_SENT), sendEvent()], opened);
   assert.deepEqual(outcomes.map((result) => [result.outcome, result.posts]), [
     [{ class: 'ok', code: 'posted' }, 1], [{ class: 'ok', code: 'released' }, 0], [{ class: 'ok', code: 'posted' }, 1],
   ]);
-  assert.deepEqual(run([sendEvent(), { kind: 'not-sent', attemptId: 'attempt-1' }], opened).state, opened);
-  assert.deepEqual(state.attempt, { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT });
+  assert.deepEqual(run([sendEvent(), transportEvent(NOT_SENT)], opened).state, opened);
+  assert.deepEqual(state.attempt, { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT, transport: null });
 });
 
-test('l13Step: a no-send release for a stale attempt or an unsent attempt changes nothing', () => {
+test('l13Step: a transport outcome for a stale attempt is inert; with no send awaiting one it is refused', () => {
   const opened = openMarked();
   const posted = l13Step(opened, sendEvent()).state;
-  for (const [from, attemptId] of [[opened, 'attempt-1'], [posted, 'attempt-0']] as const) {
-    assert.deepEqual(l13Step(from, { kind: 'not-sent', attemptId }), { state: from, outcome: { class: 'inert' }, posts: 0 });
+  assert.deepEqual(l13Step(posted, transportEvent(NOT_SENT, 'attempt-0')), { state: posted, outcome: { class: 'inert' }, posts: 0 });
+  for (const transport of [NOT_SENT, reached(429), { kind: 'unknown' } as const]) {
+    assert.deepEqual(l13Step(opened, transportEvent(transport)), { state: opened, outcome: { class: 'refused', code: 'no-pending-send' }, posts: 0 });
   }
+});
+
+test('l13Step: sol\'s trace: a not-sent after the 429\'s restart-required is refused, and the retry makes no POST', () => {
+  const opened = openMarked();
+  const { state, outcomes } = run([sendEvent(), forcedEvent({ status: 'transient' }), transportEvent(NOT_SENT), sendEvent(underLock({ now: 1_068_000 }))], opened);
+  assert.deepEqual(outcomes.map((result) => result.outcome), [
+    { class: 'ok', code: 'posted' }, { class: 'refused', code: 'restart-required' }, { class: 'refused', code: 'no-pending-send' },
+    { class: 'refused', code: 'not-marked' },
+  ]);
+  assert.equal(posts(outcomes), 1);
+  assert.deepEqual(state.attempt, { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT, transport: { kind: 'unknown' } });
+});
+
+test('l13Step: a not-sent after a recorded 429 is refused, and the retry makes no POST', () => {
+  const opened = openMarked();
+  const { state, outcomes } = run([
+    sendEvent(), transportEvent(reached(429)), forcedEvent({ status: 'transient' }), transportEvent(NOT_SENT), sendEvent(underLock({ now: 1_068_000 })),
+  ], opened);
+  assert.deepEqual(outcomes.map((result) => result.outcome), [
+    { class: 'ok', code: 'posted' }, { class: 'ok', code: 'outcome-recorded' }, { class: 'refused', code: 'restart-required' },
+    { class: 'refused', code: 'no-pending-send' }, { class: 'refused', code: 'not-marked' },
+  ]);
+  assert.equal(posts(outcomes), 1);
+  assert.deepEqual(state.attempt, { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT, transport: reached(429) });
+});
+
+test('l13Step: a send takes one transport outcome; any later one is refused and changes nothing', () => {
+  const opened = openMarked();
+  for (const first of [reached(429), reached(200), reached(503), { kind: 'unknown' } as const]) {
+    const answered = run([sendEvent(), transportEvent(first)], opened).state;
+    assert.deepEqual(answered.attempt, { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT, transport: first });
+    for (const later of [NOT_SENT, reached(200), { kind: 'unknown' } as const]) {
+      assert.deepEqual(l13Step(answered, transportEvent(later)), { state: answered, outcome: { class: 'refused', code: 'no-pending-send' }, posts: 0 },
+        `${JSON.stringify(first)} then ${later.kind}`);
+    }
+  }
+  const persisted = run([sendEvent(), { kind: 'persist', attemptId: 'attempt-1', now: 1_066_000, successorFp: FP_NEXT }], opened).state;
+  assert.deepEqual(l13Step(persisted, transportEvent(NOT_SENT)), { state: persisted, outcome: { class: 'refused', code: 'no-pending-send' }, posts: 0 });
+});
+
+test('l13Step: a forced answer for a send with no transport outcome records it unknown, so no not-sent rearms it', () => {
+  const opened = openMarked();
+  for (const result of [{ status: 'transient' }, { status: 'busy' }, { status: 'switch-in-flight' }] satisfies L13ConsumeResult[]) {
+    const { state, outcomes } = run([sendEvent(), forcedEvent(result), transportEvent(NOT_SENT)], opened);
+    assert.deepEqual(outcomes[2]!.outcome, { class: 'refused', code: 'no-pending-send' }, result.status);
+    assert.deepEqual(state.attempt, { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT, transport: { kind: 'unknown' } }, result.status);
+  }
+  const answered = run([sendEvent(), transportEvent(reached(429))], opened).state;
+  assert.deepEqual(l13Step(answered, forcedEvent({ status: 'transient' })).state, answered);
+});
+
+test('l13Step: a never-connected send rearms once; the retry makes exactly one more POST and the receipt follows', () => {
+  const opened = openMarked();
+  const { state, outcomes } = run([
+    sendEvent(), transportEvent(NOT_SENT), forcedEvent({ status: 'transient' }),
+    { kind: 'pre-switch', attemptId: 'attempt-1', now: 1_068_000, bLive: true, evidence: evPre }, sendEvent(underLock({ now: 1_068_000 })),
+    transportEvent(reached(200)), transportEvent(NOT_SENT), sendEvent(underLock({ now: 1_068_500 })),
+    { kind: 'persist', attemptId: 'attempt-1', now: 1_068_500, successorFp: FP_NEXT },
+    forcedEvent({ status: 'refreshed', c9Recorded: true, successorFp: FP_NEXT }, 1_069_000),
+    { kind: 'complete', attemptId: 'attempt-1', now: NOW, evidence: evidence() },
+  ], opened);
+  assert.deepEqual(outcomes.map((result) => result.outcome.class === 'inert' ? 'inert' : result.outcome.code), [
+    'posted', 'released', 'transient', 'proceed', 'posted', 'outcome-recorded', 'no-pending-send', 'not-marked', 'recorded', 'refreshed', 'verified',
+  ]);
+  assert.equal(posts(outcomes), 2);
+  assert.equal(state.verifiedAt, NOW);
+});
+
+test('l13Step: an unknown outcome keeps the send counted; spend-held closes the attempt and the token is never resent', () => {
+  const opened = openMarked();
+  const { state, outcomes } = run([
+    sendEvent(), transportEvent({ kind: 'unknown' }), forcedEvent({ status: 'spend-held' }), transportEvent(NOT_SENT), sendEvent(underLock({ now: 1_068_000 })),
+  ], opened);
+  assert.deepEqual(outcomes.map((result) => result.outcome), [
+    { class: 'ok', code: 'posted' }, { class: 'ok', code: 'outcome-recorded' }, gap('a-spend-held'), { class: 'inert' },
+    { class: 'refused', code: 'attempt-changed' },
+  ]);
+  assert.equal(posts(outcomes), 1);
+  assert.equal(state.attempt, null);
 });
 
 test('l13Step: an HTTP transient after the send leaves the attempt sent; only --begin --restart goes on', () => {
   const opened = openMarked();
   const posted = l13Step(opened, sendEvent()).state;
-  const http = (status: 'transient' | 'busy') => ({ kind: 'forced', attemptId: 'attempt-1', now: 1_067_000, result: { status }, evidence: evPre }) satisfies L13Event;
+  const settled: L13State = { ...posted, attempt: { ...posted.attempt!, transport: { kind: 'unknown' } } as L13Attempt };
+  const http = (status: 'transient' | 'busy') => forcedEvent({ status });
   for (const status of ['transient', 'busy'] as const) {
-    assert.deepEqual(l13Step(posted, http(status)), { state: posted, outcome: { class: 'refused', code: 'restart-required' }, posts: 0 }, status);
+    assert.deepEqual(l13Step(posted, http(status)), { state: settled, outcome: { class: 'refused', code: 'restart-required' }, posts: 0 }, status);
   }
   assert.deepEqual(l13Step(opened, http('transient')), { state: opened, outcome: notReady('transient'), posts: 0 });
   const retry = run([http('transient'), sendEvent(underLock({ now: 1_068_000 }))], posted);
-  assert.deepEqual(retry.outcomes[1], { state: posted, outcome: { class: 'refused', code: 'not-marked' }, posts: 0 });
+  assert.deepEqual(retry.outcomes[1], { state: settled, outcome: { class: 'refused', code: 'not-marked' }, posts: 0 });
   const restarted = l13Step(retry.state, beginEvent('attempt-2', 1_069_000, true, evPre));
   assert.deepEqual(restarted.outcome, { class: 'ok', code: 'begun' });
   assert.deepEqual(restarted.state.closes, [{ attemptId: 'attempt-1', class: 'restarted', code: 'restarted', at: 1_069_000 }]);

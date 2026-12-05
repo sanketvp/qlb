@@ -142,16 +142,42 @@ def httpTransientThenRetry : List Event :=
       .preSwitch 1 (forcedAt + 1000) true evPre,
       .send 1 { sendFacts with now := forcedAt + 1000 } ]
 
+/-- Sol's trace: a `not-sent` after the 429's restart-required, then a retry. -/
+def notSentAfterRestartRequired : List Event :=
+  (happy).take 4 ++
+    [ .forced 1 forcedAt .transient evPre,
+      .transport 1 .notSent,
+      .preSwitch 1 (forcedAt + 1000) true evPre,
+      .send 1 { sendFacts with now := forcedAt + 1000 } ]
+
+/-- The transport reports the 429, then a `not-sent` for the same send arrives. -/
+def notSentAfterReached : List Event :=
+  (happy).take 4 ++
+    [ .transport 1 (.reached 429),
+      .forced 1 forcedAt .transient evPre,
+      .transport 1 .notSent,
+      .preSwitch 1 (forcedAt + 1000) true evPre,
+      .send 1 { sendFacts with now := forcedAt + 1000 } ]
+
 /-- The POST never left: the release rearms the attempt, and the retry makes the attempt's one provider POST. -/
 def notSentThenRetry : List Event :=
   (happy).take 4 ++
-    [ .notSent 1,
+    [ .transport 1 .notSent,
       .forced 1 forcedAt .transient evPre,
       .preSwitch 1 (forcedAt + 1000) true evPre,
       .send 1 { sendFacts with now := forcedAt + 1000 },
+      .transport 1 (.reached 200),
       .persist 1 fpSuccessor (forcedAt + 1500),
       .forced 1 (forcedAt + 2000) (.refreshed true (some fpSuccessor)) evPre,
       .complete 1 completeAt evFull ]
+
+/-- The transport threw after it connected: consume keeps the spend held, the attempt closes, and the token is never resent. -/
+def unknownThenSpendHeld : List Event :=
+  (happy).take 4 ++
+    [ .transport 1 .unknown,
+      .forced 1 forcedAt .spendHeld evPre,
+      .transport 1 .notSent,
+      .send 1 { sendFacts with now := forcedAt + 1000 } ]
 
 /-- `--complete` combines the final rows with a session log read before the A session's send. -/
 def staleSessionLog : List Event :=

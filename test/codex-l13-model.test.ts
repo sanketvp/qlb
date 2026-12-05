@@ -26,6 +26,7 @@ import {
   type L13Outcome,
   type L13SendFacts,
   type L13State,
+  type L13Transport,
 } from '../src/codex-l13';
 
 type ModelRow = {
@@ -46,7 +47,7 @@ type ModelKeys = {
 type ModelAttempt =
   | ModelKeys & { phase: 'begun' }
   | ModelKeys & { phase: 'message-marked'; messageAfterExpAt: number }
-  | ModelKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number }
+  | ModelKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number; transport: L13Transport | null }
   | ModelKeys & { phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: number | null };
 type ModelSession = { pid: number; holders: number[]; startedAt: number | null; binding: L13Attempt['aSessionBinding'] };
 type ModelSnapshot = Omit<L13BeginSnapshot, 'liveIdentity' | 'activeLogin' | 'liveFp' | 'aSlotFp' | 'sessions'> & {
@@ -59,7 +60,7 @@ type ModelEvent =
   | { kind: 'mark'; attemptId: number; now: number; sessionGone: boolean; evidence: EvidenceRef }
   | { kind: 'pre-switch'; attemptId: number; now: number; bLive: boolean; evidence: EvidenceRef }
   | { kind: 'send'; attemptId: number; facts: ModelFacts }
-  | { kind: 'not-sent'; attemptId: number }
+  | { kind: 'transport'; attemptId: number; transport: L13Transport }
   | { kind: 'persist'; attemptId: number; successorFp: number; now: number }
   | { kind: 'forced'; attemptId: number; now: number; result: ModelConsume; evidence: EvidenceRef }
   | { kind: 'complete'; attemptId: number; now: number; evidence: EvidenceRef };
@@ -130,7 +131,11 @@ function attempt(model: ModelAttempt | null): L13Attempt | null {
     case 'message-marked':
       return { ...keys(model), phase: 'message-marked', messageAfterExpAt: model.messageAfterExpAt };
     case 'sent':
-      return { ...keys(model), phase: 'sent', messageAfterExpAt: model.messageAfterExpAt, sentAt: model.sentAt };
+      assert.notEqual(model.transport?.kind, 'not-sent', 'a sent attempt never holds not-sent');
+      return {
+        ...keys(model), phase: 'sent', messageAfterExpAt: model.messageAfterExpAt, sentAt: model.sentAt,
+        transport: model.transport as Exclude<L13Transport, { kind: 'not-sent' }> | null,
+      };
     case 'refreshed':
       return {
         ...keys(model), phase: 'refreshed', messageAfterExpAt: model.messageAfterExpAt, sentAt: model.sentAt,
@@ -169,8 +174,8 @@ function event(model: ModelEvent): L13Event {
       return { kind: 'pre-switch', attemptId: attemptId(model.attemptId), now: model.now, bLive: model.bLive, evidence: evidence(model.evidence) };
     case 'send':
       return { kind: 'send', ...send(model.attemptId, model.facts) };
-    case 'not-sent':
-      return { kind: 'not-sent', attemptId: attemptId(model.attemptId) };
+    case 'transport':
+      return { kind: 'transport', attemptId: attemptId(model.attemptId), transport: model.transport };
     case 'persist':
       return { kind: 'persist', attemptId: attemptId(model.attemptId), successorFp: fp(model.successorFp), now: model.now };
     case 'forced':
@@ -217,17 +222,24 @@ test('the committed fixture covers every receipt row, consume status, send refus
   ]));
   const traces = ofRule('trace');
   assert.deepEqual(new Set(traces.flatMap((entry) => entry.input.events.map((step) => step.kind))),
-    new Set(['begin', 'mark', 'pre-switch', 'send', 'not-sent', 'persist', 'forced', 'complete']));
+    new Set(['begin', 'mark', 'pre-switch', 'send', 'transport', 'persist', 'forced', 'complete']));
+  assert.deepEqual(new Set(traces.flatMap((entry) => entry.input.events.flatMap((step) => step.kind === 'transport' ? [step.transport.kind] : []))),
+    new Set(['not-sent', 'reached', 'unknown']));
+  const transportOutcomes = traces.flatMap((entry) => entry.input.events.flatMap((step, index) =>
+    step.kind === 'transport' ? [entry.expected.steps[index]!.outcome.code ?? entry.expected.steps[index]!.outcome.class] : []));
+  assert.deepEqual(new Set(transportOutcomes), new Set(['released', 'outcome-recorded', 'no-pending-send', 'inert']));
   const names = new Set(traces.map((entry) => entry.name));
   for (const name of ['witness: happy', 'witness: reuse answer', 'witness: straddle rowBA', "witness: A inside I' at pre-switch",
     "witness: A inside I' at complete", "witness: A inside I' at restart", 'witness: switch in flight, then recovered',
     'sol: both clients refreshed', 'sol: session sent its refresh', 'sol: session under another CODEX_HOME',
     'sol: B to C between pre-switch and the locked send', 'sol: CAS miss with healthy locks', 'lock lost: restart during the POST',
     "opus: a fence copy of rowAB's publish keeps the findings", 'sol: a 429 after the send is terminal; the retry makes no POST',
-    'a proven no-send rearms the attempt; the retry makes its one POST', 'sol: --complete with a session log read before the send']) {
+    "sol: a not-sent after the 429's restart-required is refused", 'a not-sent after a recorded 429 is refused',
+    'a proven no-send rearms the attempt; the retry makes its one POST',
+    'an unknown outcome, then spend-held: the token is never resent', 'sol: --complete with a session log read before the send']) {
     assert.ok(names.has(name), `trace ${name}`);
   }
-  assert.equal(traces.length, 935, 'the named traces, every insertion into and replacement in the happy trace, every pair after a begin');
+  assert.equal(traces.length, 1028, 'the named traces, every insertion into and replacement in the happy trace, every pair after a begin');
 });
 
 test('every Lean receipt decision matches decideL13Receipt', () => {

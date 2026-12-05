@@ -243,21 +243,49 @@ theorem stale_admit (s : State) (id : Nat) (f : SendFacts) (stale : Stale s id) 
   | none => simp [admit]
   | some a => simp [admit, stale a h]
 
+@[simp] theorem Attempt.settle_id (a : Attempt) : a.settle.id = a.id := by
+  unfold Attempt.settle; split <;> rfl
+
+@[simp] theorem Attempt.settle_aLineageFp (a : Attempt) : a.settle.aLineageFp = a.aLineageFp := by
+  unfold Attempt.settle; split <;> rfl
+
+@[simp] theorem findings_settle (a : Attempt) (ev : Evidence) (now : Nat) : findings a.settle ev now = findings a ev now := by
+  unfold Attempt.settle; split <;> rfl
+
+@[simp] theorem State.settle_verifiedAt (s : State) (id : Nat) : (s.settle id).verifiedAt = s.verifiedAt := by
+  unfold State.settle; split <;> rfl
+
+@[simp] theorem State.settle_finding (s : State) (id : Nat) : (s.settle id).finding = s.finding := by
+  unfold State.settle; split <;> rfl
+
+@[simp] theorem State.settle_closes (s : State) (id : Nat) : (s.settle id).closes = s.closes := by
+  unfold State.settle; split <;> rfl
+
+theorem settle_open (s : State) (a : Attempt) (h : s.attempt = some a) :
+    openWith (s.settle a.id) a.id = some a.settle := by
+  simp [State.settle, openWith, h]
+
+theorem settle_stale (s : State) (id : Nat) (stale : Stale s id) : s.settle id = s := by
+  simp [State.settle, openWith_stale s id stale]
+
 /-- An event carrying an attempt id that is not the open attempt writes no attempt key and sends nothing. -/
 theorem stale_event_inert (s : State) (id now fp : Nat) (gone bLive : Bool) (ev : Evidence) (result : Consume)
-    (f : SendFacts) (stale : Stale s id) :
+    (f : SendFacts) (t : Transport) (stale : Stale s id) :
     step s (.mark id now gone ev) = unchanged s .inert ∧
     step s (.preSwitch id now bLive ev) = unchanged s .inert ∧
     step s (.persist id fp now) = unchanged s .inert ∧
     step s (.forced id now result ev) = unchanged s .inert ∧
     step s (.complete id now ev) = unchanged s .inert ∧
-    step s (.notSent id) = unchanged s .inert ∧
+    step s (.transport id t) = unchanged s .inert ∧
     step s (.send id f) = unchanged s (.refused (.c9 .attemptChanged)) := by
-  simp [step, openWith_stale s id stale, stale_admit s id f stale]
+  simp [step, settle_stale s id stale, openWith_stale s id stale, stale_admit s id f stale]
 
-/-- An answer that is not ok, a finding or a proof-gap (not-ready, refused, inert) changes no state. -/
+/--
+An answer that is not ok, a finding or a proof-gap (not-ready, refused, inert) changes no state,
+except that a forced-refresh answer records `unknown` for a send with no transport outcome.
+-/
 theorem quiet_keeps_state (s : State) (e : Event) (h : (step s e).outcome.writes = false) :
-    (step s e).state = s := by
+    (step s e).state = s ∨ ∃ id now result ev, e = .forced id now result ev ∧ (step s e).state = s.settle id := by
   cases e <;> simp only [step, beginStep, afterFindings] at h ⊢ <;> (repeat' split) <;>
     simp_all [unchanged, changed, closeFinding, closeGap, Outcome.writes]
 
@@ -325,7 +353,8 @@ theorem findings_first (s : State) (a : Attempt) (ev : Evidence) (now : Nat) (co
   · simp [step, self, decideReceipt, found, closeFinding]
   · intro bLive; simp [step, self, afterFindings, found, closeFinding]
   · intro begun; simp [step, self, begun, afterFindings, found, closeFinding]
-  · rintro result (⟨_, hc⟩ | ⟨_, hc⟩ | ⟨_, hc⟩) <;> simp [step, self, hc, afterFindings, found, closeFinding]
+  · have settled := settle_open s a isOpen
+    rintro result (⟨_, hc⟩ | ⟨_, hc⟩ | ⟨_, hc⟩) <;> simp [step, settled, hc, afterFindings, found, closeFinding]
 
 /-- At `--begin --restart`, an open attempt with a finding closes as that finding, never as restarted. -/
 theorem restart_findings_first (s : State) (a : Attempt) (id : Nat) (snap : Snapshot) (ev : Evidence)
@@ -336,7 +365,10 @@ theorem restart_findings_first (s : State) (a : Attempt) (id : Nat) (snap : Snap
   simp [openAt] at isOpen
   simp [step, beginStep, noGate, notVerified, noFinding, isOpen, afterFindings, found, closeFinding]
 
-/-- While a switch journal or fence exists, every evaluation answers switch-in-flight and changes nothing. -/
+/--
+While a switch journal or fence exists, every evaluation answers switch-in-flight and changes
+nothing; a forced answer records only that its send's transport has ended.
+-/
 theorem in_flight_not_ready (s : State) (a : Attempt) (ev : Evidence) (now : Nat)
     (isOpen : openAt s a) (flight : ev.switchInFlight = true) :
     step s (.complete a.id now ev) = unchanged s (.notReady .switchInFlight) ∧
@@ -344,14 +376,15 @@ theorem in_flight_not_ready (s : State) (a : Attempt) (ev : Evidence) (now : Nat
     (a.phase = .begun → step s (.mark a.id now true ev) = unchanged s (.notReady .switchInFlight)) ∧
     (∀ result, (∃ g, classify result a.aLineageFp = .gap g) ∨ (∃ c, classify result a.aLineageFp = .ok c) ∨
       (∃ n, classify result a.aLineageFp = .notReady n) →
-      step s (.forced a.id now result ev) = unchanged s (.notReady .switchInFlight)) := by
+      step s (.forced a.id now result ev) = unchanged (s.settle a.id) (.notReady .switchInFlight)) := by
   have self := openWith_self s a isOpen
   have inFlight : findings a ev now = .inFlight := by simp [findings, flight]
   refine ⟨?_, ?_, ?_, ?_⟩
   · simp [step, self, decideReceipt, inFlight]
   · intro bLive; simp [step, self, afterFindings, inFlight]
   · intro begun; simp [step, self, begun, afterFindings, inFlight]
-  · rintro result (⟨_, hc⟩ | ⟨_, hc⟩ | ⟨_, hc⟩) <;> simp [step, self, hc, afterFindings, inFlight]
+  · have settled := settle_open s a isOpen
+    rintro result (⟨_, hc⟩ | ⟨_, hc⟩ | ⟨_, hc⟩) <;> simp [step, settled, hc, afterFindings, inFlight]
 
 /-- At `--begin --restart`, nothing is closed while a switch is in flight. -/
 theorem restart_in_flight (s : State) (a : Attempt) (id : Nat) (snap : Snapshot) (ev : Evidence)
@@ -504,16 +537,35 @@ def runPosts : State → List Event → State × Nat
   | s, [] => (s, 0)
   | s, e :: es => ((runPosts (step s e).state es).1, (step s e).posts + (runPosts (step s e).state es).2)
 
-/-- POSTs of the current attempt that may have reached the provider: admitted sends less proven no-sends, reset by `--begin`. -/
-def tally (cur : Nat) (s : State) (e : Event) : Nat :=
-  match e with
-  | .begin .. => if (step s e).outcome = .ok .begun then 0 else cur
-  | .notSent _ => if (step s e).outcome = .ok .released then cur - 1 else cur
-  | _ => cur + (step s e).posts
+/-- Every admitted send of the current attempt, newest first, with the outcome first recorded for it. -/
+abbrev Ledger := List (Nat × Option Transport)
 
-def runTally : State → Nat → List Event → State × Nat
-  | s, cur, [] => (s, cur)
-  | s, cur, e :: es => runTally (step s e).state (tally cur s e) es
+/-- Sends that may have reached the provider: each whose outcome is not `notSent`, one with no outcome yet included. -/
+def reaching (L : Ledger) : Nat := (L.filter (fun r => decide (r.2 ≠ some .notSent))).length
+
+/-- The newest send takes an outcome only while it has none, and only for its own attempt id. -/
+def Ledger.settle (L : Ledger) (id : Nat) (t : Transport) : Ledger :=
+  match L with
+  | (i, none) :: rest => if i = id then (i, some t) :: rest else L
+  | _ => L
+
+/--
+The ledger after one step. `--begin` that opens an attempt starts an empty one; an admitted send is
+added with no outcome; a transport outcome is recorded for the newest send; a persist or a forced
+answer proves nothing about the transport, so it records `unknown`. Nothing overwrites an outcome.
+-/
+def record (L : Ledger) (s : State) (e : Event) : Ledger :=
+  match e with
+  | .begin .. => if (step s e).outcome = .ok .begun then [] else L
+  | .send id _ => if (step s e).posts = 1 then (id, none) :: L else L
+  | .transport id t => L.settle id t
+  | .persist id _ _ => L.settle id .unknown
+  | .forced id _ _ _ => L.settle id .unknown
+  | _ => L
+
+def runLedger : State → Ledger → List Event → State × Ledger
+  | s, L, [] => (s, L)
+  | s, L, e :: es => runLedger (step s e).state (record L s e) es
 
 open Scenarios
 
@@ -537,7 +589,7 @@ theorem false_pass_session_sent : (run initial sessionSent).finding = some (.ses
 
 /-- A session bound to another CODEX_HOME never yields a receipt: `--begin` refuses it and opens nothing. -/
 theorem false_pass_foreign_home :
-    (step initial ((foreignHome).getD 0 (.notSent 0))).outcome = .refused (.begin .aSessionUnbound) ∧
+    (step initial ((foreignHome).getD 0 (.transport 0 .notSent))).outcome = .refused (.begin .aSessionUnbound) ∧
     (run initial foreignHome).verifiedAt = none ∧ (run initial foreignHome).attempt = none ∧
     (run initial foreignHome).closes = [] := by decide
 
@@ -570,10 +622,45 @@ theorem http_transient_zero_retry_posts :
     (step (run initial ((httpTransientThenRetry).take 6)) (.send 1 { sendFacts with now := forcedAt + 1000 })).outcome =
       .refused (.c9 .notMarked) := by decide
 
-/-- A proven no-send rearms the attempt: the retry makes the one POST that reaches the provider, and the receipt follows. -/
+/-- Sol's trace: a `not-sent` after the 429's restart-required is refused, and the retry makes no POST. -/
+theorem not_sent_after_restart_required_refused :
+    (step (run initial ((notSentAfterRestartRequired).take 5)) (.transport 1 .notSent)).outcome = .refused .noPendingSend ∧
+    (step (run initial ((notSentAfterRestartRequired).take 7)) (.send 1 { sendFacts with now := forcedAt + 1000 })).outcome =
+      .refused (.c9 .notMarked) ∧
+    (runPosts initial notSentAfterRestartRequired).2 = 1 ∧
+    (runLedger initial [] notSentAfterRestartRequired).2 = [(1, some .unknown)] := by decide
+
+/-- A `not-sent` for a send whose 429 was recorded is refused, and the retry makes no POST. -/
+theorem not_sent_after_reached_refused :
+    (step (run initial ((notSentAfterReached).take 4)) (.transport 1 (.reached 429))).outcome = .ok .outcomeRecorded ∧
+    (step (run initial ((notSentAfterReached).take 6)) (.transport 1 .notSent)).outcome = .refused .noPendingSend ∧
+    (step (run initial ((notSentAfterReached).take 8)) (.send 1 { sendFacts with now := forcedAt + 1000 })).outcome =
+      .refused (.c9 .notMarked) ∧
+    (runPosts initial notSentAfterReached).2 = 1 ∧
+    (runLedger initial [] notSentAfterReached).2 = [(1, some (.reached 429))] := by decide
+
+/--
+A proven no-send rearms the attempt: exactly one more send is admitted, it is the one that reaches
+the provider, and the receipt follows. Two sends were admitted; one may have reached the provider.
+-/
 theorem not_sent_rearms_one_post :
+    (step (run initial ((notSentThenRetry).take 4)) (.transport 1 .notSent)).outcome = .ok .released ∧
     (run initial notSentThenRetry).verifiedAt = some completeAt ∧ (runPosts initial notSentThenRetry).2 = 2 ∧
-    (runTally initial 0 ((notSentThenRetry).take 5)).2 = 0 := by decide
+    (runLedger initial [] notSentThenRetry).2 = [(1, some (.reached 200)), (1, some .notSent)] ∧
+    reaching (runLedger initial [] notSentThenRetry).2 = 1 ∧
+    (step (run initial ((notSentThenRetry).take 9)) (.transport 1 .notSent)).outcome = .refused .noPendingSend ∧
+    (step (run initial ((notSentThenRetry).take 9)) (.send 1 { sendFacts with now := forcedAt + 1000 })).outcome =
+      .refused (.c9 .notMarked) := by decide
+
+/--
+An outcome the transport cannot place (it threw after connecting) keeps the attempt sent; consume's
+`spend-held` answer closes it as a proof-gap, and nothing resends the held token.
+-/
+theorem unknown_spend_held_never_resent :
+    (run initial unknownThenSpendHeld).closes = [.gap 1 .aSpendHeld forcedAt] ∧
+    (step (run initial ((unknownThenSpendHeld).take 6)) (.transport 1 .notSent)).outcome = .inert ∧
+    (runPosts initial unknownThenSpendHeld).2 = 1 ∧
+    (runLedger initial [] unknownThenSpendHeld).2 = [(1, some .unknown)] := by decide
 
 /-- A session log read that stops before rowBA's publish never verifies; the covering read finds the send. -/
 theorem false_pass_stale_session_log :
@@ -591,7 +678,7 @@ theorem fence_copy_keeps_findings :
     (run initial fenceCopyKeepsFindings).finding = some (.identityLeftB, preSwitchAt) := by decide
 
 def Phase.posted : Phase → Bool
-  | .sent _ _ => true
+  | .sent _ _ _ => true
   | .refreshed _ _ _ _ => true
   | _ => false
 
@@ -602,6 +689,16 @@ theorem openWith_some {s : State} {id : Nat} {a : Attempt} (h : openWith s id = 
   cases hs : s.attempt with
   | none => simp [hs] at h
   | some b => by_cases same : b.id = id <;> simp_all
+
+theorem Attempt.settle_posted (a : Attempt) : a.settle.phase.posted = a.phase.posted := by
+  unfold Attempt.settle; split <;> simp_all [Phase.posted]
+
+theorem advanced_settle (s : State) (id : Nat) : advanced (s.settle id) = advanced s := by
+  unfold State.settle
+  split
+  · rename_i a ha
+    simp [advanced, openWith_some ha, Attempt.settle_posted]
+  · rfl
 
 theorem decide_ok_posted {a : Attempt} {ev : Evidence} {now : Nat} {code : OkCode}
     (h : decideReceipt (some a) ev now = .ok code) : a.phase.posted = true := by
@@ -631,6 +728,18 @@ theorem step_advanced (s : State) (e : Event) :
   | send id f =>
     simp only [step]
     split <;> simp_all [unchanged]
+  | transport id t =>
+    simp only [step]
+    split
+    · simp [unchanged]
+    · rename_i a ha
+      have isOpen := openWith_some ha
+      split <;> simp_all [advanced, unchanged, changed, Phase.posted]
+  | forced id now result ev =>
+    rw [← advanced_settle s id]
+    simp only [step, afterFindings]
+    generalize s.settle id = st
+    (repeat' split) <;> simp_all [advanced, unchanged, closeFinding, closeGap, closeWith]
   | _ =>
     simp only [step, beginStep, afterFindings]
     (repeat' split) <;>
@@ -672,233 +781,347 @@ theorem posted_no_post (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt
     simp [phase, Phase.posted] at posted
 
 /--
-An attempt past its send returns to `marked`, the only phase the send check admits, only through
-the no-send release of that attempt, and only from `sent`: never after a refresh, and never on an
-answer that reached the provider, such as a 429.
+An attempt past its send returns to `marked`, the only phase the send check admits, only through a
+`notSent` outcome for that attempt, and only while its send has no outcome: never after a refresh,
+a recorded outcome such as a 429, or a forced answer.
 -/
 theorem posted_marked_only_by_not_sent (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt = some a)
     (posted : a.phase.posted = true) (b : Attempt) (hb : (step s e).state.attempt = some b) (m : Nat)
     (marked : b.phase = .marked m) :
-    e = .notSent a.id ∧ ∃ t, a.phase = .sent m t := by
+    e = .transport a.id .notSent ∧ ∃ t, a.phase = .sent m t none := by
   have notBegun : a.phase ≠ .begun := by intro hp; simp [hp, Phase.posted] at posted
   have notMarked : ∀ m', a.phase ≠ .marked m' := by intro m' hp; simp [hp, Phase.posted] at posted
-  cases e <;> simp only [step, beginStep, afterFindings, openWith, isOpen] at hb <;> (repeat' split at hb) <;>
+  cases e with
+  | transport id t =>
+    simp only [step] at hb
+    split at hb
+    · simp [unchanged, isOpen] at hb; subst hb; exact absurd marked (notMarked m)
+    · rename_i a' ha'
+      have same := openWith_some ha'
+      rw [isOpen] at same; cases same
+      have sameId : a.id = id := by simp [openWith, isOpen] at ha'; exact ha'
+      split at hb
+      · rename_i m' t' hp
+        simp [changed] at hb; subst hb; simp at marked; subst marked
+        exact ⟨by rw [sameId], t', hp⟩
+      · simp [changed] at hb; subst hb; simp at marked
+      · simp [unchanged, isOpen] at hb; subst hb; exact absurd marked (notMarked m)
+  | forced id now result ev =>
+    exfalso
+    have hst : ∀ c, (s.settle id).attempt = some c → c.phase.posted = true := by
+      intro c hc
+      unfold State.settle at hc
+      split at hc
+      · rename_i a' ha'
+        simp at hc; subst hc
+        have same := openWith_some ha'
+        rw [isOpen] at same; cases same
+        rw [Attempt.settle_posted]; exact posted
+      · rw [isOpen] at hc; cases hc; exact posted
+    simp only [step, afterFindings] at hb
+    generalize s.settle id = st at hb hst
+    have keep : b.phase.posted = true := by
+      (repeat' split at hb) <;> simp_all [unchanged, closeFinding, closeGap, closeWith]
+    simp [marked, Phase.posted] at keep
+  | _ =>
+    simp only [step, beginStep, afterFindings, openWith, isOpen] at hb <;>
+    (repeat' split at hb) <;>
     simp_all [unchanged, changed, closeFinding, closeGap, closeWith, start, Snapshot.attempt, Attempt.sendAt] <;>
-    (subst hb; simp_all) <;> exact (‹a.id = _ ∧ a = _›.2 ▸ ‹a.id = _ ∧ a = _›.1).symm
+    (subst hb; simp_all)
 
-def Inv (s : State) (cur : Nat) : Prop :=
-  cur ≤ 1 ∧ ∀ a, s.attempt = some a → (a.phase.posted = true ↔ cur = 1)
+def Phase.unsent : Phase → Bool
+  | .begun => true
+  | .marked _ => true
+  | _ => false
 
-theorem inv_initial : Inv initial 0 := by simp [Inv, initial]
+/--
+The ledger invariant: at most one send may have reached the provider; none while the open attempt
+can still send; and while its send has no outcome, that send is the newest in the ledger.
+-/
+def Inv (s : State) (L : Ledger) : Prop :=
+  reaching L ≤ 1 ∧ ∀ a, s.attempt = some a →
+    (a.phase.unsent = true → reaching L = 0) ∧
+    (∀ m t, a.phase = .sent m t none → reaching L = 1 ∧ L.head? = some (a.id, none))
 
-theorem inv_begin (s : State) (cur id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence) (h : Inv s cur) :
-    Inv (step s (.begin id restart snap ev)).state (tally cur s (.begin id restart snap ev)) ∧
-    (step s (.begin id restart snap ev)).posts = 0 := by
-  obtain ⟨le, iff⟩ := h
-  simp only [tally, step, beginStep]
-  cases hr : beginRefusal snap with
-  | some r =>
-    by_cases gate : r.isGate = true
-    · simp [gate, unchanged, Inv]; exact ⟨le, iff⟩
-    · have hg : r.isGate = false := by simpa using gate
-      simp only [Option.map_some, Option.getD_some, hg]
-      cases hv : s.verifiedAt.isSome
-      · cases hf : s.finding.isSome
-        · cases ha : s.attempt with
-          | none => simp [unchanged, Inv, le, ha]
-          | some a =>
-            cases restart
-            · simp [unchanged, Inv, le]; exact iff
-            · simp only [afterFindings, Bool.false_eq_true, ↓reduceIte, Bool.not_true]
-              split <;> simp [unchanged, closeFinding, closeWith, Inv, le] <;> exact iff
-        · simp [unchanged, Inv, le]; exact iff
-      · simp [unchanged, Inv, le]; exact iff
-  | none =>
-    simp only [Option.map_none, Option.getD_none]
-    cases hv : s.verifiedAt.isSome
-    · cases hf : s.finding.isSome
-      · cases ha : s.attempt with
-        | none => simp [changed, start, Inv, Snapshot.attempt, Phase.posted]
-        | some a =>
-          cases restart
-          · simp [unchanged, Inv, le]; exact iff
-          · simp only [afterFindings, Bool.false_eq_true, ↓reduceIte, Bool.not_true]
-            split <;> simp [unchanged, closeFinding, closeWith, changed, start, Inv, le, Snapshot.attempt, Phase.posted] <;>
-              exact iff
-      · simp [unchanged, Inv, le]; exact iff
-    · simp [unchanged, Inv, le]; exact iff
+theorem inv_initial : Inv initial [] := by simp [Inv, initial, reaching]
 
-theorem inv_same {s : State} {cur : Nat} (h : Inv s cur) (o : Outcome) : Inv (unchanged s o).state cur := h
+theorem reaching_cons (i : Nat) (o : Option Transport) (L : Ledger) :
+    reaching ((i, o) :: L) = reaching L + (if o = some .notSent then 0 else 1) := by
+  by_cases h : o = some .notSent <;> simp [reaching, h]
 
-theorem inv_closed {s : State} {cur : Nat} (h : Inv s cur) {st : State} (none : st.attempt = none) : Inv st cur :=
+theorem settle_le (L : Ledger) (id : Nat) (t : Transport) : reaching (L.settle id t) ≤ reaching L := by
+  unfold Ledger.settle
+  split
+  · split
+    · rw [reaching_cons, reaching_cons]; split <;> simp
+    · exact Nat.le_refl _
+  · exact Nat.le_refl _
+
+theorem settle_zero (L : Ledger) (id : Nat) (t : Transport) (h : reaching L = 0) : L.settle id t = L := by
+  unfold Ledger.settle
+  split
+  · rw [reaching_cons] at h; simp at h
+  · rfl
+
+theorem settle_other (L : Ledger) (id i : Nat) (t : Transport) (h : L.head? = some (i, none)) (ne : i ≠ id) :
+    L.settle id t = L := by
+  cases L with
+  | nil => simp at h
+  | cons r rest => simp at h; subst h; simp [Ledger.settle, ne]
+
+theorem settle_head (L : Ledger) (id : Nat) (t : Transport) (h : L.head? = some (id, none)) :
+    L.settle id t = (id, some t) :: L.tail := by
+  cases L with
+  | nil => simp at h
+  | cons r rest => simp at h; subst h; simp [Ledger.settle]
+
+theorem inv_closed {s : State} {L : Ledger} (h : Inv s L) {st : State} (none : st.attempt = none) : Inv st L :=
   ⟨h.1, fun a ha => by simp [none] at ha⟩
 
-theorem inv_after {s : State} {cur : Nat} (h : Inv s cur) (a : Attempt) (ev : Evidence) (now : Nat) (next : Unit → Result)
-    (hn : Inv (next ()).state cur ∧ (next ()).posts = 0) :
-    Inv (afterFindings s a ev now next).state cur ∧ (afterFindings s a ev now next).posts = 0 := by
+theorem inv_kept {s : State} {L : Ledger} (h : Inv s L) {st : State} (kept : st = s ∨ st.attempt = none) : Inv st L := by
+  rcases kept with same | none
+  · exact same ▸ h
+  · exact inv_closed h none
+
+/-- An outcome for an id whose send is not the open, unanswered one leaves the invariant in place. -/
+theorem inv_settle_other {s : State} {L : Ledger} (h : Inv s L) (id : Nat) (t : Transport)
+    (away : ∀ a, s.attempt = some a → a.id = id → ∀ m t', a.phase ≠ .sent m t' none) :
+    Inv s (L.settle id t) := by
+  refine ⟨Nat.le_trans (settle_le L id t) h.1, fun a ha => ?_⟩
+  obtain ⟨unsent, pending⟩ := h.2 a ha
+  refine ⟨fun hu => by rw [settle_zero L id t (unsent hu)]; exact unsent hu, fun m t' hp => ?_⟩
+  obtain ⟨one, head⟩ := pending m t' hp
+  have ne : a.id ≠ id := fun eq => away a ha eq m t' hp
+  rw [settle_other L id a.id t head ne]
+  exact ⟨one, head⟩
+
+theorem away_of_none {s : State} {id : Nat} (h : openWith s id = none) :
+    ∀ a, s.attempt = some a → a.id = id → ∀ m t', a.phase ≠ .sent m t' none := by
+  intro a ha eq
+  simp [openWith, ha, eq] at h
+
+theorem inv_after {s : State} {L : Ledger} {a : Attempt} {ev : Evidence} {now : Nat} {next : Unit → Result}
+    (h : Inv s L) (hn : Inv (next ()).state L ∧ (next ()).posts = 0) :
+    Inv (afterFindings s a ev now next).state L ∧ (afterFindings s a ev now next).posts = 0 := by
   unfold afterFindings
   split
   · exact ⟨h, rfl⟩
   · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
   · exact hn
 
-theorem inv_mark (s : State) (cur id now : Nat) (gone : Bool) (ev : Evidence) (h : Inv s cur) :
-    Inv (step s (.mark id now gone ev)).state (tally cur s (.mark id now gone ev)) ∧
+theorem inv_begin (s : State) (L : Ledger) (id : Nat) (restart : Bool) (snap : Snapshot) (ev : Evidence) (h : Inv s L) :
+    Inv (step s (.begin id restart snap ev)).state (record L s (.begin id restart snap ev)) ∧
+    (step s (.begin id restart snap ev)).posts = 0 := by
+  have opened : Inv (start (match s.attempt with
+      | some a => closeWith s (.restarted a.id snap.now)
+      | none => s) (snap.attempt id)) [] := by
+    refine ⟨by simp [reaching], fun a ha => ?_⟩
+    simp [start] at ha; subst ha
+    simp [Snapshot.attempt, Phase.unsent, reaching]
+  simp only [record, step, beginStep]
+  (repeat' split) <;> simp_all [unchanged, changed] <;>
+    first
+      | exact opened
+      | exact inv_closed h (by simp [closeFinding, closeWith])
+      | (simp [afterFindings] at *; (repeat' split) <;> simp_all [unchanged, closeFinding, closeWith] <;>
+          first | exact opened | exact inv_closed h (by simp) | exact h)
+
+theorem inv_mark (s : State) (L : Ledger) (id now : Nat) (gone : Bool) (ev : Evidence) (h : Inv s L) :
+    Inv (step s (.mark id now gone ev)).state (record L s (.mark id now gone ev)) ∧
     (step s (.mark id now gone ev)).posts = 0 := by
-  have hp0 : (step s (.mark id now gone ev)).posts = 0 := by
-    simp only [step]; repeat' split
-    all_goals first | rfl | (simp only [afterFindings]; repeat' split) <;> rfl
-  refine ⟨?_, hp0⟩
-  have ht : tally cur s (.mark id now gone ev) = cur := by simp only [tally, hp0, Nat.add_zero]
-  rw [ht]
-  simp only [step]
+  simp only [record, step]
   split
-  · exact h
+  · exact ⟨h, rfl⟩
   · rename_i a ha
     have isOpen := openWith_some ha
     split
     · rename_i begun
       split
-      · exact (inv_after h a ev now _ ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩).1
+      · exact inv_after h ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩
       · split
-        · exact h
-        · have := h.2 a isOpen
-          simp [begun, Phase.posted] at this
-          refine ⟨h.1, fun b hb => ?_⟩
+        · exact ⟨h, rfl⟩
+        · have zero := (h.2 a isOpen).1 (by simp [begun, Phase.unsent])
+          refine ⟨⟨h.1, fun b hb => ?_⟩, rfl⟩
           simp [changed] at hb
           subst hb
-          simp [Phase.posted]
-          exact this
-    · exact h
-
-theorem inv_preSwitch (s : State) (cur id now : Nat) (bLive : Bool) (ev : Evidence) (h : Inv s cur) :
-    Inv (step s (.preSwitch id now bLive ev)).state (tally cur s (.preSwitch id now bLive ev)) ∧
-    (step s (.preSwitch id now bLive ev)).posts = 0 := by
-  have key : Inv (step s (.preSwitch id now bLive ev)).state cur ∧ (step s (.preSwitch id now bLive ev)).posts = 0 := by
-    simp only [step]
-    split
+          simp [Phase.unsent, zero]
     · exact ⟨h, rfl⟩
-    · rename_i a _
-      exact inv_after h a ev now _ (by split <;> (try split) <;> (try split) <;> (try split) <;> exact ⟨h, rfl⟩)
-  have ht : tally cur s (.preSwitch id now bLive ev) = cur := by simp only [tally, key.2, Nat.add_zero]
-  rw [ht]
-  exact key
 
-theorem inv_send (s : State) (cur id : Nat) (f : SendFacts) (h : Inv s cur) :
-    Inv (step s (.send id f)).state (tally cur s (.send id f)) ∧ ((step s (.send id f)).posts = 1 → cur = 0) := by
-  simp only [tally, step]
+theorem inv_preSwitch (s : State) (L : Ledger) (id now : Nat) (bLive : Bool) (ev : Evidence) (h : Inv s L) :
+    Inv (step s (.preSwitch id now bLive ev)).state (record L s (.preSwitch id now bLive ev)) ∧
+    (step s (.preSwitch id now bLive ev)).posts = 0 := by
+  simp only [record, step]
   split
-  · rename_i adm
-    obtain ⟨a, m, _, _, same, _, phase, _⟩ := (admit_iff _ _ _).mp adm
-    have zero : cur = 0 := by
-      have := h.2 a same
-      simp [phase, Phase.posted] at this
-      have := h.1
-      omega
-    subst zero
-    refine ⟨⟨by simp, fun b hb => ?_⟩, fun _ => rfl⟩
+  · exact ⟨h, rfl⟩
+  · exact inv_after h (by split <;> (try split) <;> (try split) <;> (try split) <;> exact ⟨h, rfl⟩)
+
+theorem inv_send (s : State) (L : Ledger) (id : Nat) (f : SendFacts) (h : Inv s L) :
+    Inv (step s (.send id f)).state (record L s (.send id f)) ∧ ((step s (.send id f)).posts = 1 → reaching L = 0) := by
+  rcases Option.eq_none_or_eq_some (admit s.attempt id f) with adm | ⟨r, adm⟩
+  · obtain ⟨a, m, _, _, same, sameId, phase, _⟩ := (admit_iff _ _ _).mp adm
+    have zero : reaching L = 0 := (h.2 a same).1 (by simp [phase, Phase.unsent])
+    simp only [record, step, adm, ↓reduceIte]
+    refine ⟨⟨by simp [reaching_cons, zero], fun b hb => ?_⟩, fun _ => zero⟩
     simp [same, Attempt.sendAt, phase] at hb
     subst hb
-    simp [Phase.posted]
-  · exact ⟨h, by simp [unchanged]⟩
+    simp [Phase.unsent, reaching_cons, zero, sameId]
+  · simp only [record, step, adm]
+    exact ⟨by simpa [unchanged] using h, by simp [unchanged]⟩
 
-theorem inv_notSent (s : State) (cur id : Nat) (h : Inv s cur) :
-    Inv (step s (.notSent id)).state (tally cur s (.notSent id)) ∧ (step s (.notSent id)).posts = 0 := by
+theorem openWith_id {s : State} {id : Nat} {a : Attempt} (h : openWith s id = some a) : a.id = id := by
+  unfold openWith at h
+  split at h
+  · split at h
+    · simp at h; subst h; assumption
+    · simp at h
+  · simp at h
+
+theorem tail_zero {L : Ledger} {id : Nat} (one : reaching L = 1) (head : L.head? = some (id, none)) :
+    reaching L.tail = 0 := by
+  cases L with
+  | nil => simp at head
+  | cons r rest => simp at head; subst head; rw [reaching_cons] at one; simpa using one
+
+theorem inv_transport (s : State) (L : Ledger) (id : Nat) (t : Transport) (h : Inv s L) :
+    Inv (step s (.transport id t)).state (record L s (.transport id t)) ∧ (step s (.transport id t)).posts = 0 := by
+  simp only [record]
   rcases ho : openWith s id with _ | a
-  · simp only [tally, step, ho]
-    exact ⟨h, rfl⟩
+  · simp only [step, ho]
+    exact ⟨inv_settle_other h id t (away_of_none ho), rfl⟩
   · have isOpen := openWith_some ho
-    rcases hp : a.phase with _ | m | ⟨m, t⟩ | ⟨m, t, r, succ⟩ <;> simp only [tally, step, ho, hp]
-    · exact ⟨h, rfl⟩
-    · exact ⟨h, rfl⟩
-    · have one : cur = 1 := by have := h.2 a isOpen; simp [hp, Phase.posted] at this; exact this
-      subst one
-      refine ⟨⟨by simp [changed], fun b hb => ?_⟩, rfl⟩
+    have sameId := openWith_id ho
+    by_cases pending : ∃ m sentAt, a.phase = .sent m sentAt none
+    · obtain ⟨m, sentAt, hp⟩ := pending
+      obtain ⟨one, head⟩ := (h.2 a isOpen).2 m sentAt hp
+      rw [sameId] at head
+      have tail0 := tail_zero one head
+      rw [settle_head L id t head]
+      cases t <;> simp only [step, ho, hp] <;> refine ⟨⟨by simp [reaching_cons, tail0], fun b hb => ?_⟩, rfl⟩ <;>
+        simp [changed] at hb <;> subst hb <;> simp [Phase.unsent, reaching_cons, tail0]
+    · have kept : step s (.transport id t) = unchanged s (.refused .noPendingSend) := by
+        simp only [step, ho]
+        split
+        · exact absurd ⟨_, _, ‹a.phase = _›⟩ pending
+        · exact absurd ⟨_, _, ‹a.phase = _›⟩ pending
+        · rfl
+      rw [kept]
+      refine ⟨inv_settle_other h id t ?_, rfl⟩
+      intro b hb _ m' t' hp
+      rw [isOpen] at hb; cases hb
+      exact pending ⟨m', t', hp⟩
+
+theorem inv_persist (s : State) (L : Ledger) (id fp now : Nat) (h : Inv s L) :
+    Inv (step s (.persist id fp now)).state (record L s (.persist id fp now)) ∧ (step s (.persist id fp now)).posts = 0 := by
+  simp only [record]
+  rcases ho : openWith s id with _ | a
+  · simp only [step, ho]
+    exact ⟨inv_settle_other h id .unknown (away_of_none ho), rfl⟩
+  · have isOpen := openWith_some ho
+    by_cases sent : ∃ m sentAt o, a.phase = .sent m sentAt o
+    · obtain ⟨m, sentAt, o, hp⟩ := sent
+      simp only [step, ho, hp]
+      refine ⟨⟨Nat.le_trans (settle_le L id .unknown) h.1, fun b hb => ?_⟩, rfl⟩
       simp [changed] at hb
       subst hb
-      simp [changed, Phase.posted]
-    · exact ⟨h, rfl⟩
+      simp [Phase.unsent]
+    · have kept : step s (.persist id fp now) = unchanged s .inert := by
+        simp only [step, ho]
+        split
+        · exact absurd ⟨_, _, _, ‹a.phase = _›⟩ sent
+        · rfl
+      rw [kept]
+      refine ⟨inv_settle_other h id .unknown ?_, rfl⟩
+      intro b hb _ m' t' hp
+      rw [isOpen] at hb; cases hb
+      exact sent ⟨m', t', none, hp⟩
 
-theorem inv_persist (s : State) (cur id fp now : Nat) (h : Inv s cur) :
-    Inv (step s (.persist id fp now)).state (tally cur s (.persist id fp now)) ∧ (step s (.persist id fp now)).posts = 0 := by
+theorem inv_settled (s : State) (L : Ledger) (id : Nat) (h : Inv s L) : Inv (s.settle id) (L.settle id .unknown) := by
+  unfold State.settle
   rcases ho : openWith s id with _ | a
-  · simp only [tally, step, ho]
-    exact ⟨by simpa [unchanged] using h, rfl⟩
+  · exact inv_settle_other h id .unknown (away_of_none ho)
   · have isOpen := openWith_some ho
-    rcases hp : a.phase with _ | m | ⟨m, t⟩ | ⟨m, t, r, succ⟩ <;> simp only [tally, step, ho, hp]
-    · exact ⟨by simpa [unchanged] using h, rfl⟩
-    · exact ⟨by simpa [unchanged] using h, rfl⟩
-    · refine ⟨⟨by simpa [changed] using h.1, fun b hb => ?_⟩, rfl⟩
-      simp [changed] at hb
+    have sameId := openWith_id ho
+    simp only
+    by_cases pending : ∃ m sentAt, a.phase = .sent m sentAt none
+    · obtain ⟨m, sentAt, hp⟩ := pending
+      obtain ⟨one, head⟩ := (h.2 a isOpen).2 m sentAt hp
+      rw [sameId] at head
+      have tail0 := tail_zero one head
+      rw [settle_head L id .unknown head]
+      refine ⟨by simp [reaching_cons, tail0], fun b hb => ?_⟩
+      simp [Attempt.settle, hp] at hb
       subst hb
-      have := h.2 a isOpen
-      simp [hp, Phase.posted] at this ⊢
-      simpa [changed] using this
-    · exact ⟨by simpa [unchanged] using h, rfl⟩
+      simp [Phase.unsent]
+    · have same : a.settle = a := by
+        unfold Attempt.settle
+        split
+        · exact absurd ⟨_, _, ‹a.phase = _›⟩ pending
+        · rfl
+      have st : ({ s with attempt := some a.settle } : State) = s := by
+        rw [same]; cases s; simp_all
+      rw [st]
+      refine inv_settle_other h id .unknown ?_
+      intro b hb _ m' t' hp
+      rw [isOpen] at hb; cases hb
+      exact pending ⟨m', t', hp⟩
 
-theorem inv_forced (s : State) (cur id now : Nat) (result : Consume) (ev : Evidence) (h : Inv s cur) :
-    Inv (step s (.forced id now result ev)).state (tally cur s (.forced id now result ev)) ∧
+theorem inv_forced (s : State) (L : Ledger) (id now : Nat) (result : Consume) (ev : Evidence) (h : Inv s L) :
+    Inv (step s (.forced id now result ev)).state (record L s (.forced id now result ev)) ∧
     (step s (.forced id now result ev)).posts = 0 := by
-  have key : Inv (step s (.forced id now result ev)).state cur ∧ (step s (.forced id now result ev)).posts = 0 := by
-    simp only [step]
+  have hs := inv_settled s L id h
+  simp only [record, step]
+  generalize s.settle id = st at hs ⊢
+  split
+  · exact ⟨hs, rfl⟩
+  · rename_i a _
     split
-    · exact ⟨h, rfl⟩
-    · rename_i a _
-      split
-      · split
-        · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
-        · exact ⟨h, rfl⟩
-      · exact inv_after h a ev now _ ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩
-      · exact inv_after h a ev now _ ⟨h, rfl⟩
-      · exact inv_after h a ev now _ (by split <;> exact ⟨h, rfl⟩)
-      · exact ⟨h, rfl⟩
-  have ht : tally cur s (.forced id now result ev) = cur := by simp only [tally, key.2, Nat.add_zero]
-  rw [ht]
-  exact key
-
-theorem inv_complete (s : State) (cur id now : Nat) (ev : Evidence) (h : Inv s cur) :
-    Inv (step s (.complete id now ev)).state (tally cur s (.complete id now ev)) ∧
-    (step s (.complete id now ev)).posts = 0 := by
-  have key : Inv (step s (.complete id now ev)).state cur ∧ (step s (.complete id now ev)).posts = 0 := by
-    simp only [step]
-    split
-    · exact ⟨h, rfl⟩
     · split
-      · exact ⟨inv_closed h (by simp [changed, closeWith]), rfl⟩
-      · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
-      · exact ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩
-      · exact ⟨h, rfl⟩
-  have ht : tally cur s (.complete id now ev) = cur := by simp only [tally, key.2, Nat.add_zero]
-  rw [ht]
-  exact key
+      · exact ⟨inv_closed hs (by simp [closeFinding, closeWith]), rfl⟩
+      · exact ⟨hs, rfl⟩
+    · exact inv_after hs ⟨inv_closed hs (by simp [closeGap, closeWith]), rfl⟩
+    · exact inv_after hs ⟨hs, rfl⟩
+    · exact inv_after hs (by split <;> exact ⟨hs, rfl⟩)
+    · exact ⟨hs, rfl⟩
 
-theorem inv_step (s : State) (cur : Nat) (e : Event) (h : Inv s cur) :
-    Inv (step s e).state (tally cur s e) ∧ ((step s e).posts = 1 → cur = 0) := by
+theorem inv_complete (s : State) (L : Ledger) (id now : Nat) (ev : Evidence) (h : Inv s L) :
+    Inv (step s (.complete id now ev)).state (record L s (.complete id now ev)) ∧
+    (step s (.complete id now ev)).posts = 0 := by
+  simp only [record, step]
+  split
+  · exact ⟨h, rfl⟩
+  · split
+    · exact ⟨inv_closed h (by simp [changed, closeWith]), rfl⟩
+    · exact ⟨inv_closed h (by simp [closeFinding, closeWith]), rfl⟩
+    · exact ⟨inv_closed h (by simp [closeGap, closeWith]), rfl⟩
+    · exact ⟨h, rfl⟩
+
+theorem inv_step (s : State) (L : Ledger) (e : Event) (h : Inv s L) :
+    Inv (step s e).state (record L s e) ∧ ((step s e).posts = 1 → reaching L = 0) := by
   cases e with
-  | begin id restart snap ev => have := inv_begin s cur id restart snap ev h; exact ⟨this.1, by simp [this.2]⟩
-  | mark id now gone ev => have := inv_mark s cur id now gone ev h; exact ⟨this.1, by simp [this.2]⟩
-  | preSwitch id now bLive ev => have := inv_preSwitch s cur id now bLive ev h; exact ⟨this.1, by simp [this.2]⟩
-  | send id f => exact inv_send s cur id f h
-  | notSent id => have := inv_notSent s cur id h; exact ⟨this.1, by simp [this.2]⟩
-  | persist id fp now => have := inv_persist s cur id fp now h; exact ⟨this.1, by simp [this.2]⟩
-  | forced id now result ev => have := inv_forced s cur id now result ev h; exact ⟨this.1, by simp [this.2]⟩
-  | complete id now ev => have := inv_complete s cur id now ev h; exact ⟨this.1, by simp [this.2]⟩
+  | begin id restart snap ev => have := inv_begin s L id restart snap ev h; exact ⟨this.1, by simp [this.2]⟩
+  | mark id now gone ev => have := inv_mark s L id now gone ev h; exact ⟨this.1, by simp [this.2]⟩
+  | preSwitch id now bLive ev => have := inv_preSwitch s L id now bLive ev h; exact ⟨this.1, by simp [this.2]⟩
+  | send id f => exact inv_send s L id f h
+  | transport id t => have := inv_transport s L id t h; exact ⟨this.1, by simp [this.2]⟩
+  | persist id fp now => have := inv_persist s L id fp now h; exact ⟨this.1, by simp [this.2]⟩
+  | forced id now result ev => have := inv_forced s L id now result ev h; exact ⟨this.1, by simp [this.2]⟩
+  | complete id now ev => have := inv_complete s L id now ev h; exact ⟨this.1, by simp [this.2]⟩
 
-theorem runTally_inv (s : State) (cur : Nat) (es : List Event) (h : Inv s cur) :
-    Inv (runTally s cur es).1 (runTally s cur es).2 := by
-  induction es generalizing s cur with
-  | nil => simpa [runTally] using h
-  | cons e es ih => exact ih _ _ (inv_step s cur e h).1
+theorem runLedger_inv (s : State) (L : Ledger) (es : List Event) (h : Inv s L) :
+    Inv (runLedger s L es).1 (runLedger s L es).2 := by
+  induction es generalizing s L with
+  | nil => simpa [runLedger] using h
+  | cons e es ih => exact ih _ _ (inv_step s L e h).1
 
 /--
-At most one POST per attempt reaches the provider: from the initial state, every trace keeps the
-current attempt's admitted sends, less its proven no-sends, at one or fewer, and a send is admitted
-only when that count is zero.
+At most one POST per attempt may reach the provider. From the initial state, along every trace, the
+current attempt's admitted sends whose first recorded outcome is not `notSent` (an unanswered send
+counts) number at most one, and a send is admitted only when there are none.
 -/
 theorem provider_posts_at_most_one (es : List Event) (e : Event) :
-    (runTally initial 0 es).2 ≤ 1 ∧
-    ((step (runTally initial 0 es).1 e).posts = 1 → (runTally initial 0 es).2 = 0) := by
-  have inv := runTally_inv initial 0 es inv_initial
+    reaching (runLedger initial [] es).2 ≤ 1 ∧
+    ((step (runLedger initial [] es).1 e).posts = 1 → reaching (runLedger initial [] es).2 = 0) := by
+  have inv := runLedger_inv initial [] es inv_initial
   exact ⟨inv.1, (inv_step _ _ e inv).2⟩
 
 theorem findings_code (a : Attempt) (ev : Evidence) (now : Nat) (code : Finding)
@@ -906,17 +1129,37 @@ theorem findings_code (a : Attempt) (ev : Evidence) (now : Nat) (code : Finding)
   simp only [findings] at h
   (repeat' split at h) <;> simp_all <;> (subst h; decide)
 
+theorem openWith_settled {s : State} {id : Nat} {a : Attempt} (h : openWith (s.settle id) id = some a) :
+    ∃ a0, openWith s id = some a0 ∧ a = a0.settle := by
+  unfold State.settle at h
+  rcases ho : openWith s id with _ | a0
+  · rw [ho] at h; simp only at h; rw [ho] at h; cases h
+  · refine ⟨a0, rfl, ?_⟩
+    rw [ho] at h
+    simp [openWith, openWith_id ho] at h
+    exact h.symm
+
+theorem Attempt.settle_sent {a : Attempt} {m t : Nat} {o : Option Transport} (h : a.settle.phase = .sent m t o) :
+    ∃ o', a.phase = .sent m t o' := by
+  unfold Attempt.settle at h
+  split at h
+  · rename_i m' t' hp; simp at h; obtain ⟨rfl, rfl, _⟩ := h; exact ⟨none, hp⟩
+  · exact ⟨o, h⟩
+
 /-- A reuse answer closes an attempt only after that attempt's one POST was admitted. -/
 theorem forced_refused_needs_sent (s : State) (id now : Nat) (result : Consume) (ev : Evidence)
     (h : (step s (.forced id now result ev)).outcome = .finding .forcedRefreshRefused) :
-    ∃ a messageAt sentAt, openWith s id = some a ∧ a.phase = .sent messageAt sentAt := by
+    ∃ a messageAt sentAt outcome, openWith s id = some a ∧ a.phase = .sent messageAt sentAt outcome := by
   simp only [step] at h
   split at h
   · simp [unchanged] at h
   · rename_i a ha
     split at h
     · split at h
-      · rename_i m t hp; exact ⟨a, m, t, ha, hp⟩
+      · rename_i m t o hp
+        obtain ⟨a0, ha0, rfl⟩ := openWith_settled ha
+        obtain ⟨o', hp'⟩ := Attempt.settle_sent hp
+        exact ⟨a0, m, t, o', ha0, hp'⟩
       · simp [unchanged] at h
     all_goals
       try simp only [afterFindings] at h
