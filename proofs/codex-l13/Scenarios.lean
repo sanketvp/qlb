@@ -24,6 +24,7 @@ def abCommittedAt : Nat := 110000
 def sessionRefusedAt : Nat := 119000
 def markAt : Nat := 120000
 def preSwitchAt : Nat := 180000
+def sendAt : Nat := 180500
 def refreshAt : Nat := 181000
 def forcedAt : Nat := 182000
 def baPublishedAt : Nat := 190000
@@ -47,6 +48,16 @@ def rowBC : Row :=
   { id := 22, ts := 179600, publishedAt := some 179500, committedAt := some 179600,
     manual := true, outcome := .ok, src := some slotB, dst := slotC, publishedFp := some 30, verdict := none }
 
+/-- A rowBA candidate written when a fence on rowAB's own publish resolves: rowAB's publish time, no commit. -/
+def fenceCopy : Row :=
+  { rowAB with id := 23, ts := 150000, committedAt := none, verdict := none }
+
+/-- The A session refused A's expired grant. -/
+def refusal : Observation := { sessionStart := aSessionStart, grantFp := fpA, sent := false, at_ := sessionRefusedAt }
+
+/-- The A session sent a native refresh POST. -/
+def sentBy (at_ : Nat) : Observation := { sessionStart := aSessionStart, grantFp := fpA, sent := true, at_ := at_ }
+
 def sample (start : Nat) (identity : Nat := slotB) : Sample :=
   { readStart := start, readEnd := start + 500, valid := true, identity := some identity }
 
@@ -57,12 +68,11 @@ def watched : List Sample :=
 def samplesBefore (t : Nat) : List Sample := watched.filter (fun s => s.readEnd < t)
 
 def evNone : Evidence :=
-  { switchInFlight := false, rows := [], stop := none, samples := [], aLineage := [], pi := .separate,
-    session := .unobserved }
+  { switchInFlight := false, rows := [], stop := none, samples := [], aLineage := [], pi := .separate, session := [] }
 
 /-- What `--pre-switch` and the forced refresh see: rowAB, samples so far, the session's refusal. -/
 def evPre : Evidence :=
-  { evNone with rows := [rowAB], samples := samplesBefore preSwitchAt, session := .refused sessionRefusedAt }
+  { evNone with rows := [rowAB], samples := samplesBefore preSwitchAt, session := [refusal] }
 
 /-- What `--complete` sees after rowBA's watch confirmed. -/
 def evFull : Evidence := { evPre with rows := [rowAB, rowBA], samples := watched }
@@ -76,7 +86,7 @@ def happy (id : Nat := 1) (binding : Binding := .bound) (pre : Evidence := evPre
   [ .begin none false (seed id binding) evNone,
     .mark id markAt false pre,
     .preSwitch id preSwitchAt true pre,
-    .send id (sendFacts pre),
+    .send id sendAt (sendFacts pre),
     .persist id fpSuccessor refreshAt,
     .forced id forcedAt (.refreshed true (some fpSuccessor)) pre,
     .complete id completeAt full ]
@@ -111,10 +121,10 @@ def inFlightThenRecovered : List Event :=
       .complete 1 (completeAt + 1000) (withA evFull (baPublishedAt + 1000)) ]
 
 /-- Sol HIGH 1: both clients refreshed A; nothing shows the old session refused, so no receipt. -/
-def bothRefreshed : List Event := happy (pre := { evPre with session := .unobserved }) (full := { evFull with session := .unobserved })
+def bothRefreshed : List Event := happy (pre := { evPre with session := [] }) (full := { evFull with session := [] })
 
-/-- Sol HIGH 1: a trusted observation that the old session sent its own refresh is a finding. -/
-def sessionSent : List Event := happy (full := { evFull with session := .sent 183000 })
+/-- Sol HIGH 1: the old session refused, then sent its own refresh inside I: a finding. -/
+def sessionSent : List Event := happy (full := { evFull with session := [refusal, sentBy 183000] })
 
 /-- Sol HIGH 1: a session that runs with another CODEX_HOME answers for unrelated credentials. -/
 def foreignHome : List Event := happy (binding := .foreign)
@@ -123,7 +133,7 @@ def foreignHome : List Event := happy (binding := .foreign)
 def intervalEndedBeforeSend : List Event :=
   let underLock := { evPre with rows := [rowAB, rowBC] }
   (happy).take 3 ++
-    [ .send 1 (sendFacts underLock),
+    [ .send 1 sendAt (sendFacts underLock),
       .forced 1 forcedAt (.c9Unavailable (some .intervalEnded)) underLock ]
 
 /-- Sol MEDIUM: `--complete` closes on a finding through SQLite alone while the POST runs; locks are healthy. -/
@@ -139,5 +149,9 @@ def casMissLockLost : List Event :=
     [ .begin none true (seed 2 (at_ := preSwitchAt + 500)) evPre,
       .persist 1 fpSuccessor refreshAt,
       .forced 1 forcedAt (.refreshed false (some fpSuccessor)) evPre ]
+
+/-- Opus review: a fence copy of rowAB's publish ends nothing, so an A sample after it is still a finding. -/
+def fenceCopyKeepsFindings : List Event :=
+  (happy).take 2 ++ [.preSwitch 1 preSwitchAt true (withA { evPre with rows := [rowAB, fenceCopy] } 170000)]
 
 end CodexL13.Scenarios

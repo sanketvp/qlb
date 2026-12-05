@@ -86,26 +86,37 @@ theorem selectAB_spec (a : Attempt) (rows : List Row) (ab : Row) (lo : Nat)
     · simp at key
   · simp at key
 
-/-- rowBA is the row after rowAB with the earliest publish time: no QLB publish is skipped (D31, D32). -/
-theorem selectBA_spec (ab : Row) (rows : List Row) (ba : Row) (hi : Nat)
-    (h : selectBA ab rows = some (ba, hi)) :
-    ba ∈ rows ∧ ab.id < ba.id ∧ ba.publishedAt = some hi ∧
-      ∀ r ∈ rows, ab.id < r.id → ∀ p, r.publishedAt = some p → hi ≤ p := by
+/--
+rowBA is the row after rowAB with the earliest publish at or after rowAB's commit: no QLB
+publish inside the interval is skipped, and `I` is never empty (D31, D32).
+-/
+theorem selectBA_spec (ab : Row) (lo : Nat) (rows : List Row) (ba : Row) (hi : Nat)
+    (h : selectBA ab lo rows = some (ba, hi)) :
+    ba ∈ rows ∧ ab.id < ba.id ∧ ba.publishedAt = some hi ∧ lo ≤ hi ∧
+      ∀ r ∈ rows, ab.id < r.id → ∀ p, r.publishedAt = some p → lo ≤ p → hi ≤ p := by
   obtain ⟨mem, key, least⟩ := pickFirst_spec _ _ _ _ h
   simp only [baKey] at key
   split at key
   · rename_i after
-    refine ⟨mem, after, key, ?_⟩
-    intro r hr later p hp
-    exact least r hr p (by simp [baKey, later, hp])
+    split at key
+    · rename_i p hp
+      split at key
+      · rename_i atOrAfter
+        simp at key; subst key
+        refine ⟨mem, after, hp, atOrAfter, ?_⟩
+        intro r hr later p' hp' le
+        exact least r hr p' (by simp [baKey, later, hp', le])
+      · simp at key
+    · simp at key
   · simp at key
 
-/-- With no rowBA, no row after rowAB published. -/
-theorem selectBA_none (ab : Row) (rows : List Row) (h : selectBA ab rows = none) :
-    ∀ r ∈ rows, ab.id < r.id → r.publishedAt = none := by
-  intro r hr later
+/-- With no rowBA, every row after rowAB that published did so before rowAB's commit. -/
+theorem selectBA_none (ab : Row) (lo : Nat) (rows : List Row) (h : selectBA ab lo rows = none) :
+    ∀ r ∈ rows, ab.id < r.id → ∀ p, r.publishedAt = some p → p < lo := by
+  intro r hr later p hp
   have := pickFirst_none _ _ h r hr
-  simpa [baKey, later] using this
+  simp [baKey, later, hp] at this
+  omega
 
 /-! P2: finding soundness of the forced-refresh classification. -/
 
@@ -152,7 +163,7 @@ theorem classify_ok_only_rotated (result : Consume) (fp : Nat) (code : OkCode)
 theorem admit_iff (attempt : Option Attempt) (id : Nat) (f : SendFacts) :
     admit attempt id f = none ↔
       ∃ a messageAt ab lo, attempt = some a ∧ a.id = id ∧ a.phase = .marked messageAt ∧
-        f.ev.switchInFlight = false ∧ selectAB a f.ev.rows = some (ab, lo) ∧ selectBA ab f.ev.rows = none ∧
+        f.ev.switchInFlight = false ∧ selectAB a f.ev.rows = some (ab, lo) ∧ selectBA ab lo f.ev.rows = none ∧
         f.liveIdentity = some ab.dst ∧ f.activeLogin = some ab.dst ∧
         f.freshFp = f.expectedFp ∧ f.expectedFp = a.aLineageFp := by
   constructor
@@ -184,7 +195,7 @@ theorem admit_iff (attempt : Option Attempt) (id : Nat) (f : SendFacts) :
                     simp only [not_or, Decidable.not_not] at live fps
                     refine ⟨a, messageAt, ab, lo, rfl, Decidable.not_not.mp sameId, phase, by simpa using noFlight,
                       hab, ?_, live.1, live.2, fps.1, fps.2⟩
-                    cases hba : selectBA ab f.ev.rows <;> simp_all
+                    cases hba : selectBA ab lo f.ev.rows <;> simp_all
         · simp at h
   · rintro ⟨a, messageAt, ab, lo, rfl, rfl, phase, noFlight, hab, hba, live, active, fresh, expected⟩
     simp [admit, phase, noFlight, hab, hba, live, active, fresh, expected]
@@ -204,16 +215,16 @@ theorem admit_refuses_in_flight (attempt : Option Attempt) (id : Nat) (f : SendF
   obtain ⟨_, _, _, _, _, _, _, noFlight, _⟩ := (admit_iff _ _ _).mp h
   simp_all
 
-/-- A publish after rowAB ends the B interval, so no C9 POST is admitted after it (Sol review HIGH 2). -/
+/-- A publish after rowAB's commit ends the B interval, so no C9 POST is admitted after it (Sol review HIGH 2). -/
 theorem admit_refuses_after_interval (a : Attempt) (id : Nat) (f : SendFacts) (ab : Row) (lo : Nat) (r : Row) (p : Nat)
     (hab : selectAB a f.ev.rows = some (ab, lo)) (mem : r ∈ f.ev.rows) (later : ab.id < r.id)
-    (published : r.publishedAt = some p) : admit (some a) id f ≠ none := by
+    (published : r.publishedAt = some p) (inInterval : lo ≤ p) : admit (some a) id f ≠ none := by
   intro h
   obtain ⟨a', _, ab', lo', same, _, _, _, hab', hba, _⟩ := (admit_iff _ _ _).mp h
   cases same
   rw [hab] at hab'; cases hab'
-  have := selectBA_none _ _ hba r mem later
-  simp_all
+  have := selectBA_none _ _ _ hba r mem later p published
+  omega
 
 /-! The state machine. -/
 
@@ -246,7 +257,7 @@ theorem stale_event_inert (s : State) (id now fp : Nat) (gone bLive : Bool) (ev 
     step s (.persist id fp now) = unchanged s .inert ∧
     step s (.forced id now result ev) = unchanged s .inert ∧
     step s (.complete id now ev) = unchanged s .inert ∧
-    step s (.send id f) = unchanged s (.refused (.c9 .attemptChanged)) := by
+    step s (.send id now f) = unchanged s (.refused (.c9 .attemptChanged)) := by
   simp [step, openWith_stale s id stale, stale_admit s id f stale]
 
 /-- P4: an answer that is not ok, a finding or a proof-gap (not-ready, refused, inert) changes no state. -/
@@ -257,10 +268,10 @@ theorem quiet_keeps_state (s : State) (e : Event) (h : (step s e).outcome.writes
 
 /-- Only a send the check admits makes a POST, and it is the only step that does. -/
 theorem posts_only_admitted_send (s : State) (e : Event) (h : (step s e).posts ≠ 0) :
-    ∃ id f, e = .send id f ∧ admit s.attempt id f = none ∧ (step s e).posts = 1 := by
+    ∃ id now f, e = .send id now f ∧ admit s.attempt id f = none ∧ (step s e).posts = 1 := by
   cases e with
-  | send id f =>
-    refine ⟨id, f, rfl, ?_⟩
+  | send id now f =>
+    refine ⟨id, now, f, rfl, ?_⟩
     simp only [step] at h ⊢
     split at h <;> simp_all [unchanged]
   | _ =>
@@ -373,8 +384,10 @@ theorem ite_notReady_ok {c : Prop} [Decidable c] {n : NotReady} {rest : Outcome}
 theorem findings_clear (a : Attempt) (ev : Evidence) (now : Nat) (ab : Row) (lo : Nat)
     (hf : findings a ev now = .clear) (hab : selectAB a ev.rows = some (ab, lo)) :
     ev.switchInFlight = false ∧ ab.verdict ≠ some .reverted ∧
-    (∀ r ∈ ev.rows, r.outcome = .revertedByCodex → ¬(lo ≤ r.ts ∧ r.ts < intervalEnd ab ev.rows now)) ∧
-    (∀ s ∈ ev.samples, s.valid = true → inside s lo (intervalEnd ab ev.rows now) = true → s.identity ≠ some a.aSlot) := by
+    (∀ r ∈ ev.rows, r.outcome = .revertedByCodex → ¬(lo ≤ r.ts ∧ r.ts < intervalEnd ab lo ev.rows now)) ∧
+    (∀ s ∈ ev.samples, s.valid = true → inside s lo (intervalEnd ab lo ev.rows now) = true → s.identity ≠ some a.aSlot) ∧
+    (∀ o ∈ ev.session, o.sent = true → some o.sessionStart = a.aSessionStart →
+      ¬(lo ≤ o.at_ ∧ o.at_ < intervalEnd ab lo ev.rows now)) := by
   simp only [findings, hab] at hf
   split at hf
   · cases hf
@@ -390,22 +403,28 @@ theorem findings_clear (a : Attempt) (ev : Evidence) (now : Nat) (ab : Row) (lo 
         split at hf
         · cases hf
         · rename_i noSample
-          simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, not_exists, not_and] at noRow noSample
-          exact ⟨fun r hr ho ⟨l, u⟩ => noRow r hr ⟨ho, l⟩ u, fun s hs hv hi => noSample s hs ⟨hv, hi⟩⟩
+          split at hf
+          · cases hf
+          · rename_i noSent
+            simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, not_exists, not_and] at noRow noSample noSent
+            exact ⟨fun r hr ho ⟨l, u⟩ => noRow r hr ⟨ho, l⟩ u, fun s hs hv hi => noSample s hs ⟨hv, hi⟩,
+              fun o ho hs hst ⟨l, u⟩ => noSent o ho ⟨⟨hs, hst⟩, l⟩ u⟩
 
 /-- P1: `decideL13Receipt` answers ok only when every receipt predicate holds, the Sol-review session predicates included. -/
 theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode)
     (h : decideReceipt (some a) ev now = .ok code) :
     ev.switchInFlight = false ∧
-    ∃ messageAt refreshAt successor ab lo ba hi,
-      a.phase = .refreshed messageAt refreshAt (some successor) ∧
-      selectAB a ev.rows = some (ab, lo) ∧ selectBA ab ev.rows = some (ba, hi) ∧
+    ∃ messageAt sentAt refreshAt successor ab lo ba hi,
+      a.phase = .refreshed messageAt sentAt refreshAt (some successor) ∧
+      selectAB a ev.rows = some (ab, lo) ∧ selectBA ab lo ev.rows = some (ba, hi) ∧
       ba.manual = true ∧ ba.outcome = .ok ∧ ba.src = some ab.dst ∧ ba.dst = a.aSlot ∧
       quiet ab.verdict = true ∧ quiet ba.verdict = true ∧ ev.stop = none ∧
-      lo < a.aJwtExp ∧ a.aJwtExp < messageAt ∧ messageAt + settleMs ≤ refreshAt ∧ refreshAt < hi ∧
+      lo < a.aJwtExp ∧ a.aJwtExp < messageAt ∧ messageAt + settleMs ≤ sentAt ∧ sentAt ≤ refreshAt ∧ refreshAt < hi ∧
       (∃ start, a.aSessionStart = some start ∧ a.aGrantAt < start) ∧
       a.aSessionBinding = .bound ∧
-      (∃ at_, ev.session = .refused at_ ∧ a.aJwtExp < at_ ∧ at_ < refreshAt) ∧
+      (∃ o ∈ ev.session, o.sent = false ∧ some o.sessionStart = a.aSessionStart ∧ o.grantFp = a.aLineageFp ∧
+        a.aJwtExp < o.at_ ∧ o.at_ < sentAt) ∧
+      (∀ o ∈ ev.session, o.sent = true → some o.sessionStart = a.aSessionStart → ¬(lo ≤ o.at_ ∧ o.at_ < hi)) ∧
       (∀ t ∈ ev.aLineage, ¬(a.beginAt ≤ t ∧ t ≤ lo)) ∧
       successor ≠ a.aLineageFp ∧ ba.publishedFp = some successor ∧
       (∀ r ∈ ev.rows, r.outcome = .revertedByCodex → ¬(lo ≤ r.ts ∧ r.ts < hi)) ∧
@@ -421,16 +440,17 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
   split at h
   · cases h
   · cases h
-  rename_i messageAt refreshAt successor hphase
+  · cases h
+  rename_i messageAt sentAt refreshAt successor hphase
   split at h
   · cases h
   rename_i ab lo hab
   split at h
   · cases h
   rename_i ba hi hba
-  have hEnd : intervalEnd ab ev.rows now = hi := by simp [intervalEnd, hba]
-  obtain ⟨noFlight, _, noRow, noA⟩ := findings_clear a ev now ab lo hf hab
-  rw [hEnd] at noRow noA
+  have hEnd : intervalEnd ab lo ev.rows now = hi := by simp [intervalEnd, hba]
+  obtain ⟨noFlight, _, noRow, noA, noSent⟩ := findings_clear a ev now ab lo hf hab
+  rw [hEnd] at noRow noA noSent
   obtain ⟨_, h⟩ := ite_notReady_ok h
   obtain ⟨piKnown, h⟩ := ite_notReady_ok h
   simp only [receiptGaps] at h
@@ -463,16 +483,17 @@ theorem decide_ok_sound (a : Attempt) (ev : Evidence) (now : Nat) (code : OkCode
   simp only [List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, not_exists, not_and] at noRotation noThird
   simp only [covered, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
     List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at cover
-  refine ⟨noFlight, messageAt, refreshAt, succ, ab, lo, ba, hi, hphase, hab, hba, ?_⟩
-  refine ⟨backToA.1.1.1, backToA.1.1.2, backToA.1.2, backToA.2, verdicts.1, verdicts.2, rfl, order.1.1.1, order.1.1.2,
-    order.1.2, order.2, ?_, ?_, ?_, ?_, rotated, by simpa using published, ?_, ?_, ?_, ?_⟩
+  refine ⟨noFlight, messageAt, sentAt, refreshAt, succ, ab, lo, ba, hi, hphase, hab, hba, ?_⟩
+  refine ⟨backToA.1.1.1, backToA.1.1.2, backToA.1.2, backToA.2, verdicts.1, verdicts.2, rfl, order.1.1.1.1,
+    order.1.1.1.2, order.1.1.2, order.1.2, order.2, ?_, ?_, ?_, noSent, ?_, rotated, by simpa using published,
+    ?_, ?_, ?_, ?_⟩
   · cases hstart : a.aSessionStart with
     | none => simp [hstart] at fresh
     | some start => simp [hstart] at fresh; exact ⟨start, rfl, fresh⟩
   · simpa using bound
-  · cases hobs : ev.session with
-    | refused at_ => simp [hobs] at refused; exact ⟨at_, rfl, refused.1, refused.2⟩
-    | _ => simp [hobs] at refused
+  · simp only [List.any_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at refused
+    obtain ⟨o, ho, ⟨⟨⟨⟨notSent, sameSession⟩, sameGrant⟩, afterExp⟩, beforeSend⟩⟩ := refused
+    exact ⟨o, ho, by simpa using notSent, sameSession, sameGrant, afterExp, beforeSend⟩
   · intro t ht ⟨l, u⟩; exact noRotation t ht l u
   · intro r hr ho ⟨l, u⟩; exact noRow r hr ho ⟨l, u⟩
   · intro s hs hv l u
@@ -513,7 +534,7 @@ theorem false_pass_foreign_home :
 
 /-- Sol HIGH 2: a B→C switch between `--pre-switch` and the locked send makes zero POSTs. -/
 theorem interval_ended_zero_posts :
-    (step (run initial ((happy).take 3)) (.send 1 (sendFacts { evPre with rows := [rowAB, rowBC] }))).posts = 0 ∧
+    (step (run initial ((happy).take 3)) (.send 1 sendAt (sendFacts { evPre with rows := [rowAB, rowBC] }))).posts = 0 ∧
     (run initial intervalEndedBeforeSend).closes = [.gap 1 .intervalBroken forcedAt] := by decide
 
 /-- Sol MEDIUM: a CAS miss with healthy locks, after `--complete` closed on a finding, writes no attempt key. -/
@@ -525,5 +546,136 @@ theorem cas_miss_healthy_locks :
 theorem cas_miss_lock_lost :
     (run initial casMissLockLost).closes = [.restarted 1 (preSwitchAt + 500)] ∧
     (run initial casMissLockLost).attempt = some (seed 2 (at_ := preSwitchAt + 500)).attempt := by decide
+
+/-- Opus review: a fence copy of rowAB's publish does not end `I`, so the A sample after it is a finding. -/
+theorem fence_copy_keeps_findings :
+    (run initial fenceCopyKeepsFindings).finding = some (.identityLeftB, preSwitchAt) := by decide
+
+/-! The attempt's one POST (Opus and Fable review). -/
+
+def Phase.posted : Phase → Bool
+  | .sent _ _ => true
+  | .refreshed _ _ _ _ => true
+  | _ => false
+
+/-- The state holds a receipt, or an attempt past its admitted send. -/
+def advanced (s : State) : Bool := s.verifiedAt.isSome || (s.attempt.map (·.phase.posted)).getD false
+
+theorem openWith_some {s : State} {id : Nat} {a : Attempt} (h : openWith s id = some a) : s.attempt = some a := by
+  unfold openWith at h
+  cases hs : s.attempt with
+  | none => simp [hs] at h
+  | some b => by_cases same : b.id = id <;> simp_all
+
+theorem decide_ok_posted {a : Attempt} {ev : Evidence} {now : Nat} {code : OkCode}
+    (h : decideReceipt (some a) ev now = .ok code) : a.phase.posted = true := by
+  obtain ⟨_, _, _, _, _, _, _, _, _, hphase, _⟩ := decide_ok_sound a ev now code h
+  simp [hphase, Phase.posted]
+
+theorem step_advanced (s : State) (e : Event) :
+    advanced (step s e).state = true → advanced s = true ∨ (step s e).posts = 1 := by
+  cases e with
+  | complete id now ev =>
+    simp only [step]
+    split
+    · simp [unchanged]
+    · rename_i a ha
+      have isOpen := openWith_some ha
+      split
+      · rename_i c hc
+        intro _; left; simp [advanced, isOpen, decide_ok_posted hc]
+      all_goals simp_all [advanced, unchanged, closeFinding, closeGap, closeWith]
+  | persist id fp now =>
+    simp only [step]
+    split
+    · simp [unchanged]
+    · rename_i a ha
+      have isOpen := openWith_some ha
+      split <;> simp_all [advanced, unchanged, changed, Phase.posted]
+  | send id now f =>
+    simp only [step]
+    split <;> simp_all [unchanged]
+  | _ =>
+    simp only [step, beginStep, afterFindings]
+    (repeat' split) <;>
+      simp_all [advanced, unchanged, changed, closeFinding, closeGap, closeWith, start, Seed.attempt, Phase.posted]
+
+/-- The state a trace leaves and the POSTs it made. -/
+def runPosts : State → List Event → State × Nat
+  | s, [] => (s, 0)
+  | s, e :: es => ((runPosts (step s e).state es).1, (step s e).posts + (runPosts (step s e).state es).2)
+
+theorem runPosts_state (s : State) (es : List Event) : (runPosts s es).1 = run s es := by
+  induction es generalizing s with
+  | nil => simp [runPosts, run]
+  | cons e es ih => simp [runPosts, run, ih]
+
+theorem runPosts_advanced (s : State) (es : List Event) (h : advanced (runPosts s es).1 = true) :
+    advanced s = true ∨ 0 < (runPosts s es).2 := by
+  induction es generalizing s with
+  | nil => exact Or.inl (by simpa [runPosts] using h)
+  | cons e es ih =>
+    simp only [runPosts] at h ⊢
+    rcases ih _ h with adv | pos
+    · rcases step_advanced s e adv with done | posted
+      · exact Or.inl done
+      · exact Or.inr (by omega)
+    · exact Or.inr (by omega)
+
+/-- A receipt needs an admitted C9 POST: no trace from the initial state verifies with zero POSTs. -/
+theorem verified_needs_post (es : List Event) (h : (run initial es).verifiedAt.isSome) :
+    0 < (runPosts initial es).2 := by
+  rw [← runPosts_state] at h
+  rcases runPosts_advanced initial es (by simp [advanced, h]) with done | posted
+  · simp [advanced, initial] at done
+  · exact posted
+
+/-- An attempt past its send admits no further POST. -/
+theorem posted_no_post (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt = some a)
+    (posted : a.phase.posted = true) : (step s e).posts = 0 := by
+  rcases Nat.eq_zero_or_pos (step s e).posts with zero | pos
+  · exact zero
+  · obtain ⟨id, now, f, rfl, adm, _⟩ := posts_only_admitted_send s e (by omega)
+    obtain ⟨a', m, _, _, same, _, phase, _⟩ := (admit_iff _ _ _).mp adm
+    rw [isOpen] at same; cases same
+    simp [phase, Phase.posted] at posted
+
+/--
+At most one POST per attempt: an attempt past its send never returns to `marked`, the only
+phase the send check admits; another POST needs a new `--begin` and `--mark-message`.
+-/
+theorem posted_never_marked (s : State) (e : Event) (a : Attempt) (isOpen : s.attempt = some a)
+    (posted : a.phase.posted = true) (b : Attempt) (hb : (step s e).state.attempt = some b) (m : Nat) :
+    b.phase ≠ .marked m := by
+  have notBegun : a.phase ≠ .begun := by intro hp; simp [hp, Phase.posted] at posted
+  have notMarked : ∀ m', a.phase ≠ .marked m' := by intro m' hp; simp [hp, Phase.posted] at posted
+  cases e <;> simp only [step, beginStep, afterFindings, openWith, isOpen] at hb <;> (repeat' split at hb) <;>
+    simp_all [unchanged, changed, closeFinding, closeGap, closeWith, start, Seed.attempt, Attempt.sendAt] <;>
+    (subst hb; simp)
+
+theorem findings_code (a : Attempt) (ev : Evidence) (now : Nat) (code : Finding)
+    (h : findings a ev now = .found code) : code ≠ .forcedRefreshRefused := by
+  simp only [findings] at h
+  (repeat' split at h) <;> simp_all <;> (subst h; decide)
+
+/-- P2 at the step: a reuse answer closes an attempt only after that attempt's one POST was admitted. -/
+theorem forced_refused_needs_sent (s : State) (id now : Nat) (result : Consume) (ev : Evidence)
+    (h : (step s (.forced id now result ev)).outcome = .finding .forcedRefreshRefused) :
+    ∃ a messageAt sentAt, openWith s id = some a ∧ a.phase = .sent messageAt sentAt := by
+  simp only [step] at h
+  split at h
+  · simp [unchanged] at h
+  · rename_i a ha
+    split at h
+    · split at h
+      · rename_i m t hp; exact ⟨a, m, t, ha, hp⟩
+      · simp [unchanged] at h
+    all_goals
+      try simp only [afterFindings] at h
+      try split at h
+      all_goals first
+        | (simp [unchanged, closeGap] at h; done)
+        | (rename_i code hf; simp [closeFinding] at h; exact absurd h (findings_code a ev now code hf))
+        | simp_all [unchanged]
 
 end CodexL13

@@ -20,6 +20,7 @@ import {
   type L13Outcome,
   type L13Sample,
   type L13SendFacts,
+  type L13SessionObservation,
   type L13State,
   type L13SwitchRow,
 } from '../src/codex-l13';
@@ -39,6 +40,7 @@ const rowBA: L13SwitchRow = {
   id: 22, ts: 191_000, publishedAt: 190_000, committedAt: 191_000, trigger: 'manual', outcome: 'ok',
   from: B, to: A, publishedFp: FP_NEXT, verdict: 'confirmed',
 };
+const fenceCopy: L13SwitchRow = { ...rowAB, id: 23, ts: 150_000, committedAt: null, verdict: null };
 const revertRow = (ts: number): L13SwitchRow => ({
   id: 23, ts, publishedAt: null, committedAt: null, trigger: 'watch', outcome: 'reverted-by-codex',
   from: B, to: A, publishedFp: null, verdict: null,
@@ -47,9 +49,14 @@ const revertRow = (ts: number): L13SwitchRow => ({
 const sample = (readStart: number, identity: string | null = B, valid = true): L13Sample => ({ readStart, readEnd: readStart + 500, valid, identity });
 const watched = [...Array.from({ length: 10 }, (_, k) => sample(110_000 + 8_000 * k)), sample(188_000)];
 
+const seen = (over: Partial<L13SessionObservation> = {}): L13SessionObservation => ({
+  sessionStartedAt: 50_000, grantFp: FP_A, kind: 'refused', at: 119_000, ...over,
+});
+const refusal = seen();
+
 const evidence = (over: Partial<L13Evidence> = {}): L13Evidence => ({
   switchInFlight: false, switches: [rowAB, rowBA], stop: null, samples: watched, aLineageTs: [], pi: 'separate',
-  session: { kind: 'refused', at: 119_000 }, ...over,
+  session: [refusal], ...over,
 });
 
 const keys = {
@@ -58,8 +65,10 @@ const keys = {
 };
 const begun: L13Attempt = { ...keys, phase: 'begun' };
 const marked: L13Attempt = { ...keys, phase: 'message-marked', messageAfterExpAt: 120_000 };
+const SENT_AT = 180_500;
+const sent: L13Attempt = { ...keys, phase: 'sent', messageAfterExpAt: 120_000, sentAt: SENT_AT };
 const refreshed = (over: Partial<Extract<L13Attempt, { phase: 'refreshed' }>> = {}): L13Attempt => ({
-  ...keys, phase: 'refreshed', messageAfterExpAt: 120_000, forcedRefreshAt: 181_000, successorFp: FP_NEXT, ...over,
+  ...keys, phase: 'refreshed', messageAfterExpAt: 120_000, sentAt: SENT_AT, forcedRefreshAt: 181_000, successorFp: FP_NEXT, ...over,
 });
 
 const verified: L13Outcome = { class: 'ok', code: 'verified' };
@@ -80,9 +89,13 @@ const receiptRows: [string, L13Attempt | null, L13Evidence, L13Outcome][] = [
   ['an A sample that straddles rowBA\'s publish counts for nothing', refreshed(), evidence({ samples: [...watched, sample(189_700, A)] }), verified],
   ['an A sample that starts before rowAB\'s commit counts for nothing', refreshed(), evidence({ samples: [...watched, sample(109_900, A)] }), verified],
   ['an invalid A sample is not a finding', refreshed(), evidence({ samples: [...watched, sample(150_000, A, false)] }), verified],
-  ['finding session-sent-refresh: the session sent a refresh inside I', refreshed(), evidence({ session: { kind: 'sent', at: 183_000 } }), finding('session-sent-refresh')],
+  ['finding session-sent-refresh: the session sent a refresh inside I', refreshed(), evidence({ session: [refusal, seen({ kind: 'sent', at: 183_000 })] }), finding('session-sent-refresh')],
+  ['another session\'s send inside I is not the A session\'s finding', refreshed(), evidence({ session: [refusal, seen({ kind: 'sent', at: 183_000, sessionStartedAt: 60_000 })] }), verified],
+  ['a fence copy of rowAB\'s publish ends nothing', refreshed(), evidence({ switches: [rowAB, fenceCopy, rowBA] }), verified],
+  ['a fence copy of rowAB\'s publish hides no A sample inside I', refreshed(), evidence({ switches: [rowAB, fenceCopy, rowBA], samples: [...watched, sample(150_000, A)] }), finding('identity-left-b')],
   ['not-ready switch-in-flight comes before the findings', refreshed(), evidence({ switchInFlight: true, samples: [...watched, sample(150_000, A)] }), notReady('switch-in-flight')],
   ['not-ready forced-refresh-missing: the attempt is only marked', marked, evidence(), notReady('forced-refresh-missing')],
+  ['not-ready forced-refresh-missing: the attempt sent but recorded no refresh', sent, evidence(), notReady('forced-refresh-missing')],
   ['not-ready forced-refresh-missing: the attempt is only begun', begun, evidence(), notReady('forced-refresh-missing')],
   ['not-ready manual-rows-missing: rowBA is absent', refreshed(), evidence({ switches: [rowAB] }), notReady('manual-rows-missing')],
   ['not-ready manual-rows-missing: the A→B switch committed before begin', refreshed(), evidence({ switches: [{ ...rowAB, committedAt: 99_000 }, rowBA] }), notReady('manual-rows-missing')],
@@ -101,17 +114,21 @@ const receiptRows: [string, L13Attempt | null, L13Evidence, L13Outcome][] = [
     [`proof-gap stop-evidence-${rule}`, refreshed(), evidence({ stop: { pointer: 'switch_log:9', rule, ts: 150_000 } }), gap(`stop-evidence-${rule}`)]),
   ['proof-gap order-violated: rowAB committed at A\'s exp', refreshed(), evidence({ switches: [{ ...rowAB, committedAt: 115_000 }, rowBA] }), gap('order-violated')],
   ['proof-gap order-violated: the message was marked at A\'s exp', refreshed({ messageAfterExpAt: 115_000 }), evidence(), gap('order-violated')],
-  ['proof-gap order-violated: the forced refresh came 1 ms inside the settle', refreshed({ forcedRefreshAt: 179_999 }), evidence(), gap('order-violated')],
-  ['a forced refresh exactly 60 s after the message is in order', refreshed({ forcedRefreshAt: 180_000 }), evidence(), verified],
+  ['proof-gap order-violated: the forced send came 1 ms inside the settle', refreshed({ sentAt: 179_999 }), evidence(), gap('order-violated')],
+  ['a forced send exactly 60 s after the message is in order', refreshed({ sentAt: 180_000 }), evidence(), verified],
+  ['proof-gap order-violated: the refresh recorded before the send', refreshed({ sentAt: 181_500 }), evidence(), gap('order-violated')],
   ['proof-gap order-violated: the forced refresh at rowBA\'s publish', refreshed({ forcedRefreshAt: 190_000 }), evidence(), gap('order-violated')],
   ['proof-gap a-session-stale: the session started at A\'s grant', refreshed({ aSessionStartedAt: 40_000 }), evidence(), gap('a-session-stale')],
   ['proof-gap a-session-stale: the session start is unparseable', refreshed({ aSessionStartedAt: null }), evidence(), gap('a-session-stale')],
   ['proof-gap a-session-unbound: the session uses another CODEX_HOME', refreshed({ aSessionBinding: 'foreign' }), evidence(), gap('a-session-unbound')],
   ['proof-gap a-session-unbound: the session binding is unknown', refreshed({ aSessionBinding: 'unknown' }), evidence(), gap('a-session-unbound')],
-  ['proof-gap session-refusal-unobserved: nothing shows the session refused', refreshed(), evidence({ session: { kind: 'unobserved' } }), gap('session-refusal-unobserved')],
-  ['proof-gap session-refusal-unobserved: a refusal at A\'s exp', refreshed(), evidence({ session: { kind: 'refused', at: 115_000 } }), gap('session-refusal-unobserved')],
-  ['proof-gap session-refusal-unobserved: a refusal at the forced refresh', refreshed(), evidence({ session: { kind: 'refused', at: 181_000 } }), gap('session-refusal-unobserved')],
-  ['proof-gap session-refusal-unobserved: a send before rowAB', refreshed(), evidence({ session: { kind: 'sent', at: 105_000 } }), gap('session-refusal-unobserved')],
+  ['proof-gap session-refusal-unobserved: nothing shows the session refused', refreshed(), evidence({ session: [] }), gap('session-refusal-unobserved')],
+  ['proof-gap session-refusal-unobserved: a refusal at A\'s exp', refreshed(), evidence({ session: [seen({ at: 115_000 })] }), gap('session-refusal-unobserved')],
+  ['proof-gap session-refusal-unobserved: a refusal at the forced send', refreshed(), evidence({ session: [seen({ at: SENT_AT })] }), gap('session-refusal-unobserved')],
+  ['a refusal 1 ms before the forced send is in time', refreshed(), evidence({ session: [seen({ at: SENT_AT - 1 })] }), verified],
+  ['proof-gap session-refusal-unobserved: a send before rowAB', refreshed(), evidence({ session: [seen({ kind: 'sent', at: 105_000 })] }), gap('session-refusal-unobserved')],
+  ['proof-gap session-refusal-unobserved: another session refused', refreshed(), evidence({ session: [seen({ sessionStartedAt: 60_000 })] }), gap('session-refusal-unobserved')],
+  ['proof-gap session-refusal-unobserved: the session refused another grant', refreshed(), evidence({ session: [seen({ grantFp: 'fp-other' })] }), gap('session-refusal-unobserved')],
   ['proof-gap a-rotated-before-switch: A rotated between begin and rowAB', refreshed(), evidence({ aLineageTs: [105_000] }), gap('a-rotated-before-switch')],
   ['proof-gap a-rotated-before-switch: A rotated at rowAB\'s commit', refreshed(), evidence({ aLineageTs: [110_000] }), gap('a-rotated-before-switch')],
   ['A\'s forced rotation after rowAB is not a rotation before the switch', refreshed(), evidence({ aLineageTs: [181_000] }), verified],
@@ -182,7 +199,7 @@ test('classifyForcedRefresh: held and codex-won-inactive are unreachable and thr
 });
 
 const underLock = (over: Partial<L13SendFacts> = {}): L13SendFacts => ({
-  freshFp: FP_A, activeLogin: B, liveIdentity: B, evidence: evidence({ switches: [rowAB] }), ...over,
+  freshFp: FP_A, activeLogin: B, liveIdentity: B, switchInFlight: false, switches: [rowAB], ...over,
 });
 const c9 = { attemptId: 'attempt-1', expectedPredecessorFp: FP_A };
 const rowBC: L13SwitchRow = { ...rowBA, id: 22, publishedAt: 179_500, committedAt: 179_600, to: C, publishedFp: 'fp-c', verdict: null };
@@ -192,12 +209,14 @@ const sendRows: [string, L13Attempt | null, typeof c9, L13SendFacts, string | nu
   ['attempt-changed: no open attempt', null, c9, underLock(), 'attempt-changed'],
   ['attempt-changed: another attempt is open', { ...marked, id: 'attempt-2' }, c9, underLock(), 'attempt-changed'],
   ['not-marked: the attempt is begun', begun, c9, underLock(), 'not-marked'],
+  ['not-marked: the attempt already sent its one POST', sent, c9, underLock(), 'not-marked'],
   ['not-marked: the attempt already refreshed', refreshed(), c9, underLock(), 'not-marked'],
-  ['switch-in-flight: a switch journal or fence exists', marked, c9, underLock({ evidence: evidence({ switches: [rowAB], switchInFlight: true }) }), 'switch-in-flight'],
-  ['manual-row-missing: no manual A→B row', marked, c9, underLock({ evidence: evidence({ switches: [] }) }), 'manual-row-missing'],
-  ['interval-ended: B→C committed between --pre-switch and the lock', marked, c9, underLock({ evidence: evidence({ switches: [rowAB, rowBC] }), liveIdentity: C, activeLogin: C }), 'interval-ended'],
-  ['interval-ended: a publish after rowAB that has not committed', marked, c9, underLock({ evidence: evidence({ switches: [rowAB, { ...rowBC, committedAt: null, to: B }] }) }), 'interval-ended'],
-  ['a refused switch after rowAB that published nothing leaves the interval open', marked, c9, underLock({ evidence: evidence({ switches: [rowAB, { ...rowBC, publishedAt: null }] }) }), null],
+  ['switch-in-flight: a switch journal or fence exists', marked, c9, underLock({ switchInFlight: true }), 'switch-in-flight'],
+  ['manual-row-missing: no manual A→B row', marked, c9, underLock({ switches: [] }), 'manual-row-missing'],
+  ['interval-ended: B→C committed between --pre-switch and the lock', marked, c9, underLock({ switches: [rowAB, rowBC], liveIdentity: C, activeLogin: C }), 'interval-ended'],
+  ['interval-ended: a publish after rowAB that has not committed', marked, c9, underLock({ switches: [rowAB, { ...rowBC, committedAt: null, to: B }] }), 'interval-ended'],
+  ['a refused switch after rowAB that published nothing leaves the interval open', marked, c9, underLock({ switches: [rowAB, { ...rowBC, publishedAt: null }] }), null],
+  ['a fence copy of rowAB\'s publish leaves the interval open', marked, c9, underLock({ switches: [rowAB, fenceCopy] }), null],
   ['b-not-live: the live file is A', marked, c9, underLock({ liveIdentity: A }), 'b-not-live'],
   ['b-not-live: active_login is A', marked, c9, underLock({ activeLogin: A }), 'b-not-live'],
   ['b-not-live: active_login is unknown', marked, c9, underLock({ activeLogin: null }), 'b-not-live'],
@@ -357,12 +376,37 @@ test('l13Step: --mark-message refuses before exp and closes a-session-gone for a
   assert.equal(gone.state.attempt, null);
 });
 
-test('l13Step: an admitted send counts one POST; a send after B→C counts none', () => {
+const sendEvent = (facts: L13SendFacts = underLock()): L13Event => ({ kind: 'send', now: SENT_AT, c9, facts });
+const reuse: L13ConsumeResult = { status: 'dead', reason: 'refresh_token_reused' };
+
+test('l13Step: an admitted send counts one POST and moves the attempt to sent; no second send is admitted', () => {
   const opened = openMarked();
-  const facts = underLock({ evidence: evPre });
-  assert.deepEqual(l13Step(opened, { kind: 'send', c9, facts }), { state: opened, outcome: { class: 'ok', code: 'posted' }, posts: 1 });
-  const ended = l13Step(opened, { kind: 'send', c9, facts: underLock({ evidence: { ...evPre, switches: [rowAB, rowBC] } }) });
+  const posted = l13Step(opened, sendEvent());
+  assert.deepEqual(posted, {
+    state: { ...opened, attempt: { ...opened.attempt!, phase: 'sent', sentAt: SENT_AT } as L13Attempt }, outcome: { class: 'ok', code: 'posted' }, posts: 1,
+  });
+  assert.deepEqual(l13Step(posted.state, sendEvent()), { state: posted.state, outcome: { class: 'refused', code: 'not-marked' }, posts: 0 });
+  assert.deepEqual(l13Step(posted.state, { kind: 'pre-switch', attemptId: 'attempt-1', now: 181_000, bLive: true, evidence: evPre }).outcome,
+    { class: 'refused', code: 'already-sent' });
+});
+
+test('l13Step: a send after B→C counts no POST', () => {
+  const opened = openMarked();
+  const ended = l13Step(opened, sendEvent(underLock({ switches: [rowAB, rowBC] })));
   assert.deepEqual(ended, { state: opened, outcome: { class: 'refused', code: 'interval-ended' }, posts: 0 });
+});
+
+test('l13Step: before the send, a persist and a reuse answer are inert; after it, the reuse answer is the finding (P2)', () => {
+  const opened = openMarked();
+  for (const event of [
+    { kind: 'persist', attemptId: 'attempt-1', now: 181_000, successorFp: FP_NEXT },
+    { kind: 'forced', attemptId: 'attempt-1', now: 181_000, result: reuse, evidence: evPre },
+  ] satisfies L13Event[]) {
+    assert.deepEqual(l13Step(opened, event), { state: opened, outcome: { class: 'inert' }, posts: 0 });
+  }
+  const { state, outcomes } = run([sendEvent(), { kind: 'forced', attemptId: 'attempt-1', now: 181_000, result: reuse, evidence: evPre }], opened);
+  assert.deepEqual(outcomes[1]!.outcome, finding('forced-refresh-refused'));
+  assert.deepEqual(state.finding, { code: 'forced-refresh-refused', at: 181_000 });
 });
 
 test('l13Step: a forced refresh answered after --complete closed the attempt on a finding writes nothing', () => {
@@ -381,7 +425,7 @@ test('l13Step: the happy trace verifies once and keeps the first receipt (P6)', 
   const opened = openMarked();
   const { state, outcomes } = run([
     { kind: 'pre-switch', attemptId: 'attempt-1', now: 180_000, bLive: true, evidence: evPre },
-    { kind: 'send', c9, facts: underLock({ evidence: evPre }) },
+    sendEvent(),
     { kind: 'persist', attemptId: 'attempt-1', now: 181_000, successorFp: FP_NEXT },
     { kind: 'forced', attemptId: 'attempt-1', now: 182_000, result: { status: 'refreshed', c9Recorded: true, successorFp: FP_NEXT }, evidence: evPre },
     { kind: 'complete', attemptId: 'attempt-1', now: NOW, evidence: evidence() },

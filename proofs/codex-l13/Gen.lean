@@ -52,17 +52,16 @@ private def stopName : StopRule → String
   | .unrecognizedRow => "unrecognized-row"
   | .recordedStop => "recorded-stop"
 
-private def sessionJson : SessionObservation → String
-  | .unobserved => obj [("kind", q "unobserved")]
-  | .refused at_ => obj [("kind", q "refused"), ("at", num at_)]
-  | .sent at_ => obj [("kind", q "sent"), ("at", num at_)]
+private def observationJson (o : Observation) : String := obj [
+  ("sessionStartedAt", num o.sessionStart), ("grantFp", num o.grantFp), ("kind", q (if o.sent then "sent" else "refused")),
+  ("at", num o.at_)]
 
 private def evidenceJson (ev : Evidence) : String := obj [
   ("switchInFlight", jbool ev.switchInFlight), ("switches", arr (ev.rows.map rowJson)),
   ("stop", opt (q ∘ stopName) ev.stop), ("samples", arr (ev.samples.map sampleJson)),
   ("aLineage", arr (ev.aLineage.map num)),
   ("pi", q (match ev.pi with | .separate => "separate" | .shares => "shares" | .unknown => "unknown")),
-  ("session", sessionJson ev.session)]
+  ("session", arr (ev.session.map observationJson))]
 
 private def bindingName : Binding → String
   | .bound => "bound"
@@ -76,8 +75,10 @@ private def attemptJson (a : Attempt) : String :=
   obj (match a.phase with
     | .begun => ("phase", q "begun") :: base
     | .marked messageAt => ("phase", q "message-marked") :: base ++ [("messageAfterExpAt", num messageAt)]
-    | .refreshed messageAt refreshAt successor => ("phase", q "refreshed") :: base ++
-        [("messageAfterExpAt", num messageAt), ("forcedRefreshAt", num refreshAt), ("successorFp", opt num successor)])
+    | .sent messageAt sentAt => ("phase", q "sent") :: base ++ [("messageAfterExpAt", num messageAt), ("sentAt", num sentAt)]
+    | .refreshed messageAt sentAt refreshAt successor => ("phase", q "refreshed") :: base ++
+        [("messageAfterExpAt", num messageAt), ("sentAt", num sentAt), ("forcedRefreshAt", num refreshAt),
+          ("successorFp", opt num successor)])
 
 private def findingName : Finding → String
   | .revertedByCodex => "reverted-by-codex"
@@ -155,6 +156,7 @@ private def refusalName : Refusal → String
   | .alreadyMarked => "already-marked"
   | .beforeExp => "before-exp"
   | .notMarked => "not-marked"
+  | .alreadySent => "already-sent"
   | .messageTooRecent => "message-too-recent"
   | .manualRowMissing => "manual-row-missing"
   | .bNotLive => "b-not-live"
@@ -222,9 +224,9 @@ private def named : List (String × Evidence) := [
   ("full-a-inside", withA evFull 150000),
   ("full-in-flight", { evFull with switchInFlight := true }),
   ("full-a-straddle", withA evFull (baPublishedAt - 300)),
-  ("full-unobserved", { evFull with session := .unobserved }),
-  ("full-session-sent", { evFull with session := .sent 183000 }),
-  ("pre-unobserved", { evPre with session := .unobserved }),
+  ("full-unobserved", { evFull with session := [] }),
+  ("full-session-sent", { evFull with session := [refusal, sentBy 183000] }),
+  ("pre-unobserved", { evPre with session := [] }),
   ("prime-a-inside", withA { evPre with samples := watched.filter (·.readEnd < 195000) } 186000),
   ("renamed-in-flight", { withA { evPre with samples := watched } (baPublishedAt + 1000) with switchInFlight := true }),
   ("full-after-rename", withA evFull (baPublishedAt + 1000)),
@@ -253,7 +255,7 @@ private def eventJson : Event → String
       ("sessionGone", jbool gone), ("evidence", evRef ev)]
   | .preSwitch id now bLive ev => obj [("kind", q "pre-switch"), ("attemptId", num id), ("now", num now),
       ("bLive", jbool bLive), ("evidence", evRef ev)]
-  | .send id facts => obj [("kind", q "send"), ("attemptId", num id), ("facts", factsJson facts)]
+  | .send id now facts => obj [("kind", q "send"), ("attemptId", num id), ("now", num now), ("facts", factsJson facts)]
   | .persist id successor now => obj [("kind", q "persist"), ("attemptId", num id), ("successorFp", num successor),
       ("now", num now)]
   | .forced id now result ev => obj [("kind", q "forced"), ("attemptId", num id), ("now", num now),
@@ -264,10 +266,12 @@ private def eventJson : Event → String
 -- Receipt decisions: the happy attempt, then each predicate failing alone
 
 private def refreshedAttempt : Attempt :=
-  { (seed 1).attempt with phase := .refreshed markAt refreshAt (some fpSuccessor) }
+  { (seed 1).attempt with phase := .refreshed markAt sendAt refreshAt (some fpSuccessor) }
 
-private def withRefresh (messageAt refreshAt' : Nat) (successor : Option Nat := some fpSuccessor) : Attempt :=
-  { refreshedAttempt with phase := .refreshed messageAt refreshAt' successor }
+private def withRefresh (messageAt sentAt refreshAt' : Nat) (successor : Option Nat := some fpSuccessor) : Attempt :=
+  { refreshedAttempt with phase := .refreshed messageAt sentAt refreshAt' successor }
+
+private def withSession (ev : Evidence) (session : List Observation) : Evidence := { ev with session := session }
 
 /-- Samples every 10 s exactly from rowAB's commit to rowBA's publish. -/
 private def tenSecond : List Sample := (List.range 8).map fun k => sample (abCommittedAt + 10000 * k)
@@ -311,11 +315,14 @@ private def decideCases : List (String × Option Attempt × Evidence × Nat) :=
     ("A sample ending at rowBA publish", a, withA full (baPublishedAt - 500), completeAt),
     ("A sample ending before rowBA publish", a, withA full (baPublishedAt - 501), completeAt),
     ("invalid A sample inside I", a, { full with samples := full.samples ++ [{ sample 150000 slotA with valid := false }] }, completeAt),
-    ("session sent inside I", a, { full with session := .sent 183000 }, completeAt),
-    ("session sent before rowAB", a, { full with session := .sent 100000 }, completeAt),
-    ("session sent at rowBA publish", a, { full with session := .sent baPublishedAt }, completeAt),
+    ("session sent inside I", a, withSession full [refusal, sentBy 183000], completeAt),
+    ("session sent before rowAB", a, withSession full [refusal, sentBy 100000], completeAt),
+    ("session sent at rowBA publish", a, withSession full [refusal, sentBy baPublishedAt], completeAt),
+    ("another session sent inside I", a, withSession full [refusal, { sentBy 183000 with sessionStart := aSessionStart + 1 }], completeAt),
+    ("session sent inside I, then refused", a, withSession full [sentBy 183000, refusal], completeAt),
     ("attempt begun", some (seed 1).attempt, full, completeAt),
     ("attempt marked", some { refreshedAttempt with phase := .marked markAt }, full, completeAt),
+    ("attempt sent, not yet refreshed", some { refreshedAttempt with phase := .sent markAt sendAt }, full, completeAt),
     ("no rows", a, { full with rows := [] }, completeAt),
     ("no rows, attempt begun", some (seed 1).attempt, { full with rows := [] }, completeAt),
     ("rowBA absent", a, { full with rows := [rowAB] }, completeAt),
@@ -338,26 +345,30 @@ private def decideCases : List (String × Option Attempt × Evidence × Nat) :=
     ("stop unrecognized-row", a, { full with stop := some .unrecognizedRow }, completeAt),
     ("stop recorded-stop", a, { full with stop := some .recordedStop }, completeAt),
     ("exp at rowAB commit", some { refreshedAttempt with aJwtExp := abCommittedAt }, full, completeAt),
-    ("message at exp", some (withRefresh aJwtExp refreshAt), full, completeAt),
-    ("message before exp", some (withRefresh (aJwtExp - 1) refreshAt), full, completeAt),
-    ("refresh 1 ms inside the settle", some (withRefresh markAt (markAt + settleMs - 1)), full, completeAt),
-    ("refresh exactly at the settle", some (withRefresh markAt (markAt + settleMs)), full, completeAt),
-    ("refresh at rowBA publish", some (withRefresh markAt baPublishedAt), full, completeAt),
+    ("message at exp", some (withRefresh aJwtExp sendAt refreshAt), full, completeAt),
+    ("message before exp", some (withRefresh (aJwtExp - 1) sendAt refreshAt), full, completeAt),
+    ("send 1 ms inside the settle", some (withRefresh markAt (markAt + settleMs - 1) refreshAt), full, completeAt),
+    ("send exactly at the settle", some (withRefresh markAt (markAt + settleMs) refreshAt), full, completeAt),
+    ("persist before the send", some (withRefresh markAt sendAt (sendAt - 1)), full, completeAt),
+    ("persist at rowBA publish", some (withRefresh markAt sendAt baPublishedAt), full, completeAt),
     ("session started at grant", some { refreshedAttempt with aSessionStart := some aGrantAt }, full, completeAt),
     ("session start unparseable", some { refreshedAttempt with aSessionStart := none }, full, completeAt),
     ("session bound to another CODEX_HOME", some { refreshedAttempt with aSessionBinding := .foreign }, full, completeAt),
     ("session binding unknown", some { refreshedAttempt with aSessionBinding := .unknown }, full, completeAt),
-    ("session refusal unobserved", a, { full with session := .unobserved }, completeAt),
-    ("session refused at exp", a, { full with session := .refused aJwtExp }, completeAt),
-    ("session refused at the forced refresh", a, { full with session := .refused refreshAt }, completeAt),
-    ("session refused 1 ms after exp", a, { full with session := .refused (aJwtExp + 1) }, completeAt),
+    ("session refusal unobserved", a, withSession full [], completeAt),
+    ("session refused at exp", a, withSession full [{ refusal with at_ := aJwtExp }], completeAt),
+    ("session refused at the forced send", a, withSession full [{ refusal with at_ := sendAt }], completeAt),
+    ("session refused 1 ms before the forced send", a, withSession full [{ refusal with at_ := sendAt - 1 }], completeAt),
+    ("session refused 1 ms after exp", a, withSession full [{ refusal with at_ := aJwtExp + 1 }], completeAt),
+    ("another session refused", a, withSession full [{ refusal with sessionStart := aSessionStart + 1 }], completeAt),
+    ("the session refused another grant", a, withSession full [{ refusal with grantFp := fpB }], completeAt),
     ("A rotated after begin", a, { full with aLineage := [105000] }, completeAt),
     ("A rotated at begin", a, { full with aLineage := [beginAt] }, completeAt),
     ("A rotated at rowAB commit", a, { full with aLineage := [abCommittedAt] }, completeAt),
     ("A rotated after rowAB commit", a, { full with aLineage := [abCommittedAt + 1] }, completeAt),
     ("A rotated before begin", a, { full with aLineage := [beginAt - 1] }, completeAt),
-    ("successor unrecorded", some (withRefresh markAt refreshAt none), full, completeAt),
-    ("successor is the predecessor", some (withRefresh markAt refreshAt (some fpA)), full, completeAt),
+    ("successor unrecorded", some (withRefresh markAt sendAt refreshAt none), full, completeAt),
+    ("successor is the predecessor", some (withRefresh markAt sendAt refreshAt (some fpA)), full, completeAt),
     ("rowBA published nothing recorded", a, withBA full { rowBA with publishedFp := none }, completeAt),
     ("rowBA published another grant", a, withBA full { rowBA with publishedFp := some 12 }, completeAt),
     ("C sample inside I", a, { full with samples := full.samples ++ [sample 150000 slotC] }, completeAt),
@@ -374,9 +385,15 @@ private def decideCases : List (String × Option Attempt × Evidence × Nat) :=
     ("rowAB is the earliest commit; a second A→B publish ends I", a, { full with rows := [rowBA, rowAB, earlyAB 25 150000 true] }, completeAt),
     ("an A→B commit before begin is not rowAB", a, { full with rows := [earlyAB 19 99000 true, rowAB, rowBA] }, completeAt),
     ("an automatic A→B switch is not rowAB", a, { full with rows := [earlyAB 20 105000 false, rowAB, rowBA] }, completeAt),
+    ("a C→B switch is not rowAB", a, { full with rows := [{ earlyAB 20 105000 true with src := some slotC, verdict := none }, rowAB, rowBA] }, completeAt),
+    ("an A→A switch is not rowAB", a, { full with rows := [{ earlyAB 20 105000 true with dst := slotA }, rowAB, rowBA] }, completeAt),
+    ("equal commits: the smaller id is rowAB", a, { full with rows := [{ rowAB with id := 23 }, { rowAB with id := 19 }, rowBA] }, completeAt),
     ("an earlier failed publish ends the interval", a, plusRow full (laterRow rowBA 23 186000 (some 185000) (some 186000) .other), completeAt),
     ("a refused row after rowAB does not end the interval", a, plusRow full (laterRow rowBA 23 186000 none none .other), completeAt),
-    ("a fence copy of rowAB's publish ends the interval", a, plusRow full (laterRow rowAB 23 186000 (some abPublishedAt) none .ok), completeAt),
+    ("a fence copy of rowAB's publish ends nothing", a, plusRow full fenceCopy, completeAt),
+    ("a fence copy of rowAB's publish hides no A sample", a, withA (plusRow full fenceCopy) 150000, completeAt),
+    ("a fence copy hides no A sample before rowBA exists", some { refreshedAttempt with phase := .marked markAt },
+      withA { evPre with rows := [rowAB, fenceCopy] } 170000, preSwitchAt),
     ("a fence-resolved B→A rowBA has no watch to wait on", a, withBA full (laterRow rowBA 22 191000 (some baPublishedAt) none .ok), completeAt),
     ("a recovered reverted publish ends the interval", a, plusRow full (laterRow rowBA 23 187000 (some 185000) (some 187000) .revertedByCodex), completeAt) ]
 
@@ -402,7 +419,8 @@ private def classifyCaseJson (result : Consume) : String :=
     ("expected", outcomeJson (classify result fpA))]
 
 private def sendAttempts : List (Option Attempt) :=
-  [none, some (seed 1).attempt, some { (seed 1).attempt with phase := .marked markAt }, some refreshedAttempt,
+  [none, some (seed 1).attempt, some { (seed 1).attempt with phase := .marked markAt },
+    some { (seed 1).attempt with phase := .sent markAt sendAt }, some refreshedAttempt,
     some { (seed 2).attempt with phase := .marked markAt }]
 
 private def sendVariants : List SendFacts :=
@@ -413,6 +431,7 @@ private def sendVariants : List SendFacts :=
     { base with ev := { evPre with rows := [rowAB, rowBC] } },
     { base with ev := { evPre with rows := [rowAB, rowBA] } },
     { base with ev := { evPre with rows := [rowAB, { rowBC with publishedAt := none }] } },
+    { base with ev := { evPre with rows := [rowAB, fenceCopy] } },
     { base with liveIdentity := none },
     { base with liveIdentity := some slotA },
     { base with liveIdentity := some slotC },
@@ -468,17 +487,17 @@ private def resolve (s : State) (events : List Event) : Template → Event
   | .mark => .mark (current s events) markAt false evPre
   | .markEarly => .mark (current s events) aJwtExp false evPre
   | .markGone => .mark (current s events) markAt true evPre
-  | .markGoneFinding => .mark (current s events) markAt true (withA evPre 170000)
+  | .markGoneFinding => .mark (current s events) markAt true (withA evPre 112000)
   | .markStale => .mark (current s events + 50) markAt false evPre
   | .preSwitch => .preSwitch (current s events) preSwitchAt true evPre
   | .preFinding => .preSwitch (current s events) preSwitchAt true (withA evPre 170000)
   | .preInFlight => .preSwitch (current s events) preSwitchAt true { evPre with switchInFlight := true }
   | .preNotLive => .preSwitch (current s events) preSwitchAt false evPre
   | .preEarly => .preSwitch (current s events) (markAt + settleMs - 1) true evPre
-  | .send => .send (current s events) sendFacts
-  | .sendActiveA => .send (current s events) { sendFacts with activeLogin := some slotA }
-  | .sendEnded => .send (current s events) (sendFacts { evPre with rows := [rowAB, rowBC] })
-  | .sendStale => .send (current s events + 50) sendFacts
+  | .send => .send (current s events) sendAt sendFacts
+  | .sendActiveA => .send (current s events) sendAt { sendFacts with activeLogin := some slotA }
+  | .sendEnded => .send (current s events) sendAt (sendFacts { evPre with rows := [rowAB, rowBC] })
+  | .sendStale => .send (current s events + 50) sendAt sendFacts
   | .persist => .persist (current s events) fpSuccessor refreshAt
   | .persistStale => .persist (current s events + 50) fpSuccessor refreshAt
   | .forcedOk => .forced (current s events) forcedAt (.refreshed true (some fpSuccessor)) evPre
@@ -520,7 +539,8 @@ private def scenarioTraces : List (String × List Event) := [
   ("sol: session under another CODEX_HOME", foreignHome),
   ("sol: B to C between pre-switch and the locked send", intervalEndedBeforeSend),
   ("sol: CAS miss with healthy locks", casMissHealthyLocks),
-  ("lock lost: restart during the POST", casMissLockLost)]
+  ("lock lost: restart during the POST", casMissLockLost),
+  ("opus: a fence copy of rowAB's publish keeps the findings", fenceCopyKeepsFindings)]
 
 private def insertAt (xs : List Template) (i : Nat) (t : Template) : List Template := xs.take i ++ [t] ++ xs.drop i
 private def replaceAt (xs : List Template) (i : Nat) (t : Template) : List Template := xs.take i ++ [t] ++ xs.drop (i + 1)

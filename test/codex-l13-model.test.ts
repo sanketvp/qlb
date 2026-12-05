@@ -36,10 +36,10 @@ type ModelRow = {
   from: number | null; to: number; publishedFp: number | null; verdict: CodexWatchVerdict | null;
 };
 type ModelSample = { readStart: number; readEnd: number; valid: boolean; identity: number | null };
-type ModelSession = { kind: 'unobserved' } | { kind: 'refused' | 'sent'; at: number };
+type ModelObservation = { sessionStartedAt: number; grantFp: number; kind: 'refused' | 'sent'; at: number };
 type ModelEvidence = {
   switchInFlight: boolean; switches: ModelRow[]; stop: StopRule | null; samples: ModelSample[]; aLineage: number[];
-  pi: L13Evidence['pi']; session: ModelSession;
+  pi: L13Evidence['pi']; session: ModelObservation[];
 };
 type EvidenceRef = string | ModelEvidence;
 type ModelKeys = {
@@ -49,14 +49,15 @@ type ModelKeys = {
 type ModelAttempt =
   | ModelKeys & { phase: 'begun' }
   | ModelKeys & { phase: 'message-marked'; messageAfterExpAt: number }
-  | ModelKeys & { phase: 'refreshed'; messageAfterExpAt: number; forcedRefreshAt: number; successorFp: number | null };
+  | ModelKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number }
+  | ModelKeys & { phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: number | null };
 type ModelConsume = { status: CodexConsumeStatus; reason?: string | null; c9Recorded?: boolean; successorFp?: number | null };
 type ModelFacts = { expectedFp: number; freshFp: number; activeLogin: number | null; liveIdentity: number | null; evidence: EvidenceRef };
 type ModelEvent =
   | { kind: 'begin'; refusal: L13BeginRefusal | null; restart: boolean; seed: ModelKeys; evidence: EvidenceRef }
   | { kind: 'mark'; attemptId: number; now: number; sessionGone: boolean; evidence: EvidenceRef }
   | { kind: 'pre-switch'; attemptId: number; now: number; bLive: boolean; evidence: EvidenceRef }
-  | { kind: 'send'; attemptId: number; facts: ModelFacts }
+  | { kind: 'send'; attemptId: number; now: number; facts: ModelFacts }
   | { kind: 'persist'; attemptId: number; successorFp: number; now: number }
   | { kind: 'forced'; attemptId: number; now: number; result: ModelConsume; evidence: EvidenceRef }
   | { kind: 'complete'; attemptId: number; now: number; evidence: EvidenceRef };
@@ -97,7 +98,7 @@ function evidence(ref: EvidenceRef): L13Evidence {
     samples: model.samples.map((sample) => ({ ...sample, identity: orNull(sample.identity, slot) })),
     aLineageTs: model.aLineage,
     pi: model.pi,
-    session: model.session,
+    session: model.session.map((seen) => ({ ...seen, grantFp: fp(seen.grantFp) })),
   };
 }
 
@@ -116,9 +117,11 @@ function attempt(model: ModelAttempt | null): L13Attempt | null {
       return { ...keys(model), phase: 'begun' };
     case 'message-marked':
       return { ...keys(model), phase: 'message-marked', messageAfterExpAt: model.messageAfterExpAt };
+    case 'sent':
+      return { ...keys(model), phase: 'sent', messageAfterExpAt: model.messageAfterExpAt, sentAt: model.sentAt };
     case 'refreshed':
       return {
-        ...keys(model), phase: 'refreshed', messageAfterExpAt: model.messageAfterExpAt,
+        ...keys(model), phase: 'refreshed', messageAfterExpAt: model.messageAfterExpAt, sentAt: model.sentAt,
         forcedRefreshAt: model.forcedRefreshAt, successorFp: orNull(model.successorFp, fp),
       };
   }
@@ -132,11 +135,12 @@ function consumeVariants(model: ModelConsume): L13ConsumeResult[] {
 }
 
 function send(id: number, model: ModelFacts): { c9: L13C9Request; facts: L13SendFacts } {
+  const { switchInFlight, switches } = evidence(model.evidence);
   return {
     c9: { attemptId: attemptId(id), expectedPredecessorFp: fp(model.expectedFp) },
     facts: {
       freshFp: fp(model.freshFp), activeLogin: orNull(model.activeLogin, slot), liveIdentity: orNull(model.liveIdentity, slot),
-      evidence: evidence(model.evidence),
+      switchInFlight, switches,
     },
   };
 }
@@ -154,7 +158,7 @@ function event(model: ModelEvent): L13Event {
     case 'pre-switch':
       return { kind: 'pre-switch', attemptId: attemptId(model.attemptId), now: model.now, bLive: model.bLive, evidence: evidence(model.evidence) };
     case 'send':
-      return { kind: 'send', ...send(model.attemptId, model.facts) };
+      return { kind: 'send', now: model.now, ...send(model.attemptId, model.facts) };
     case 'persist':
       return { kind: 'persist', attemptId: attemptId(model.attemptId), successorFp: fp(model.successorFp), now: model.now };
     case 'forced':
@@ -202,10 +206,11 @@ test('the committed fixture covers every receipt row, consume status, send refus
   for (const name of ['witness: happy', 'witness: reuse answer', 'witness: straddle rowBA', "witness: A inside I' at pre-switch",
     "witness: A inside I' at complete", "witness: A inside I' at restart", 'witness: switch in flight, then recovered',
     'sol: both clients refreshed', 'sol: session sent its refresh', 'sol: session under another CODEX_HOME',
-    'sol: B to C between pre-switch and the locked send', 'sol: CAS miss with healthy locks', 'lock lost: restart during the POST']) {
+    'sol: B to C between pre-switch and the locked send', 'sol: CAS miss with healthy locks', 'lock lost: restart during the POST',
+    "opus: a fence copy of rowAB's publish keeps the findings"]) {
     assert.ok(names.has(name), `trace ${name}`);
   }
-  assert.equal(traces.length, 838, 'the named traces, every insertion into and replacement in the happy trace, every pair after a begin');
+  assert.equal(traces.length, 839, 'the named traces, every insertion into and replacement in the happy trace, every pair after a begin');
 });
 
 test('every Lean receipt decision matches decideL13Receipt', () => {

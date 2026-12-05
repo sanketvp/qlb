@@ -16,7 +16,7 @@ export const L13_BEGIN_WINDOW_MS = { min: 10 * 60_000, max: 45 * 60_000 } as con
 /** Whether the A session is the Codex binary under test, using the auth store QLB watches. */
 export type L13SessionBinding = 'bound' | 'foreign' | 'unknown';
 
-interface L13AttemptKeys {
+export interface L13AttemptKeys {
   id: string;
   beginAt: number;
   aSlot: string;
@@ -31,7 +31,11 @@ interface L13AttemptKeys {
 export type L13Attempt =
   | (L13AttemptKeys & { phase: 'begun' })
   | (L13AttemptKeys & { phase: 'message-marked'; messageAfterExpAt: number })
-  | (L13AttemptKeys & { phase: 'refreshed'; messageAfterExpAt: number; forcedRefreshAt: number; successorFp: string | null });
+  /** The send check admitted the attempt's one C9 POST at `sentAt`. */
+  | (L13AttemptKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number })
+  | (L13AttemptKeys & {
+    phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: string | null;
+  });
 
 /** What `--begin` snapshots for a new attempt; the attempt's `beginAt` is the command's now. */
 export type L13Seed = Omit<L13AttemptKeys, 'beginAt'>;
@@ -57,11 +61,14 @@ export interface L13Sample {
   identity: string | null;
 }
 
-/** A trusted, redacted observation of the A session's own refresh decision for A's expired grant. */
-export type L13SessionObservation =
-  | { kind: 'unobserved' }
-  | { kind: 'refused'; at: number }
-  | { kind: 'sent'; at: number };
+/** A trusted, redacted observation of one Codex session's own refresh decision: it sent the native POST or refused to. */
+export interface L13SessionObservation {
+  /** The session's start time, which names it. */
+  sessionStartedAt: number;
+  grantFp: string;
+  kind: 'sent' | 'refused';
+  at: number;
+}
 
 /** Pi's Codex grant against A's and B's lineage chains; `unknown` is an unreadable Pi file. */
 export type L13PiGrant = 'separate' | 'shares' | 'unknown';
@@ -76,7 +83,8 @@ export interface L13Evidence {
   /** The `ts` of every `lineage_log` row for A since `beginAt`. */
   aLineageTs: readonly number[];
   pi: L13PiGrant;
-  session: L13SessionObservation;
+  /** Every observation of a session's refresh decision since `beginAt`. */
+  session: readonly L13SessionObservation[];
 }
 
 export type L13Finding = 'reverted-by-codex' | 'identity-left-b' | 'session-sent-refresh' | 'forced-refresh-refused';
@@ -106,7 +114,7 @@ export type L13BeginRefusal =
 
 export type L13Refusal =
   | L13BeginRefusal | 'already-verified' | 'finding-recorded' | 'c9-in-progress' | 'already-marked'
-  | 'before-exp' | 'not-marked' | 'message-too-recent' | 'manual-row-missing' | 'b-not-live' | L13C9Refusal;
+  | 'before-exp' | 'not-marked' | 'already-sent' | 'message-too-recent' | 'manual-row-missing' | 'b-not-live' | L13C9Refusal;
 
 export type L13OkCode = 'begun' | 'marked' | 'proceed' | 'posted' | 'recorded' | 'refreshed' | 'verified';
 
@@ -144,11 +152,10 @@ export interface L13C9Request {
 }
 
 /** What the send check reads under the consume and switch locks, after the fresh slot read. */
-export interface L13SendFacts {
+export interface L13SendFacts extends Pick<L13Evidence, 'switchInFlight' | 'switches'> {
   freshFp: string;
   activeLogin: string | null;
   liveIdentity: string | null;
-  evidence: L13Evidence;
 }
 
 export interface L13ConsumeResult {
@@ -165,8 +172,9 @@ export type L13Event =
   | { kind: 'begin'; now: number; restart: boolean; evidence: L13Evidence; refusal: null; seed: L13Seed }
   | (L13EventCommon & { kind: 'mark'; sessionGone: boolean; evidence: L13Evidence })
   | (L13EventCommon & { kind: 'pre-switch'; bLive: boolean; evidence: L13Evidence })
-  | { kind: 'send'; c9: L13C9Request; facts: L13SendFacts }
-  /** The consume path's persist transaction writing the receipt keys. */
+  /** The send check under the locks; an admitted send moves the attempt to `sent` before its POST. */
+  | { kind: 'send'; now: number; c9: L13C9Request; facts: L13SendFacts }
+  /** The consume path's persist transaction writing a `sent` attempt's receipt keys. */
   | (L13EventCommon & { kind: 'persist'; successorFp: string })
   | (L13EventCommon & { kind: 'forced'; result: L13ConsumeResult; evidence: L13Evidence })
   | (L13EventCommon & { kind: 'complete'; evidence: L13Evidence });
@@ -210,9 +218,14 @@ export function selectRowAB(attempt: L13Attempt, switches: readonly L13SwitchRow
       && row.committedAt !== null && attempt.beginAt <= row.committedAt ? row.committedAt : null);
 }
 
-/** rowBA: the row after rowAB with the earliest publish, of any outcome or trigger (D31); `at` ends `I`. */
-export function selectRowBA(rowAB: L13SwitchRow, switches: readonly L13SwitchRow[]): L13SelectedRow | null {
-  return pickFirst(switches, (row) => (row.id > rowAB.id ? row.publishedAt : null));
+/**
+ * rowBA: the row after rowAB with the earliest publish at or after rowAB's commit,
+ * of any outcome or trigger (D31); `at` ends `I`. A fence resolution of rowAB's own
+ * publish carries rowAB's earlier publish time, so it ends nothing.
+ */
+export function selectRowBA(rowAB: L13SelectedRow, switches: readonly L13SwitchRow[]): L13SelectedRow | null {
+  return pickFirst(switches, (row) =>
+    row.id > rowAB.row.id && row.publishedAt !== null && rowAB.at <= row.publishedAt ? row.publishedAt : null);
 }
 
 /** A sample counts only when every byte it read was in `auth.json` inside `[from, to)` (D19). */
@@ -239,13 +252,13 @@ export function l13Findings(attempt: L13Attempt, evidence: L13Evidence, now: num
   const rowAB = selectRowAB(attempt, evidence.switches);
   if (rowAB === null) return null;
   const from = rowAB.at;
-  const to = selectRowBA(rowAB.row, evidence.switches)?.at ?? now;
+  const to = selectRowBA(rowAB, evidence.switches)?.at ?? now;
   const finding = (code: L13Finding): L13FindingsAnswer => ({ class: 'finding', code });
   if (rowAB.row.verdict === 'reverted') return finding('reverted-by-codex');
   if (evidence.switches.some((row) => row.outcome === 'reverted-by-codex' && from <= row.ts && row.ts < to)) return finding('reverted-by-codex');
   if (validInside(evidence.samples, from, to).some((sample) => sample.identity === attempt.aSlot)) return finding('identity-left-b');
-  const { session } = evidence;
-  if (session.kind === 'sent' && from <= session.at && session.at < to) return finding('session-sent-refresh');
+  if (evidence.session.some((seen) => seen.kind === 'sent' && seen.sessionStartedAt === attempt.aSessionStartedAt
+    && from <= seen.at && seen.at < to)) return finding('session-sent-refresh');
   return null;
 }
 
@@ -256,15 +269,16 @@ type RefreshedAttempt = Extract<L13Attempt, { phase: 'refreshed' }>;
 function receiptGap(attempt: RefreshedAttempt, evidence: L13Evidence, rowAB: L13SelectedRow, rowBA: L13SelectedRow): L13ProofGap | null {
   const { row: ab, at: from } = rowAB;
   const { row: ba, at: to } = rowBA;
-  const { session } = evidence;
   if (!(ba.trigger === 'manual' && ba.outcome === 'ok' && ba.from === ab.to && ba.to === attempt.aSlot)) return 'interval-broken';
   if (!quiet(ab.verdict) || !quiet(ba.verdict)) return 'verdict-not-quiet';
   if (evidence.stop !== null) return `stop-evidence-${evidence.stop.rule}`;
   if (!(from < attempt.aJwtExp && attempt.aJwtExp < attempt.messageAfterExpAt
-    && attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS <= attempt.forcedRefreshAt && attempt.forcedRefreshAt < to)) return 'order-violated';
+    && attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS <= attempt.sentAt && attempt.sentAt <= attempt.forcedRefreshAt
+    && attempt.forcedRefreshAt < to)) return 'order-violated';
   if (attempt.aSessionStartedAt === null || attempt.aSessionStartedAt <= attempt.aGrantAt) return 'a-session-stale';
   if (attempt.aSessionBinding !== 'bound') return 'a-session-unbound';
-  if (!(session.kind === 'refused' && attempt.aJwtExp < session.at && session.at < attempt.forcedRefreshAt)) return 'session-refusal-unobserved';
+  if (!evidence.session.some((seen) => seen.kind === 'refused' && seen.sessionStartedAt === attempt.aSessionStartedAt
+    && seen.grantFp === attempt.aLineageFp && attempt.aJwtExp < seen.at && seen.at < attempt.sentAt)) return 'session-refusal-unobserved';
   if (evidence.aLineageTs.some((ts) => attempt.beginAt <= ts && ts <= from)) return 'a-rotated-before-switch';
   if (attempt.successorFp === null || attempt.successorFp === attempt.aLineageFp) return 'forced-refresh-not-rotated';
   if (ba.publishedFp !== attempt.successorFp) return 'published-not-successor';
@@ -281,7 +295,7 @@ export function decideL13Receipt(attempt: L13Attempt | null, evidence: L13Eviden
   if (findings !== null) return findings;
   if (attempt.phase !== 'refreshed') return notReady('forced-refresh-missing');
   const rowAB = selectRowAB(attempt, evidence.switches);
-  const rowBA = rowAB && selectRowBA(rowAB.row, evidence.switches);
+  const rowBA = rowAB && selectRowBA(rowAB, evidence.switches);
   if (rowAB === null || rowBA === null) return notReady('manual-rows-missing');
   // Only a committed `ok` row gets a watch; a fence resolution has none to wait on.
   if (rowAB.row.verdict === null || (rowBA.row.outcome === 'ok' && rowBA.row.committedAt !== null && rowBA.row.verdict === null)) {
@@ -371,10 +385,10 @@ export function classifyForcedRefresh(result: L13ConsumeResult, aLineageFp: stri
 export function c9SendAdmitted(attempt: L13Attempt | null, c9: L13C9Request, facts: L13SendFacts): L13C9Refusal | null {
   if (attempt === null || attempt.id !== c9.attemptId) return 'attempt-changed';
   if (attempt.phase !== 'message-marked') return 'not-marked';
-  if (facts.evidence.switchInFlight) return 'switch-in-flight';
-  const rowAB = selectRowAB(attempt, facts.evidence.switches);
+  if (facts.switchInFlight) return 'switch-in-flight';
+  const rowAB = selectRowAB(attempt, facts.switches);
   if (rowAB === null) return 'manual-row-missing';
-  if (selectRowBA(rowAB.row, facts.evidence.switches) !== null) return 'interval-ended';
+  if (selectRowBA(rowAB, facts.switches) !== null) return 'interval-ended';
   if (facts.liveIdentity !== rowAB.row.to || facts.activeLogin !== rowAB.row.to) return 'b-not-live';
   if (facts.freshFp !== c9.expectedPredecessorFp || c9.expectedPredecessorFp !== attempt.aLineageFp) return 'lineage-changed';
   return null;
@@ -494,6 +508,7 @@ function mark(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { k
 
 function preSwitch(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { kind: 'pre-switch' }>): L13StepResult {
   return afterFindings(state, attempt, event.evidence, event.now, () => {
+    if (attempt.phase === 'sent') return unchanged(state, refused('already-sent'));
     if (attempt.phase !== 'message-marked') return unchanged(state, refused('not-marked'));
     if (event.now < attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS) return unchanged(state, refused('message-too-recent'));
     if (selectRowAB(attempt, event.evidence.switches) === null) return unchanged(state, refused('manual-row-missing'));
@@ -502,8 +517,16 @@ function preSwitch(state: L13State, attempt: L13Attempt, event: Extract<L13Event
   });
 }
 
+function send(state: L13State, event: Extract<L13Event, { kind: 'send' }>): L13StepResult {
+  const refusal = c9SendAdmitted(state.attempt, event.c9, event.facts);
+  if (refusal !== null) return unchanged(state, refused(refusal));
+  const open = state.attempt;
+  const attempt = open?.phase === 'message-marked' ? { ...open, phase: 'sent' as const, sentAt: event.now } : open;
+  return { state: { ...state, attempt }, outcome: ok('posted'), posts: 1 };
+}
+
 function persist(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { kind: 'persist' }>): L13StepResult {
-  if (attempt.phase !== 'message-marked') return unchanged(state, INERT);
+  if (attempt.phase !== 'sent') return unchanged(state, INERT);
   const refreshedAttempt: L13Attempt = { ...attempt, phase: 'refreshed', forcedRefreshAt: event.now, successorFp: event.successorFp };
   return changed({ ...state, attempt: refreshedAttempt }, 'recorded');
 }
@@ -512,7 +535,7 @@ function forced(state: L13State, attempt: L13Attempt, event: Extract<L13Event, {
   const outcome = classifyForcedRefresh(event.result, attempt.aLineageFp);
   switch (outcome.class) {
     case 'finding':
-      return closeFinding(state, attempt, outcome.code, event.now);
+      return attempt.phase === 'sent' ? closeFinding(state, attempt, outcome.code, event.now) : unchanged(state, INERT);
     case 'proof-gap':
       return afterFindings(state, attempt, event.evidence, event.now, () => closeGap(state, attempt, outcome.code, event.now));
     case 'ok':
@@ -542,10 +565,7 @@ function complete(state: L13State, attempt: L13Attempt, event: Extract<L13Event,
 /** One command's decision and the state it leaves; `posts` is 1 only for an admitted C9 send. */
 export function l13Step(state: L13State, event: L13Event): L13StepResult {
   if (event.kind === 'begin') return begin(state, event);
-  if (event.kind === 'send') {
-    const refusal = c9SendAdmitted(state.attempt, event.c9, event.facts);
-    return refusal === null ? { state, outcome: ok('posted'), posts: 1 } : unchanged(state, refused(refusal));
-  }
+  if (event.kind === 'send') return send(state, event);
   const attempt = openAttempt(state, event.attemptId);
   if (attempt === null) return unchanged(state, INERT);
   switch (event.kind) {

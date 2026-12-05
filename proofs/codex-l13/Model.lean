@@ -52,14 +52,15 @@ inductive Pi where
   deriving Repr, DecidableEq
 
 /--
-A trusted, redacted observation of the A session's own refresh decision for A's
-expired grant: it refused to send, or it sent a native refresh POST. Without one
-nothing shows the session did not spend A's grant (Sol review, HIGH 1).
+A trusted, redacted observation of one Codex session's own refresh decision: the
+session by its start time, the grant it concerns, and whether it sent a native
+refresh POST or refused to (Sol review, HIGH 1).
 -/
-inductive SessionObservation where
-  | unobserved
-  | refused (at_ : Nat)
-  | sent (at_ : Nat)
+structure Observation where
+  sessionStart : Nat
+  grantFp : Nat
+  sent : Bool
+  at_ : Nat
   deriving Repr, DecidableEq
 
 /-- Whether the A session is the Codex binary under test, using the auth store QLB watches. -/
@@ -77,13 +78,16 @@ structure Evidence where
   /-- The `ts` of every `lineage_log` row for A since `beginAt`. -/
   aLineage : List Nat
   pi : Pi
-  session : SessionObservation
+  /-- Every observation of a session's refresh decision since `beginAt`. -/
+  session : List Observation
   deriving Repr, DecidableEq
 
 inductive Phase where
   | begun
   | marked (messageAt : Nat)
-  | refreshed (messageAt refreshAt : Nat) (successorFp : Option Nat)
+  /-- The send check admitted the attempt's one C9 POST at `sentAt`. -/
+  | sent (messageAt sentAt : Nat)
+  | refreshed (messageAt sentAt refreshAt : Nat) (successorFp : Option Nat)
   deriving Repr, DecidableEq
 
 structure Attempt where
@@ -140,7 +144,7 @@ inductive Refusal where
   | begin (reason : BeginRefusal)
   | alreadyVerified | findingRecorded | c9InProgress
   | alreadyMarked | beforeExp
-  | notMarked | messageTooRecent | manualRowMissing | bNotLive
+  | notMarked | alreadySent | messageTooRecent | manualRowMissing | bNotLive
   | c9 (reason : C9Refusal)
   deriving Repr, DecidableEq
 
@@ -179,13 +183,21 @@ def abKey (a : Attempt) (r : Row) : Option Nat :=
     | none => none
   else none
 
-/-- rowBA's key: any row after rowAB that published, by its publish time (D31, D32). -/
-def baKey (ab : Row) (r : Row) : Option Nat :=
-  if ab.id < r.id then r.publishedAt else none
+/--
+rowBA's key: a row after rowAB that published at or after rowAB's commit, by its
+publish time (D31, D32). A fence resolution of rowAB's own publish copies rowAB's
+earlier publish time, so it ends nothing.
+-/
+def baKey (ab : Row) (lo : Nat) (r : Row) : Option Nat :=
+  if ab.id < r.id then
+    match r.publishedAt with
+    | some p => if lo ≤ p then some p else none
+    | none => none
+  else none
 
 def selectAB (a : Attempt) (rows : List Row) : Option (Row × Nat) := pickFirst (abKey a) rows
 
-def selectBA (ab : Row) (rows : List Row) : Option (Row × Nat) := pickFirst (baKey ab) rows
+def selectBA (ab : Row) (lo : Nat) (rows : List Row) : Option (Row × Nat) := pickFirst (baKey ab lo) rows
 
 -- ---------------------------------------------------------------------------
 -- The B interval, findings and the receipt
@@ -208,8 +220,8 @@ inductive Findings where
   deriving Repr, DecidableEq
 
 /-- The interval's end: rowBA's publish, or `now` while rowBA is absent (`I'`, D26). -/
-def intervalEnd (ab : Row) (rows : List Row) (now : Nat) : Nat :=
-  match selectBA ab rows with
+def intervalEnd (ab : Row) (lo : Nat) (rows : List Row) (now : Nat) : Nat :=
+  match selectBA ab lo rows with
   | some (_, hi) => hi
   | none => now
 
@@ -219,15 +231,15 @@ def findings (a : Attempt) (ev : Evidence) (now : Nat) : Findings :=
   else match selectAB a ev.rows with
     | none => .clear
     | some (ab, lo) =>
-      let hi := intervalEnd ab ev.rows now
+      let hi := intervalEnd ab lo ev.rows now
       if ab.verdict = some .reverted then .found .revertedByCodex
       else if ev.rows.any (fun r => decide (r.outcome = .revertedByCodex) && decide (lo ≤ r.ts) && decide (r.ts < hi)) then
         .found .revertedByCodex
       else if ev.samples.any (fun s => s.valid && inside s lo hi && decide (s.identity = some a.aSlot)) then
         .found .identityLeftB
-      else match ev.session with
-        | .sent at_ => if lo ≤ at_ ∧ at_ < hi then .found .sessionSentRefresh else .clear
-        | _ => .clear
+      else if ev.session.any (fun o => o.sent && decide (some o.sessionStart = a.aSessionStart) && decide (lo ≤ o.at_)
+          && decide (o.at_ < hi)) then .found .sessionSentRefresh
+      else .clear
 
 def quiet : Option Verdict → Bool
   | some .confirmed => true
@@ -239,28 +251,27 @@ def sessionFresh (a : Attempt) : Bool :=
   | some start => decide (a.aGrantAt < start)
   | none => false
 
-/-- The session refused A's expired grant after it expired and before QLB's forced POST. -/
-def sessionRefused (a : Attempt) (obs : SessionObservation) (refreshAt : Nat) : Bool :=
-  match obs with
-  | .refused at_ => decide (a.aJwtExp < at_) && decide (at_ < refreshAt)
-  | _ => false
+/-- The A session refused A's expired grant after it expired and before QLB's forced POST. -/
+def sessionRefused (a : Attempt) (obs : List Observation) (sentAt : Nat) : Bool :=
+  obs.any fun o => !o.sent && decide (some o.sessionStart = a.aSessionStart) && decide (o.grantFp = a.aLineageFp)
+    && decide (a.aJwtExp < o.at_) && decide (o.at_ < sentAt)
 
 def manualOkBackToA (a : Attempt) (ab ba : Row) : Bool :=
   ba.manual && decide (ba.outcome = .ok) && decide (ba.src = some ab.dst) && decide (ba.dst = a.aSlot)
 
 /-- The proof-gap rows of `decideL13Receipt` after the interval is known, in table order. -/
 def receiptGaps (a : Attempt) (ev : Evidence) (ab : Row) (lo : Nat) (ba : Row) (hi : Nat)
-    (messageAt refreshAt : Nat) (successor : Option Nat) : Outcome :=
+    (messageAt sentAt refreshAt : Nat) (successor : Option Nat) : Outcome :=
   if !manualOkBackToA a ab ba then .gap .intervalBroken
   else if !(quiet ab.verdict && quiet ba.verdict) then .gap .verdictNotQuiet
   else match ev.stop with
   | some rule => .gap (.stopEvidence rule)
   | none =>
-  if !(decide (lo < a.aJwtExp) && decide (a.aJwtExp < messageAt) && decide (messageAt + settleMs ≤ refreshAt)
-      && decide (refreshAt < hi)) then .gap .orderViolated
+  if !(decide (lo < a.aJwtExp) && decide (a.aJwtExp < messageAt) && decide (messageAt + settleMs ≤ sentAt)
+      && decide (sentAt ≤ refreshAt) && decide (refreshAt < hi)) then .gap .orderViolated
   else if !sessionFresh a then .gap .aSessionStale
   else if a.aSessionBinding ≠ .bound then .gap .aSessionUnbound
-  else if !sessionRefused a ev.session refreshAt then .gap .sessionRefusalUnobserved
+  else if !sessionRefused a ev.session sentAt then .gap .sessionRefusalUnobserved
   else if ev.aLineage.any (fun t => decide (a.beginAt ≤ t) && decide (t ≤ lo)) then .gap .aRotatedBeforeSwitch
   else match successor with
   | none => .gap .forcedRefreshNotRotated
@@ -285,17 +296,18 @@ def decideReceipt (attempt : Option Attempt) (ev : Evidence) (now : Nat) : Outco
   match a.phase with
   | .begun => .notReady .forcedRefreshMissing
   | .marked _ => .notReady .forcedRefreshMissing
-  | .refreshed messageAt refreshAt successor =>
+  | .sent _ _ => .notReady .forcedRefreshMissing
+  | .refreshed messageAt sentAt refreshAt successor =>
   match selectAB a ev.rows with
   | none => .notReady .manualRowsMissing
   | some (ab, lo) =>
-  match selectBA ab ev.rows with
+  match selectBA ab lo ev.rows with
   | none => .notReady .manualRowsMissing
   | some (ba, hi) =>
   -- Only a committed `ok` row has a watch (a fence resolution has none), so only such a rowBA is waited on.
   if ab.verdict = none ∨ (ba.outcome = .ok ∧ ba.committedAt.isSome ∧ ba.verdict = none) then .notReady .watchOpen
   else if ev.pi = .unknown then .notReady .piUnreadable
-  else receiptGaps a ev ab lo ba hi messageAt refreshAt successor
+  else receiptGaps a ev ab lo ba hi messageAt sentAt refreshAt successor
 
 -- ---------------------------------------------------------------------------
 -- The forced refresh and the send check
@@ -373,8 +385,8 @@ def admit (attempt : Option Attempt) (id : Nat) (f : SendFacts) : Option C9Refus
         if f.ev.switchInFlight then some .switchInFlight
         else match selectAB a f.ev.rows with
           | none => some .manualRowMissing
-          | some (ab, _) =>
-            if (selectBA ab f.ev.rows).isSome then some .intervalEnded
+          | some (ab, lo) =>
+            if (selectBA ab lo f.ev.rows).isSome then some .intervalEnded
             else if f.liveIdentity ≠ some ab.dst ∨ f.activeLogin ≠ some ab.dst then some .bNotLive
             else if f.freshFp ≠ f.expectedFp ∨ f.expectedFp ≠ a.aLineageFp then some .lineageChanged
             else none
@@ -416,8 +428,9 @@ inductive Event where
   | begin (refusal : Option BeginRefusal) (restart : Bool) (seed : Seed) (ev : Evidence)
   | mark (id now : Nat) (sessionGone : Bool) (ev : Evidence)
   | preSwitch (id now : Nat) (bLive : Bool) (ev : Evidence)
-  | send (id : Nat) (facts : SendFacts)
-  /-- The consume path's persist transaction writing the receipt keys (an attempt write; the slot write is not modelled). -/
+  /-- The send check under the locks; an admitted send moves the attempt to `sent` before its POST. -/
+  | send (id now : Nat) (facts : SendFacts)
+  /-- The consume path's persist transaction: writes the receipt keys of a `sent` attempt (the slot write is not modelled). -/
   | persist (id successorFp now : Nat)
   | forced (id now : Nat) (result : Consume) (ev : Evidence)
   | complete (id now : Nat) (ev : Evidence)
@@ -456,6 +469,11 @@ def Seed.attempt (seed : Seed) : Attempt :=
     aSessionBinding := seed.aSessionBinding }
 
 def start (s : State) (seed : Seed) : State := { s with attempt := some seed.attempt }
+
+def Attempt.sendAt (a : Attempt) (now : Nat) : Attempt :=
+  match a.phase with
+  | .marked messageAt => { a with phase := .sent messageAt now }
+  | _ => a
 
 /-- Runs the findings check (D26) before a close or a not-ready answer, then `next`. -/
 def afterFindings (s : State) (a : Attempt) (ev : Evidence) (now : Nat) (next : Unit → Result) : Result :=
@@ -503,25 +521,29 @@ def step (s : State) : Event → Result
           else if (selectAB a ev.rows).isNone then unchanged s (.refused .manualRowMissing)
           else if !bLive then unchanged s (.refused .bNotLive)
           else unchanged s (.ok .proceed)
+        | .sent _ _ => unchanged s (.refused .alreadySent)
         | _ => unchanged s (.refused .notMarked)
-  | .send id facts =>
+  | .send id now facts =>
     match admit s.attempt id facts with
-    | none => { state := s, outcome := .ok .posted, posts := 1 }
+    | none => { state := { s with attempt := s.attempt.map (·.sendAt now) }, outcome := .ok .posted, posts := 1 }
     | some reason => unchanged s (.refused (.c9 reason))
   | .persist id successorFp now =>
     match openWith s id with
     | none => unchanged s .inert
     | some a =>
       match a.phase with
-      | .marked messageAt =>
-        changed { s with attempt := some { a with phase := .refreshed messageAt now (some successorFp) } } .recorded
+      | .sent messageAt sentAt =>
+        changed { s with attempt := some { a with phase := .refreshed messageAt sentAt now (some successorFp) } } .recorded
       | _ => unchanged s .inert
   | .forced id now result ev =>
     match openWith s id with
     | none => unchanged s .inert
     | some a =>
       match classify result a.aLineageFp with
-      | .finding code => closeFinding s a code now
+      | .finding code =>
+        match a.phase with
+        | .sent _ _ => closeFinding s a code now
+        | _ => unchanged s .inert
       | .gap code => afterFindings s a ev now fun _ => closeGap s a code now
       | .ok code => afterFindings s a ev now fun _ => unchanged s (.ok code)
       | .notReady code => afterFindings s a ev now fun _ => unchanged s (.notReady code)
