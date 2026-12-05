@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,6 +20,7 @@ import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
 import { FAIL_STEP_8_STEPS, recordDrillFacts as recordBoundDrillFacts, recordUndoMarker } from '../test-support/drill-facts';
 import { freshDrillReadings, seedDrillFailoverReady } from '../test-support/drill-failover';
+import { switchLockDir, takeOverSwitchLock } from '../test-support/switch-lock-takeover';
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -1316,6 +1317,29 @@ describe('T3: drill-begin marks its attempt under the Claude switch lock', () =>
       }
       const out = lastJson(f);
       assert.deepEqual([out.code, out.agent.state], ['switch-lock-held', 'ready']);
+      assert.equal(f.machine.count('bootstrap'), 1);
+      assert.equal(row(f).drillBeganAt, null);
+      assert.equal(config(f, 'drill.attempt'), null);
+    } finally { f.cleanup(); }
+  });
+
+  it('L1: a drill-begin that lost the switch lock before marking refuses switch-lock-lost through recovery, with nothing marked', async () => {
+    const f = fresh();
+    try {
+      let successor: { release: () => Promise<void> } | undefined;
+      const withSwitchLock: typeof withClaudeSwitchLock = (fn, options) => withClaudeSwitchLock(async (held) => {
+        successor = await takeOverSwitchLock(f.home);
+        return fn(held);
+      }, options);
+      freshen(f);
+      try {
+        assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, Object.assign(f.deps(), { withSwitchLock })), 3, f.stderr.join('\n'));
+        assert.ok(existsSync(switchLockDir(f.home)), 'the successor\'s lock survives the old holder\'s release');
+      } finally {
+        await successor?.release();
+      }
+      const out = lastJson(f);
+      assert.deepEqual([out.code, out.agent.state], ['switch-lock-lost', 'ready']);
       assert.equal(f.machine.count('bootstrap'), 1);
       assert.equal(row(f).drillBeganAt, null);
       assert.equal(config(f, 'drill.attempt'), null);
