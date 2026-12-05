@@ -325,6 +325,20 @@ while [ ! -e "${release}" ] && [ -d "${dirname(release)}" ] && [ "$i" -lt 600 ];
 }
 
 /**
+ * A lockf that refuses (exit 64) unless asked not to wait (`-k -t 0`), then runs `lockfPath`. A request
+ * through it can only learn the lock is busy by failing fast, whatever the load on the machine.
+ */
+function failFastLockf(dir: string, lockfPath: string): string {
+  const path = join(dir, 'fail-fast-lockf');
+  writeFileSync(path, `#!/bin/sh
+[ "$1" = -k ] && [ "$2" = -t ] && [ "$3" = 0 ] || exit 64
+exec "${lockfPath}" "$@"
+`, { mode: 0o700 });
+  chmodSync(path, 0o700);
+  return path;
+}
+
+/**
  * Runs `run` once the lock is free. A holder that has written its last marker still holds the
  * lock until its wrapper exits, so a fail-fast `still-waiting` is retried until `timeoutMs`.
  */
@@ -398,17 +412,18 @@ sleep 7`);
   it('shares the sync lock and fails fast while a sync client remains alive', { timeout: 30_000 }, async () => {
     const s = s4State();
     const startedFile = join(s.dir, 'started');
+    const holderLeft = join(s.dir, 'holder-left');
     const secondRuns = join(s.dir, 'second-runs');
     const release = join(s.dir, 'release');
     const hold = s4Fake(s.dir, 'hold', `echo started > "${startedFile}"
-${holdUntil(release)}`);
+${holdUntil(release)}
+echo left > "${holderLeft}"`);
     const second = s4Fake(s.dir, 'second', `echo ran > "${secondRuns}"`);
     try {
       assert.throws(() => runKeychainClientSync(keychainRequestFromArgv('security', hold, ['find-generic-password', '-a', 'a', '-w', '-s', 'svc-s4-shared'], { timeoutMs: 3_000, lockfPath: s.lockfPath })), (err: unknown) => (err as { code?: unknown }).code === 'ETIMEDOUT');
       boundedPoll(startedFile, 5_000);
-      const began = Date.now();
-      await assert.rejects(defaultHelperRunner(second, ['probe-read', 'svc-s4-shared', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), KeychainRequestStillWaiting);
-      assert.ok(Date.now() - began < 2_000);
+      await assert.rejects(defaultHelperRunner(second, ['probe-read', 'svc-s4-shared', 'a'], undefined, undefined, null, { lockfPath: failFastLockf(s.dir, s.lockfPath) }), KeychainRequestStillWaiting);
+      assert.equal(existsSync(holderLeft), false, 'the refusal came while the sync client still held the lock');
       assert.equal(existsSync(secondRuns), false);
     } finally {
       writeFileSync(release, '');
@@ -436,9 +451,8 @@ defaultHelperRunner(process.argv[3], ['probe-read', 'svc-s4-death', 'a'], undefi
     try {
       boundedPoll(ran, 5_000);
       child.kill('SIGKILL');
-      const began = Date.now();
-      await assert.rejects(defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), KeychainRequestStillWaiting);
-      assert.ok(Date.now() - began < 2_000);
+      await assert.rejects(defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: failFastLockf(s.dir, s.lockfPath) }), KeychainRequestStillWaiting);
+      assert.equal(existsSync(after), false, 'the refusal came while the orphaned helper still held the lock');
       writeFileSync(release, '');
       boundedPoll(after, 15_000);
       await onceLockFree(() => defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), 10_000);

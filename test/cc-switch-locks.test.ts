@@ -3,13 +3,12 @@ import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, it } from 'node:test';
 
 import { claudePaths } from '../src/cc-paths';
-import { claudeLockPaths, withClaudeCredentialLocks, TAKEOVER_SUFFIX } from '../src/cc-locks';
+import { claudeLockPaths, withClaudeCredentialLocks, TAKEOVER_SUFFIX, type LockClock } from '../src/cc-locks';
 import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
 import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { MockKeychain } from '../src/keychain';
@@ -82,6 +81,28 @@ async function switchFixture() {
   return { root, env, paths, lockPaths: claudeLockPaths({ configDir: paths.configHome, env }), backend, store, deps };
 }
 
+/**
+ * A lock clock that counts only the waiting a lock asks for: each sleep is real and adds its
+ * length to `now()`. A starved event loop slows the test but never moves this clock.
+ */
+function waitClock(): LockClock {
+  let waited = 0;
+  return {
+    now: () => waited,
+    sleep: async (ms) => {
+      waited += ms;
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    },
+  };
+}
+
+/** Routes the switch's credential locks through `clock`. */
+function lockClock(deps: ClaudeSwitchDeps): LockClock {
+  const clock = waitClock();
+  deps.locks = { ...deps.locks, credential: (options, fn) => withClaudeCredentialLocks({ ...options, clock }, fn) };
+  return clock;
+}
+
 function stale(path: string, ageMs: number): void {
   mkdirSync(path, { recursive: true });
   const timestamp = new Date(Date.now() - ageMs);
@@ -94,15 +115,15 @@ function switchLogRows(store: ReturnType<typeof openStore>): Array<{ outcome: st
 }
 
 describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
-  it('X4: a credential lock aged 30 s refuses between 8 s and 20 s with nothing written', async () => {
+  it('X4: a credential lock aged 30 s refuses between 8 s and 20 s with nothing written', { timeout: 60_000 }, async () => {
     const subject = await switchFixture();
     try {
       stale(subject.lockPaths.oauthRefreshLockDir, 30_000);
       const liveBefore = fingerprint(await subject.backend.get(subject.paths.keychainService, ACCOUNT));
       const configBefore = fingerprint(readFileSync(subject.paths.globalConfigPath, 'utf8'));
-      const started = performance.now();
+      const clock = lockClock(subject.deps);
       const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
-      const elapsed = performance.now() - started;
+      const elapsed = clock.now();
 
       assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'refused', reason: 'lock-timeout', exitCode: 3 });
       assert.ok(elapsed >= 8_000 && elapsed <= 20_000, `credential-lock wait was ${elapsed.toFixed(0)}ms, expected 8–20 s`);
@@ -116,13 +137,13 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
     }
   });
 
-  it('X5: a credential lock aged 61 s is taken over in under 2 s and the switch commits ok', async () => {
+  it('X5: a credential lock aged 61 s is taken over in under 2 s and the switch commits ok', { timeout: 60_000 }, async () => {
     const subject = await switchFixture();
     try {
       stale(subject.lockPaths.oauthRefreshLockDir, 61_000);
-      const started = performance.now();
+      const clock = lockClock(subject.deps);
       const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
-      const elapsed = performance.now() - started;
+      const elapsed = clock.now();
 
       assert.equal(result.outcome, 'ok');
       assert.ok(elapsed < 2_000, `stale credential-lock takeover took ${elapsed.toFixed(0)}ms, expected under 2 s`);
@@ -213,10 +234,10 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
         return originalRmdir(...args);
       };
 
-      const started = performance.now();
+      const clock = lockClock(subject.deps);
       switchRun = contender.run('switch', () => switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' }));
       waiterRun = contender.run('waiter', () => withClaudeCredentialLocks(
-        { configDir: subject.paths.configHome, env: subject.env },
+        { configDir: subject.paths.configHome, env: subject.env, clock: waitClock() },
         async () => {
           waiterAcquired = true;
           inside += 1;
@@ -232,7 +253,7 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
         () => { throw new Error('waiter settled before switch reached step 4'); },
         () => { throw new Error('waiter settled before switch reached step 4: rejected'); },
       )]);
-      const elapsed = performance.now() - started;
+      const elapsed = clock.now();
 
       assert.equal(staleStats, 2, 'both contenders must observe the stale lock before takeover');
       assert.equal(staleLockRemovals, 1, 'exactly one stale lock removal is allowed');
@@ -252,14 +273,14 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
     }
   });
 
-  it('X5b: stale re-check reclaims a .takeover dir aged 5.001 s in under 2 s by the stale-lock switch', async () => {
+  it('X5b: stale re-check reclaims a .takeover dir aged 5.001 s in under 2 s by the stale-lock switch', { timeout: 60_000 }, async () => {
     const subject = await switchFixture();
     try {
       stale(subject.lockPaths.oauthRefreshLockDir, 61_000);
       stale(`${subject.lockPaths.oauthRefreshLockDir}${TAKEOVER_SUFFIX}`, 5_001);
-      const started = performance.now();
+      const clock = lockClock(subject.deps);
       const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
-      const elapsed = performance.now() - started;
+      const elapsed = clock.now();
 
       assert.equal(result.outcome, 'ok');
       assert.ok(elapsed < 2_000, `stale takeover-dir reclaim took ${elapsed.toFixed(0)}ms, expected under 2 s`);
