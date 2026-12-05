@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 
 import { ClaudeCodeLockTimeout, withCodexAuthLock } from '../src/cc-locks';
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
-import { withCodexSwitchLock } from '../src/codex-consume';
+import { codexLockPaths, withCodexSwitchLock } from '../src/codex-consume';
 import type { CodexRecoveryFence } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { admitCodexAction, evaluateStages } from '../src/codex-stage';
@@ -21,6 +21,7 @@ import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/k
 import { PHASE_RULES } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { openStore, openStoreConnection, type CodexStageEvent } from '../src/store';
+import { underHeldLock } from '../test-support/held-lock';
 
 const NOW = 1_700_000_000_000;
 const PROVIDER = 'openai-codex';
@@ -160,17 +161,8 @@ function admitted(h: Harness, action: Parameters<typeof admitCodexAction>[0]['ac
   return admitCodexAction({ log: toStageLog(h.store.readCodexStageLog()), flagEnabled: true, action }).admitted;
 }
 
-/** Runs `call` while `hold` keeps a lock, then runs `during` (still holding it) after the call is waiting on it. */
-async function underHeldLock<T>(hold: (fn: () => Promise<void>) => Promise<void>, call: () => Promise<T>, during: () => void): Promise<T> {
-  let pending: Promise<T> | undefined;
-  await hold(async () => {
-    pending = call();
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    during();
-  });
-  assert.ok(pending);
-  return pending;
-}
+/** A reconcile step that takes longer than any fixed hold, as the command's steps before its lock do under load (SAN-323). */
+const slowReconcile = () => new Promise<void>((resolve) => setTimeout(resolve, 300));
 
 const watchNextAt = (h: Harness): number => (h.db.prepare('SELECT next_at FROM codex_watch').get() as { next_at: number }).next_at;
 
@@ -379,7 +371,7 @@ describe('qlb codex latch clear', () => {
     try {
       const stop = await latched(h);
       let clock = NOW + 2_000;
-      const result = await underHeldLock((fn) => withCodexSwitchLock(h.store.dbPath, fn),
+      const result = await underHeldLock(codexLockPaths(h.store.dbPath, '').switch, (fn) => withCodexSwitchLock(h.store.dbPath, fn),
         () => clear(h, 0, { kind: 'clear', throughId: stop, reason: 'ok' }, { switchDeps: h.deps({ now: () => clock }) }),
         () => { clock = NOW + 9_000; });
       assert.ok(result.ok, JSON.stringify(result));
@@ -403,9 +395,9 @@ describe('qlb codex latch clear', () => {
     const h = harness();
     try {
       const stop = await latched(h);
-      // The rejection is caught as it happens, while the lock is still held.
-      const settled = await underHeldLock((fn) => withCodexAuthLock({ home: h.root }, fn),
-        () => clear(h, NOW + 2_000, { kind: 'clear', throughId: stop, reason: 'ok' }).then(() => null, (error: unknown) => error), () => undefined);
+      // The holder releases only once the clear has settled, so the clear can only meet a held lock.
+      const settled = await withCodexAuthLock({ home: h.root }, () =>
+        clear(h, NOW + 2_000, { kind: 'clear', throughId: stop, reason: 'ok' }, { reconcile: slowReconcile }).then(() => null, (error: unknown) => error));
       assert.ok(settled instanceof ClaudeCodeLockTimeout, String(settled));
       assert.equal(kinds(h, 'latch-clear').length, 0);
     } finally { close(h); }
@@ -569,10 +561,9 @@ describe('qlb codex latch command: locks and production wiring', () => {
     const h = harness();
     try {
       const stop = await latched(h);
-      const cmd = createCodexLatchCommand({ makeDeps: async () => latchDeps(h, NOW + 2_000, { store: openStore(h.store.dbPath) }) });
+      const cmd = createCodexLatchCommand({ makeDeps: async () => latchDeps(h, NOW + 2_000, { store: openStore(h.store.dbPath), reconcile: slowReconcile }) });
       const c = ctxFor({}, h.store.dbPath);
-      const code = await underHeldLock((fn) => withCodexAuthLock({ home: h.root }, fn),
-        async () => cmd.execute?.(['clear', '--through', String(stop), '--reason', 'r'], c.ctx), () => undefined);
+      const code = await withCodexAuthLock({ home: h.root }, () => cmd.execute?.(['clear', '--through', String(stop), '--reason', 'r'], c.ctx));
       assert.equal(code, 3);
       assert.deepEqual(c.err, ['codex latch clear refused: codex-lock-busy']);
       assert.equal(kinds(h, 'latch-clear').length, 0);

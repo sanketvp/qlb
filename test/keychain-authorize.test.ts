@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import childProcess = require('node:child_process');
@@ -315,6 +315,32 @@ function s4Fake(dir: string, name: string, body: string): string {
   return path;
 }
 
+/**
+ * Shell lines that keep a fake helper (and the lock it runs under) alive until the test creates
+ * `release` or removes its directory, capped at 60 s (SAN-323).
+ */
+function holdUntil(release: string): string {
+  return `i=0
+while [ ! -e "${release}" ] && [ -d "${dirname(release)}" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done`;
+}
+
+/**
+ * Runs `run` once the lock is free. A holder that has written its last marker still holds the
+ * lock until its wrapper exits, so a fail-fast `still-waiting` is retried until `timeoutMs`.
+ */
+async function onceLockFree(run: () => Promise<unknown>, timeoutMs: number): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    try {
+      await run();
+      return;
+    } catch (error) {
+      if (!(error instanceof KeychainRequestStillWaiting) || performance.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
 function boundedPoll(path: string, timeoutMs: number): void {
   const deadline = Date.now() + timeoutMs;
   while (!existsSync(path) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
@@ -373,8 +399,9 @@ sleep 7`);
     const s = s4State();
     const startedFile = join(s.dir, 'started');
     const secondRuns = join(s.dir, 'second-runs');
+    const release = join(s.dir, 'release');
     const hold = s4Fake(s.dir, 'hold', `echo started > "${startedFile}"
-sleep 8`);
+${holdUntil(release)}`);
     const second = s4Fake(s.dir, 'second', `echo ran > "${secondRuns}"`);
     try {
       assert.throws(() => runKeychainClientSync(keychainRequestFromArgv('security', hold, ['find-generic-password', '-a', 'a', '-w', '-s', 'svc-s4-shared'], { timeoutMs: 3_000, lockfPath: s.lockfPath })), (err: unknown) => (err as { code?: unknown }).code === 'ETIMEDOUT');
@@ -383,16 +410,22 @@ sleep 8`);
       await assert.rejects(defaultHelperRunner(second, ['probe-read', 'svc-s4-shared', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), KeychainRequestStillWaiting);
       assert.ok(Date.now() - began < 2_000);
       assert.equal(existsSync(secondRuns), false);
-    } finally { s.cleanup(); }
+    } finally {
+      writeFileSync(release, '');
+      s.cleanup();
+    }
   });
 
   it('keeps a detached helper lock after its QLB parent dies', { timeout: 30_000 }, async () => {
     const s = s4State();
     const ran = join(s.dir, 'ran');
     const after = join(s.dir, 'after');
+    const release = join(s.dir, 'release');
     const hold = s4Fake(s.dir, 'death-hold', `echo ran > "${ran}"
-sleep 6
-echo after > "${after}"`);
+${holdUntil(release)}
+echo after > "${after}"
+# The lock is held until this script exits, a moment after its last marker; load stretches that gap (SAN-323).
+sleep 1`);
     const next = s4Fake(s.dir, 'death-next', 'exit 0');
     const caller = join(s.dir, 'caller.cjs');
     writeFileSync(caller, `const { defaultHelperRunner } = require(process.argv[2]);
@@ -406,9 +439,13 @@ defaultHelperRunner(process.argv[3], ['probe-read', 'svc-s4-death', 'a'], undefi
       const began = Date.now();
       await assert.rejects(defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), KeychainRequestStillWaiting);
       assert.ok(Date.now() - began < 2_000);
+      writeFileSync(release, '');
       boundedPoll(after, 15_000);
-      await defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath });
-    } finally { s.cleanup(); }
+      await onceLockFree(() => defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), 10_000);
+    } finally {
+      writeFileSync(release, '');
+      s.cleanup();
+    }
   });
 
   it('surfaces a waiting authorize probe and preserves helper exit mappings', async () => {
