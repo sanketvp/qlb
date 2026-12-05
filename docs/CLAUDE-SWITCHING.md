@@ -27,7 +27,7 @@ When the target slot's stored login is gone, the reason is `target-slot-removed`
 | Under the locks, in a switch to the account that is already active, without `--republish` | `failed`, exit `1` | `refused`, exit `3` |
 | `qlb claude journal resolve --forward` | `refused`, exit `3` | `refused`, exit `3` |
 
-`qlb report cutover` AC19 counts a `failed` switch unless it was injected or was a republish (`--republish`, or a switch to the active account that QLB turned into one). It never counts a `refused` switch. For a removed slot, the journal resolve warning says to run `qlb claude journal resolve --back` first and to add the account again only once that resolves.
+These are the switch outcome and the exit code of `qlb switch anthropic`; `qlb auto` records the same outcome but its own tick still exits `0`. `qlb report cutover` AC19 counts a `failed` or `rolled-back` switch unless it was injected or was a republish (`--republish`, or a switch to the active account that QLB turned into one). It never counts a `refused` switch. For a removed slot, the journal resolve warning says to run `qlb claude journal resolve --back` first and to add the account again only once that resolves.
 
 ## Why consume stays off
 
