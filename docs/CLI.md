@@ -117,7 +117,9 @@ S65 treats a relogin as counted unless it is a user-denied `unattributed-rotatio
 
 When doctor runs, the command appends its health-log row and atomically writes or clears the Stage-1 receipt (`report.receiptAt`, `report.receiptHealthLogId`, and its deferred marker). A failed health-log append adds a failing report row and emits `no receipt (...)` on stderr. A receipt with deliberate deferrals completes Stage 1 but cannot authorize C-swap retirement; retirement requires a later all-PASS receipt. For that deferred lifecycle only, a real Codex switch recorded after `window_end` can satisfy the deferred Codex coverage on the later report. The command may also perform its one-time S55 coverage extension: when fewer than ten qualifying Anthropic automatic switches are recorded and every correctness row passes, the first report after the initial seven-day window extends `window_end` to `cutover_at + 14 days`. The report prints `EXTEND`; collect the remaining coverage and run it again after the extended window ends.
 
-Exit `0` only when every row is `PASS` or `DEFERRED`; exit `1` for `FAIL` or `EXTEND`; exit `3` when the report is refused (for example, before `window_end` or after a rollback). Flags: `[--json]`.
+After doctor returns, one transaction rechecks the lifecycle's admission, its rollback and the window measured before doctor ran, reads the window rows, and writes the extension, the receipt, `report.lastOutcome` (the outcome, the measured window and the names of its failing window and receipt rows) and `cutover.rowFloor` (raised to the later of the report time and `window_end + 1`). If the window changed while doctor ran, the report refuses `window-changed` and writes none of them.
+
+Exit `0` only when every row is `PASS` or `DEFERRED`; exit `1` for `FAIL` or `EXTEND`; exit `3` when the report is refused (for example, before `window_end`, after a rollback, or when the window changed while doctor ran). Flags: `[--json]`.
 
 ## `qlb auto`
 
