@@ -478,6 +478,20 @@ describe('T2b drill commands end in an observed agent state', () => {
     } finally { f.cleanup(); }
   });
 
+  it('T4b: an invalid window history refuses drill-begin and --check with window-state-invalid before any launchctl call', async () => {
+    const f = fresh();
+    upsertConfig(f.dbPath, 'cutover.remeasures', '[');
+    try {
+      assert.equal(await begin(f), 3);
+      assert.deepEqual(lastJson(f), { ok: false, code: 'window-state-invalid' });
+      freshen(f);
+      assert.equal(await runAutoCommand(['drill-begin', '--check', '--json'], f.ctx, f.deps()), 3);
+      assert.deepEqual(lastJson(f), { ok: false, code: 'window-state-invalid' });
+      assert.deepEqual(f.machine.calls, []);
+      assert.equal(row(f).drillBeganAt, null);
+    } finally { f.cleanup(); }
+  });
+
   it('test 5: after a crash past the bootout, drill-abort with no active drill bootstraps once and exits 0 aborted:false', async () => {
     const f = fresh();
     f.machine.unload();
