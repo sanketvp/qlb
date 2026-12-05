@@ -9,9 +9,9 @@ import { describe, it } from 'node:test';
 import { ClaudeCodeLockTimeout, withCodexAuthLock, withProperLockfile } from '../src/cc-locks';
 import { addCodexAccount, CodexAddError, productionCodexAddDeps } from '../src/codex-add';
 import { codexFingerprint, type CodexAuthStableResult } from '../src/codex-auth';
-import { CODEX_SWITCH_LOCK_STALE_MS, codexLockPaths, withCodexSwitchLock } from '../src/codex-consume';
+import { CODEX_SWITCH_LOCK_STALE_MS, codexLockPaths, consumeCodexSlot, withCodexSwitchLock, type CodexConsumeOptions } from '../src/codex-consume';
 import { classifyCodexSlotItem } from '../src/codex-repair';
-import { importActiveCodexSlot } from '../src/codex-slots';
+import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
 import refreshCommand, { readRefreshSnapshot } from '../src/commands/codex-refresh';
 import { runCodexRepairCommand } from '../src/commands/codex-repair';
@@ -344,6 +344,112 @@ describe('qlb codex repair', () => {
         assert.equal(await h.run(args), 2, JSON.stringify(args));
       } finally { h.close(); }
     }
+  });
+});
+
+describe('qlb codex repair never reinstalls a login QLB already moved past (SAN-322)', () => {
+  const login = (refresh: string) => codexDocument('s', refresh);
+  const fp = (refresh: string) => codexFingerprint(login(refresh));
+  const rotateTo = (refresh: string): CodexConsumeOptions['transport'] => async () => ({
+    status: 200, body: JSON.stringify({ refresh_token: refresh, access_token: login(refresh).tokens.access_token }),
+  });
+  const lostAnswer: CodexConsumeOptions['transport'] = async () => { throw new Error('connection reset after the send'); };
+
+  async function consume(h: Harness, minute: number, transport: CodexConsumeOptions['transport']) {
+    const store = openStore(h.dbPath);
+    try {
+      const slots = new CodexSlots({ keychain: h.keychain, stashDir: join(h.root, 'unclaimed'), now: () => 1 });
+      return (await consumeCodexSlot({
+        accountId: S, snapshot: slots.readSlot(S, { fresh: true }).document, trigger: 'force', force: true,
+        slots, store, holders: async () => [], now: () => 1_700_000_000_000 + minute * 60_000, transport,
+      })).status;
+    } finally { store.close(); }
+  }
+
+  /** F→G→H through the real consume; #600 then holds no spend row for F. */
+  async function rotateTwice(h: Harness): Promise<void> {
+    assert.equal(await consume(h, 1, rotateTo('g')), 'refreshed');
+    assert.equal(await consume(h, 2, rotateTo('h')), 'refreshed');
+    assert.equal(slotRow(h)!.fingerprint, fp('h'));
+    assert.deepEqual(h.query("SELECT key FROM config WHERE key LIKE 'codex.spend.%' AND key LIKE ?", `%${fp('head')}`), []);
+  }
+
+  const damage = (h: Harness, bytes: string | undefined) => {
+    if (bytes === undefined) h.keychain.deleteSync(item(), QLB_KEYCHAIN_ACCOUNT);
+    else h.keychain.setSync(item(), QLB_KEYCHAIN_ACCOUNT, bytes);
+    h.keychain.writes.length = 0;
+  };
+
+  async function assertRefusedUnchanged(h: Harness, refresh: string, label: string): Promise<void> {
+    const before = { db: snapshot(h), files: files(h) };
+    h.stderr.length = 0;
+    assert.equal(await h.run([S], live(login(refresh))), 3, label);
+    assert.deepEqual(h.stderr, [`codex repair refused: live-superseded; the live Codex login is an older login of this account that QLB already replaced or sent; log in to Codex again (codex login), then rerun`], label);
+    assert.deepEqual(h.keychain.writes, [], label);
+    assert.equal(snapshot(h), before.db, label);
+    assert.deepEqual(files(h), before.files, label);
+  }
+
+  for (const [state, bytes] of [['missing', undefined], ['malformed', '{not json']] as const) {
+    it(`after F→G→H with the item ${state}, refuses a stale F or G and restores H`, async () => {
+      const h = harness();
+      try {
+        await rotateTwice(h);
+        damage(h, bytes);
+        await assertRefusedUnchanged(h, 'head', `${state} F`);
+        await assertRefusedUnchanged(h, 'g', `${state} G`);
+        assert.equal(await h.run([S], live(login('h'))), 0, `${state} H`);
+        assert.deepEqual(JSON.parse(h.keychain.getSync(item(), QLB_KEYCHAIN_ACCOUNT)), login('h'));
+        assert.equal(slotRow(h)!.fingerprint, fp('h'));
+      } finally { h.close(); }
+    });
+  }
+
+  it('admits a new login no lineage or spend row knows, then still refuses the logins a restore cut off from the head', async () => {
+    const h = harness();
+    try {
+      await rotateTwice(h);
+      damage(h, undefined);
+      assert.equal(await h.run([S], live(login('new'))), 0);
+      assert.equal(slotRow(h)!.fingerprint, fp('new'));
+      damage(h, undefined);
+      // F's spend row is pruned and F is no ancestor of the new head; only its edge F→G proves it spent.
+      await assertRefusedUnchanged(h, 'head', 'F after a restore to a new login');
+      // H, the head the restore replaced, has no outgoing edge and no spend row; the lineage still records it.
+      await assertRefusedUnchanged(h, 'h', 'the replaced head H after a restore to a new login');
+    } finally { h.close(); }
+  });
+
+  it('refuses a held token with no outgoing edge, and restores the head while its own send is held', async () => {
+    const h = harness();
+    try {
+      await rotateTwice(h);
+      assert.equal(await consume(h, 3, lostAnswer), 'spend-held');
+      damage(h, undefined);
+      assert.equal(await h.run([S], live(login('h'))), 0, 'the head with a held spend row is restored as before');
+      assert.equal(await consume(h, 4, rotateTo('never')), 'spend-held', 'consume still refuses to send the held head');
+      damage(h, undefined);
+      assert.equal(await h.run([S], live(login('new'))), 0);
+      damage(h, undefined);
+      assert.deepEqual(h.query('SELECT from_fp FROM lineage_log WHERE from_fp = ?', fp('h')), [], 'H has no outgoing edge');
+      await assertRefusedUnchanged(h, 'h', 'held H after a restore to a new login');
+    } finally { h.close(); }
+  });
+
+  it('--check tells the owner to log in again instead of running a repair that refuses', async () => {
+    const h = harness();
+    try {
+      await rotateTwice(h);
+      damage(h, undefined);
+      const before = snapshot(h);
+      assert.equal(await h.run(['--check'], live(login('head'))), 3);
+      assert.deepEqual(h.stdout, [`${S} missing → the live Codex login is an older login of this account that QLB already replaced or sent; log in to Codex again (codex login), then run qlb codex repair ${S}`]);
+      h.stdout.length = 0;
+      assert.equal(await h.run(['--check'], live(login('h'))), 3);
+      assert.deepEqual(h.stdout, [`${S} missing → the live Codex login is this account: run qlb codex repair ${S}`]);
+      assert.equal(snapshot(h), before);
+      assert.deepEqual(h.keychain.writes, []);
+    } finally { h.close(); }
   });
 });
 

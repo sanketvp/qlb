@@ -30,7 +30,7 @@ const SLOT = 's:account';
 const SERVICE = qlbKeychainService('openai-codex', SLOT);
 const PREVIOUS = 'previous-item-bytes';
 const document = (fp: number, own: boolean) => codexDocument(own ? 's' : 'other', `refresh-${fp}`);
-const MODEL_FPS = [1, 2, 3, 9];
+const MODEL_FPS = [1, 2, 3, 4, 6, 9];
 const fingerprintOf = (fp: number) => codexFingerprint(document(fp, true));
 const modelFp = (fingerprint: string) => MODEL_FPS.find((fp) => fingerprintOf(fp) === fingerprint)!;
 
@@ -98,6 +98,11 @@ function seed(root: string, input: Case['input']): { dbPath: string; keychain: C
   const db = new DatabaseSync(dbPath);
   try {
     db.prepare('UPDATE codex_slots SET prev_fingerprint = ?, archived_at = ? WHERE account_id = ?').run(fingerprintOf(9), input.row ? null : 2, SLOT);
+    // The model's `spent := [4, 6]`: 4 has a held send, 6 a lineage row. The row's other end is 2, which is
+    // never a live login, so 9 stays proven only by `prev_fingerprint`.
+    db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(`codex.spend.${SLOT}.${fingerprintOf(4)}`, '1');
+    db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
+      VALUES (1, 'openai-codex', ?, ?, ?, 'post', 'qlb-cli', 'post')`).run(SLOT, fingerprintOf(6), fingerprintOf(2));
   } finally { db.close(); }
   keychain.place(SERVICE, itemBytes(input.item));
   keychain.place(`${SERVICE}:prev`, PREVIOUS);
@@ -131,7 +136,7 @@ async function runOnce(dbPath: string, keychain: CaseKeychain, input: Case['inpu
 }
 
 test('every Lean case replays through repairCodexSlot', async () => {
-  assert.equal(cases.length, 24);
+  assert.equal(cases.length, 32);
   const root = mkdtempSync(join(tmpdir(), 'qlb-codex-slot-repair-model-'));
   try {
     for (const [index, { input, expected }] of cases.entries()) {

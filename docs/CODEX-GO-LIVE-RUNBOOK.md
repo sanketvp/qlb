@@ -127,7 +127,7 @@ qlb codex latch clear --through <stop-id> --reason "<one line: what the stop was
 A `slot-split` fence, or a refusal that names `qlb codex repair`, means that QLB's Keychain copy of a Codex slot is missing or does not hold a login of that slot's account. These steps work in the `cutting-over`, `cutover` and `retired` phases.
 
 1. Run `qlb codex repair --check`. It reads each slot's Keychain item and the native login, and changes nothing. It prints one line for each slot, with the slot's state and what to do.
-2. For each slot that the check lists as `missing` or `malformed`, run `codex login` as that account if the check says so. Then run `qlb codex repair <slot-id>`. The repair restores the item from the native login of the same account and records the restore. If the native login is another account, the repair refuses and changes nothing.
+2. For each slot that the check lists as `missing` or `malformed`, run `codex login` as that account if the check says so. Then run `qlb codex repair <slot-id>`. The repair restores the item from the native login of the same account and records the restore. If the native login is another account, or an older login of this account that QLB already replaced or sent (`live-superseded`), the repair refuses and changes nothing; run `codex login` as that account, then rerun the repair.
 3. If the account you want Codex on is not the one you repaired last, run `codex login` as that account.
 4. Run `qlb codex latch clear` with no flags. It checks the recovery again and prints anything that still blocks a clear.
 

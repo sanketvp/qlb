@@ -46,7 +46,15 @@ structure State where
   prevItem : Nat
   /-- `slot-restore` rows in `lineage_log` for S. -/
   audit : Nat
+  /-- Fingerprints the slot's lineage records or whose send is held. Repair's own `slot-restore` row
+    records the login it installs, which is then the head; the model leaves this list unchanged. -/
+  spent : List Nat
   deriving Repr, DecidableEq
+
+/-- Models `codexLoginSuperseded`: the store proves QLB moved past `fp`. -/
+def superseded (s : State) (fp : Nat) : Prop := fp ∈ s.spent ∨ s.rowPrev = some fp
+
+instance (s : State) (fp : Nat) : Decidable (superseded s fp) := by unfold superseded; infer_instance
 
 inductive Class where
   | noSlot | missing | malformed | unreadable | present | diverged
@@ -63,7 +71,7 @@ def classify (s : State) : Class :=
   else .noSlot
 
 inductive Refusal where
-  | slotNotFound | slotPresent | slotDiverged | slotUnreadable | liveNotSlot | slotChanged
+  | slotNotFound | slotPresent | slotDiverged | slotUnreadable | liveNotSlot | liveSuperseded | slotChanged
   deriving Repr, DecidableEq
 
 inductive Outcome where
@@ -95,6 +103,7 @@ def repairable (s : State) (live : Live) (crash : Crash) : Outcome × State :=
   | .login fp own =>
     if own then
       if crash = .interfere then (.refused .slotChanged, { s with item := disturb s.item })
+      else if fp ≠ s.head ∧ superseded s fp then (.refused .liveSuperseded, s)
       else if crash = .lockLostBeforeCommit then (.failed, s)
       else afterCommit (commitRows s fp) fp crash
     else (.refused .liveNotSlot, s)

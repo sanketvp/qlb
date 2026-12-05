@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs';
 
 import { ClaudeCodeLockTimeout } from '../cc-locks';
-import { codexIdentity, readCodexAuthStable, type CodexAuthStableResult } from '../codex-auth';
+import { codexFingerprint, codexIdentity, readCodexAuthStable, type CodexAuthStableResult } from '../codex-auth';
 import { withCodexSlotLocks } from '../codex-consume';
 import {
   classifyCodexSlotItem,
+  codexLoginSuperseded,
   readCodexSlotItem,
   repairCodexSlot,
   type CodexRepairRefusal,
@@ -35,21 +36,27 @@ function parse(args: string[]): Parsed | null {
   return args.length === 1 && slotId && !slotId.startsWith('-') ? { mode: 'repair', slotId } : null;
 }
 
+const SUPERSEDED = 'the live Codex login is an older login of this account that QLB already replaced or sent; log in to Codex again (codex login)';
+
 const REFUSAL_GUIDANCE: Record<CodexRepairRefusal, string> = {
   'slot-not-found': 'no managed Codex slot has that id; add the account with qlb codex add',
   'slot-present': 'the Keychain item is valid and at the recorded head; nothing to repair',
   'slot-diverged': 'the Keychain item is a valid login at another fingerprint; it is not repairable here',
   'slot-unreadable': 'the Keychain could not be read (locked, or its helper failed); retry',
   'live-not-slot': 'log in to Codex as this account (codex login), then rerun',
+  'live-superseded': `${SUPERSEDED}, then rerun`,
   'slot-changed': 'the Keychain item changed during the repair; nothing was written; rerun',
 };
 
-function checkAdvice(state: CodexSlotItemState, slotId: string, liveIsSlot: boolean, refused: string | null): string {
+type LiveLogin = 'slot' | 'superseded' | 'other';
+
+function checkAdvice(state: CodexSlotItemState, slotId: string, live: LiveLogin, refused: string | null): string {
   switch (state) {
     case 'missing':
     case 'malformed':
       if (refused !== null) return `qlb codex repair is refused in this phase (${refused})`;
-      return liveIsSlot
+      if (live === 'superseded') return `${SUPERSEDED}, then run qlb codex repair ${slotId}`;
+      return live === 'slot'
         ? `the live Codex login is this account: run qlb codex repair ${slotId}`
         : `log in to Codex as this account first (codex login), then run qlb codex repair ${slotId}`;
     case 'unreadable':
@@ -74,7 +81,9 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
   }
   const live = await readLive();
   const db = openStoreConnection(ctx.config.dbPath, true);
+  const liveId = live.status === 'ok' ? codexIdentity(live.doc) : null;
   let rows: Array<{ slotId: string; fingerprint: string | null }>;
+  let liveSuperseded = false;
   let fence: CodexRecoveryFenceState;
   let refused: string | null;
   try {
@@ -82,6 +91,11 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
     refused = admission.ok ? null : `${admission.code}`;
     rows = db.prepare('SELECT account_id AS slotId, fingerprint FROM codex_slots WHERE archived_at IS NULL ORDER BY account_id')
       .all() as typeof rows;
+    const liveRow = rows.find(({ slotId }) => slotId === liveId);
+    if (live.status === 'ok' && liveRow !== undefined) {
+      const liveFp = codexFingerprint(live.doc);
+      liveSuperseded = liveFp !== liveRow.fingerprint && codexLoginSuperseded(db, liveRow.slotId, liveFp);
+    }
     const configRow = (key: string) => db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string | null } | undefined;
     fence = codexRecoveryFenceState(codexSwitchJournalDir({ env: ctx.env }), {
       getConfig: (key) => configRow(key)?.value ?? null,
@@ -90,10 +104,10 @@ async function check(json: boolean, ctx: CommandContext, keychain: Pick<Keychain
   } finally {
     db.close();
   }
-  const liveId = live.status === 'ok' ? codexIdentity(live.doc) : null;
   const slots = rows.map(({ slotId, fingerprint }) => {
     const state = classifyCodexSlotItem(slotId, { fingerprint }, readCodexSlotItem(keychain, slotId));
-    return { slotId, state, advice: checkAdvice(state, slotId, liveId === slotId, refused) };
+    const login: LiveLogin = liveId !== slotId ? 'other' : liveSuperseded ? 'superseded' : 'slot';
+    return { slotId, state, advice: checkAdvice(state, slotId, login, refused) };
   });
   const fenceReason = fence.state === 'fenced' ? fence.reason : null;
   if (json) {
