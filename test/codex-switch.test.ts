@@ -5112,11 +5112,11 @@ describe('a waiting stash and a held spend at switch time — CX16a (SAN-309)', 
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  it('a held target with no stashed successor is still refused target-spend-held, sends nothing and publishes nothing', async () => {
+  it('a held target with no stashed successor is still refused spend-held, sends nothing and publishes nothing', async () => {
     const { h, run, posts } = heldTargetHarness('none');
     try {
       const result = await run();
-      assert.deepEqual({ outcome: result.outcome, reason: result.reason }, { outcome: 'refused', reason: 'target-spend-held' });
+      assert.deepEqual({ outcome: result.outcome, reason: result.reason }, { outcome: 'refused', reason: 'target-freshen-spend-held' });
       assert.equal(posts(), 0);
       assert.equal(codexIdentity(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument), 'a:account');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }

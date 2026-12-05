@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { link, open, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { codexDocumentIdentity, codexFingerprint, codexIdentity, codexIdentityKey, MALFORMED_SLOT_MESSAGE, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
+import { codexDocumentIdentity, codexFingerprint, codexIdentity, codexIdentityKey, lastRefreshAt, MALFORMED_SLOT_MESSAGE, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
 import { isCredentialNotFound } from './credential-backends';
 import { warnNotDurable } from './fsutil';
 import {
@@ -91,6 +91,20 @@ export interface CodexSlotsOptions {
 type CachedSlot = ReadCodexSlot & { expiresAt: number };
 
 export type StashSync = 'synced' | 'unsynced';
+
+/**
+ * Q32. A stash that keeps the slot's refresh token may be a spent copy the slot
+ * already holds, so it is adopted only when its last_refresh is provably later;
+ * passing it over sends a token the server kept, which is unspent. A rotated
+ * successor is always adopted (D9): passing it over would send its spent
+ * predecessor.
+ */
+export function stashAdoptable(current: CodexAuthDocument, stashed: CodexAuthDocument): boolean {
+  if (codexFingerprint(stashed) !== codexFingerprint(current)) return true;
+  const stashedAt = lastRefreshAt(stashed);
+  const currentAt = lastRefreshAt(current);
+  return stashedAt !== null && currentAt !== null && stashedAt > currentAt;
+}
 
 /**
  * Keychain boundary for native Codex documents. Cached reads are exclusively
@@ -284,6 +298,7 @@ export class CodexSlots {
   async findStashedSuccessor(
     accountId: string,
     consumedFp: string,
+    current: CodexAuthDocument,
   ): Promise<{ stashId: string; document: CodexAuthDocument; consumedFp: string } | null> {
     if ((await this.recoverBodyTemps()).size > 0) throw new CodexStashUnavailable();
     await this.adoptEmergencyOrphans(accountId, consumedFp);
@@ -314,6 +329,7 @@ export class CodexSlots {
         throw error;
       }
       if (!stashed.consumedFp || stashed.consumedFp !== consumedFp) continue;
+      if (!stashAdoptable(current, stashed.document)) continue;
       if (stashed.location === 'file') await this.resyncPublishedBody(entry.stashId);
       return { stashId: entry.stashId, document: stashed.document, consumedFp: stashed.consumedFp };
     }
