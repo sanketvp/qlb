@@ -37,15 +37,18 @@ import { claudePaths } from './cc-paths';
 import {
   CLAUDE_LOCKED_POST_TIMEOUT_MS,
   ClaudeCodeLockTimeout,
+  ClaudeSwitchLockLost,
+  ClaudeSwitchWriteFence,
   withClaudeConfigPathLock,
   withClaudeConsumeLock,
   withClaudeCredentialLocks,
   withClaudeSwitchLock,
   type HeldClaudeCredentialLocks,
+  type HeldClaudeSwitchLock,
 } from './cc-locks';
 import { defaultStashTimestamp, strikeRejectedLineage } from './cc-consume';
-import { ClaudeSlots, sameTokenCopyIsNewer, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
-import { isCredentialNotFound } from './credential-backends';
+import { CLAUDE_SLOT_WRITES, ClaudeSlots, sameTokenCopyIsNewer, spendHoldWarning, type ReadClaudeSlot } from './cc-slots';
+import { CREDENTIAL_BACKEND_WRITES, isCredentialNotFound } from './credential-backends';
 import { listCswapProcesses, type CswapProcess } from './cswap-processes';
 import { externalLoginCheck, isSuccessor, lineageOrder, recordTransition, type HolderObservation } from './lineage-log';
 import { listReloginEvents, recordRelogin } from './relogin';
@@ -257,6 +260,7 @@ export interface RefreshHttpResponse {
 }
 
 type Lock = <T>(fn: () => Promise<T>, options?: { timeoutMs?: number }) => Promise<T>;
+type SwitchLock = <T>(fn: (held?: HeldClaudeSwitchLock) => Promise<T>, options?: { timeoutMs?: number }) => Promise<T>;
 type CredentialLock = <T>(fn: (held: HeldClaudeCredentialLocks) => Promise<T>, options?: { timeoutMs?: number }) => Promise<T>;
 type ConfigLock = <T>(fn: () => Promise<T>, options?: { timeoutMs?: number }) => Promise<T>;
 
@@ -273,7 +277,7 @@ export interface RefreshActiveLoginDeps {
   by: 'qlb-auto' | 'qlb-gate' | 'qlb-cli';
   cswapProcesses?: () => CswapProcess[];
   withConsumeLock?: Lock;
-  withSwitchLock?: Lock;
+  withSwitchLock?: SwitchLock;
   withCredentialLocks?: CredentialLock;
   withConfigLock?: ConfigLock;
   stashTimestamp?: () => string;
@@ -562,7 +566,7 @@ export async function refreshActiveLogin(
   const consumeLock: Lock = deps.withConsumeLock ?? ((fn, options) => withClaudeConsumeLock(input.accountId, fn, {
     home: deps.live.home, env: lockEnv, timeoutMs: options?.timeoutMs,
   }));
-  const switchLock: Lock = deps.withSwitchLock ?? ((fn, options) => withClaudeSwitchLock(fn, {
+  const switchLock: SwitchLock = deps.withSwitchLock ?? ((fn, options) => withClaudeSwitchLock(fn, {
     home: deps.live.home, env: lockEnv, timeoutMs: options?.timeoutMs,
   }));
   const credentialLocks: CredentialLock = deps.withCredentialLocks ?? ((fn, options) => withClaudeCredentialLocks({
@@ -573,7 +577,13 @@ export async function refreshActiveLogin(
   }, () => fn()));
 
   try {
-    return await consumeLock(() => switchLock(() => credentialLocks(async (heldLocks) => {
+    return await consumeLock(() => switchLock((held) => credentialLocks(async (heldLocks) => {
+      // Every write under the switch lock is fenced, except stashSuccessor's
+      // unclaimed stash: it holds an issued successor's only durable copy.
+      const fence = new ClaudeSwitchWriteFence(held);
+      const slots = fence.wrap(deps.slots, CLAUDE_SLOT_WRITES);
+      const store = fence.wrap(deps.store, ['recordClaudeWipeEpisode', 'recordLineage']);
+      const fencedLive = { ...liveOptions, backend: fence.wrap(liveOptions.backend, CREDENTIAL_BACKEND_WRITES) };
       // This is deliberately the sole slot input for all work beneath it.
       const row = deps.slots.getSlot(input.accountId);
       if (!row) throw new Error('Claude slot is absent');
@@ -616,7 +626,7 @@ export async function refreshActiveLogin(
       if (adopted.kind === 'unattributed') return deferred('live-unattributed-newer');
       if (adopted.kind === 'adopt') {
         if (adopted.writeSlot) {
-          try { await deps.slots.writeSlot(input.accountId, adopted.working, { cause: 'adopt', by: deps.by, evidence: memo?.source === 'post' ? 'post' : memo ? 'oracle' : 'lineage' }); }
+          try { await slots.writeSlot(input.accountId, adopted.working, { cause: 'adopt', by: deps.by, evidence: memo?.source === 'post' ? 'post' : memo ? 'oracle' : 'lineage' }); }
           catch { warn(deps, 'Claude rotated live credential could not repair slot'); }
         }
         return finish({ outcome: 'adopted', working: adopted.working });
@@ -632,13 +642,13 @@ export async function refreshActiveLogin(
         return shared ? mergeSharedCredentialFields(working, shared) : working;
       };
       const endWipedEpisode = (): void => {
-        try { deps.store.recordClaudeWipeEpisode({ accountId: input.accountId, wiped: false, ts: deps.now() }); } catch {}
+        try { store.recordClaudeWipeEpisode({ accountId: input.accountId, wiped: false, ts: deps.now() }); } catch {}
       };
       const restore = async (): Promise<RefreshOutcome> => {
         try {
           await configLock(async () => {
             if (await readLiveClaudeCredentials(liveOptions) !== live) throw new Error('Claude login changed before it was restored');
-            await writeLiveClaudeCredentials(liveTarget(backup.credential, true), liveOptions, heldLocks);
+            await writeLiveClaudeCredentials(liveTarget(backup.credential, true), fencedLive, heldLocks);
           });
           endWipedEpisode();
           return finish({ outcome: 'restored', working: backup.credential });
@@ -651,7 +661,7 @@ export async function refreshActiveLogin(
 
       // S36's key is the currently locked slot lineage. It must be checked
       // immediately before spending a grant, not before waiting for locks.
-      const stashed = await deps.slots.adoptStashedSuccessor(input.accountId);
+      const stashed = await slots.adoptStashedSuccessor(input.accountId);
       if (stashed) {
         backup = stashed;
         slotFp = stashed.fingerprint;
@@ -663,7 +673,7 @@ export async function refreshActiveLogin(
       let slotBeforePost = backup.credential;
       if (!choice.inputLineageIsSlot) {
         const evidence = memo?.source === 'post' ? 'post' : memo ? 'oracle' : 'lineage';
-        try { await deps.slots.writeSlot(input.accountId, choice.input, { cause: 'adopt', by: deps.by, evidence }); }
+        try { await slots.writeSlot(input.accountId, choice.input, { cause: 'adopt', by: deps.by, evidence }); }
         catch { return finish({ outcome: 'deferred', deferReason: 'slot-write-failed' }); }
         slotFp = credentialLineage(choice.input);
         slotBeforePost = choice.input;
@@ -674,7 +684,7 @@ export async function refreshActiveLogin(
         const fp = credentialLineage(choice.input);
         if (!fp) return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
         try {
-          const strike = await deps.slots.strikeDead(input.accountId, { reason: 'no_refresh_token', struckFp: fp, ts: deps.now() });
+          const strike = await slots.strikeDead(input.accountId, { reason: 'no_refresh_token', struckFp: fp, ts: deps.now() });
           return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-not-sent' }) : finish({ outcome: 'dead', reason: 'no_refresh_token', struckFp: fp });
         } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-not-sent' }); }
       }
@@ -687,7 +697,7 @@ export async function refreshActiveLogin(
       return (deps.deferSignals ?? defaultDeferSignals)(async () => {
         const postedFp = credentialLineage(choice.input);
         if (!postedFp) return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
-        const spend = await deps.slots.beginSpend(input.accountId, postedFp, deps.now());
+        const spend = await slots.beginSpend(input.accountId, postedFp, deps.now());
         if (spend.kind !== 'recorded') {
           warn(deps, spendHoldWarning(input.accountId, spend));
           autoLog(deps, `claude:refresh-held provider=anthropic account=${input.accountId} at=${deps.now()}`);
@@ -698,7 +708,7 @@ export async function refreshActiveLogin(
         const classified = classifyRefreshResponse(response.status, response.body, request.refreshToken);
         if (classified.kind === 'dead') {
           try {
-            const strike = await strikeRejectedLineage(deps.slots, input.accountId, { reason: 'invalid_grant', struckFp: postedFp, ts: deps.now() },
+            const strike = await strikeRejectedLineage(slots, input.accountId, { reason: 'invalid_grant', struckFp: postedFp, ts: deps.now() },
               async () => choice.source === 'live'
                 ? readLiveClaudeCredentials(liveOptions)
                 : (await deps.slots.readSlot(input.accountId, { fresh: true })).credential);
@@ -711,7 +721,7 @@ export async function refreshActiveLogin(
         if (!working) return finish({ outcome: 'failed', reason: 'refresh-failed' });
         const workingFp = credentialLineage(working);
         if (workingFp === postedFp) {
-          try { await deps.slots.clearSpend(input.accountId, postedFp); }
+          try { await slots.clearSpend(input.accountId, postedFp); }
           catch { warn(deps, `Claude refresh spend record for account ${input.accountId} could not be cleared after the server kept its refresh token`); }
         }
         if (workingFp) deps.verdicts.set(input.accountId, input.email, workingFp, input.orgUuid, { match: true, source: 'post' });
@@ -741,17 +751,17 @@ export async function refreshActiveLogin(
               && await readLiveClaudeCredentials(liveOptions) === live;
             if (!spentUnchanged) return;
             try {
-              await deps.slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' });
+              await slots.writeSlot(input.accountId, working, { cause: 'post', by: deps.by, evidence: 'post' });
               slotWritten = true;
             } catch {
               warn(deps, 'Claude refresh successor slot write failed');
               if (workingFp) {
-                try { recordTransition(deps.store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
+                try { recordTransition(store, { provider: 'anthropic', accountId: input.accountId, fromFp: postedFp, toFp: workingFp, cause: 'post', by: deps.by, evidence: 'post' }); }
                 catch { warn(deps, 'Claude refresh successor lineage write failed'); }
               }
             }
             try {
-              await writeLiveClaudeCredentials(liveTarget(working, choice.input !== live), liveOptions, heldLocks);
+              await writeLiveClaudeCredentials(liveTarget(working, choice.input !== live), fencedLive, heldLocks);
               liveWritten = true;
             } catch { warn(deps, 'Claude refresh successor live write failed'); }
           });
@@ -768,7 +778,7 @@ export async function refreshActiveLogin(
       });
     })), { timeoutMs: undefined });
   } catch (error) {
-    if (error instanceof ClaudeCodeLockTimeout) return finish({ outcome: 'deferred', deferReason: 'locks-held' });
+    if (error instanceof ClaudeCodeLockTimeout || error instanceof ClaudeSwitchLockLost) return finish({ outcome: 'deferred', deferReason: 'locks-held' });
     warn(deps, 'Claude active refresh failed unexpectedly');
     return finish({ outcome: 'deferred', deferReason: 'unexpected' });
   }
@@ -793,7 +803,7 @@ export interface ResyncRotatedBackupDeps {
   warn?: (message: string) => void;
   /** X1's durable confirmation that refreshTokenExpiresAt is L41 evidence. */
   l41Verified?: boolean;
-  withSwitchLock?: Lock;
+  withSwitchLock?: SwitchLock;
   withCredentialLocks?: CredentialLock;
   /** Consumer attribution for the repair lineage row. */
   by?: 'qlb-auto' | 'qlb-cli' | 'tool';
@@ -959,14 +969,17 @@ export async function resyncRotatedBackup(
 
   const effectiveEnv = deps.live.env ?? deps.env;
   const paths = deps.live.paths ?? claudePaths({ ...deps.live, env: effectiveEnv });
-  const switchLock: Lock = deps.withSwitchLock ?? ((fn, options) => withClaudeSwitchLock(fn, {
+  const switchLock: SwitchLock = deps.withSwitchLock ?? ((fn, options) => withClaudeSwitchLock(fn, {
     home: deps.live.home, env: effectiveEnv, timeoutMs: options?.timeoutMs,
   }));
   const credentialLocks: CredentialLock = deps.withCredentialLocks ?? ((fn, options) => withClaudeCredentialLocks({
     configDir: paths.configHome, env: effectiveEnv, timeoutMs: options?.timeoutMs,
   }, fn));
   try {
-    await switchLock(() => credentialLocks(() => resyncUnderHeldLocks(deps, input)));
+    await switchLock((held) => credentialLocks(() => {
+      const fence = new ClaudeSwitchWriteFence(held);
+      return resyncUnderHeldLocks({ ...deps, slots: fence.wrap(deps.slots, CLAUDE_SLOT_WRITES), store: fence.wrap(deps.store, ['recordRelogin']) }, input);
+    }));
   } catch {
     resyncWarn(deps, 'Claude rotated backup resync failed');
   }

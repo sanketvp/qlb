@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, persistUsageObservation } from './store';
 import { assertAdmittedInConnection } from './lifecycle';
 import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
-import { withClaudeSwitchLock } from './cc-locks';
+import { ClaudeSwitchLockLost, assertSwitchLockStillHeld, withClaudeSwitchLock } from './cc-locks';
 import { recordRelogin } from './relogin';
 import { ROW_FLOOR_TS_SQL } from './row-floor';
 import { isCredentialNotFound } from './credential-backends';
@@ -1049,6 +1049,17 @@ function missingFile(error: unknown): boolean {
 }
 
 /**
+ * The ClaudeSlots methods that write and may run under a caller's switch lock.
+ * clearSpend and rejectSpend are left out: they release a spend hold on a
+ * definite answer under the per-account consume lock, and refusing them would
+ * hold the account's refresh until the owner logs in again.
+ */
+export const CLAUDE_SLOT_WRITES = [
+  'createSlot', 'writeSlot', 'deleteSlot', 'strikeDead', 'beginSpend',
+  'stashUnclaimed', 'sweepUnclaimed', 'adoptStashedSuccessor', 'adoptIdentityStash',
+] as const satisfies readonly (keyof ClaudeSlots)[];
+
+/**
  * Slot/keychain coordinator. Every effect is injectable: tests use an
  * in-memory credential backend, in-memory repository, clock, and temp files.
  */
@@ -1219,6 +1230,8 @@ export class ClaudeSlots {
     const existingFingerprint = existing == null ? null : credentialFingerprint(existing);
     const unsentHead = lineage && existingFingerprint && existingFingerprint !== slot.fingerprint ? lineage.fromFp : null;
     const prevFingerprint = lineage || saveExistingAsPrevious ? slot.fingerprint : slot.prevFingerprint;
+    // The Keychain reads above can block; a switch-lock holder reclaimed meanwhile stops here.
+    assertSwitchLockStillHeld();
     this.invalidateCache();
     // Register before the first mutation so a backend error after a partial
     // write and a failed outer COMMIT both restore the observed pre-image.
@@ -1228,6 +1241,7 @@ export class ClaudeSlots {
     if (saveExistingAsPrevious) await this.backend.set(this.previousService(accountId), QLB_KEYCHAIN_ACCOUNT, existing);
     await this.backend.set(this.slotService(accountId), QLB_KEYCHAIN_ACCOUNT, credential);
     await this.releaseUnreadableSpendForLineageHeldNowhere(accountId, nextFingerprint, [existing, previous]);
+    assertSwitchLockStillHeld();
     // Even without a lineage edge, a changed credential blob must invalidate
     // display readers in other processes via slots.generation.
     this.options.repository.updateCredentialWithLineage(accountId, slot.fingerprint, nextFingerprint, prevFingerprint, lineage);
@@ -1292,11 +1306,15 @@ export class ClaudeSlots {
           input.accountId, oldCurrent, oldPrevious, input.credential,
           savePrevious ? oldCurrent : clearArchivedPrevious ? null : oldPrevious,
         ));
+        assertSwitchLockStillHeld();
         if (savePrevious) await this.backend.set(this.previousService(input.accountId), QLB_KEYCHAIN_ACCOUNT, oldCurrent!);
         else if (clearArchivedPrevious) await this.deleteIfPresent(this.previousService(input.accountId));
+        assertSwitchLockStillHeld();
         await this.backend.set(this.slotService(input.accountId), QLB_KEYCHAIN_ACCOUNT, input.credential);
       }
       await this.releaseUnreadableSpendForLineageHeldNowhere(input.accountId, fingerprint, [oldCurrent, oldPrevious]);
+      // Also covers dropSpend above: both SQLite writes commit with this transaction.
+      assertSwitchLockStillHeld();
       const result = this.options.repository.applyAddEffects({
         accountId: input.accountId, fingerprint, email: input.email, alias: input.alias, orgUuid: input.orgUuid,
         configJson: input.configJson, now: this.now(), mode: input.replace ? 'replace' : 'add',
@@ -1500,9 +1518,21 @@ export class ClaudeSlots {
     this.assertExistingTimestamp(stashId);
     assertSlotId(accountId);
     return this.switchLock(() => this.withSlotWrite(accountId, async () => {
-      const proof = await this.options.repository.withWriteTransaction(() => this.proveStashObsolete(stashId, accountId));
-      await this.deleteUnclaimed(stashId);
-      await removeStash(this.indexRoot(), { provider: ANTHROPIC_PROVIDER, stashId }, this.indexOptions());
+      const proof = await this.options.repository.withWriteTransaction(async () => {
+        const obsolete = await this.proveStashObsolete(stashId, accountId);
+        // Before commit, so a lost lock rolls back proveStashObsolete's lineage marks.
+        assertSwitchLockStillHeld();
+        return obsolete;
+      });
+      try {
+        assertSwitchLockStillHeld();
+        await this.deleteUnclaimed(stashId);
+        assertSwitchLockStillHeld();
+        await removeStash(this.indexRoot(), { provider: ANTHROPIC_PROVIDER, stashId }, this.indexOptions());
+      } catch (error) {
+        // The proof above has committed, so a lost lock here leaves a partial discard.
+        throw error instanceof ClaudeSwitchLockLost ? new ClaudeSwitchLockLost(error, true) : error;
+      }
       return { proof };
     }));
   }
@@ -1605,7 +1635,9 @@ export class ClaudeSlots {
       });
       try {
         // The safety copy is only disposable after its slot metadata commit.
+        assertSwitchLockStillHeld();
         await this.deleteUnclaimed(timestamp);
+        assertSwitchLockStillHeld();
         await removeStash(this.indexRoot(), { provider: ANTHROPIC_PROVIDER, stashId: timestamp }, this.indexOptions());
         return { cleanupPending: false };
       } catch {

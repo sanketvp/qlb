@@ -151,6 +151,7 @@ import {
 } from './anthropic-rehearsal-proof';
 import { config } from './config';
 import { codexSlotIdFromAccessToken } from './codex-auth';
+import { checkedWrites } from './checked-writes';
 import { codexHeaderAccountId } from './codex-slots';
 import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
@@ -557,21 +558,6 @@ function lockLostRefusal(command: MigrateNextStep, wrote: boolean, cause: unknow
 
 function isLockLost(error: unknown): boolean {
   return isObjectRecord(error) && error.code === 'pi-auth-lock-lost';
-}
-
-function checkedWrites<T extends object>(target: T, writes: readonly (keyof T & string)[], check: () => void): T {
-  const checked = new Set<PropertyKey>(writes);
-  return new Proxy(target, {
-    get(object, property) {
-      const value: unknown = Reflect.get(object, property, object);
-      if (typeof value !== 'function') return value;
-      if (!checked.has(property)) return value.bind(object);
-      return (...args: unknown[]) => {
-        check();
-        return value.apply(object, args);
-      };
-    },
-  });
 }
 
 function parseDetail(raw: string | null | undefined): Record<string, unknown> {

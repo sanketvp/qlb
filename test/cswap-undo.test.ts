@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { credentialWithRefresh } from '../test-support/claude-fixtures';
+import { takeOverSwitchLock } from '../test-support/switch-lock-takeover';
 
 import { defaultHeldLocks, isQlbProcessCommand, restoreCswap, runUndoCswapCommand, type TerminalHandBack } from '../src/commands/undo-cswap';
 import { undoIncompleteCheck } from '../src/checks/undo-incomplete';
@@ -19,7 +20,7 @@ import { doctorQlb } from '../src/diagnostics';
 import { MockKeychain } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { claudePaths } from '../src/cc-paths';
-import { claudeLockPaths } from '../src/cc-locks';
+import { claudeLockPaths, withClaudeSwitchLock } from '../src/cc-locks';
 import { FileKeychain } from '../test-support/file-keychain';
 import { openCutoverWindow } from '../test-support/drill-facts';
 import { runPiGate } from '../src/pi-gate';
@@ -931,6 +932,27 @@ describe('qlb undo cswap hand-back', () => {
       }), 0);
       assert.ok(reads.includes('locked'), `active slot reads: ${reads.join(',')}`);
     } finally { close(f); }
+  });
+
+  it('a hand-back that loses the switch lock before exporting the active slot stops with the resume step', async () => {
+    const f = fixture();
+    let successor: { release: () => Promise<void> } | undefined;
+    try {
+      beginUndo(f);
+      addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-before', active: true });
+      const before = f.keychain.writes.length;
+      assert.equal(await undo(f, {
+        withActiveLocks: (fn) => withClaudeSwitchLock(async () => {
+          successor = await takeOverSwitchLock(f.home);
+          return fn();
+        }, { home: f.home }),
+      }), 1);
+      assert.deepEqual(f.keychain.writes.slice(before).filter((write) => write.service === 'claude-swap'), [], 'no active export after the takeover');
+      assert.ok(f.output.some((line) => line.includes('run qlb undo cswap --resume')), f.output.join('\n'));
+    } finally {
+      await successor?.release();
+      close(f);
+    }
   });
 
   it('resume after a crash writes 0 duplicates', async () => {

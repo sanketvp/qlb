@@ -202,7 +202,7 @@ Stops the agent and records the drill.
 1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when the [cutover window](#cutover-window) is invalid (`window-state-invalid`), when a drill is active (`drill-already-begun`), when this cutover's drill is already done (`drill-already-done`), or when the [failover forecast](#failover-forecast) refuses (`drill-failover-not-ready`).
 2. It runs `launchctl bootout gui/<uid>/com.modus.qlb-auto` and waits up to 60 seconds for `~/.qlb/locks/auto.lock` to be free.
 3. It checks that `launchctl print` reports the service unloaded (exit 113). A loaded service, or a probe that fails, refuses `agent-still-loaded`.
-4. It takes the Claude switch lock (`~/.qlb/locks/switch-anthropic.lock`), which every Claude switch holds while it writes its `ok` or `rolled-back` row, so a switch still in flight finishes first. If the lock is not free within 10 seconds, it refuses `switch-lock-held`. Steps 5 and 6 run while it holds the lock.
+4. It takes the Claude switch lock (`~/.qlb/locks/switch-anthropic.lock`), which every Claude switch holds while it writes its `ok` or `rolled-back` row, so a switch still in flight finishes first. If the lock is not free within 10 seconds, it refuses `switch-lock-held`. Steps 5 and 6 run while it holds the lock. If another process took the lock over before step 6 (this one stalled past the lock's 60-second stale time), it refuses `switch-lock-lost` and records nothing.
 5. It runs the failover forecast again on the state the stopped agent and any finished switch left, because the agent can switch accounts before it stops. A refusal here goes through the recovery below.
 6. It reads the clock and, in one transaction, records `drill_began_at`, the attempt `drill.attempt` (`{"token","afterSwitchId"}`: a fresh random token and the highest `switch_log` id so far), and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. A lifecycle row without a cutover window refuses `window-state-invalid`. It prints the lifecycle row with `"failover":{"from":"<A0>","to":"<C>","injectionsMax":<N>}` from step 5 (`--json`) or `auto drill began`, and exits `0`. The agent stays stopped. If releasing `auto.lock` fails after that, the drill stays recorded: the error is printed to stderr as `qlb auto drill-begin: warning: <redacted>` and the exit is still `0`.
 
@@ -210,7 +210,7 @@ When any step after the bootout refuses or throws, the command recovers. It rele
 
 | After the bootout | Agent | `--json` output | Exit |
 |---|---|---|---|
-| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, `switch-lock-held`, `drill-failover-not-ready`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}`, with `"step"` and `"reason"` for `drill-failover-not-ready` | `3` |
+| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, `switch-lock-held`, `switch-lock-lost`, `drill-failover-not-ready`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}`, with `"step"` and `"reason"` for `drill-failover-not-ready` | `3` |
 | refused | not ready | `{"ok":false,"code":"agent-not-ready","refusal":"<refusal>","agent":{…}}` | `1` |
 | threw an error | ready | `{"ok":false,"code":"drill-begin-failed","error":"<redacted>","agent":{…}}` | `1` |
 | threw an error | not ready | `{"ok":false,"code":"agent-not-ready","error":"<redacted>","agent":{…}}` | `1` |
@@ -1192,7 +1192,7 @@ It refuses, and deletes nothing, when:
 - no proof holds. A newer `qlb claude add --replace` is not a proof: a new login does not revoke the old one;
 - a copy cannot be read, belongs to another account, or the slot does not exist.
 
-Before it deletes anything it appends a `stash-discard` row to `lineage_log` with the token's fingerprint, never the token. Doctor rows that clear on a later lineage change ignore that row. When `qlb claude restore-unclaimed` refuses with `unclaimed lineage mismatch`, it names this command for the same stash. If the index row outlives its body (a run stopped between the two deletes), a rerun removes the row. Exit codes: `0` discarded, `2` usage, `3` refused or failed.
+Before it deletes anything it appends a `stash-discard` row to `lineage_log` with the token's fingerprint, never the token. Doctor rows that clear on a later lineage change ignore that row. When `qlb claude restore-unclaimed` refuses with `unclaimed lineage mismatch`, it names this command for the same stash. If the index row outlives its body (a run stopped between the two deletes), a rerun removes the row. Exit codes: `0` discarded, `1` stopped part-way because another QLB process took over the switch lock after the `stash-discard` row was written (run the same command again), `2` usage, `3` refused or failed.
 
 ## `qlb setup`
 
