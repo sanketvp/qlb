@@ -19,17 +19,11 @@ import {
   type MigrationConfig,
 } from '../src/migration';
 import { piAuthBackupPath } from '../src/pi-auth-backup';
-import { withPiAuthLock } from '../src/pi-migrate';
+import { PI_AUTH_LOCK_STALE_MS, withPiAuthLock } from '../src/pi-migrate';
 import { isPiPlaceholder } from '../src/pi-placeholder';
 import { sharedSingleGrantCoords } from '../src/single-grant-ownership';
-import type { Store } from '../src/store';
+import { openStoreConnection, type Store } from '../src/store';
 import { createDrillFixture, nativeGrant, readJson, writeAuthEntry, type DrillFixture } from '../test-support/pi-rollback-scenarios';
-
-// P7a-rb (TB-C1..TB-C3): a Pi auth lock lost in the middle of a single-grant or
-// static-key migration stops the command before its next durable write. The
-// trace below observes every store, Keychain and file write, takes the lock
-// over just before each write made under a lock, and checks that no write
-// lands after it and that rerunning the advised command finishes the job.
 
 const fs = require('node:fs') as typeof import('node:fs');
 const OWN_RECORD = `qlb-lock-owner.${process.pid}.`;
@@ -53,16 +47,12 @@ function isOwnRecord(path: unknown): boolean {
   return String(path).slice(dirname(String(path)).length + 1).startsWith(OWN_RECORD);
 }
 
-/** Another run takes `lock` over. */
 function takeOver(lock: string, variant: Variant): void {
   if (variant === 'identity-loss') {
-    // The holder's owner record is replaced by another live holder's.
     for (const name of readdirSync(lock)) if (name.startsWith(OWN_RECORD)) rmSync(join(lock, name));
     writeFileSync(join(lock, 'qlb-lock-owner.1.another-run'), '');
     return;
   }
-  // A real stale takeover through QLB's own lock code: the lock is aged and
-  // its recorded PID is dead, so the other run claims it, works, and releases.
   const kill = process.kill.bind(process);
   const dead = mock.method(process, 'kill', (pid: number, signal?: string | number) => {
     if (pid === process.pid && signal === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
@@ -70,7 +60,7 @@ function takeOver(lock: string, variant: Variant): void {
   });
   try {
     let ran = false;
-    withPiAuthLock(lock.slice(0, -LOCK_SUFFIX.length), () => { ran = true; }, { now: () => Date.now() + 60_000, retries: 0 });
+    withPiAuthLock(lock.slice(0, -LOCK_SUFFIX.length), () => { ran = true; }, { now: () => Date.now() + 2 * PI_AUTH_LOCK_STALE_MS, retries: 0 });
     assert.ok(ran, 'the other run took the stale lock');
   } finally {
     dead.mock.restore();
@@ -85,7 +75,7 @@ class Trace {
   takenOver = false;
   snapshotAtTakeover: unknown;
 
-  constructor(private readonly takeover?: Takeover) {}
+  constructor(private readonly root: string, private readonly takeover?: Takeover) {}
 
   event<T>(what: string, kind: 'read' | 'write' | 'refresh', op: () => T): T {
     if (this.quiet) return op();
@@ -109,8 +99,7 @@ class Trace {
     if (!this.quiet) this.held.set(lock, false);
   }
 
-  /** Pi's lock helper touches the lock once on acquisition and again on every refresh. */
-  touched(lock: string): void {
+  acquiredOnFirstTouch(lock: string): void {
     if (this.quiet || this.held.get(lock) !== false) return;
     this.held.set(lock, true);
     this.record(`acquired ${lock.slice(lock.lastIndexOf('/') + 1)}`, 'acquired');
@@ -127,17 +116,20 @@ class Trace {
       .map((event) => event.what);
   }
 
-  /** The last event before each write made under a lock, plus each acquisition. Lock paths are absolute. */
   armPoints(): ArmPoint[] {
     const points = new Map<number, ArmPoint>();
     this.all.forEach((event, index) => {
-      if (event.kind === 'acquired') points.set(index + 1, { at: index + 1, locks: event.locks, before: `first step after ${event.what}` });
+      if (event.kind === 'acquired') points.set(index + 1, { at: index + 1, locks: this.relative(event.locks), before: `first step after ${event.what}` });
       if (event.kind !== 'write' || event.locks.length === 0) return;
       let previous = index - 1;
       while (previous >= 0 && this.all[previous]!.kind === 'refresh') previous -= 1;
-      if (previous >= 0 && !points.has(previous + 1)) points.set(previous + 1, { at: previous + 1, locks: event.locks, before: event.what });
+      if (previous >= 0 && !points.has(previous + 1)) points.set(previous + 1, { at: previous + 1, locks: this.relative(event.locks), before: event.what });
     });
     return [...points.values()].sort((left, right) => left.at - right.at);
+  }
+
+  private relative(locks: string[]): string[] {
+    return locks.map((lock) => relative(this.root, lock));
   }
 
   private record(what: string, kind: EventKind): void {
@@ -205,8 +197,7 @@ interface Flow {
   name: string;
   provider: 'xai' | 'openrouter';
   command: Command;
-  /** 'own-dir' puts the owner map beside its own auth.json.lock, apart from Pi's auth.json. */
-  ownerDir?: 'own-dir';
+  ownerMapLock?: 'separate';
   prepare(run: Run): Promise<void>;
 }
 
@@ -259,7 +250,7 @@ function instrument(trace: Trace, run: Run): () => void {
       const lock = lockOf(path);
       if (!lock) return original.utimesSync(path, atime, mtime);
       trace.event(`refresh ${label(lock)}`, 'refresh', () => original.utimesSync(path, atime, mtime));
-      trace.touched(lock);
+      trace.acquiredOnFirstTouch(lock);
     }) as never),
   ];
   return () => {
@@ -286,19 +277,23 @@ function accountId(run: Run): string {
   return ADAPTER_ACCOUNT_IDS[run.provider];
 }
 
-/** Everything a migration command can write. */
+/** The database is read as committed, outside any open transaction. */
 function world(run: Run): unknown {
   const files: Record<string, string> = {};
   walk(run.root, run.root, files);
   const backup = piAuthBackupPath(run.f.authJsonPath, 'xai');
-  return {
-    files,
-    backup: existsSync(backup) ? readFileSync(backup, 'utf8') : null,
-    keychain: run.kc.contents(),
-    journal: run.f.store.getMigration(`pi-${run.provider}`),
-    account: run.f.store.getAccount(accountId(run)),
-    generation: run.f.store.getGrantGeneration(accountId(run)),
-  };
+  const db = openStoreConnection(run.f.dbPath, true);
+  try {
+    return {
+      files,
+      backup: existsSync(backup) ? readFileSync(backup, 'utf8') : null,
+      keychain: run.kc.contents(),
+      journal: db.prepare('SELECT * FROM migrations WHERE store = ?').get(`pi-${run.provider}`) ?? null,
+      account: db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId(run)) ?? null,
+    };
+  } finally {
+    db.close();
+  }
 }
 
 function piEntry(entry: unknown): string {
@@ -315,7 +310,6 @@ function storedAccess(value: string): string {
   }
 }
 
-/** The end state with timestamps and random cycle ids projected away. */
 function project(run: Run): unknown {
   const row = run.f.store.getMigration(`pi-${run.provider}`);
   const detail = (row ? JSON.parse(row.detail_json) : {}) as Record<string, Record<string, unknown> | string | undefined>;
@@ -346,7 +340,7 @@ function project(run: Run): unknown {
 async function prepare(flow: Flow): Promise<Run> {
   const f = createDrillFixture('qlb-lock-recheck-');
   const root = dirname(f.dbPath);
-  const ownerDir = flow.ownerDir ? join(root, 'owner-dir') : f.agentDir;
+  const ownerDir = flow.ownerMapLock ? join(root, 'owner-dir') : f.agentDir;
   mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
   const ownerPath = join(ownerDir, 'qlb-owner.json');
   const kc = new TracedKeychain();
@@ -380,7 +374,6 @@ function runCommand(migration: Migration, command: Command): void {
   else migration.resume();
 }
 
-/** The run that took a lock over has finished. */
 function releaseLocks(run: Run): void {
   rmSync(`${run.f.authJsonPath}${LOCK_SUFFIX}`, { recursive: true, force: true });
   rmSync(join(dirname(run.ownerPath), `auth.json${LOCK_SUFFIX}`), { recursive: true, force: true });
@@ -402,7 +395,6 @@ function crashAt(run: Run, point: string, command: (migration: Migration) => unk
   assert.throws(() => command(run.migration({ [seam]: crash })), /fixture crash/);
 }
 
-/** A pre-commit stage recorded by the old code, whose staged copy sits at the per-account item. */
 async function legacyStaged(run: Run): Promise<void> {
   run.migration().stage();
   const row = run.f.store.getMigration('pi-xai')!;
@@ -442,7 +434,7 @@ const FLOWS: Flow[] = [
     },
   },
   { name: 'TB-C2 single-grant commit', provider: 'xai', command: 'commit', prepare: rehearsed },
-  { name: 'TB-C2 single-grant commit, owner map in its own directory', provider: 'xai', command: 'commit', ownerDir: 'own-dir', prepare: rehearsed },
+  { name: 'TB-C2 single-grant commit, owner map in its own directory', provider: 'xai', command: 'commit', ownerMapLock: 'separate', prepare: rehearsed },
   { name: 'TB-C2 static-key commit', provider: 'openrouter', command: 'commit', prepare: rehearsed },
   { name: 'TB-C2 single-grant resume commits a rehearsed stage', provider: 'xai', command: 'resume', prepare: rehearsed },
   { name: 'TB-C2 static-key resume commits a rehearsed stage', provider: 'openrouter', command: 'resume', prepare: rehearsed },
@@ -455,12 +447,22 @@ const FLOWS: Flow[] = [
       crashAt(run, 'owner-entry', (migration) => migration.commit(), 'afterWrite');
     },
   },
+  {
+    name: 'TB-C2 commit finishes a claim whose auth backup is missing',
+    provider: 'xai',
+    command: 'commit',
+    prepare: async (run) => {
+      await rehearsed(run);
+      crashAt(run, 'owner-entry', (migration) => migration.commit(), 'afterWrite');
+      rmSync(piAuthBackupPath(run.f.authJsonPath, 'xai'));
+    },
+  },
   { name: 'TB-C3 single-grant post-commit rollback (S1-S7)', provider: 'xai', command: 'rollback', prepare: cutOver },
   {
     name: 'TB-C3 post-commit rollback, owner map in its own directory, legacy sidecar (S4a, S4b)',
     provider: 'xai',
     command: 'rollback',
-    ownerDir: 'own-dir',
+    ownerMapLock: 'separate',
     prepare: async (run) => {
       await cutOver(run);
       writeFileSync(join(dirname(run.ownerPath), 'qlb-owner-xai.json'), JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'xai' }] }) + '\n');
@@ -484,7 +486,7 @@ interface Reference { writes: string[]; points: ArmPoint[]; end: unknown }
 async function reference(flow: Flow): Promise<Reference> {
   const run = await prepare(flow);
   try {
-    const trace = new Trace();
+    const trace = new Trace(run.root);
     const restore = instrument(trace, run);
     try {
       runCommand(run.migration(), flow.command);
@@ -493,8 +495,7 @@ async function reference(flow: Flow): Promise<Reference> {
     }
     const writes = trace.all.filter((event) => event.kind === 'write')
       .map((event) => `${event.what}${event.locks.length > 0 ? ` [${event.locks.map((lock) => relative(run.root, lock)).join(', ')}]` : ''}`);
-    const points = trace.armPoints().map((point) => ({ ...point, locks: point.locks.map((lock) => relative(run.root, lock)) }));
-    return { writes, points, end: project(run) };
+    return { writes, points: trace.armPoints(), end: project(run) };
   } finally {
     run.close();
   }
@@ -504,8 +505,8 @@ async function loseLock(flow: Flow, ref: Reference, point: ArmPoint, lockIndex: 
   const run = await prepare(flow);
   try {
     const lock = join(run.root, point.locks[lockIndex]!);
-    const trace = new Trace({ at: point.at, lock, variant, snapshot: () => world(run) });
-    const where = `${flow.name}: ${variant} of ${relative(run.root, lock)} before ${point.before}`;
+    const trace = new Trace(run.root, { at: point.at, lock, variant, snapshot: () => world(run) });
+    const where = `${flow.name}: ${variant} of ${point.locks[lockIndex]} before ${point.before}`;
     const restore = instrument(trace, run);
     let error: unknown;
     try {

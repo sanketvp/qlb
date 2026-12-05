@@ -52,6 +52,7 @@ import {
   isMigrateProvider,
   isSingleGrantProvider,
   isStaticKeyProvider,
+  MIGRATE_NEXT_STEPS,
   PI_POOL_STORE,
   readOpenRouterNativeKey,
   type MigrateNextStep,
@@ -1712,8 +1713,8 @@ async function withNextStepAdvice<T>(opts: MigrateOpts, run: () => T | Promise<T
   try {
     return await run();
   } catch (error) {
-    const next = dataProperty(error, 'next');
-    if (!(error instanceof Error) || (next !== 'rollback' && next !== 'resume')) throw error;
+    const next = MIGRATE_NEXT_STEPS.find((step) => step === dataProperty(error, 'next'));
+    if (!(error instanceof Error) || next === undefined) throw error;
     throw Object.assign(
       new Error(`${error.message} with \`${migrateCommand(opts, next)}\``, { cause: error }),
       { exitCode: dataProperty(error, 'exitCode'), code: dataProperty(error, 'code') },
