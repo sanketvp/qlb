@@ -160,6 +160,7 @@ import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, removePiAut
 import { canonicalDigest, fencedGeneration, handbackVerdict, isValidEntry, keychainDigest, NoSingleGrantRestoreSourceError, rankSingleGrantSource, restoreRecordFor } from './pi-handback-source';
 import {
   JournalKeychainInvalidError,
+  keptCopyStashService,
   resolveSingleGrantKeychain,
   sharedSingleGrantCoords,
   singleJournalAccount,
@@ -335,7 +336,7 @@ export interface MigrationStatus {
 }
 
 /** Named crash points for MigrationConfig.afterStep; later rows add their own. */
-export type MigrationCrashPoint = 'S1' | 'S1-stage' | 'S1-legacy-delete' | 'S1-legacy-unlink' | 'S2-reads' | 'S2' | 'S4a' | 'S5' | 'S6c1' | 'H1';
+export type MigrationCrashPoint = 'S1' | 'S1-kept-stash' | 'S1-stage' | 'S1-legacy-delete' | 'S1-legacy-unlink' | 'S2-reads' | 'S2' | 'S4a' | 'S5' | 'S6c1' | 'H1';
 export type MigrationWritePoint = 'backup' | 'owner-entry' | 'placeholder';
 
 export interface MigrationConfig {
@@ -510,6 +511,34 @@ function keychainCoords(provider: string, id: string, label: string): {
     service: qlbKeychainService(provider, id),
     account: label || id,
   };
+}
+
+function sameCoords(a: SingleGrantKeychainCoords, b: SingleGrantKeychainCoords): boolean {
+  return a.service === b.service && a.account === b.account;
+}
+
+function holdsStagedCopy(raw: string, fingerprint: unknown, kind: MigrationKind): boolean {
+  if (typeof fingerprint !== 'string') return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  const secret = isObjectRecord(parsed) ? (kind === 'static-key' ? parsed.access : parsed.refresh) : undefined;
+  if (typeof secret !== 'string') return false;
+  return (kind === 'static-key' ? fingerprintApiKey(secret) : fingerprintRefresh(secret)) === fingerprint;
+}
+
+function piLoginGap(entry: unknown): string | null {
+  if (!isObjectRecord(entry)) return 'entry missing';
+  if (isPiPlaceholder(entry)) return 'QLB placeholder';
+  if (typeof entry.refresh !== 'string' || entry.refresh === '') return 'refresh missing or empty';
+  return null;
+}
+
+function stageRefusal(message: string, cause?: unknown): Error {
+  return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { exitCode: 3 });
 }
 
 function parseDetail(raw: string | null | undefined): Record<string, unknown> {
@@ -1996,7 +2025,7 @@ export class Migration {
       );
     }
     if (this.kind === 'static-key') {
-      return this.stageStaticKey();
+      return this.stageStaticKey(current);
     }
     if (!existsSync(this.poolFilePath)) {
       throw new Error(`pool file not found: ${this.poolFilePath}`);
@@ -2334,6 +2363,10 @@ export class Migration {
       : null;
     const auth = this.readSingleGrantAuth();
     const native = auth[authKey];
+    const gap = piLoginGap(native);
+    if (gap !== null) {
+      throw new Error(`native entry missing since stage: Pi's auth.json has no usable ${authKey} login (${gap}). QLB's staged copy is now the only copy of that grant. Log in to Pi natively (pi --no-extensions, then /login), then \`qlb migrate rollback --provider ${this.provider}\` or stage again`);
+    }
     if (!isObjectRecord(native) || typeof native.refresh !== 'string' || !stagedFingerprint
       || fingerprintRefresh(native.refresh) !== stagedFingerprint) {
       throw this.nativeEntryChangedSinceStage();
@@ -2418,7 +2451,7 @@ export class Migration {
     // file but can intentionally retain K_m; deleting it here would destroy
     // the retained copy on a repeated rollback.
     if (
-      this.kind === 'single-grant'
+      this.kind !== 'pool'
       && this.journalState() !== 'MIRRORED'
       && !this.claimPathPresent(this.stagingPath())
     ) {
@@ -2507,7 +2540,7 @@ export class Migration {
    * Writes QLB Keychain `qlb:openrouter:openrouter-default` as ApiKeyPayload.
    * NEVER writes the native `pi-openrouter` service.
    */
-  private stageStaticKey(): MigrationStatus {
+  private stageStaticKey(current: MigrationStatus): MigrationStatus {
     if (!this.provider || !isStaticKeyProvider(this.provider)) {
       throw new Error('static-key migration requires provider openrouter');
     }
@@ -2529,6 +2562,9 @@ export class Migration {
     };
     const fingerprint = fingerprintApiKey(key);
     const { service, account } = keychainCoords(this.provider, id, label);
+    const serialized = JSON.stringify(payload);
+    const stagedFingerprint = this.stagedBeforeCommit(current) ? this.readJournalOwnerPayload()?.accounts[0]?.fingerprint : undefined;
+    this.clearStageDestination({ service, account }, serialized, stagedFingerprint);
 
     const owner: OwnerFile = {
       owner: 'qlb',
@@ -2552,7 +2588,7 @@ export class Migration {
       commitStarted: undefined,
     });
 
-    this.keychain.setSync(service, account, JSON.stringify(payload));
+    this.keychain.setSync(service, account, serialized);
     this.store.upsertAccount(id, this.provider, label, 'imported-unvalidated');
     this.writeStagingOwnerFile(owner);
     return this.status();
@@ -2585,33 +2621,22 @@ export class Migration {
       throw new Error(`auth.json not found: ${this.poolFilePath}`);
     }
 
+    const gap = piLoginGap(this.readSingleGrantAuth()[keyName]);
+    if (gap !== null) {
+      throw Object.assign(
+        stageRefusal(`pi-login-missing: Pi's auth.json has no usable ${keyName} login (${gap}), so stage has nothing to copy. Nothing was changed. Log in to Pi natively (pi --no-extensions, then /login), then run stage again, or rollback to drop a copy staged earlier.`),
+        { code: 'pi-login-missing' },
+      );
+    }
     const raw = readFileSync(this.poolFilePath, 'utf8');
     const parsed = parseAuthJsonGrant(raw, keyName);
     const mtime = statSync(this.poolFilePath).mtimeMs;
 
-    // OQ-2(a): an old pre-commit xai/kimi journal names the legacy per-account
-    // item. Do this only after the incoming auth.json grant has parsed, so an
-    // invalid source cannot destroy a recoverable old staged copy. The journal
-    // is the delete authority; a malformed journal or staging file refuses
-    // before any delete. The stale staging file goes with the old item before
-    // the journal moves to the shared item, so every crash leaves a journal and
-    // staging file that rollback and resume accept. A journal that records no
-    // account names no old item, so there is nothing to delete. C9 (NATIVE)
-    // keeps a kept legacy copy (OQ-8).
-    if (
-      (current.state === 'MIRRORED' || (current.state === 'VALIDATED' && this.claimPathPresent(this.stagingPath())))
+    const staged = this.stagedBeforeCommit(current)
       && (this.provider === 'xai' || this.provider === 'kimi-coding')
       && current.detail.accounts !== undefined
-    ) {
-      const { coords, label } = this.journalStagedKeychain(this.provider, true);
-      const shared = sharedSingleGrantCoords(this.provider);
-      if (coords.service !== shared.service || coords.account !== shared.account) {
-        this.deleteStagedItem(coords, this.provider, label, 'stage');
-        this.afterStep?.('S1-legacy-delete');
-        unlinkIfExists(this.stagingPath());
-        this.afterStep?.('S1-legacy-unlink');
-      }
-    }
+      ? this.journalStagedKeychain(this.provider, true)
+      : null;
 
     const id = accountIdForSingleGrant(this.provider, parsed);
     const label = labelForSingleGrant(this.provider, parsed);
@@ -2621,7 +2646,7 @@ export class Migration {
       access: parsed.access,
       refresh: parsed.refresh,
       expires: parsed.expires,
-      generation: 0,
+      generation: this.store.getGrantGeneration(id) ?? 0,
       writtenBy: 'migrate-stage',
       extra,
     };
@@ -2629,6 +2654,25 @@ export class Migration {
     const keychain = this.provider === 'xai' || this.provider === 'kimi-coding'
       ? sharedSingleGrantCoords(this.provider)
       : keychainCoords(this.provider, id, label);
+
+    const payload = JSON.stringify(grant);
+    if (this.provider === 'xai' || this.provider === 'kimi-coding') {
+      this.clearStageDestination(keychain, payload, staged !== null && sameCoords(staged.coords, keychain) ? staged.fingerprint : undefined);
+    }
+    // OQ-2(a): an old pre-commit xai/kimi journal names the legacy per-account
+    // item. Do this only after the incoming auth.json grant has parsed, so an
+    // invalid source cannot destroy a recoverable old staged copy. A malformed
+    // journal or staging file refuses before any delete. The stale staging file goes with the old item before
+    // the journal moves to the shared item, so every crash leaves a journal and
+    // staging file that rollback and resume accept. A journal that records no
+    // account names no old item, so there is nothing to delete. C9 (NATIVE)
+    // keeps a kept legacy copy (OQ-8).
+    if (staged && !sameCoords(staged.coords, keychain)) {
+      this.deleteStagedCopy(staged.coords, this.provider, staged.label, 'stage', staged.fingerprint);
+      this.afterStep?.('S1-legacy-delete');
+      unlinkIfExists(this.stagingPath());
+      this.afterStep?.('S1-legacy-unlink');
+    }
 
     const owner: OwnerFile = {
       owner: 'qlb',
@@ -2668,8 +2712,7 @@ export class Migration {
 
     this.store.upsertAccount(id, this.provider, label, 'imported-unvalidated');
     this.store.setAccountStatus(id, 'imported-unvalidated');
-    grant.generation = this.store.getGrantGeneration(id) ?? 0;
-    this.keychain.setSync(keychain.service, keychain.account, JSON.stringify(grant));
+    this.keychain.setSync(keychain.service, keychain.account, payload);
     this.writeStagingOwnerFile(owner);
     return this.status();
   }
@@ -3056,26 +3099,36 @@ export class Migration {
     if (!accounts) return;
     for (const meta of accounts) {
       if (meta.provider === 'openrouter') {
-        this.deleteStaticKeychain();
+        for (const coords of this.staticKeychainLocations().reverse()) this.deleteStagedCopy(coords, meta.provider, meta.label, 'rollback', meta.fingerprint);
         continue;
       }
-      this.deleteStagedItem(keychainCoords(meta.provider, meta.id, meta.label), meta.provider, meta.label, 'rollback');
+      this.deleteStagedCopy(keychainCoords(meta.provider, meta.id, meta.label), meta.provider, meta.label, 'rollback', meta.fingerprint);
     }
   }
 
-  private deleteStagedItem(
+  private deleteStagedCopy(
     coords: SingleGrantKeychainCoords,
     provider: string,
     label: string,
     operation: 'rollback' | 'stage',
+    fingerprint: unknown,
   ): void {
+    const failed = `migration ${operation} failed to delete staged Keychain credential for provider=${provider} account=${label}`;
+    if (this.kind !== 'pool') {
+      let existing: string;
+      try {
+        existing = this.keychain.getSync(coords.service, coords.account);
+      } catch (error) {
+        if (isCredentialNotFound(error)) return;
+        throw new Error(failed, { cause: error });
+      }
+      if (!holdsStagedCopy(existing, fingerprint, this.kind)) return;
+    }
     try {
       this.keychain.deleteSync(coords.service, coords.account);
     } catch (error) {
       if (isCredentialNotFound(error)) return;
-      throw new Error(
-        `migration ${operation} failed to delete staged Keychain credential for provider=${provider} account=${label}`,
-      );
+      throw new Error(failed);
     }
   }
 
@@ -3091,7 +3144,7 @@ export class Migration {
   private journalStagedKeychain(
     provider: SingleGrantKeychainProvider,
     refuseInvalidStagingFile = false,
-  ): { coords: SingleGrantKeychainCoords; label: string } {
+  ): { coords: SingleGrantKeychainCoords; label: string; fingerprint: unknown } {
     const journalAccounts = parseDetail(this.store.getMigration(this.storeName)?.detail_json).accounts;
     if (!Array.isArray(journalAccounts) || journalAccounts.length !== 1) {
       throw new JournalKeychainInvalidError();
@@ -3112,12 +3165,78 @@ export class Migration {
         throw new JournalKeychainInvalidError();
       }
     }
-    return { coords, label: meta.label };
+    return { coords, label: meta.label, fingerprint: meta.fingerprint };
   }
 
   private deleteJournalStagedKeychain(provider: SingleGrantKeychainProvider): void {
-    const { coords, label } = this.journalStagedKeychain(provider);
-    this.deleteStagedItem(coords, provider, label, 'rollback');
+    const { coords, label, fingerprint } = this.journalStagedKeychain(provider);
+    this.deleteStagedCopy(coords, provider, label, 'rollback', fingerprint);
+  }
+
+  private stagedBeforeCommit(current: MigrationStatus): boolean {
+    return current.state === 'MIRRORED' || (current.state === 'VALIDATED' && this.claimPathPresent(this.stagingPath()));
+  }
+
+  private readStageItem(service: string, account: string): string | undefined {
+    try {
+      return this.keychain.getSync(service, account);
+    } catch (error) {
+      if (isCredentialNotFound(error)) return undefined;
+      throw stageRefusal(`keychain-unavailable: cannot read ${service} (account ${account})`, error);
+    }
+  }
+
+  private clearStageDestination(coords: SingleGrantKeychainCoords, payload: string, stagedFingerprint: unknown): void {
+    const existing = this.readStageItem(coords.service, coords.account);
+    if (existing === undefined || existing === payload) return;
+    if (!holdsStagedCopy(existing, stagedFingerprint, this.kind)) {
+      const stash = this.keptCopyStash();
+      if (stash === null) {
+        throw stageRefusal(
+          `destination-occupied: the Keychain item ${coords.service} (account ${coords.account}) holds a credential this migration did not stage, and stage would overwrite it. Nothing was changed. Find out what wrote it; if it is not needed, delete it (macOS: \`security delete-generic-password -s ${coords.service} -a ${coords.account}\`), then run stage again.`,
+        );
+      }
+      this.stashKeptCopy(stash, existing, coords.service);
+    }
+    try {
+      this.keychain.deleteSync(coords.service, coords.account);
+    } catch (error) {
+      if (!isCredentialNotFound(error)) throw stageRefusal(`keychain-unavailable: cannot delete ${coords.service} (account ${coords.account})`, error);
+    }
+  }
+
+  private keptCopyStash(): string | null {
+    if (this.provider !== 'xai' && this.provider !== 'kimi-coding') return null;
+    if (this.journalState() !== 'NATIVE') return null;
+    const detail = parseDetail(this.store.getMigration(this.storeName)?.detail_json);
+    const lastRollback = detail.lastRollback;
+    if (!isObjectRecord(lastRollback) || lastRollback.keychainDisposition !== 'keep') return null;
+    if (typeof lastRollback.cleanedAt !== 'number' || !Number.isFinite(lastRollback.cleanedAt)) return null;
+    try {
+      if (!sameCoords(resolveSingleGrantKeychain(this.provider, singleJournalAccount(detail.accounts)), sharedSingleGrantCoords(this.provider))) return null;
+    } catch {
+      return null;
+    }
+    return keptCopyStashService(this.provider, lastRollback.cleanedAt);
+  }
+
+  private stashKeptCopy(stash: string, kept: string, service: string): void {
+    const present = this.readStageItem(stash, QLB_KEYCHAIN_ACCOUNT);
+    if (present === kept) return;
+    if (present !== undefined) {
+      throw stageRefusal(`kept-copy-stash-occupied: ${stash} (account ${QLB_KEYCHAIN_ACCOUNT}) already holds a different credential, so the kept copy in ${service} cannot be set aside before stage overwrites it. Nothing was changed. Compare the two items before you remove either.`);
+    }
+    this.keychain.setSync(stash, QLB_KEYCHAIN_ACCOUNT, kept);
+    if (this.readStageItem(stash, QLB_KEYCHAIN_ACCOUNT) !== kept) {
+      let left = '';
+      try {
+        this.keychain.deleteSync(stash, QLB_KEYCHAIN_ACCOUNT);
+      } catch (error) {
+        if (!isCredentialNotFound(error)) left = `; the unverified stash ${stash} was left in place`;
+      }
+      throw stageRefusal(`kept-copy-stash-unverified: the kept copy did not read back from ${stash}${left}. Nothing else was changed; run stage again`);
+    }
+    this.afterStep?.('S1-kept-stash');
   }
 
   /**
@@ -3202,7 +3321,7 @@ export class Migration {
     const journaledSingleGrant = this.kind === 'single-grant' && (this.provider === 'xai' || this.provider === 'kimi-coding');
     // Validate the delete authority before removing the staging evidence.
     // `pre-commit-rollback` makes a crash after that removal resumable.
-    if (journaledSingleGrant) this.journalStagedKeychain(this.provider);
+    if (journaledSingleGrant) this.assertPiStillHoldsLogin(this.singleGrantAuthKey(), this.journalStagedKeychain(this.provider));
     const stagedAccounts = journaledSingleGrant ? undefined : this.readOwnerPayload()?.accounts;
     const staging = this.stagingPath();
     const rollbackStaging = `${staging}.rollback`;
@@ -3259,6 +3378,18 @@ export class Migration {
       rolledBackFrom: 'pre-commit',
     });
     return this.status();
+  }
+
+  private assertPiStillHoldsLogin(authKey: string, staged: { coords: SingleGrantKeychainCoords; fingerprint: unknown }): void {
+    const gap = piLoginGap(this.readSingleGrantAuth()[authKey]);
+    if (gap === null) return;
+    const { service, account } = staged.coords;
+    const item = this.readStageItem(service, account);
+    if (item === undefined || !holdsStagedCopy(item, staged.fingerprint, this.kind)) return;
+    throw Object.assign(
+      new Error(`pi-login-missing: Pi's auth.json has no usable ${authKey} login (${gap}), so the staged copy in ${service} (account ${account}) is the only copy of that grant. Nothing was changed. Log in to Pi natively (pi --no-extensions, then /login), then run rollback again.`),
+      { exitCode: 3, code: 'pi-login-missing' },
+    );
   }
 
   private postCommitRollback(): MigrationStatus {
@@ -3478,8 +3609,8 @@ export class Migration {
       } catch (error) {
         if (error instanceof NoSingleGrantRestoreSourceError) {
           throw Object.assign(
-            new Error(`no-restore-source: log in to Pi natively (pi --no-extensions, then /login with a subscription; an API key is not enough), then run \`qlb migrate resume --provider ${this.provider}\``),
-            { exitCode: 3 },
+            new Error('no-restore-source: log in to Pi natively (pi --no-extensions, then /login with a subscription; an API key is not enough), then resume this migration'),
+            { exitCode: 3, code: 'no-restore-source' },
           );
         }
         throw error;

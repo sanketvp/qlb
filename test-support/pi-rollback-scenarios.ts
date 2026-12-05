@@ -82,11 +82,11 @@ export function expireQlbGrant(provider: OAuthProvider): void {
  * QLB_TEST_MODE credential backend cleared, and network stubbed to XAI's
  * OAuth token endpoint. Call `close()` in `afterEach`.
  */
-export function createDrillFixture(): DrillFixture {
+export function createDrillFixture(rootPrefix = 'qlb-tb-drill-'): DrillFixture {
   if (process.env.QLB_TEST_MODE !== '1' || !process.env.QLB_HOME) {
     throw new Error('the drill must run with QLB_TEST_MODE=1 and QLB_HOME set');
   }
-  const root = mkdtempSync(join(tmpdir(), 'qlb-tb-drill-'));
+  const root = mkdtempSync(join(tmpdir(), rootPrefix));
   const agentDir = join(root, '.pi', 'agent');
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   const authJsonPath = join(agentDir, 'auth.json');
