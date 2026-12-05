@@ -425,6 +425,8 @@ echo left > "${holderLeft}"`);
       await assert.rejects(defaultHelperRunner(second, ['probe-read', 'svc-s4-shared', 'a'], undefined, undefined, null, { lockfPath: failFastLockf(s.dir, s.lockfPath) }), KeychainRequestStillWaiting);
       assert.equal(existsSync(holderLeft), false, 'the refusal came while the sync client still held the lock');
       assert.equal(existsSync(secondRuns), false);
+      writeFileSync(release, '');
+      boundedPoll(holderLeft, 15_000);
     } finally {
       writeFileSync(release, '');
       s.cleanup();
