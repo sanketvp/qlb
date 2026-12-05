@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -162,20 +162,20 @@ export async function sendCodexRefresh(request: RequestDescription, deadlineMs =
   const secure = url.protocol === 'https:';
   return new Promise((resolve, reject) => {
     let connected = false;
-    let answered = false;
+    let response: IncomingMessage | undefined;
     const outgoing = (secure ? httpsRequest : httpRequest)(url, {
       method: request.method,
       headers: { ...REFRESH_HEADERS, ...request.headers },
       agent: false,
       signal: AbortSignal.timeout(deadlineMs),
-    }, (response) => {
-      answered = true;
-      text(response).then((body) => resolve({ status: response.statusCode ?? 0, body }), reject);
+    }, (incoming) => {
+      response = incoming;
+      text(incoming).then((body) => resolve({ status: incoming.statusCode ?? 0, body }), reject);
     });
-    const fail = (error: unknown) => { if (!answered) reject(connected ? error : new CodexRefreshNotSent()); };
+    const fail = (error: unknown) => { if (!response?.complete) reject(connected ? error : new CodexRefreshNotSent()); };
     outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
     outgoing.on('error', fail);
-    outgoing.once('close', () => fail(new Error('Codex refresh closed without a response')));
+    outgoing.once('close', () => fail(new Error('Codex refresh closed before a whole response')));
     outgoing.end(request.body);
   });
 }
