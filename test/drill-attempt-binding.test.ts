@@ -111,6 +111,18 @@ describe('T3: drill facts count only for the attempt they ran in, inside the cur
     } finally { f.close(); }
   });
 
+  it('test 2b: facts committed after drill-begin but dated before cutover_at are not facts of the attempt', async () => {
+    const f = fixture();
+    try {
+      withStore(f, (store) => {
+        assert.equal(markDrillBegan(store, T).ok, true);
+        recordSwitchFacts(store, START - 1);
+      });
+      assert.equal(await recordDrill(f, () => T + 1), 0, f.output.join('\n'));
+      withStore(f, (store) => assert.deepEqual(markDrillDone(store, T + 2).missing, ['usage-5xx', 'fail-step-8', 'breaker-rows']));
+    } finally { f.close(); }
+  });
+
   it('test 3: a rolled-back fail-step-8 row whose config restore failed does not count', async () => {
     const f = fixture();
     try {
