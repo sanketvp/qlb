@@ -23,6 +23,7 @@ const STASH = '2026-10-01T00-00-00Z';
 const ITEM = `qlb:anthropic:unclaimed:${STASH}`;
 const SLOT_ITEM = 'qlb:anthropic:account-a';
 const PREV_ITEM = 'qlb:anthropic:account-a:prev';
+const MARKS_SINCE = 'lineage.keychainAheadMarksSince';
 const DAY = 24 * 60 * 60 * 1_000;
 
 class FlakyBackend implements ClaudeSlotBackend {
@@ -335,6 +336,75 @@ for (const storage of ['SQLite', 'memory'] as const) {
     }));
   });
 }
+
+function withDb<T>(dbPath: string, run: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(dbPath);
+  try {
+    return run(db);
+  } finally {
+    db.close();
+  }
+}
+
+function marksSince(dbPath: string): string | null {
+  return withDb(dbPath, (db) => (db.prepare('SELECT value FROM config WHERE key = ?').get(MARKS_SINCE) as { value: string } | undefined)?.value ?? null);
+}
+
+function setMarksSince(dbPath: string, value: string | null): void {
+  withDb(dbPath, (db) => {
+    db.prepare('DELETE FROM config WHERE key = ?').run(MARKS_SINCE);
+    if (value !== null) db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(MARKS_SINCE, value);
+  });
+}
+
+function lastLineageId(dbPath: string): number {
+  return withDb(dbPath, (db) => (db.prepare('SELECT max(id) AS id FROM lineage_log').get() as { id: number }).id);
+}
+
+/** A store last written by a build that never marked a Keychain-ahead head, opened by this build. */
+function upgradeInPlace(dbPath: string): void {
+  setMarksSince(dbPath, null);
+  openStore(dbPath).close();
+}
+
+describe('exchange rows written before Keychain-ahead marking (H7)', () => {
+  it('refuses a token whose only exchange row predates the marker, and accepts one recorded after it', () => withFixture('SQLite', async (fx) => {
+    await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+    await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+    upgradeInPlace(fx.dbPath);
+    await assertKept(fx, /cannot prove/);
+
+    const later = '2026-10-02T00-00-00Z';
+    await fx.slots.stashUnclaimed(later, credential('two'), 'sha256:an-older-token', 'account-a');
+    await fx.slots.writeSlot('account-a', credential('three'), { cause: 'post', evidence: 'post' });
+    assert.deepEqual(await fx.slots.discardUnclaimed(later, 'account-a'), { proof: 'spent' });
+  }));
+
+  it('records the marker once, on the first store open by this build, and never moves it', () => withFixture('SQLite', async (fx) => {
+    assert.equal(marksSince(fx.dbPath), '1', 'a new store marks every lineage row');
+    await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+    openStore(fx.dbPath).close();
+    assert.equal(marksSince(fx.dbPath), '1');
+
+    upgradeInPlace(fx.dbPath);
+    const since = String(lastLineageId(fx.dbPath) + 1);
+    assert.equal(marksSince(fx.dbPath), since);
+    await fx.slots.writeSlot('account-a', credential('three'), { cause: 'post', evidence: 'post' });
+    openStore(fx.dbPath).close();
+    assert.equal(marksSince(fx.dbPath), since);
+  }));
+
+  it('counts no exchange row as spent while the marker is missing or unreadable', () => withFixture('SQLite', async (fx) => {
+    await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+    await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+    for (const value of [null, '', 'not-a-row', '0', '-1', '1.5', '1e3']) {
+      setMarksSince(fx.dbPath, value);
+      await assertKept(fx, /cannot prove/);
+    }
+    setMarksSince(fx.dbPath, '1');
+    assert.deepEqual(await fx.slots.discardUnclaimed(STASH, 'account-a'), { proof: 'spent' });
+  }));
+});
 
 describe('discard against adoption (H7)', () => {
   for (const order of ['adopt first', 'discard first'] as const) {
