@@ -41,19 +41,21 @@ type ModelEvent =
   | { e: 'drill-begin-behind-switch' | 'drill-abort' | 'drill-done' | 'resume' }
   | { e: 'undo-dry-run'; hold: boolean }
   | { e: 'remeasure'; hold: boolean; probeChange: ProbeChange | null }
+  | { e: 'remeasure-wait' }
   | { e: 'report'; hold: boolean; doctorFails: boolean }
   | { e: 'switch-hold'; kind: RowKind };
 type Out = {
   exit: number; code: string | null; bootouts: number; bootstraps: number; probed: boolean; agent: string | null;
   missing: string[]; aborted: boolean | null;
 };
+type RowIds = { switchLog: number; healthLog: number; reloginEvents: number };
 type ModelRow = { table: 'switch_log' | 'health_log' | 'relogin_events'; id: number; ts: number };
 type Final = {
   phase: string; fenced: boolean; generation: number; start: number; end: number; extendedAt: number | null;
   drillBeganAt: number | null; drillDoneAt: number | null; afterSwitchId: number | null;
   marker: { generation: number; at: number; current: boolean } | null; floor: number;
   bound: { generation: number; end: number; outcome: string; windowFailing: string[] } | null;
-  receipt: boolean; history: number; rows: ModelRow[];
+  receipt: boolean; history: Array<{ start: number; end: number; replacedAt: number; lastRowIds: RowIds }>; rows: ModelRow[];
 };
 type TraceCase = { family: 'trace'; name: string; events: ModelEvent[]; expected: { outs: Array<Out | null>; final: Final } };
 type MembershipCase = {
@@ -118,6 +120,7 @@ class FakeLaunchd {
   readonly calls: string[] = [];
   private reprobe: ProbeChange | null = null;
   private printsSinceTick: number | null = null;
+  private sleepPause: { reached: () => void; gate: Promise<void> } | null = null;
 
   constructor(readonly dbPath: string) {
     this.writeTick(this.pid, 1);
@@ -131,6 +134,10 @@ class FakeLaunchd {
   armReprobe(change: ProbeChange | null): void {
     this.reprobe = change;
     this.printsSinceTick = null;
+  }
+
+  pauseNextSleep(pause: { reached: () => void; gate: Promise<void> } | null): void {
+    this.sleepPause = pause;
   }
 
   private applyChange(change: ProbeChange): void {
@@ -170,6 +177,12 @@ class FakeLaunchd {
   };
 
   sleep = async (ms: number): Promise<void> => {
+    const pause = this.sleepPause;
+    if (pause !== null) {
+      this.sleepPause = null;
+      pause.reached();
+      await pause.gate;
+    }
     this.mono += ms;
     if (this.mono < this.nextTickAt) return;
     this.nextTickAt = this.mono + MINUTE;
@@ -294,6 +307,7 @@ class Replay {
   async finish(running: Running): Promise<Out> {
     const resumedAt = this.launchd.calls.length;
     const exit = await running.done;
+    if (running.kind === 'remeasure') this.launchd.armReprobe(null);
     const calls = running.callsBeforePause === null
       ? this.launchd.calls.slice(running.callsBefore)
       : [...running.callsBeforePause, ...this.launchd.calls.slice(resumedAt)];
@@ -380,7 +394,7 @@ class Replay {
   }
 
   async command(event: ModelEvent): Promise<Out | null> {
-    const hold = 'hold' in event && event.hold && this.pending === null && this.switchHolder === null;
+    const hold = (event.e === 'remeasure-wait' || ('hold' in event && event.hold)) && this.pending === null && this.switchHolder === null;
     let running: Running;
     switch (event.e) {
       case 'drill-begin':
@@ -401,15 +415,21 @@ class Replay {
           this.ctx(out, err)), false);
         break;
       case 'undo-dry-run':
-        running = await this.start('undo-dry-run', (out, err, reached, gate) => runUndoCswapCommand(['--dry-run', '--record-drill', '--json'], this.ctx(out, err), {
-          keychain: new MockKeychain(), backupDir: join(this.home, 'cswap'), now: () => this.launchd.wall,
-          validateActiveSequence: async () => {},
-          plan: async () => {
-            reached();
-            await gate;
-            return EMPTY_PLAN;
+        running = await this.start('undo-dry-run', (out, err, reached, gate) => runExecutingCommand({
+          command: {
+            name: 'undo cswap',
+            execute: (args, ctx) => runUndoCswapCommand(args, ctx, {
+              keychain: new MockKeychain(), backupDir: join(this.home, 'cswap'), now: () => this.launchd.wall,
+              validateActiveSequence: async () => {},
+              plan: async () => {
+                reached();
+                await gate;
+                return EMPTY_PLAN;
+              },
+            }),
           },
-        }), hold);
+          args: ['--dry-run', '--record-drill', '--json'],
+        }, this.ctx(out, err)), hold);
         break;
       case 'remeasure':
         this.launchd.armReprobe(event.probeChange);
@@ -420,6 +440,17 @@ class Replay {
           }),
           args: ['remeasure', '--note', NOTE, '--json'],
         }, this.ctx(out, err)), hold);
+        break;
+      case 'remeasure-wait':
+        this.launchd.armReprobe(null);
+        running = await this.start('remeasure', (out, err, reached, gate) => {
+          this.launchd.pauseNextSleep({ reached, gate });
+          return runExecutingCommand({
+            command: createCutoverCommand({ exec: this.launchd.exec, acquireFlock: this.launchd.acquireFlock, ...this.launchd.clock() }),
+            args: ['remeasure', '--note', NOTE, '--json'],
+          }, this.ctx(out, err));
+        }, hold);
+        this.launchd.pauseNextSleep(null);
         break;
       case 'report': {
         const doctorFails = event.doctorFails;
@@ -471,7 +502,8 @@ class Replay {
         extendedAt: window.extendedAt, drillBeganAt: row.drillBeganAt, drillDoneAt: row.drillDoneAt,
         afterSwitchId: binding?.afterSwitchId ?? null, marker, floor: Number(configValue(this.dbPath, 'cutover.rowFloor') ?? 0), bound,
         receipt: (configValue(this.dbPath, 'report.receiptAt') ?? '') !== '',
-        history: history.filter((entry) => entry.lifecycleId === row.id).length,
+        history: history.filter((entry) => entry.lifecycleId === row.id)
+          .map(({ start, end, replacedAt, lastRowIds }) => ({ start, end, replacedAt, lastRowIds })),
         rows: storedRows(this.dbPath),
       };
     } finally { store.close(); }

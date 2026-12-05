@@ -300,11 +300,18 @@ theorem good_undoFinish {s : State} (h : Inv s) (g tk : Nat) : Good s (undoFinis
       intro m hm; simp at hm; subst hm; rw [← htk]; exact h.binding b hb
     · exact good_refl h
 
+theorem good_remeasureReady {s : State} (h : Inv s) (hp : s.pending ≠ .drillBegin) (c : Option ProbeChange) :
+    SumAll (fun r => Good s r.1) (fun p => Good s p.1 ∧ p.1.pending = s.pending) (remeasureReady s c) := by
+  unfold remeasureReady
+  dsimp only
+  split
+  · exact good_agent h hp _
+  · exact ⟨good_agent h hp _, rfl⟩
+
 theorem good_remeasureStart {s : State} (h : Inv s) (c : Option ProbeChange) :
     SumAll (fun r => Good s r.1) (fun p => Good s p.1 ∧ p.1.pending = s.pending ∧ s.pending ≠ .drillBegin)
       (remeasureStart s c) := by
   unfold remeasureStart
-  dsimp only
   split
   · exact good_refl h
   · split
@@ -313,9 +320,10 @@ theorem good_remeasureStart {s : State} (h : Inv s) (c : Option ProbeChange) :
       have hp := not_held_pending hl
       split
       · exact good_refl h
-      · split
-        · exact good_agent h hp _
-        · exact ⟨good_agent h hp _, rfl, hp⟩
+      · have hr := good_remeasureReady h hp c
+        cases hq : remeasureReady s c with
+        | inl r => rw [hq] at hr; exact hr
+        | inr p => rw [hq] at hr; exact ⟨hr.1, hr.2, hp⟩
 
 theorem good_remeasureFinish {s : State} (h : Inv s) (pid seq : Nat) : Good s (remeasureFinish s pid seq).1 := by
   unfold remeasureFinish
@@ -352,6 +360,14 @@ theorem good_resume {s : State} (h : Inv s) : Good s (resume s).1 := by
   split
   · exact good_refl h
   · exact g.trans (good_remeasureFinish g.1 _ _)
+  · have hr := good_remeasureReady g.1 (by simp) none
+    dsimp only
+    cases hq : remeasureReady { s with pending := .none } none with
+    | inl r => obtain ⟨s', o⟩ := r; rw [hq] at hr; exact g.trans hr
+    | inr p =>
+      obtain ⟨t, pid, seq⟩ := p
+      rw [hq] at hr
+      exact g.trans (hr.1.trans (good_remeasureFinish hr.1.1 _ _))
   · exact g.trans (good_beginFinish g.1 (by simp) _)
   · exact g.trans (good_reportFinish g.1 _)
   · exact g.trans (good_undoFinish g.1 _ _)
@@ -445,6 +461,7 @@ theorem step_good {s : State} (h : Inv s) (e : Event) :
     simp only [step]
     split
     · exact good_refl h
+    · exact good_refl h
     · split
       · exact good_pending h _ (by simp)
       · exact good_undoFinish h _ _
@@ -459,6 +476,14 @@ theorem step_good {s : State} (h : Inv s) (e : Event) :
       split
       · exact g.trans (good_pending g.1 _ (by simp))
       · exact g.trans (good_remeasureFinish g.1 _ _)
+  | remeasureWait =>
+    simp only [step]
+    split
+    · exact good_pending h _ (by simp)
+    · have hb := good_remeasureStart h none
+      split
+      · next heq => rw [heq] at hb; exact hb
+      · next heq => rw [heq] at hb; exact hb.1.trans (good_remeasureFinish hb.1.1 _ _)
   | report hold d =>
     simp only [step]
     have hb := good_reportStart h d
@@ -530,10 +555,14 @@ theorem P3_extend_once {s t : State} (h : Inv s) (hs : Steps s t) (hh : t.histor
   have := (hs.inv_grows h).2.extendOnce hh he
   rw [window_stop, window_stop]; exact this
 
-/-- A second remeasure while one is paused in its commit refuses `retirement-locked` and writes nothing. -/
-theorem P3_second_caller {s : State} {pid seq : Nat} (hp : s.pending = .remeasure pid seq) (hold : Bool)
-    (c : Option ProbeChange) : step s (.remeasure hold c) = (s, some (refuse .retirementLocked)) := by
-  simp [step, remeasureStart, remeasurePending, hp]
+/-- A second remeasure while one is paused, in its readiness wait or before its commit, refuses `retirement-locked`
+and writes nothing. -/
+theorem P3_second_caller {s : State} (hp : remeasurePending s = true) {e : Event}
+    (he : (∃ hold c, e = .remeasure hold c) ∨ e = .remeasureWait) : step s e = (s, some (refuse .retirementLocked)) := by
+  have hn : s.pending ≠ .none := by intro h; simp [remeasurePending, h] at hp
+  rcases he with ⟨hold, c, rfl⟩ | rfl
+  · simp [step, remeasureStart, hp]
+  · simp [step, remeasureStart, hp, hn]
 
 /-! ## P4: membership is `ts ∈ [start, end]` above the generation's fence; facts also need the attempt -/
 
@@ -612,6 +641,20 @@ theorem readyAndProbed_ok {a : Agent} {c : Option ProbeChange} {pid seq : Nat}
           simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.not_eq_eq_eq_not, Bool.not_true] at h1 h2 h3
           simp_all
 
+theorem remeasureReady_cases (s : State) (c : Option ProbeChange) :
+    SumAll (fun r => r.2.exit = 3 ∧ r.1 = { s with agent := r.1.agent })
+      (fun p => p.1 = { s with agent := p.1.agent } ∧
+        (waitReady s.agent).2 = .ready ∧ p.2.1 = (waitReady s.agent).1.pid ∧ p.2.2 = (waitReady s.agent).1.seq ∧
+        p.1.agent.loaded = true ∧ p.1.agent.pid = p.2.1)
+      (remeasureReady s c) := by
+  unfold remeasureReady
+  dsimp only
+  split
+  · exact ⟨rfl, rfl⟩
+  · next pid seq hrp =>
+    obtain ⟨h1, h2, h3, h4, h5, -⟩ := readyAndProbed_ok hrp
+    exact ⟨rfl, h1, h2, h3, h4, h5⟩
+
 theorem remeasureStart_cases (s : State) (c : Option ProbeChange) :
     SumAll (fun r => r.2.exit = 3 ∧ r.1 = { s with agent := r.1.agent })
       (fun p => p.1 = { s with agent := p.1.agent } ∧ remeasureGuard s = none ∧ drillLockHeld s = false ∧
@@ -619,7 +662,6 @@ theorem remeasureStart_cases (s : State) (c : Option ProbeChange) :
         p.1.agent.loaded = true ∧ p.1.agent.pid = p.2.1)
       (remeasureStart s c) := by
   unfold remeasureStart
-  dsimp only
   split
   · exact ⟨rfl, rfl⟩
   · split
@@ -628,11 +670,13 @@ theorem remeasureStart_cases (s : State) (c : Option ProbeChange) :
       split
       · exact ⟨rfl, rfl⟩
       · next hg =>
-        split
-        · exact ⟨rfl, rfl⟩
-        · next pid seq hrp =>
-          obtain ⟨h1, h2, h3, h4, h5, -⟩ := readyAndProbed_ok hrp
-          exact ⟨rfl, hg, by simpa using hl, h1, h2, h3, h4, h5⟩
+        have hr := remeasureReady_cases s c
+        cases hq : remeasureReady s c with
+        | inl r => rw [hq] at hr; exact hr
+        | inr p =>
+          rw [hq] at hr
+          obtain ⟨h0, h1, h2, h3, h4, h5⟩ := hr
+          exact ⟨h0, hg, by simpa using hl, h1, h2, h3, h4, h5⟩
 
 /-- Every remeasure refusal, including `agent-not-ready` and the in-transaction recheck, leaves all but the agent unchanged. -/
 theorem P5_no_write {s : State} (hold : Bool) (c : Option ProbeChange) {out : Out}
@@ -900,7 +944,9 @@ theorem beginFinish_cases (s : State) (sw : Bool) :
             · split at hc <;> simp_all
 
 theorem beginStart_cases (s : State) :
-    SumAll (fun r => r.2.exit ≠ 0) (fun p => p = { s with agent := bootout s.agent } ∧ drillLockHeld s = false)
+    SumAll (fun r => r.2.exit ≠ 0)
+      (fun p => p = { s with agent := bootout s.agent } ∧ drillLockHeld s = false ∧ p.agent.mode ≠ .terminal ∧
+        p.agent.printFails = false)
       (beginStart s) := by
   unfold beginStart beginRecover
   dsimp only
@@ -911,9 +957,19 @@ theorem beginStart_cases (s : State) :
     · simp [SumAll, refuse]
     · split
       · simp only [SumAll]; split <;> simp
-      · split
+      · next hm =>
+        split
         · simp only [SumAll]; split <;> simp
-        · exact ⟨rfl, by simpa using hl⟩
+        · next hpf => exact ⟨rfl, by simpa using hl, by simpa using hm, by simpa using hpf⟩
+
+/-- drill-begin gets past its bootout only after the auto lock came free (no terminal loop holds it) and the probe
+answered, reading the service unloaded. -/
+theorem P7_begin_probe {s p : State} (h : beginStart s = .inr p) :
+    p.agent.loaded = false ∧ p.agent.printFails = false ∧ p.agent.mode ≠ .terminal := by
+  have hc := beginStart_cases s
+  rw [h] at hc
+  obtain ⟨rfl, -, hm, hpf⟩ := hc
+  exact ⟨rfl, hpf, hm⟩
 
 /-- P9's core: no row present when an attempt is marked (by id, so also one sharing the mark's clock value)
 is a switch fact of that attempt. -/
@@ -1106,12 +1162,12 @@ theorem P10_start {s : State} {c : Option ProbeChange} {p : State × Nat × Nat}
   obtain ⟨-, h1, h2, h3, h4, -, h5, h6⟩ := hc
   exact ⟨h1, h2, h3, h4, h5, h6⟩
 
-/-- While a remeasure holds `drill.lock` between its readiness and its commit, every drill command refuses
-and changes nothing, so no drill-begin bootout falls between them. -/
-theorem P10_drill_blocked {s : State} {pid seq : Nat} (hp : s.pending = .remeasure pid seq) {e : Event}
+/-- While a remeasure holds `drill.lock`, from inside its readiness wait to its commit, every drill command refuses
+and changes nothing, so no drill-begin bootout falls between its observation and its commit. -/
+theorem P10_drill_blocked {s : State} (hp : remeasurePending s = true) {e : Event}
     (he : (∃ hold, e = .drillBegin hold) ∨ e = .drillBeginBehindSwitch ∨ e = .drillAbort ∨ e = .drillDone) :
     ∃ c, step s e = (s, some (refuse c)) :=
-  P7_quiet (.inr (by simp [drillLockHeld, hp])) he
+  P7_quiet (.inr (by unfold remeasurePending at hp; unfold drillLockHeld; split at hp <;> simp_all)) he
 
 theorem hist_beginFinish (s : State) (sw : Bool) : (beginFinish s sw).1.history = s.history := by
   unfold beginFinish beginRecover recoverAgent; repeat' split
@@ -1154,7 +1210,9 @@ theorem P10_commit {s : State} (e : Event) (hc : (step s e).1.history ≠ s.hist
     ∃ t pid seq, remeasureGuard t = none ∧ stillConfirmed t.agent.tick pid seq = true ∧
       (step s e).1 = commitRemeasure t ∧
       ((∃ hold c, e = .remeasure hold c ∧ remeasureStart s c = .inr (t, pid, seq)) ∨
-        (e = .resume ∧ s.pending = .remeasure pid seq ∧ t = { s with pending := .none })) := by
+        (e = .remeasureWait ∧ remeasureStart s none = .inr (t, pid, seq)) ∨
+        (e = .resume ∧ s.pending = .remeasure pid seq ∧ t = { s with pending := .none }) ∨
+        (e = .resume ∧ s.pending = .remeasureWait ∧ remeasureReady { s with pending := .none } none = .inr (t, pid, seq))) := by
   cases e with
   | remeasure hold c =>
     have hs := remeasureStart_cases s c
@@ -1174,6 +1232,24 @@ theorem P10_commit {s : State} (e : Event) (hc : (step s e).1.history ≠ s.hist
         rcases remeasureFinish_cases p pid seq with hf | hf
         · exact ⟨p, pid, seq, hf.2.1, hf.2.2.1, hf.2.2.2, .inl ⟨hold, c, rfl, heq⟩⟩
         · rw [hf.2] at hc; exact absurd hp1 hc
+  | remeasureWait =>
+    have hs := remeasureStart_cases s none
+    simp only [step] at hc ⊢
+    split at hc
+    · exact absurd rfl hc
+    · next hw =>
+      rw [ite_eq_right_iff.mpr (fun h => absurd h hw)]
+      split at hc
+      · next t o heq =>
+        rw [heq] at hs
+        exact absurd (by simpa using congrArg State.history hs.2) hc
+      · next p pid seq heq =>
+        rw [heq] at hs
+        have hp1 : p.history = s.history := by simpa using congrArg State.history hs.1
+        simp only [finished] at hc ⊢
+        rcases remeasureFinish_cases p pid seq with hf | hf
+        · exact ⟨p, pid, seq, hf.2.1, hf.2.2.1, hf.2.2.2, .inr (.inl ⟨trivial, heq⟩)⟩
+        · rw [hf.2] at hc; exact absurd hp1 hc
   | resume =>
     cases hp : s.pending with
     | none => simp [step, resume, hp] at hc
@@ -1183,6 +1259,23 @@ theorem P10_commit {s : State} (e : Event) (hc : (step s e).1.history ≠ s.hist
       · refine ⟨_, pid, seq, hf.2.1, hf.2.2.1, hf.2.2.2, ?_⟩
         simp
       · rw [hf.2] at hc; exact absurd rfl hc
+    | remeasureWait =>
+      simp only [step, resume, hp] at hc ⊢
+      have hr := remeasureReady_cases { s with pending := .none } none
+      cases hq : remeasureReady { s with pending := .none } none with
+      | inl r =>
+        obtain ⟨s', o⟩ := r
+        rw [hq] at hr
+        simp only [hq] at hc
+        exact absurd (by simpa using congrArg State.history hr.2) hc
+      | inr p =>
+        obtain ⟨t, pid, seq⟩ := p
+        rw [hq] at hr
+        simp only [hq, finished] at hc ⊢
+        have ht : t.history = s.history := by simpa using congrArg State.history hr.1
+        rcases remeasureFinish_cases t pid seq with hf | hf
+        · exact ⟨t, pid, seq, hf.2.1, hf.2.2.1, hf.2.2.2, .inr (.inr (.inr ⟨trivial, trivial, by simp⟩))⟩
+        · rw [hf.2] at hc; exact absurd ht hc
     | drillBegin => simp only [step, resume, hp, finished] at hc; exact absurd (hist_beginFinish _ _) hc
     | report r => simp only [step, resume, hp, finished] at hc; exact absurd (hist_reportFinish _ _) hc
     | undo g tk => simp only [step, resume, hp, finished] at hc; exact absurd (hist_undoFinish _ _ _) hc
@@ -1262,13 +1355,22 @@ theorem witness_remeasure_paused :
       (step s (.drillBegin false)).2 = some (refuse .drillBusy) := by
   decide
 
+/-- P3_second_caller, P10_drill_blocked, P10_commit: a remeasure paused inside its readiness wait already holds both
+locks, and on resume it waits, probes and commits. -/
+theorem witness_remeasure_waiting :
+    let s := (run (initial 0 0) (failTrace ++ [.remeasureWait])).1
+    s.pending = .remeasureWait ∧ (step s (.remeasure false none)).2 = some (refuse .retirementLocked) ∧
+      (step s (.drillBegin false)).2 = some (refuse .drillBusy) ∧ (step s .resume).1.history.length = 1 := by
+  decide
+
 /-- P5_refused: a remeasure before the window ends refuses `window-not-ended`. -/
 theorem witness_remeasure_early :
     let s := (run (initial 0 0) [.write .relogin 1 0]).1
     remeasurePending s = false ∧ drillLockHeld s = false ∧ remeasureGuard s = some .windowNotEnded := by
   decide
 
-/-- P10_start: a pid that changes between readiness and the probe refuses `agent-not-ready`. -/
+/-- P10_start's probe: a pid that changes between readiness and the probe refuses `agent-not-ready` (`pid-changed`);
+`witness_remeasure_commits` reaches the other side, a remeasure past its probe. -/
 theorem witness_pid_changed : (step (run (initial 0 0) failTrace).1 (.remeasure false (some .respawn))).2 =
     some { refuse .agentNotReady with probed := true, agent := some .pidChanged } := by decide
 

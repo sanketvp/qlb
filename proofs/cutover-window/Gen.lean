@@ -126,6 +126,7 @@ private def eventJson : Event → String
   | .drillDone => jobj [("e", jstr "drill-done")]
   | .undoDryRun hold => jobj [("e", jstr "undo-dry-run"), ("hold", jbool hold)]
   | .remeasure hold change => jobj [("e", jstr "remeasure"), ("hold", jbool hold), ("probeChange", jopt (jstr ∘ changeName) change)]
+  | .remeasureWait => jobj [("e", jstr "remeasure-wait")]
   | .report hold doctorFails => jobj [("e", jstr "report"), ("hold", jbool hold), ("doctorFails", jbool doctorFails)]
   | .switchHold kind => jobj [("e", jstr "switch-hold"), ("kind", jstr (kindName kind))]
   | .resume => jobj [("e", jstr "resume")]
@@ -138,6 +139,11 @@ private def outJson (out : Out) : String :=
 private def rowJson (r : Row) : String :=
   jobj [("table", jstr (tableName r.kind.table)), ("id", jnum r.id), ("ts", jnum r.ts)]
 
+private def replacedJson (r : Replaced) : String :=
+  jobj [("start", jnum r.start), ("end", jnum r.stop), ("replacedAt", jnum r.replacedAt),
+    ("lastRowIds", jobj [("switchLog", jnum r.lastIds.switch), ("healthLog", jnum r.lastIds.health),
+      ("reloginEvents", jnum r.lastIds.relogin)])]
+
 private def stateJson (s : State) : String :=
   let w := s.window
   jobj [
@@ -149,7 +155,7 @@ private def stateJson (s : State) : String :=
     ("floor", jnum s.floor),
     ("bound", jopt (fun b => jobj [("generation", jnum b.generation), ("end", jnum b.stop), ("outcome", jstr (outcomeName b.outcome)),
       ("windowFailing", jarr (b.windowFailing.map (jstr ∘ checkName)))]) s.bound),
-    ("receipt", jbool s.receipt), ("history", jnum s.history.length), ("rows", jarr (s.rows.map rowJson))]
+    ("receipt", jbool s.receipt), ("history", jarr (s.history.map replacedJson)), ("rows", jarr (s.rows.map rowJson))]
 
 inductive Template where
   | ev (e : Event)
@@ -247,6 +253,7 @@ private def scenarios : List (String × List Template) := [
   ("P5 remeasure while undoing", failedWindow ++ [e .undo, remeasure]),
   ("P3 remeasure in generation 1 is refused", failedWindow ++ [remeasure, .row .relogin, .toEnd 1, report, remeasure]),
   ("P3 remeasure twice at once", failedWindow ++ [remeasure, remeasure]),
+  ("P5 generation 1 ended without a report", failedWindow ++ [remeasure, .toEnd 1, remeasure]),
   ("P10 remeasure, agent unloaded", failedWindow ++ [e .unload, remeasure]),
   ("P10 remeasure, ticks throw", failedWindow ++ [e (.mode .throwing), remeasure]),
   ("P10 remeasure, one-shot only", failedWindow ++ [e (.mode .oneShot), remeasure]),
@@ -257,6 +264,13 @@ private def scenarios : List (String × List Template) := [
   ("P10 remeasure, print fails at the probe", failedWindow ++ [e (.remeasure false (some .printFail))]),
   ("P3 two remeasure callers", failedWindow ++ [e (.remeasure true none), remeasure, resume, remeasure]),
   ("P10 drill-begin while remeasure holds drill.lock", failedWindow ++ [e (.remeasure true none), begin, abort, done, resume, begin]),
+  ("P10 drill commands during the remeasure's readiness wait", failedWindow ++ [e .remeasureWait, begin, abort, done, remeasure,
+    resume, begin]),
+  ("P10 agent unloaded during the readiness wait", failedWindow ++ [e .remeasureWait, e .unload, resume]),
+  ("P10 ticks throw during the readiness wait", failedWindow ++ [e .remeasureWait, e (.mode .throwing), resume]),
+  ("P10 fence during the readiness wait", failedWindow ++ [e .remeasureWait, e .fence, resume]),
+  ("P10 a readiness wait its guards refuse", [.row .relogin, e .remeasureWait]),
+  ("P10 a remeasure while a report is paused", failedWindow ++ [e (.report true false), e .remeasureWait, resume]),
   ("P10 remeasure while drill-begin holds drill.lock", failedWindow ++ [e (.drillBegin true), remeasure, resume, abort, remeasure]),
   ("P10 a tick from another pid before the commit", failedWindow ++ [e (.remeasure true none), e (.tick .terminal), resume]),
   ("P10 a restarted seq before the commit", failedWindow ++ [e (.remeasure true none), e (.tick .restart), resume]),

@@ -151,6 +151,8 @@ inductive Pending where
   | none
   /-- Remeasure past its readiness wait and probe, holding the retirement lock and `drill.lock`. -/
   | remeasure (pid seq : Nat)
+  /-- Remeasure past its guards, inside its readiness wait, holding the retirement lock and `drill.lock`. -/
+  | remeasureWait
   /-- drill-begin past its bootout, holding `drill.lock` and the auto lock, before the switch lock. -/
   | drillBegin
   | report (start : ReportStart)
@@ -345,7 +347,7 @@ def refuse (code : Code) : Out := { exit := 3, code := some code }
 
 def drillLockHeld (s : State) : Bool :=
   s.drillLockExternal || match s.pending with
-    | .remeasure _ _ | .drillBegin => true
+    | .remeasure _ _ | .remeasureWait | .drillBegin => true
     | _ => false
 
 /-- Admission for `auto:drill-begin`, `auto:drill-abort`, `lifecycle-drill-done` and `cutover-remeasure`: the fence comes first. -/
@@ -482,19 +484,22 @@ def remeasureGuard (s : State) : Option Code := (remeasureChecks s).findSome? id
 
 def remeasurePending (s : State) : Bool :=
   match s.pending with
-  | .remeasure _ _ => true
+  | .remeasure _ _ | .remeasureWait => true
   | _ => false
+
+/-- `remeasureUnderLocks` after its guards: the readiness wait and the probe. -/
+def remeasureReady (s : State) (change : Option ProbeChange) : (State × Out) ⊕ (State × Nat × Nat) :=
+  let agent := (readyAndProbed s.agent change).1
+  match (readyAndProbed s.agent change).2 with
+  | .error obs => .inl ({ s with agent }, { refuse .agentNotReady with probed := true, agent := some obs })
+  | .ok (pid, seq) => .inr ({ s with agent }, pid, seq)
 
 def remeasureStart (s : State) (change : Option ProbeChange) : (State × Out) ⊕ (State × Nat × Nat) :=
   if remeasurePending s then .inl (s, refuse .retirementLocked)
   else if drillLockHeld s then .inl (s, refuse .drillBusy)
   else match remeasureGuard s with
     | some code => .inl (s, refuse code)
-    | none =>
-      let agent := (readyAndProbed s.agent change).1
-      match (readyAndProbed s.agent change).2 with
-      | .error obs => .inl ({ s with agent }, { refuse .agentNotReady with probed := true, agent := some obs })
-      | .ok (pid, seq) => .inr ({ s with agent }, pid, seq)
+    | none => remeasureReady s change
 
 def commitRemeasure (s : State) : State :=
   let w := s.window
@@ -570,6 +575,8 @@ inductive Event where
   | drillDone
   | undoDryRun (hold : Bool)
   | remeasure (hold : Bool) (change : Option ProbeChange)
+  /-- A remeasure that pauses inside its readiness wait when nothing else is paused. -/
+  | remeasureWait
   | report (hold : Bool) (doctorFails : Bool)
   | switchHold (kind : RowKind)
   | resume
@@ -589,6 +596,10 @@ def resume (s : State) : State × Option Out :=
   match s.pending with
   | .none => (s, none)
   | .remeasure pid seq => finished (remeasureFinish s0 pid seq)
+  | .remeasureWait =>
+    match remeasureReady s0 none with
+    | .inl (s', out) => (s', some out)
+    | .inr (ready, pid, seq) => finished (remeasureFinish ready pid seq)
   | .drillBegin => finished (beginFinish s0 false)
   | .report r => finished (reportFinish s0 r)
   | .undo generation token => finished (undoFinish s0 generation token)
@@ -621,9 +632,10 @@ def step (s : State) : Event → State × Option Out
   | .drillAbort => finished (drillAbort s)
   | .drillDone => finished (drillDone s)
   | .undoDryRun hold =>
-    match activeRef s with
-    | none => (s, some (refuse .drillNotActive))
-    | some (generation, token) =>
+    match admitUndoRecord s, activeRef s with
+    | some code, _ => (s, some (refuse code))
+    | none, none => (s, some (refuse .drillNotActive))
+    | none, some (generation, token) =>
       if canHold s hold then ({ s with pending := .undo generation token }, none)
       else finished (undoFinish s generation token)
   | .remeasure hold change =>
@@ -632,6 +644,12 @@ def step (s : State) : Event → State × Option Out
     | .inr (paused, pid, seq) =>
       if canHold s hold then ({ paused with pending := .remeasure pid seq }, none)
       else finished (remeasureFinish paused pid seq)
+  | .remeasureWait =>
+    if s.pending == .none && !drillLockHeld s && remeasureGuard s == none then ({ s with pending := .remeasureWait }, none)
+    else
+      match remeasureStart s none with
+      | .inl (s', out) => (s', some out)
+      | .inr (paused, pid, seq) => finished (remeasureFinish paused pid seq)
   | .report hold doctorFails =>
     match reportStart s doctorFails with
     | .inl (s', out) => (s', some out)
