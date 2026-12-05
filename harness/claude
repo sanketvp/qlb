@@ -173,7 +173,6 @@ def time_left(deadline: float) -> float:
 
 
 def health_ok(port: int, token: str) -> bool:
-    """A raw loopback socket follows no redirect and reads no proxy variables, so the token reaches only this port."""
     if not re.fullmatch(r"[!-~]+", token):
         return False
     request = (

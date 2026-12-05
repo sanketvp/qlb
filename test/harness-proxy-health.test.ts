@@ -442,6 +442,14 @@ describe('harness/hermes/qlb-proxy-token', () => {
     });
   }
 
+  it('accepts a zero-padded QLB_PROXY_PORT that names the recorded port', async () => {
+    const dir = tmp();
+    const proxy = await httpListener((res) => res.writeHead(200).end());
+    const out = await run(HERMES_TOKEN_HELPER, [], hermesEnv(dir, proxy.port, { QLB_PROXY_PORT: `0${proxy.port}` }));
+    assert.equal(out.code, 0, out.stderr);
+    assert.equal(JSON.parse(out.stdout).access_token, TOKEN);
+  });
+
   for (const name of ['http_proxy', 'ALL_PROXY']) {
     it(`ignores ${name} and never sends the bearer to that proxy`, async () => {
       const dir = tmp();

@@ -13,7 +13,7 @@ alive() {
 import json, sys
 info = json.load(open(sys.argv[1]))
 port = info.get('port')
-if type(port) is not int or str(port) != sys.argv[2]:
+if type(port) is not int or port != int(sys.argv[2]):
     sys.exit(1)
 print(info['token'])
 " "$INFO" "$PORT" 2>/dev/null) || return 1
