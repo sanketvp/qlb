@@ -1,0 +1,649 @@
+import '../test-support/runtime-guard';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, it } from 'node:test';
+
+import { runExecutingCommand } from '../src/app';
+import { agentTickValue, type AcquireFlock, type LaunchctlExec } from '../src/auto-agent-control';
+import type { withClaudeSwitchLock } from '../src/cc-locks';
+import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
+import { createCutoverCommand, type CutoverCommandDeps } from '../src/commands/cutover';
+import lifecycleCommand from '../src/commands/lifecycle';
+import { createReportCutoverCommand, type ReportCutoverCommandDeps } from '../src/commands/report-cutover';
+import { defaultConfig } from '../src/config';
+import {
+  RETIREMENT_IN_PROGRESS, beginCutover, cutoverWindow, phase, remeasureWindow, retirementJournalPath, retirementLockPath, transition,
+} from '../src/lifecycle';
+import type { CommandContext } from '../src/registry';
+import { recordRelogin } from '../src/relogin';
+import { openStore } from '../src/store';
+import { freshDrillReadings, seedDrillFailoverReady } from '../test-support/drill-failover';
+
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const CUTOVER_AT = 1_764_000_000_123;
+const PID = 4242;
+const OTHER_PID = 5151;
+const UID = process.getuid?.() ?? 0;
+const LABEL = 'com.modus.qlb-auto';
+const NOTE = 'gen0 replaced: AC18 relogin';
+
+type Json = Record<string, any>;
+
+function sql(dbPath: string, statement: string, ...values: Array<string | number | null>): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    db.prepare(statement).run(...values);
+  } finally { db.close(); }
+}
+
+function upsertConfig(dbPath: string, key: string, value: string): void {
+  sql(dbPath, 'INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', key, value);
+}
+
+function configValue(dbPath: string, key: string): string | null {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
+  } finally { db.close(); }
+}
+
+/** Every lifecycle row and config key except the agent's own heartbeat writes. */
+function snapshot(dbPath: string): string {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return JSON.stringify([
+      db.prepare('SELECT * FROM lifecycle ORDER BY id').all(),
+      db.prepare("SELECT key, value FROM config WHERE key NOT IN ('auto.agentTick', 'auto.heartbeatAt') ORDER BY key").all(),
+    ]);
+  } finally { db.close(); }
+}
+
+/** launchd and the agent loop it runs: the agent ticks once a minute while it is loaded and healthy. */
+class Launchd {
+  mono = 0;
+  loaded = true;
+  pid: number | null = PID;
+  seq = 1;
+  ticking = true;
+  /** A terminal-run loop ticks under its own pid, which launchd does not report. */
+  tickPid: number | null = null;
+  oneShot = false;
+  printFails = false;
+  nextTickAt = 20 * SECOND;
+  readonly calls: string[] = [];
+  /** Runs before the n-th `print` that follows the agent's first new tick. */
+  readonly afterTickPrint = new Map<number, () => void>();
+  private printsAfterTick = 0;
+  private ticked = false;
+
+  constructor(readonly dbPath: string, public wall: number) {
+    upsertConfig(dbPath, 'auto.agentTick', agentTickValue(PID, 1, wall - 40 * SECOND));
+  }
+
+  exec: LaunchctlExec = (file, args) => {
+    assert.equal(file, '/bin/launchctl');
+    this.calls.push(args[0]!);
+    if (args[0] === 'print') {
+      assert.deepEqual(args, ['print', `gui/${UID}/${LABEL}`]);
+      if (this.ticked) this.afterTickPrint.get(++this.printsAfterTick)?.();
+      if (this.printFails) throw Object.assign(new Error('launchctl print failed'), { status: 1 });
+      if (!this.loaded) throw Object.assign(new Error('Could not find service'), { status: 113 });
+      return `gui/${UID}/${LABEL} = {\n${this.pid === null ? '' : `\tpid = ${this.pid}\n`}\tstate = running\n}\n`;
+    }
+    if (args[0] === 'bootout') {
+      this.loaded = false;
+      this.pid = null;
+      return '';
+    }
+    throw new Error(`unexpected launchctl ${args.join(' ')}`);
+  };
+
+  sleep = async (ms: number): Promise<void> => {
+    this.mono += ms;
+    this.wall += ms;
+    if (this.mono > HOUR) throw new Error('fake clock ran past an hour');
+    if (this.oneShot) upsertConfig(this.dbPath, 'auto.heartbeatAt', String(this.wall));
+    if (!this.loaded || this.pid === null || !this.ticking || this.mono < this.nextTickAt) return;
+    this.seq += 1;
+    this.ticked = true;
+    upsertConfig(this.dbPath, 'auto.agentTick', agentTickValue(this.tickPid ?? this.pid, this.seq, this.wall));
+    this.nextTickAt += MINUTE;
+  };
+
+  launchctlCalls(): number { return this.calls.length; }
+}
+
+/** flock stand-in: one holder per path, never waits. */
+class Locks {
+  readonly held = new Set<string>();
+  onAcquire: (name: string) => Promise<void> | void = () => {};
+
+  acquire: AcquireFlock = async (path) => {
+    await this.onAcquire(basename(path));
+    if (this.held.has(path)) return null;
+    this.held.add(path);
+    return async () => { this.held.delete(path); };
+  };
+}
+
+interface Subject {
+  home: string;
+  dbPath: string;
+  stateDir: string;
+  ctx: CommandContext;
+  out: string[];
+  err: string[];
+  launchd: Launchd;
+  locks: Locks;
+  end: number;
+  deps(extra?: Partial<CutoverCommandDeps>): CutoverCommandDeps;
+  cleanup(): void;
+}
+
+function subject(options: { extended?: boolean; wall?: number } = {}): Subject {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-remeasure-'));
+  const home = join(root, 'home');
+  const config = defaultConfig(home);
+  const end = CUTOVER_AT + (options.extended ? 14 : 7) * DAY;
+  const store = openStore(config.dbPath);
+  try {
+    beginCutover(store, CUTOVER_AT - DAY);
+    assert.equal(transition(store, 'cutover', CUTOVER_AT).ok, true);
+  } finally { store.close(); }
+  sql(config.dbPath, 'UPDATE lifecycle SET cutover_at = ?, window_end = ?, extended_at = ?', CUTOVER_AT, end,
+    options.extended ? CUTOVER_AT + 7 * DAY + 5 : null);
+  const launchd = new Launchd(config.dbPath, options.wall ?? end + HOUR + 7);
+  const locks = new Locks();
+  const out: string[] = [];
+  const err: string[] = [];
+  const ctx: CommandContext = {
+    stdout: (line) => out.push(line), stderr: (line) => err.push(line),
+    env: { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home }, config, loadConfig: () => config, home,
+    registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+  };
+  return {
+    home, dbPath: config.dbPath, stateDir: join(home, '.qlb'), ctx, out, err, launchd, locks, end,
+    deps: (extra = {}) => ({
+      exec: launchd.exec, acquireFlock: locks.acquire,
+      now: () => launchd.wall, monotonicNow: () => launchd.mono, sleep: launchd.sleep, ...extra,
+    }),
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+/** The bound outcome a `report cutover` of this window would write. */
+function boundOutcome(s: Subject, fields: Json = {}): void {
+  upsertConfig(s.dbPath, 'report.lastOutcome', JSON.stringify({
+    lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: s.end, outcome: 'FAIL',
+    windowFailing: ['AC18:relogins'], receiptFailing: ['doctor:S64'], at: s.end + 1, ...fields,
+  }));
+}
+
+function doctorStub(dbPath: string, at: number, before: () => Promise<void> = async () => {}): ReportCutoverCommandDeps['doctor'] {
+  return async () => {
+    await before();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      const result = db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json)
+        VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(at);
+      return {
+        command: 'doctor', overall: 'PASS', checks: [], providers: [],
+        s64: { overall: 'PASS', autoAgent: 'PASS' }, healthLogId: Number(result.lastInsertRowid),
+      };
+    } finally { db.close(); }
+  };
+}
+
+function report(s: Subject, at: number, doctor = doctorStub(s.dbPath, at)): Promise<number> {
+  return runExecutingCommand({ command: createReportCutoverCommand({ now: () => at, doctor }), args: ['--json'] }, s.ctx);
+}
+
+/** C4's generation-0 report: a counted relogin inside the window fails AC18. */
+async function failedReport(s: Subject): Promise<Json> {
+  const store = openStore(s.dbPath);
+  try { recordRelogin(store, { ts: CUTOVER_AT + DAY + 17, provider: 'anthropic', accountId: 'claude-a', kind: 'external-login' }); }
+  finally { store.close(); }
+  assert.equal(await report(s, s.end + 31), 1, s.err.join('\n'));
+  s.out.length = 0;
+  s.err.length = 0;
+  return JSON.parse(configValue(s.dbPath, 'report.lastOutcome')!) as Json;
+}
+
+function remeasure(s: Subject, deps = s.deps(), args = ['remeasure', '--note', NOTE, '--json']): Promise<number> {
+  return runExecutingCommand({ command: createCutoverCommand(deps), args }, s.ctx);
+}
+
+function lastJson(s: Subject): Json {
+  const line = s.out.at(-1);
+  assert.ok(line, `no stdout; stderr: ${s.err.join('\n')}`);
+  return JSON.parse(line) as Json;
+}
+
+function history(s: Subject): Json[] {
+  const raw = configValue(s.dbPath, 'cutover.remeasures');
+  return raw === null ? [] : JSON.parse(raw) as Json[];
+}
+
+function reset(s: Subject): void {
+  s.out.length = 0;
+  s.err.length = 0;
+  s.launchd.calls.length = 0;
+}
+
+async function assertRefused(s: Subject, code: string, deps = s.deps(), state?: string): Promise<void> {
+  reset(s);
+  const before = snapshot(s.dbPath);
+  assert.equal(await remeasure(s, deps), 3, `${code}: ${s.out.join('\n')} ${s.err.join('\n')}`);
+  const result = lastJson(s);
+  assert.equal(result.code, code, JSON.stringify(result));
+  assert.equal(result.ok, false);
+  if (state !== undefined) assert.equal(result.state, state, JSON.stringify(result));
+  assert.equal(snapshot(s.dbPath), before, `${code} wrote state`);
+}
+
+function holdRetirementLock(s: Subject): void {
+  const lock = retirementLockPath(s.stateDir);
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(join(lock, 'qlb-lock-owner.json'), `${JSON.stringify({ pid: process.pid, token: 'retire' })}\n`);
+}
+
+function releaseRetirementLock(s: Subject): void {
+  rmSync(retirementLockPath(s.stateDir), { recursive: true, force: true });
+}
+
+const bypassRetirementLock: CutoverCommandDeps['withRetirementLock'] = (_path, fn) => fn();
+
+describe('T4d: qlb cutover remeasure', () => {
+  it('1 (P5): refuses in the §4.2 order, each refusal writes nothing, and none before readiness calls launchctl', async () => {
+    const s = subject();
+    try {
+      // Every guard fails at the start; each step clears the failure just reported, so the next one must win.
+      holdRetirementLock(s);
+      s.locks.held.add(join(s.home, '.qlb', 'locks', 'drill.lock'));
+      sql(s.dbPath, 'UPDATE lifecycle SET note = ?, drill_began_at = ?', RETIREMENT_IN_PROGRESS, CUTOVER_AT + DAY);
+      upsertConfig(s.dbPath, 'cutover.remeasures', '[');
+      mkdirSync(join(s.stateDir, 'journal'), { recursive: true });
+      writeFileSync(retirementJournalPath(s.stateDir), '{}');
+      s.launchd.loaded = false;
+      s.launchd.pid = null;
+      const wall = s.launchd.wall;
+      s.launchd.wall = s.end;
+
+      await assertRefused(s, 'retirement-locked');
+      releaseRetirementLock(s);
+      await assertRefused(s, 'drill-busy');
+      s.locks.held.clear();
+      await assertRefused(s, RETIREMENT_IN_PROGRESS);
+      sql(s.dbPath, 'UPDATE lifecycle SET note = NULL');
+      await assertRefused(s, 'window-state-invalid');
+      sql(s.dbPath, "DELETE FROM config WHERE key = 'cutover.remeasures'");
+      await assertRefused(s, 'drill-active');
+      sql(s.dbPath, 'UPDATE lifecycle SET drill_began_at = NULL');
+      await assertRefused(s, 'retirement-journal-present');
+      rmSync(retirementJournalPath(s.stateDir));
+      await assertRefused(s, 'window-not-ended');
+      assert.equal(s.launchd.launchctlCalls(), 0);
+      s.launchd.wall = wall;
+      await assertRefused(s, 'last-outcome-missing');
+      boundOutcome(s, { generation: 1 });
+      await assertRefused(s, 'last-outcome-missing');
+      boundOutcome(s, { end: s.end + 1 });
+      await assertRefused(s, 'last-outcome-missing');
+      boundOutcome(s, { windowFailing: 'AC18:relogins' });
+      await assertRefused(s, 'last-outcome-missing');
+      boundOutcome(s, { outcome: 'EXTEND', windowFailing: [] });
+      await assertRefused(s, 'last-outcome-not-fail');
+      boundOutcome(s, { outcome: 'PASS', windowFailing: [] });
+      await assertRefused(s, 'last-outcome-not-fail');
+      boundOutcome(s);
+      assert.equal(s.launchd.launchctlCalls(), 0);
+      await assertRefused(s, 'agent-not-ready', s.deps(), 'unloaded');
+      assert.ok(s.launchd.calls.every((call) => call === 'print'), s.launchd.calls.join(','));
+      s.launchd.loaded = true;
+      s.launchd.pid = PID;
+      reset(s);
+      assert.equal(await remeasure(s), 0, s.err.join('\n'));
+      assert.equal(lastJson(s).generation, 1);
+
+      // Generation 1 has ended: the one replacement is spent.
+      s.launchd.wall = cutoverWindowOf(s).end + 1;
+      await assertRefused(s, 'replacement-used');
+    } finally { s.cleanup(); }
+  });
+
+  it('2: a success writes the history, window, cleared drill and receipt keys and the floor in one transaction', async () => {
+    const s = subject();
+    try {
+      const outcome = await failedReport(s);
+      assert.equal(outcome.outcome, 'FAIL');
+      assert.ok(outcome.windowFailing.includes('AC18:relogins'), JSON.stringify(outcome));
+      sql(s.dbPath, 'UPDATE lifecycle SET drill_began_at = ?, drill_done_at = ?', CUTOVER_AT + 2 * DAY, CUTOVER_AT + 3 * DAY);
+      for (const key of ['report.receiptAt', 'report.receiptHealthLogId', 'report.receiptDeferred']) upsertConfig(s.dbPath, key, '7');
+      const started = performance.now();
+      assert.equal(await remeasure(s), 0, s.err.join('\n'));
+      assert.ok(performance.now() - started < 1_000, 'remeasure took a second or more');
+      assert.ok(!s.err.some((line) => line.includes('database is locked')), s.err.join('\n'));
+      const replacedAt = s.launchd.wall;
+      const entry = {
+        lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: s.end, extendedAt: null,
+        drillBeganAt: CUTOVER_AT + 2 * DAY, drillDoneAt: CUTOVER_AT + 3 * DAY,
+        outcome: 'FAIL', windowFailing: outcome.windowFailing, replacedAt, note: NOTE,
+      };
+      assert.deepEqual(history(s), [entry]);
+      const result = lastJson(s);
+      assert.deepEqual(result, {
+        ok: true, generation: 1, window: { generation: 1, start: replacedAt, end: replacedAt + 7 * DAY, extendedAt: null },
+        replaced: entry, agent: { state: 'ready', pid: PID, tickAt: replacedAt },
+      });
+      const row = lifecycleRow(s);
+      assert.deepEqual([row.state, row.cutoverAt, row.windowEnd, row.extendedAt, row.drillBeganAt, row.drillDoneAt],
+        ['cutover', CUTOVER_AT, replacedAt + 7 * DAY, null, null, null]);
+      for (const key of ['report.receiptAt', 'report.receiptHealthLogId', 'report.receiptDeferred']) assert.equal(configValue(s.dbPath, key), '', key);
+      assert.equal(configValue(s.dbPath, 'cutover.rowFloor'), String(replacedAt));
+      assert.deepEqual(s.launchd.calls.filter((call) => call !== 'print'), []);
+
+      // What the owner sees next: the same cutoverAt, generation 1, and a report that waits for the new window.
+      const status: string[] = [];
+      const statusCtx = { ...s.ctx, stdout: (line: string) => status.push(line) };
+      assert.equal(await runExecutingCommand({ command: lifecycleCommand, args: ['status', '--json'] }, statusCtx), 0);
+      const shown = JSON.parse(status[0]!) as Json;
+      assert.deepEqual([shown.cutoverAt, shown.windowEnd, shown.window], [CUTOVER_AT, replacedAt + 7 * DAY, result.window]);
+      reset(s);
+      assert.equal(await report(s, replacedAt + HOUR), 3);
+      assert.match(s.err.join('\n'), /report cutover refused: window-not-ended/);
+    } finally { s.cleanup(); }
+  });
+
+  it('2: a fault after the history append rolls the whole transaction back', async () => {
+    const s = subject();
+    try {
+      await failedReport(s);
+      sql(s.dbPath, "CREATE TRIGGER remeasure_fault BEFORE UPDATE OF window_end ON lifecycle BEGIN SELECT RAISE(ABORT, 'injected fault'); END");
+      const before = snapshot(s.dbPath);
+      assert.equal(await remeasure(s), 1);
+      assert.match(s.err.join('\n'), /injected fault/);
+      assert.equal(snapshot(s.dbPath), before);
+      assert.equal(configValue(s.dbPath, 'cutover.remeasures'), null);
+    } finally { s.cleanup(); }
+  });
+
+  it('3 (HIGH 2): an unloaded agent, failing ticks, or only a one-shot or terminal loop ticking refuses agent-not-ready', async () => {
+    const cases: Array<[string, (launchd: Launchd) => void, string]> = [
+      ['unloaded', (launchd) => { launchd.loaded = false; launchd.pid = null; }, 'unloaded'],
+      ['loaded, ticks failing', (launchd) => { launchd.ticking = false; }, 'loaded-unconfirmed'],
+      ['only a one-shot writes the heartbeat', (launchd) => { launchd.ticking = false; launchd.oneShot = true; }, 'loaded-unconfirmed'],
+      ['a terminal loop ticks under its own pid', (launchd) => { launchd.tickPid = OTHER_PID; }, 'loaded-unconfirmed'],
+      ['launchctl print fails', (launchd) => { launchd.printFails = true; }, 'probe-failed'],
+    ];
+    for (const [name, arrange, state] of cases) {
+      const s = subject();
+      try {
+        boundOutcome(s);
+        arrange(s.launchd);
+        await assertRefused(s, 'agent-not-ready', s.deps(), state);
+        assert.ok(s.launchd.mono >= 180 * SECOND, `${name} gave up after ${s.launchd.mono} ms`);
+        assert.deepEqual(history(s), [], name);
+      } finally { s.cleanup(); }
+    }
+  });
+
+  it('4: a tick from another pid, or a reused pid that restarted its seq, between readiness and the transaction refuses tick-changed', async () => {
+    const cases: Array<[string, (s: Subject) => void]> = [
+      ['another pid', (s) => upsertConfig(s.dbPath, 'auto.agentTick', agentTickValue(OTHER_PID, 99, s.launchd.wall))],
+      ['the same pid restarted', (s) => upsertConfig(s.dbPath, 'auto.agentTick', agentTickValue(PID, 1, s.launchd.wall))],
+    ];
+    for (const [name, write] of cases) {
+      const s = subject();
+      try {
+        boundOutcome(s);
+        await assertRefused(s, 'agent-not-ready', s.deps({ beforeCommit: () => write(s) }), 'tick-changed');
+        assert.deepEqual(history(s), [], name);
+      } finally { s.cleanup(); }
+    }
+    const s = subject();
+    try {
+      boundOutcome(s);
+      // A later tick of the same process is still the confirmed agent, however old its wall time reads.
+      reset(s);
+      const deps = s.deps({ beforeCommit: () => upsertConfig(s.dbPath, 'auto.agentTick', agentTickValue(PID, 3, s.launchd.wall - DAY)) });
+      assert.equal(await remeasure(s, deps), 0, s.err.join('\n'));
+    } finally { s.cleanup(); }
+  });
+
+  it('5 (HIGH 2): a bound FAIL whose only failing rows are receipt rows refuses last-outcome-receipt-only', async () => {
+    const s = subject();
+    try {
+      boundOutcome(s, { windowFailing: [], receiptFailing: ['doctor:S64'] });
+      await assertRefused(s, 'last-outcome-receipt-only');
+      assert.equal(s.launchd.launchctlCalls(), 0);
+    } finally { s.cleanup(); }
+  });
+
+  it('6: two remeasures started together on real locks: exactly one commits', async () => {
+    const s = subject();
+    try {
+      boundOutcome(s);
+      const { acquireFlock: _fake, ...realLocks } = s.deps();
+      const outputs: string[][] = [[], []];
+      const run = (index: number) => runExecutingCommand(
+        { command: createCutoverCommand(realLocks), args: ['remeasure', '--note', NOTE, '--json'] },
+        { ...s.ctx, stdout: (line) => outputs[index]!.push(line), stderr: (line) => outputs[index]!.push(line) },
+      );
+      const codes = await Promise.all([run(0), run(1)]);
+      assert.deepEqual([...codes].sort(), [0, 3], outputs.flat().join('\n'));
+      const refused = JSON.parse(outputs[codes.indexOf(3)]!.at(-1)!) as Json;
+      assert.ok(['retirement-locked', 'window-not-ended'].includes(refused.code), JSON.stringify(refused));
+      assert.equal(history(s).length, 1);
+    } finally { s.cleanup(); }
+  });
+
+  it('7: with both locks bypassed, two callers interleaved at the readiness wait commit once; the second refuses inside its transaction', async () => {
+    const s = subject();
+    try {
+      boundOutcome(s);
+      let waiting = 0;
+      let release: () => void = () => {};
+      const bothWaiting = new Promise<void>((resolve) => { release = resolve; });
+      const sleep = async (ms: number): Promise<void> => {
+        if (++waiting === 2) release();
+        await bothWaiting;
+        await s.launchd.sleep(ms);
+      };
+      const deps = s.deps({ withRetirementLock: bypassRetirementLock, acquireFlock: async () => async () => {}, sleep });
+      const outputs: string[][] = [[], []];
+      const run = (index: number) => runExecutingCommand(
+        { command: createCutoverCommand(deps), args: ['remeasure', '--note', NOTE, '--json'] },
+        { ...s.ctx, stdout: (line) => outputs[index]!.push(line), stderr: (line) => outputs[index]!.push(line) },
+      );
+      const codes = await Promise.all([run(0), run(1)]);
+      assert.deepEqual([...codes].sort(), [0, 3], outputs.flat().join('\n'));
+      // window-not-ended comes before replacement-used in §4.2, and the winner's commit moved window_end into the future.
+      assert.equal((JSON.parse(outputs[codes.indexOf(3)]!.at(-1)!) as Json).code, 'window-not-ended');
+      assert.equal(history(s).length, 1);
+      assert.equal(cutoverWindowOf(s).generation, 1);
+    } finally { s.cleanup(); }
+  });
+
+  it('8 (4.3 item 1): remeasure holds drill.lock from before readiness to its commit, and drill-begin holds it from before its bootout', async () => {
+    const s = subject();
+    try {
+      boundOutcome(s);
+      const store = openStore(s.dbPath);
+      try { seedDrillFailoverReady(store, s.launchd.wall); } finally { store.close(); }
+      const autoDeps = (extra: Partial<AutoCommandDeps> = {}): AutoCommandDeps => ({
+        runAuto: async () => { throw new Error('not used'); },
+        exec: s.launchd.exec, acquireFlock: s.locks.acquire,
+        now: () => s.launchd.wall, monotonicNow: () => s.launchd.mono, sleep: s.launchd.sleep, ...extra,
+      });
+
+      // Remeasure pauses after its readiness wait and probe; a drill-begin started there is refused without launchctl.
+      let reached: () => void = () => {};
+      const atCommit = new Promise<void>((resolve) => { reached = resolve; });
+      let resume: () => void = () => {};
+      const resumed = new Promise<void>((resolve) => { resume = resolve; });
+      const pending = remeasure(s, s.deps({ beforeCommit: async () => { reached(); await resumed; } }));
+      await atCommit;
+      const callsBefore = s.launchd.launchctlCalls();
+      const drillOut: string[] = [];
+      const drillCtx = { ...s.ctx, stdout: (line: string) => drillOut.push(line), stderr: (line: string) => drillOut.push(line) };
+      assert.equal(await runAutoCommand(['drill-begin', '--json'], drillCtx, autoDeps()), 3);
+      assert.equal(JSON.parse(drillOut.at(-1)!).code, 'drill-busy');
+      assert.equal(s.launchd.launchctlCalls(), callsBefore);
+      resume();
+      assert.equal(await pending, 0, s.err.join('\n'));
+      assert.equal(history(s).length, 1);
+    } finally { s.cleanup(); }
+
+    const r = subject();
+    try {
+      boundOutcome(r);
+      const store = openStore(r.dbPath);
+      try { seedDrillFailoverReady(store, r.launchd.wall); freshDrillReadings(store, r.launchd.wall); } finally { store.close(); }
+      // drill-begin pauses after its bootout, before it marks the drill, holding drill.lock.
+      let reached: () => void = () => {};
+      const marking = new Promise<void>((resolve) => { reached = resolve; });
+      let resume: () => void = () => {};
+      const resumed = new Promise<void>((resolve) => { resume = resolve; });
+      const withSwitchLock = (async (fn: () => Promise<unknown>) => { reached(); await resumed; return fn(); }) as unknown as typeof withClaudeSwitchLock;
+      const drillOut: string[] = [];
+      const drillCtx = { ...r.ctx, stdout: (line: string) => drillOut.push(line), stderr: (line: string) => drillOut.push(line) };
+      const drill = runAutoCommand(['drill-begin', '--json'], drillCtx, {
+        runAuto: async () => { throw new Error('not used'); },
+        exec: r.launchd.exec, acquireFlock: r.locks.acquire, withSwitchLock,
+        now: () => r.launchd.wall, monotonicNow: () => r.launchd.mono, sleep: r.launchd.sleep,
+      });
+      await marking;
+      assert.equal(r.launchd.loaded, false);
+      const callsBefore = r.launchd.launchctlCalls();
+      await assertRefused(r, 'drill-busy');
+      assert.equal(r.launchd.launchctlCalls(), 0);
+      resume();
+      assert.equal(await drill, 0, drillOut.join('\n'));
+      assert.ok(callsBefore > 0);
+      assert.deepEqual(history(r), []);
+    } finally { r.cleanup(); }
+  });
+
+  it('9: a remeasure while report cutover awaits doctor makes the report refuse window-changed and write nothing', async () => {
+    const s = subject();
+    try {
+      const outcome = await failedReport(s);
+      const reportAt = s.end + 2 * HOUR;
+      let remeasured: number | null = null;
+      const doctor = doctorStub(s.dbPath, reportAt, async () => {
+        const out: string[] = [];
+        remeasured = await runExecutingCommand(
+          { command: createCutoverCommand(s.deps()), args: ['remeasure', '--note', NOTE, '--json'] },
+          { ...s.ctx, stdout: (line) => out.push(line), stderr: (line) => out.push(line) },
+        );
+      });
+      assert.equal(await report(s, reportAt, doctor), 3);
+      assert.equal(remeasured, 0);
+      assert.match(s.err.join('\n'), /report cutover refused: window-changed/);
+      assert.deepEqual(JSON.parse(configValue(s.dbPath, 'report.lastOutcome')!), outcome);
+      assert.equal(configValue(s.dbPath, 'cutover.rowFloor'), String(history(s)[0]!.replacedAt));
+      assert.equal(configValue(s.dbPath, 'report.receiptAt'), '');
+    } finally { s.cleanup(); }
+  });
+
+  it('10: a retirement journal refuses; the retirement fence refuses retirement-in-progress', async () => {
+    const s = subject();
+    try {
+      boundOutcome(s);
+      mkdirSync(join(s.stateDir, 'journal'), { recursive: true });
+      writeFileSync(retirementJournalPath(s.stateDir), '{}');
+      await assertRefused(s, 'retirement-journal-present');
+      rmSync(retirementJournalPath(s.stateDir));
+      // A dangling link is not proof the journal is gone.
+      symlinkSync(join(s.stateDir, 'journal', 'missing-target'), retirementJournalPath(s.stateDir));
+      await assertRefused(s, 'retirement-journal-present');
+      rmSync(retirementJournalPath(s.stateDir));
+      sql(s.dbPath, 'UPDATE lifecycle SET note = ?', RETIREMENT_IN_PROGRESS);
+      await assertRefused(s, RETIREMENT_IN_PROGRESS);
+      assert.equal(s.launchd.launchctlCalls(), 0);
+    } finally { s.cleanup(); }
+  });
+
+  it('13 (4.3 item 1): the probe just before the transaction must still show the pid readiness observed', async () => {
+    const cases: Array<[string, (launchd: Launchd) => void, string]> = [
+      ['booted out', (launchd) => { launchd.loaded = false; launchd.pid = null; }, 'unloaded'],
+      ['respawned as another pid', (launchd) => { launchd.pid = OTHER_PID; }, 'pid-changed'],
+      ['between respawns', (launchd) => { launchd.pid = null; }, 'pid-changed'],
+      ['print fails', (launchd) => { launchd.printFails = true; }, 'probe-failed'],
+    ];
+    for (const [name, change, state] of cases) {
+      const s = subject();
+      try {
+        boundOutcome(s);
+        // The first print after the agent's new tick is readiness's; the second is the pre-commit probe.
+        s.launchd.afterTickPrint.set(2, () => change(s.launchd));
+        await assertRefused(s, 'agent-not-ready', s.deps(), state);
+        assert.deepEqual(history(s), [], name);
+      } finally { s.cleanup(); }
+    }
+  });
+});
+
+function lifecycleRow(s: Subject) {
+  const store = openStore(s.dbPath);
+  try { return phase(store); } finally { store.close(); }
+}
+
+function cutoverWindowOf(s: Subject) {
+  const store = openStore(s.dbPath);
+  try {
+    const window = cutoverWindow((store as unknown as { db: DatabaseSync }).db, phase(store));
+    assert.ok(window.ok);
+    return window;
+  } finally { store.close(); }
+}
+
+describe('T4d: remeasure output round-trips through the T4b history validator', () => {
+  for (const extended of [false, true]) {
+    const width = extended ? 14 : 7;
+    it(`a ${width}-day window with a millisecond start is replaced at end + 1 ms, never at end`, () => {
+      const s = subject({ extended });
+      const store = openStore(s.dbPath);
+      try {
+        boundOutcome(s);
+        const input = { note: NOTE, retirementJournalPath: retirementJournalPath(s.stateDir), agentStillReady: () => true };
+        const before = snapshot(s.dbPath);
+        assert.deepEqual(remeasureWindow(store, { ...input, now: () => s.end }), { ok: false, code: 'window-not-ended' });
+        assert.equal(snapshot(s.dbPath), before);
+        const replaced = remeasureWindow(store, { ...input, now: () => s.end + 1 });
+        assert.equal(replaced.ok, true, JSON.stringify(replaced));
+        const [entry] = history(s);
+        assert.deepEqual([entry!.start, entry!.end, entry!.replacedAt, entry!.extendedAt],
+          [CUTOVER_AT, CUTOVER_AT + width * DAY, s.end + 1, extended ? CUTOVER_AT + 7 * DAY + 5 : null]);
+        const window = cutoverWindow((store as unknown as { db: DatabaseSync }).db, phase(store));
+        assert.deepEqual(window, {
+          ok: true, generation: 1, start: s.end + 1, end: s.end + 1 + 7 * DAY, extendedAt: null,
+          replaced: [{ generation: 0, start: CUTOVER_AT, end: CUTOVER_AT + width * DAY, replacedAt: s.end + 1, windowFailing: ['AC18:relogins'] }],
+        });
+      } finally { store.close(); s.cleanup(); }
+    });
+  }
+
+  it('the generation-1 report reads the history the remeasure wrote', async () => {
+    const s = subject();
+    try {
+      await failedReport(s);
+      assert.equal(await remeasure(s), 0, s.err.join('\n'));
+      const { end } = cutoverWindowOf(s);
+      reset(s);
+      assert.equal(await report(s, end + 1), 1, s.err.join('\n'));
+      const rows = (lastJson(s).rows as Json[]).filter((row) => row.group === 'history');
+      assert.deepEqual(rows.map((row) => [row.name, row.status]), [['history:window-0', 'INFO']]);
+      assert.equal(lastJson(s).lifecycle.generation, 1);
+    } finally { s.cleanup(); }
+  });
+});
+

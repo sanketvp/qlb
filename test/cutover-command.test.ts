@@ -433,3 +433,36 @@ test('abort after import hands back and ends aborted', async () => {
     try { assert.equal(phase(completed).state, 'aborted'); } finally { completed.close(); }
   } finally { f.cleanup(); }
 });
+
+test('T4d-12: remeasure without a usable --note is a usage error before the store opens', async () => {
+  for (const args of [['remeasure'], ['remeasure', '--json'], ['remeasure', '--note'], ['remeasure', '--note', ''], ['remeasure', '--note', 'why', '--force'], ['remeasure', '--note', 'why', '--json', '--json']]) {
+    const f = fixture(false);
+    try {
+      assert.equal(await runExecutingCommand({ command: createCutoverCommand(), args }, f.context), 2, args.join(' '));
+      assert.deepEqual(f.output, ['usage: qlb cutover remeasure --note "<why>" [--json]'], args.join(' '));
+      assert.equal(existsSync(f.dbPath), false, args.join(' '));
+    } finally { f.cleanup(); }
+  }
+});
+
+test('T4d-12: remeasure in test mode without a launchctl seam refuses exec-seam-required before the store opens', async () => {
+  for (const [args, expected] of [
+    [['remeasure', '--note', 'why'], 'cutover remeasure refused: exec-seam-required'],
+    [['remeasure', '--note', 'why', '--json'], JSON.stringify({ ok: false, code: 'exec-seam-required' })],
+  ] as const) {
+    const f = fixture(false);
+    try {
+      assert.equal(await runExecutingCommand({ command: createCutoverCommand(), args: [...args] }, f.context), 3);
+      assert.deepEqual(f.output, [expected]);
+      assert.equal(existsSync(f.dbPath), false);
+    } finally { f.cleanup(); }
+  }
+});
+
+test('T4d-12: the cutover usage line names remeasure', async () => {
+  const f = fixture(false);
+  try {
+    assert.equal(await runExecutingCommand({ command: createCutoverCommand(), args: ['bogus'] }, f.context), 2);
+    assert.match(f.output.join('\n'), /remeasure --note "<why>"/);
+  } finally { f.cleanup(); }
+});
