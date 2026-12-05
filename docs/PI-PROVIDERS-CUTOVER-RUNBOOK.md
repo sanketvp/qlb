@@ -1,0 +1,407 @@
+# Pi providers cutover runbook
+
+Owner steps that move Pi's `xai`, `kimi-coding` and `openrouter` credentials from Pi to QLB with `qlb migrate`. Move one provider per sitting, in this order, with a working day of normal Pi use between sittings:
+
+1. Sitting L1: `xai`.
+2. Sitting L2: `kimi-coding`, with the P5-live probe.
+3. Sitting L3: `openrouter`.
+4. L4: one observation day.
+
+A sitting takes about 45 minutes. Each one runs the same [sitting procedure](#sitting-procedure) with the provider set in a shell variable. The Anthropic cutover is in [R1B-CUTOVER-RUNBOOK.md](R1B-CUTOVER-RUNBOOK.md). `test/pi-providers-runbook.test.ts` parses every command on this page with the production CLI parser and runs every `jq` check on the status objects the real migration code returns.
+
+## How to read this page
+
+- Run every command in a normal terminal, one line at a time, in the order shown.
+- `qlb` is the installed release, `~/.qlb/app/current/dist/cli.js`.
+- Keep one terminal open for the whole sitting. The commands read the shell variables `p` and `m`. A new terminal has neither, and an empty `--provider` makes `qlb migrate` exit 1 before it does anything.
+- Pi's files are under `~/.pi/agent/`, so every `stage`, `rehearse`, `commit`, `rollback` and `resume` line carries `--confirm-real-cutover`. Without that flag the command exits 2 with `REFUSED: resolved native / owner path is inside ~/.pi/agent/.` and changes nothing.
+- A `jq -e` check prints `true` and exits 0 when the state is right. It prints `false` and exits 1 when it is not.
+
+`qlb migrate` exit codes:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Done. The command prints the new status. |
+| 1 | Refused or failed. The message says why. |
+| 2 | Path refusal: `--confirm-real-cutover` is missing, or a path is unsafe. Nothing was touched. |
+| 3 | Guarded refusal. See the list below. |
+
+What to do after a refusal depends on its cause. The message reads `qlb migrate <sub>: ` followed by the cause, for example `qlb migrate rollback: native-entry-missing`. Read the cause after that prefix:
+
+- **`no-restore-source`, `native-entry-missing` or `native-entry-invalid`** from a rollback (exit 3): go to [A rollback refusal](#a-rollback-refusal).
+- **`pi-auth-locked`:** a Pi process still holds Pi's auth lock. Stage and commit report it with exit 1, rollback and resume with exit 3. Drain Pi as in [Step 2: Drain](#step-2-drain), then run the same command again.
+- **Any other cause**, such as `keychain-unavailable` or `refresh-in-progress`: wait a minute, then run the same command once more. If it refuses again, stop and bring the message to the owner. Do not log in to Pi for these causes.
+
+## Before the first sitting
+
+Complete these once:
+
+1. Install a release built from `main` at or after the commit that added this page. The owner approves each `qlb release install`. [R1B-CUTOVER-RUNBOOK.md](R1B-CUTOVER-RUNBOOK.md#prerequisites-and-release-install) has the steps. That page also has `qlb pi deploy`, which needs the owner's approval too. Run it only when doctor's `pi:extension-drift` is not PASS.
+2. Ask other work threads to hold their release installs until sitting L3 ends. A new release mid-sequence changes the binary the sittings rely on.
+3. Confirm that Pi's owner document is version 2:
+
+   ```sh
+   jq -e 'has("providers")' ~/.pi/agent/qlb-owner.json
+   ```
+
+   Expect `true`. `false` is a stop. OpenRouter stage and single-grant commit refuse a version 1 document, and converting it is a separate Anthropic operation. An error that the file is missing is also a stop, because the R1b cutover left this file in place.
+4. For `xai` and `kimi-coding`, confirm the login in Pi is Pi's own and no other tool shares it. The owner answered yes for both on 2026-11-21 (DQ-4). A "no" skips that provider. See [Record a provider as skipped](#record-a-provider-as-skipped).
+
+## What a sitting changes
+
+Approve these effects before each sitting:
+
+- **Stage** writes the migration journal and an account row, writes the staging owner file, and writes the QLB Keychain item `qlb:<provider>:default` (account `qlb`). macOS may ask once for Keychain access. Answer **Always Allow**.
+- **Rehearse** sends one request to the provider: a 1-token `grok-4.6` chat completion for `xai`, `GET /coding/v1/usages` for `kimi-coding`, and `GET /api/v1/credits` for `openrouter`.
+- **Commit** writes the journal and the version 2 owner entry in `~/.pi/agent/qlb-owner.json`. For `xai` and `kimi-coding` it also writes a backup under `~/.qlb/backups/pi-auth/` and puts the placeholder `qlb-managed` into that provider's entry in `~/.pi/agent/auth.json`.
+- **The smoke turn** writes the gate evidence keys `pi.<provider>.lastServedAt` and `pi.<provider>.lastServedFingerprint`. For `xai` and `kimi-coding` the gate may refresh the grant and record a lineage row.
+- **`qlb migrate status`** can set a committed owner file to mode 0600 when the journal says `VALIDATED`.
+- **Each `qlb doctor`** reads Keychain items, which can prompt, and appends a `health_log` row.
+- **Pi** is down for that provider while you drain sessions and run the sitting.
+
+## Sitting procedure
+
+Run these sections in order. Start from the sitting section for your provider, which sets `p` and `m`.
+
+### Pre-flight checks
+
+1. Capture one doctor report and test it:
+
+   ```sh
+   d=$(mktemp)
+   qlb doctor --json >"$d"
+   jq -e '.overall != "FAIL" and ([.checks[] | select(.name == "lifecycle:phase" and .level == "PASS" and (.message == "phase=cutover" or .message == "phase=retired"))] | length == 1) and ([.checks[] | select(.name == "cswap:processes" and .level == "PASS")] | length == 1) and ([.checks[] | select(.name == "pi:extension-drift" and .level == "PASS")] | length == 1)' "$d"
+   rm -f "$d"
+   ```
+
+   Expect `true`. The check needs the `cutover` or `retired` phase, because `cswap:processes` is `N/A` in every other phase. `qlb gate` refuses while a C-swap process runs. A FAIL in an unrelated check is still a stop. Bring it to the owner before you go on.
+2. Check the migration journal:
+
+   ```sh
+   qlb migrate status --provider "$p" --json | jq -e '(.state == "NATIVE" and (.resumeAction == "nothing to roll back" or .resumeAction == "noop")) or (.state == "VALIDATED" and .detail.rolledBackFrom == "post-commit" and .resumeAction == "noop")'
+   ```
+
+   Expect `true`. The `VALIDATED` branch is `openrouter` after an earlier post-commit rollback. Stage accepts it.
+3. Confirm that the smoke model is in Pi's catalog:
+
+   ```sh
+   pi --list-models "$p"
+   ```
+
+   Expect a line with the id in `m`.
+
+### Destination Keychain item
+
+Stage writes the QLB Keychain item `qlb:<provider>:default` without reading it first. A pre-commit rollback, or a `resume` after a crash, then deletes it. An item that exists before stage can hold the only copy of a login. For example, after commit the smoke turn refreshes the grant in this item, and a rollback after a Pi `/login` keeps it. Check whether the item exists. The command reads only whether the item exists and prints no secret:
+
+```sh
+security find-generic-password -s "qlb:$p:default" -a qlb >/dev/null 2>&1; echo "exit $?"
+```
+
+- `exit 44` means not found. Go on.
+- Any other result is a stop for this provider, `exit 0` included. Do not delete the item and do not run stage. Wait for the build that adds the stage guard, or [record the provider as skipped](#record-a-provider-as-skipped). Bring the result to the owner.
+
+Every retry in this procedure that leads back to stage starts here again.
+
+### Step 1: Native turn
+
+Run one Pi turn on the provider's own login, so a short-lived token is fresh before stage copies it:
+
+```sh
+pi -p --no-session --model "$p/$m" "reply with just the word ok"
+```
+
+Expect `ok`. In sitting L2, run the P5-live probe next.
+
+### Step 2: Drain
+
+1. Quit every Pi session, Pi sessions started by T3 included.
+2. Check that no Pi process is left:
+
+   ```sh
+   pgrep -x pi; pgrep -x pi-rpc; pgrep -f pi-coding-agent
+   ```
+
+   Expect no output. Start nothing Pi-based until step 6.
+
+### Step 3: Stage
+
+```sh
+qlb migrate stage --provider "$p" --confirm-real-cutover
+qlb migrate status --provider "$p" --json | jq -e '.state == "MIRRORED" and .ownerFile == "staging"'
+```
+
+Expect exit 0, then `true`. Pi's `auth.json` is unchanged.
+
+### Step 4: Rehearse
+
+```sh
+qlb migrate rehearse --provider "$p" --confirm-real-cutover
+qlb migrate status --provider "$p" --json | jq -e '.state == "VALIDATED" and .detail.rehearse.ok == true and .resumeAction == "rehearsal succeeded; complete commit"'
+```
+
+Expect exit 0, then `true`.
+
+If rehearse says `staged access token expired — use the native harness once so IT refreshes, then re-run`, roll back before commit. Step 2 already drained Pi, so the rollback needs no new drain:
+
+```sh
+qlb migrate rollback --provider "$p" --confirm-real-cutover
+```
+
+Run the [before-commit end-state check](#end-state-before-commit). When it prints `true`, repeat from the [destination check](#destination-keychain-item). The rollback deleted the item this stage wrote, and rehearse never refreshes it, so Pi still holds the login.
+
+If the `openrouter` rehearse fails because `/api/v1/credits` refuses the key, roll back the same way and record sitting L3 as blocked. A rehearse that uses an inference request instead is new code.
+
+### Step 5: Commit
+
+```sh
+qlb migrate commit --provider "$p" --confirm-real-cutover
+qlb migrate status --provider "$p" --json | jq -e '.state == "QLB_OWNED" and .ownerFile == "present" and .piAtNextLaunch == "QLB works"'
+```
+
+Expect exit 0, then `true`.
+
+If commit says `native entry changed since stage; re-run stage`, do not run stage over the item. Commit also says this when Pi's entry for the provider is gone or has no refresh token, and a rollback before commit deletes `qlb:<provider>:default` without reading Pi's `auth.json`. Check whether Pi still holds a login. The command prints only `true` or `false`, never the login:
+
+```sh
+jq -e --arg p "$p" '.[$p].refresh | type == "string" and length > 0' ~/.pi/agent/auth.json
+```
+
+- `true`: Pi refreshed its login after stage. Roll back as for an expired token in [Step 4: Rehearse](#step-4-rehearse), run the [before-commit end-state check](#end-state-before-commit), then repeat from the [destination check](#destination-keychain-item).
+- Any other result, `false` or an error included, is a stop. Do not roll back and do not run stage. The item `qlb:<provider>:default` holds the only copy of the login. Keep Pi drained and leave everything as it is. The build that adds the stage guard handles this state, so wait for it. Bring the commit message and this result to the owner.
+
+### Step 6: Smoke
+
+Run one Pi turn as the only Pi process, and check that the QLB gate served it:
+
+```sh
+T1=$(node -p 'Date.now()')
+pi -p --no-session --model "$p/$m" "reply with just the word ok"
+sqlite3 -readonly ~/.qlb/qlb.db "select cast(value as integer) > $T1 from config where key = 'pi.$p.lastServedAt'"
+```
+
+Expect `ok`, then `1`. The query reads the default database `~/.qlb/qlb.db`. If QLB uses another database, set by `QLB_DB_PATH`, `--db-path` or `dbPath` in `~/.qlb/config.json`, use that path in this line and in the L4 `health_log` line. For `xai` and `kimi-coding`, Pi's `auth.json` holds only the placeholder. For `openrouter`, the QLB stream drops the key Pi reads from its own Keychain item. So an answer plus the advance shows that `qlb gate` supplied the credential.
+
+If the query prints `0` or nothing, check whether the gate served but could not write its evidence:
+
+```sh
+awk -v t="$T1" -v s="pi:evidence-gap provider=$p at=" 'index($0, s) == 1 && substr($0, length(s) + 1) + 0 > t' ~/.qlb/auto.log | wc -l
+```
+
+The command counts gap lines written for this provider after `T1`. A count above 0 means the turn was served and the evidence write failed. Record it and go on. Otherwise the smoke failed. Go to [Rollback](#rollback).
+
+### Step 7: S30 negative check
+
+A shell is not Pi, so the gate must refuse it even with the token-call variable set:
+
+```sh
+o=$(mktemp); e=$(mktemp)
+QLB_PI_TOKEN_CALL=1 qlb gate "$p" --json </dev/null >"$o" 2>"$e"; echo "exit $?"
+test ! -s "$o" && grep -qx token-call-refused "$e" && echo refused-ok
+rm -f "$o" "$e"
+```
+
+Expect `exit 3`, then `refused-ok`. With no terminal on stdin, stdout or stderr, the gate refuses because the caller is not Pi. Stdout stays empty, and stderr holds only the fixed code `token-call-refused`. Any other result is a stop. Go to [Rollback](#rollback).
+
+### Step 8: Finish
+
+1. Run the doctor test again:
+
+   ```sh
+   d=$(mktemp)
+   qlb doctor --json >"$d"
+   jq -e --arg p "$p" '.overall != "FAIL" and ([.checks[] | select(.name == "lifecycle:phase" and .level == "PASS" and (.message == "phase=cutover" or .message == "phase=retired"))] | length == 1) and ([.checks[] | select(.name == "cswap:processes" and .level == "PASS")] | length == 1) and ([.checks[] | select(.name == "pi:extension-drift" and .level == "PASS")] | length == 1) and ($p == "openrouter" or ([.checks[] | select(.name == ("pi:placeholder:" + $p) and .level == "PASS")] | length == 1))' "$d"
+   rm -f "$d"
+   ```
+
+   Expect `true`. For `xai` and `kimi-coding`, the row `pi:placeholder:<provider>` must be PASS. For `openrouter`, a broken OpenRouter block in Pi's `models.json` shows as the FAIL row `pi:models-json-openrouter`.
+2. Reopen Pi sessions. Until L4 ends, open at most 3 interactive sessions.
+3. Record the sitting result in the T-B plan: the time, each `true`, and the smoke `1`.
+
+### Stop rule
+
+Stop the sitting at the first check that does not give the expected result.
+
+- **Before stage:** nothing to roll back. Reopen Pi sessions.
+- **After stage, before commit:** roll back. The provider stays on Pi's own login. The one exception is the stop in [Step 5: Commit](#step-5-commit) when Pi no longer holds a login. Do not roll back there.
+- **After commit:** roll back unless the failed check is the step 8 doctor test with an unrelated FAIL. In that case leave the provider owned and bring the FAIL to the owner.
+
+Do not retry a failed step more than once in one sitting. The next attempt is a new sitting on another day.
+
+## Rollback
+
+### Run the rollback
+
+1. Quit every Pi session, as in [Step 2: Drain](#step-2-drain).
+2. Run the rollback:
+
+   ```sh
+   qlb migrate rollback --provider "$p" --confirm-real-cutover
+   ```
+
+3. Check the end state with the section that matches where you stopped.
+
+### End state: xai or kimi-coding after commit
+
+```sh
+qlb migrate status --provider "$p" --json | jq -e '.state == "NATIVE" and .ownerFile == "absent" and (.detail.lastRollback.cleanedAt | type == "number") and .resumeAction == "nothing to roll back"'
+```
+
+Expect `true`. Pi's entry holds the newest valid login: QLB's current grant, or a newer login Pi wrote after commit. The QLB claim is gone. When Pi held a newer login, the rollback keeps the item `qlb:<provider>:default`, because it can hold the only copy of the grant QLB refreshed. Do not delete it. The next sitting's [destination check](#destination-keychain-item) stops on it.
+
+### End state: openrouter after commit
+
+```sh
+qlb migrate status --provider "$p" --json | jq -e '.state == "VALIDATED" and .ownerFile == "absent" and .detail.rolledBackFrom == "post-commit" and .resumeAction == "noop"'
+```
+
+Expect `true`. QLB's Keychain copies are deleted and the claim is gone. QLB never wrote Pi's own `pi-openrouter` item. A later sitting can stage again from this state.
+
+### End state: before commit
+
+```sh
+qlb migrate status --provider "$p" --json | jq -e '.state == "NATIVE" and .ownerFile == "absent" and (.resumeAction == "nothing to roll back" or .resumeAction == "noop")'
+```
+
+Expect `true`. Pi's `auth.json` is untouched. If stage ran, the rollback deleted the QLB item `qlb:<provider>:default`.
+
+### Check Pi after a rollback
+
+Only after an end-state check prints `true`, run one native turn as the only Pi process, then reopen sessions:
+
+```sh
+pi -p --no-session --model "$p/$m" "reply with just the word ok"
+```
+
+If the turn fails with an authentication error, the restored login is no longer valid. Start `pi --no-extensions`, run `/login`, then run the turn again.
+
+### A rollback refusal
+
+`no-restore-source`, `native-entry-missing` and `native-entry-invalid` exit 3. The claim stays, but the rollback has already journaled its `intent`. All but `no-restore-source` also journal a `rollbackDecision`. These markers stop the gate from refreshing the grant. With `native-entry-invalid`, the gate refuses at once.
+
+1. Keep Pi drained. Do not reopen sessions.
+2. Record the refusal text and this output in the T-B plan:
+
+   ```sh
+   qlb migrate status --provider "$p" --json | jq '{state, resumeAction, intent: .detail.intent, rollbackDecision: .detail.rollbackDecision}'
+   ```
+
+3. Log in to the provider natively as the only Pi process. Start `pi --no-extensions` and run `/login`.
+4. Finish the rollback with `resume`. The refusal message names `resume` without `--confirm-real-cutover`, and that form exits 2. Run this line instead:
+
+   ```sh
+   qlb migrate resume --provider "$p" --confirm-real-cutover
+   ```
+
+5. Run the matching end-state check, then [check Pi after a rollback](#check-pi-after-a-rollback).
+6. Bring the refusal to the owner.
+
+### After a crash
+
+If a rollback or a forward step was interrupted, finish it and read the state:
+
+```sh
+qlb migrate resume --provider "$p" --confirm-real-cutover
+qlb migrate status --provider "$p" --json | jq -r .state
+```
+
+`resume` finishes what the journal records. From `MIRRORED` it rolls back, and the state reads `NATIVE`. From a staged `VALIDATED` journal it completes the commit, and the state reads `QLB_OWNED`. If the state reads `QLB_OWNED` and you wanted a rollback, run [the rollback](#run-the-rollback). Otherwise run the matching end-state check.
+
+## Sitting L1: xai
+
+Set the provider and the smoke model. Pi 1.8.0's catalog lists `grok-4.3` to `grok-4.7`, and QLB's rehearse uses `grok-4.6`:
+
+```sh
+p=xai
+m=grok-4.6
+```
+
+Then run the [sitting procedure](#sitting-procedure).
+
+## Sitting L2: kimi-coding
+
+Start at least one working day after L1 ends. Set the provider and the smoke model. Pi 1.8.0's catalog lists `kimi-for-coding`:
+
+```sh
+p=kimi-coding
+m=kimi-for-coding
+```
+
+Run the [sitting procedure](#sitting-procedure). After step 1, while Pi's entry still holds its own login, run the P5-live probe:
+
+```sh
+qlb usage probe kimi-coding --json --source pi-auth | jq -e '.status == 200 and .credentialSource == "pi-auth"'
+```
+
+Expect `true`. The probe reads Pi's `kimi-coding` entry read-only, sends one usage request, and prints only the status, the source, the credential source and key names. After commit the entry holds the placeholder, so the probe exits 1. Record the result in the T-B plan and in the L18 evidence note.
+
+## Sitting L3: openrouter
+
+Start at least one working day after L2 ends. List the OpenRouter models your `models.json` defines:
+
+```sh
+p=openrouter
+pi --list-models openrouter
+```
+
+Set `m` to one listed id, without the `openrouter/` prefix. Pick a cheap model. Then run the [sitting procedure](#sitting-procedure). OpenRouter has no placeholder. Pi keeps running its `!security` command for the key on each request, and the QLB stream ignores that key.
+
+## L4: observation day
+
+After L3, use Pi for one working day with 3 interactive sessions and the footer visible. The footer runs `qlb doctor` about every 15 minutes and appends a `health_log` row.
+
+1. At the start, record the time and the `securityd` process id:
+
+   ```sh
+   T0=$(node -p 'Date.now()')
+   S0=$(date '+%Y-%m-%d %H:%M:%S')
+   pgrep -x securityd
+   ```
+
+2. Once an hour, record the Pi process count:
+
+   ```sh
+   pgrep -x pi | wc -l
+   ```
+
+3. At the end, collect the evidence:
+
+   ```sh
+   pgrep -x securityd
+   sqlite3 -readonly ~/.qlb/qlb.db "select count(*) from health_log where ts > $T0"
+   log show --start "$S0" --predicate 'process == "securityd"' | grep -c -i -E 'thread|abort|crash'
+   find /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports -name 'securityd*.ips' -newermt "$S0"
+   ```
+
+L4 passes when all of these hold:
+
+- The `securityd` process id is the same at the start and the end.
+- The `health_log` count is at least the number of hours observed.
+- The `log show` count is `0`.
+- `find` prints no file.
+
+After L4 passes, reopen Pi sessions without a cap. If L4 fails, roll back each provider you cut over, newest first: `openrouter`, then `kimi-coding`, then `xai`. Skip a provider recorded as skipped. Before each rollback, set `p` and `m` again with the lines from that provider's sitting section. A `p` left from the previous provider rolls back the wrong one. Then run [the rollback](#rollback) with its end-state check and the Pi check. Bring the evidence to the owner.
+
+## Record a provider as skipped
+
+A provider stays on Pi's own login when the owner says so. For example, a "no" to DQ-4, or a sitting L3 blocked by the credits rehearse. Run nothing for that provider. In the T-B plan, set its sitting row to `skipped` with the date and the reason. The next sitting can start after a skipped one.
+
+## After the cutover
+
+- **Pi wrote a login over the placeholder.** A `/login` in Pi replaces the `xai` or `kimi-coding` placeholder, and the gate then refuses with `placeholder-replaced`. To keep QLB as the owner, put the placeholder back:
+
+  ```sh
+  qlb pi repair xai
+  qlb pi repair kimi-coding
+  ```
+
+  Run only the line for the affected provider. The command keeps a whole copy of the `auth.json` it changed, every login in it included, under `~/.qlb/backups/pi-replaced/`, and prints the file's path. Set `p` and `m` for that provider and run [Step 6: Smoke](#step-6-smoke). When the smoke passes, delete that file with `rm` and the printed path. To go back to Pi's login instead, [roll back](#rollback). The rollback keeps the newer native login and also keeps `qlb:<provider>:default`, so a later sitting for that provider stops at the [destination check](#destination-keychain-item).
+- **QLB's refresh of an xai or Kimi grant stops working.** Roll back. A new sitting for that provider starts at the [destination check](#destination-keychain-item) like any other.
+- **The OpenRouter key changes.** QLB keeps its own copy, so a new key in `pi-openrouter` does not reach Pi. Doctor shows it as a `native-sync` WARN. Roll back, rotate the key, then run a new sitting L3.
+
+## Blast radius
+
+- **Affected:** Pi turns on the one provider in the sitting. Pi is down for that provider from the drain to the smoke turn.
+- **Untouched:** the other Pi providers, Pi Anthropic (`pi-pool`), Claude Code switching and `qlb auto`. Each provider has its own journal and owner entry. The rollback drill in `test/pi-cutover-drill-rollback.test.ts` asserts that the Anthropic entry stays byte-identical.
+- **Shared dependency:** `qlb gate` serves only in the `cutting-over`, `cutover` and `retired` phases. A lifecycle undo, close or re-run stops every QLB-owned Pi provider.
+- **No money path.**
