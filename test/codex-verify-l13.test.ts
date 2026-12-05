@@ -949,7 +949,7 @@ describe('CX7 D28 procedure', () => {
     assert.deepEqual(l13Procedure({ ...base, exp: T + 15 * MIN, iat: T - 5 * MIN }), { name: 'short' });
   });
 
-  it('long ends at the pane deadline itself, where Codex already refreshes on use', () => {
+  it('long ends at the pane deadline itself, where the D28 refresh-age rule says Codex may refresh on use', () => {
     const paneDeadline = T;
     const long = { ...base, exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: paneDeadline - 8 * DAY_MS };
     assert.deepEqual(l13Procedure({ ...long, now: paneDeadline - 1 }), { name: 'long', paneDeadline });
