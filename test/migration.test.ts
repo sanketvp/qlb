@@ -1666,6 +1666,71 @@ describe('TB-C7: each pool refusal names one step that works, and status names t
   });
 });
 
+describe('TB-C7: a status line that names a command carries it as next, and that command finishes', () => {
+  it('a published v1 owner document that no longer matches the journal names rollback', () => {
+    const h = setup();
+    try {
+      installHistory(h, ANTHROPIC_POOL_HISTORY.postOwnerCrash);
+      const row = h.store.getMigration(PI_POOL_STORE)!;
+      const detail = JSON.parse(row.detail_json) as { accounts: unknown[] };
+      h.store.upsertMigration(PI_POOL_STORE, row.state, JSON.stringify({ ...detail, accounts: detail.accounts.slice(1) }));
+      const status = h.mig.status();
+      assert.equal(status.resumeAction, 'invalid published owner; roll back');
+      assert.equal(status.next, 'rollback');
+
+      assert.equal(h.mig.rollback().state, 'VALIDATED');
+      assert.equal(existsSync(h.ownerPath), false, 'the Anthropic claim is gone');
+      assert.equal(h.mig.status().resumeAction, 'noop');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('a v2 claim whose placeholder Pi replaced with the staged login names rollback, not the resume that refuses', () => {
+    const h = setup();
+    try {
+      installHistory(h, ANTHROPIC_POOL_HISTORY.postRename);
+      writeFileSync(h.authPath, NATIVE_AUTH, { mode: 0o600 });
+      writeFileSync(stagingOwnerPath(h.ownerPath), ANTHROPIC_POOL_HISTORY.ownerEntryCrash.staging!, { mode: 0o600 });
+      const status = h.mig.status();
+      assert.equal(status.resumeAction, 'v2 Anthropic owner is missing its Pi auth.json placeholder; roll back');
+      assert.equal(status.next, 'rollback');
+
+      assert.equal(h.mig.rollback().state, 'VALIDATED');
+      assert.equal(existsSync(h.ownerPath), false, 'the Anthropic claim is gone');
+      assert.equal(readFileSync(h.authPath, 'utf8'), NATIVE_AUTH, 'Pi keeps its login');
+      assert.equal(h.mig.status().resumeAction, 'noop');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('an owner document that is neither v2 nor a QLB v1 document: rollback names the manual repair, then finishes', () => {
+    const h = setup();
+    try {
+      installHistory(h, ANTHROPIC_POOL_HISTORY.legacyRollback, h.ownerPath);
+      writeFileSync(h.ownerPath, JSON.stringify({ owner: 'someone-else', accounts: [] }) + '\n', { mode: 0o600 });
+      const before = { owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath), row: h.store.getMigration(PI_POOL_STORE) };
+      let error: (Error & { exitCode?: unknown; code?: unknown; next?: unknown }) | undefined;
+      try {
+        h.mig.rollback();
+      } catch (caught) {
+        error = caught as Error & { exitCode?: unknown; code?: unknown; next?: unknown };
+      }
+      assert.equal(error?.message, `owner-file-unreadable: QLB cannot read ${h.ownerPath} as an owner document; fix or remove it, then run the same command again`);
+      assert.equal(error?.code, 'owner-file-unreadable');
+      assert.equal(error?.exitCode, 3);
+      assert.equal(error?.next, undefined);
+      assert.deepEqual({ owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath), row: h.store.getMigration(PI_POOL_STORE) }, before, 'nothing changed');
+
+      rmSync(h.ownerPath);
+      assert.equal(h.mig.rollback().state, 'VALIDATED');
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
 describe('TB-C8: a pool rolled back to NATIVE never reads as a stale native writer', () => {
   const NATIVE = { type: 'oauth', access: 'native-c8-access', refresh: 'native-c8-refresh', expires: Date.now() + 3_600_000 };
   const ROTATED = { type: 'oauth', access: 'rotated-c8-access', refresh: 'rotated-c8-refresh', expires: Date.now() + 7_200_000 };

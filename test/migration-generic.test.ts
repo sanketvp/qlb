@@ -484,7 +484,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       const row = h.store.getMigration('pi-xai')!;
       h.store.upsertMigration('pi-xai', 'VALIDATED', JSON.stringify({ ...JSON.parse(row.detail_json), commitGeneration: 0 }));
       writeFileSync(join(h.dir, 'qlb-owner.json'), JSON.stringify({ providers: { xai: { mode: 'qlb', since: 1 } } }) + '\n');
-      assert.notEqual(h.mig.status().resumeAction, 'invalid published owner; run `qlb migrate rollback`');
+      assert.notEqual(h.mig.status().resumeAction, 'invalid published owner; roll back');
       assert.equal(h.mig.commit().state, 'QLB_OWNED');
       assert.equal(isPiPlaceholder(JSON.parse(readFileSync(h.authPath, 'utf8')).xai), true);
       assert.equal(h.mig.resume().state, 'QLB_OWNED');
@@ -4328,7 +4328,8 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
 
       const status = h.mig.status();
 
-      assert.equal(status.resumeAction, 'hand-back complete, cleanup pending — run `qlb migrate resume`');
+      assert.equal(status.resumeAction, 'hand-back complete, cleanup pending; resume');
+      assert.equal(status.next, 'resume');
       assert.deepEqual(status.detail.handback, marker, 'status keeps the durable marker fields intact');
       assert.deepEqual(status.handback, {
         ...marker,
