@@ -19,15 +19,7 @@ interface ExpiryObservation {
 
 interface LiveSlot {
   accountId: string;
-  rotatedAt: number | null;
   polledAt: number | null;
-  attemptedAt: number | null;
-}
-
-function lastWorkingLoginAt({ rotatedAt, polledAt, attemptedAt }: LiveSlot): number {
-  const latestPollFailed = attemptedAt !== null && (polledAt === null || polledAt < attemptedAt);
-  if (latestPollFailed && attemptedAt >= (rotatedAt ?? 0)) return 0;
-  return Math.max(rotatedAt ?? 0, polledAt ?? 0);
 }
 
 export function claudeLoginExpiryCheck(
@@ -40,8 +32,7 @@ export function claudeLoginExpiryCheck(
     let slots: LiveSlot[];
     try {
       slots = db.prepare(`SELECT s.account_id AS accountId,
-          (SELECT MAX(l.ts) FROM lineage_log l WHERE l.provider = 'anthropic' AND l.account_id = s.account_id AND l.cause = 'post') AS rotatedAt,
-          p.last_fetch_at * 1000 AS polledAt, p.last_attempt_at * 1000 AS attemptedAt
+          CASE WHEN p.last_fetch_at >= p.last_attempt_at THEN p.last_fetch_at * 1000 END AS polledAt
         FROM claude_slots s LEFT JOIN usage_polls p ON p.provider = 'anthropic' AND p.account_id = s.account_id
         WHERE s.dead = 0 AND s.archived_at IS NULL ORDER BY s.account_id`).all() as unknown as LiveSlot[];
     } finally {
@@ -51,8 +42,7 @@ export function claudeLoginExpiryCheck(
       return { name: 'claude:login-expiry', level: 'PASS', message: 'no live Claude slots' };
     }
 
-    const observations = slots.map((slot): ExpiryObservation => {
-      const { accountId } = slot;
+    const observations = slots.map(({ accountId, polledAt }): ExpiryObservation => {
       let credential: string;
       try {
         credential = keychain.getSync(qlbKeychainService('anthropic', accountId), QLB_KEYCHAIN_ACCOUNT);
@@ -66,9 +56,8 @@ export function claudeLoginExpiryCheck(
         if (expiry === null) return { accountId, kind: 'not-reported' };
         const expiresAt = new Date(expiry).getTime();
         if (expiresAt <= now) {
-          const lastUsedAt = lastWorkingLoginAt(slot);
-          return lastUsedAt > expiresAt
-            ? { accountId, kind: 'passed-in-use', expiresAt: expiry, lastUsedAt: new Date(lastUsedAt).toISOString().replace(/\.\d{3}Z$/, 'Z') }
+          return polledAt !== null && polledAt > expiresAt
+            ? { accountId, kind: 'passed-in-use', expiresAt: expiry, lastUsedAt: new Date(polledAt).toISOString().replace(/\.\d{3}Z$/, 'Z') }
             : { accountId, kind: 'passed-unused', expiresAt: expiry };
         }
         if (expiresAt - now <= SEVEN_DAYS_MS) return { accountId, kind: 'expiring', expiresAt: expiry };
