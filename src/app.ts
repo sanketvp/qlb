@@ -1695,7 +1695,7 @@ function piOwnerClaimsAnthropic(path: string): boolean {
 }
 const FORWARD_MIGRATE_SUBS = new Set(['stage', 'rehearse', 'commit', 'resume']);
 
-async function runMigrate(opts: MigrateOpts): Promise<number> {
+export async function runMigrate(opts: MigrateOpts): Promise<number> {
   const paths = prepareMigratePathAdmission(opts);
   if (opts.phase === 'preflight') {
     return printAnthropicPreflight(opts);
