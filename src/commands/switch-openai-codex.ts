@@ -182,8 +182,10 @@ export function createSwitchOpenAiCodexCommand(deps: SwitchOpenAiCodexCommandDep
         const result = await (deps.switchCodex ?? switchCodex)(engineDeps, { target: parsed.target, trigger: 'manual' });
         const from = result.from;
         let oldSessions: CodexOldAccountSession[] = [];
+        let oldAccountLines: string[] = [];
         if (result.outcome === 'reverted-by-codex' && from !== null) {
           oldSessions = await (deps.listCodexOldAccountSessions ?? listCodexOldAccountSessions)(engineDeps, { from });
+          oldAccountLines = oldSessions.map((session) => (deps.codexOldAccountLine ?? codexOldAccountLine)(from, session));
         }
         const oldAccountPids = oldSessions.map(({ pid }) => pid);
         const fenceMessage = recoveryFenceMessage(result);
@@ -198,7 +200,7 @@ export function createSwitchOpenAiCodexCommand(deps: SwitchOpenAiCodexCommandDep
           if (latched !== undefined) ctx.stdout(latched);
           if (result.outcome === 'reverted-by-codex') {
             ctx.stdout(`Codex reverted the switch at ${new Date((deps.now ?? Date.now)()).toISOString()}; ${oldSessions.length} sessions on old account`);
-            for (const session of oldSessions) ctx.stdout((deps.codexOldAccountLine ?? codexOldAccountLine)(from ?? '-', session));
+            for (const line of oldAccountLines) ctx.stdout(line);
           }
           if (result.watch?.state === 'pending') ctx.stdout(`QLB keeps checking until ${new Date(result.watch.until).toISOString()}`);
           if (result.lockLostAfterCommit) ctx.stdout('the switch committed, but its lock was lost afterwards; run qlb status');
