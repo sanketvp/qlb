@@ -584,28 +584,39 @@ export type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
 
 const INVALID_WINDOW: CutoverWindow = { ok: false, code: 'window-state-invalid' };
 
-function readReplacedWindows(raw: string | null, lifecycleId: number): ReplacedWindow[] | null {
+function pastWindowEnd(at: number, end: number): boolean {
+  return at > end;
+}
+
+type HistoryEntry = ReplacedWindow & { lifecycleId: number };
+
+/** Every lifecycle's entries, each kept whole so an append writes them back unchanged; null when any entry is invalid. */
+function readRemeasureHistory(raw: string | null): HistoryEntry[] | null {
   if (raw === null) return [];
   let history: unknown;
   try { history = JSON.parse(raw); } catch { return null; }
   if (!Array.isArray(history)) return null;
-  const replaced: ReplacedWindow[] = [];
   for (const entry of history) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
-    const { lifecycleId: id, generation, start, end, replacedAt, windowFailing } = entry as Record<string, unknown>;
-    if (![id, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
+    const { lifecycleId, generation, start, end, replacedAt, windowFailing } = entry as Record<string, unknown>;
+    if (![lifecycleId, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
     if (!Array.isArray(windowFailing) || !windowFailing.every((name) => typeof name === 'string')) return null;
-    const replacement = { generation, start, end, replacedAt, windowFailing } as ReplacedWindow;
-    if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || replacement.replacedAt <= replacement.end) return null;
-    if (id === lifecycleId) replaced.push(replacement);
+    const replacement = entry as HistoryEntry;
+    if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || !pastWindowEnd(replacement.replacedAt, replacement.end)) return null;
   }
-  return replaced;
+  return history as HistoryEntry[];
 }
 
 export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindow {
+  const history = readRemeasureHistory(configValue(db, REMEASURES_KEY));
+  return history === null ? INVALID_WINDOW : measureWindow(row, history);
+}
+
+function measureWindow(row: LifecycleRow, history: HistoryEntry[]): CutoverWindow {
   if (row.cutoverAt == null || row.windowEnd == null) return INVALID_WINDOW;
-  const replaced = readReplacedWindows(configValue(db, REMEASURES_KEY), row.id);
-  if (replaced === null || replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
+  const replaced = history.filter((entry) => entry.lifecycleId === row.id)
+    .map(({ generation, start, end, replacedAt, windowFailing }): ReplacedWindow => ({ generation, start, end, replacedAt, windowFailing }));
+  if (replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
   let start = row.cutoverAt;
   for (const [index, replacement] of replaced.entries()) {
     if (replacement.generation !== index || replacement.start !== start) return INVALID_WINDOW;
@@ -618,7 +629,6 @@ export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindo
 const LAST_OUTCOME_KEY = 'report.lastOutcome';
 const RECEIPT_KEYS = ['report.receiptAt', 'report.receiptHealthLogId', 'report.receiptDeferred'] as const;
 
-/** One `cutover.remeasures` entry: the window replaced, what it held when replaced, and why. */
 export interface ReplacementRecord {
   lifecycleId: number;
   generation: number;
@@ -635,10 +645,8 @@ export interface ReplacementRecord {
 
 export interface RemeasureInput {
   note: string;
-  /** Read inside the transaction, after the write lock, so the new window starts after every row the old one counted. */
-  now: () => number;
+  nowUnderWriteLock: () => number;
   retirementJournalPath: string;
-  /** Runs inside the transaction: whether `auto.agentTick` still comes from the agent that readiness confirmed. */
   agentStillReady: (db: DatabaseSync) => boolean;
 }
 
@@ -646,9 +654,10 @@ export type RemeasureResult =
   | { ok: true; replaced: ReplacementRecord; window: MeasuredWindow }
   | { ok: false; code: string; state?: 'tick-changed' };
 
-type RemeasureCheck = { ok: true; row: LifecycleRow; window: MeasuredWindow; windowFailing: string[] } | { ok: false; code: string };
+type RemeasureCheck =
+  | { ok: true; row: LifecycleRow; window: MeasuredWindow; history: HistoryEntry[]; windowFailing: string[] }
+  | { ok: false; code: string };
 
-/** Absent only on ENOENT. Any other answer, a dangling link included, counts as a journal. */
 function journalAbsent(path: string): boolean {
   try {
     lstatSync(path);
@@ -658,7 +667,6 @@ function journalAbsent(path: string): boolean {
   }
 }
 
-/** The outcome `report cutover` bound to this window, or null when none is bound to it or it cannot be read. */
 function boundOutcome(raw: string | null, row: LifecycleRow, window: MeasuredWindow): { outcome: string; windowFailing: string[] } | null {
   let value: unknown;
   try { value = JSON.parse(raw ?? 'null'); } catch { return null; }
@@ -669,51 +677,43 @@ function boundOutcome(raw: string | null, row: LifecycleRow, window: MeasuredWin
   return { outcome, windowFailing };
 }
 
-/** The remeasure guards in their §4.2 order, read-only: the first that fails is the refusal. */
 function checkRemeasure(db: DatabaseSync, now: number, journalPath: string): RemeasureCheck {
   const refuse = (code: string): RemeasureCheck => ({ ok: false, code });
   const admission = assertAdmittedInConnection(db, 'cutover-remeasure');
   if (!admission.ok) return refuse(admission.code ?? 'not-admitted');
   const row = admission.row!;
-  const window = cutoverWindow(db, row);
+  const history = readRemeasureHistory(configValue(db, REMEASURES_KEY));
+  if (history === null) return refuse('window-state-invalid');
+  const window = measureWindow(row, history);
   if (!window.ok) return refuse(window.code);
   if (drillActive(row)) return refuse('drill-active');
   if (!journalAbsent(journalPath)) return refuse('retirement-journal-present');
-  // Readers count both ends of [start, end], and the history needs replacedAt > end.
-  if (now <= window.end) return refuse('window-not-ended');
+  if (!pastWindowEnd(now, window.end)) return refuse('window-not-ended');
   if (window.generation >= MAX_REPLACEMENTS) return refuse('replacement-used');
   const bound = boundOutcome(configValue(db, LAST_OUTCOME_KEY), row, window);
   if (bound === null) return refuse('last-outcome-missing');
   if (bound.outcome !== 'FAIL') return refuse('last-outcome-not-fail');
   if (bound.windowFailing.length === 0) return refuse('last-outcome-receipt-only');
-  return { ok: true, row, window, windowFailing: bound.windowFailing };
+  return { ok: true, row, window, history, windowFailing: bound.windowFailing };
 }
 
-/** The read-only precheck, on the store's own connection: the refusal code, or null when every guard holds now. */
 export function remeasureRefusal(store: Store, now: number, journalPath: string): string | null {
   const check = checkRemeasure((store as unknown as { db: DatabaseSync }).db, now, journalPath);
   return check.ok ? null : check.code;
 }
 
-/**
- * Replaces the current window (S67) in one transaction that re-reads every guard and the agent's tick first: appends
- * the replaced window to `cutover.remeasures`, starts a 7-day window at `now`, clears the drill fields and the receipt,
- * and raises the row floor to `now`.
- */
 export function remeasureWindow(store: Store, input: RemeasureInput): RemeasureResult {
   return store.runImmediate((): RemeasureResult => {
     const db = (store as unknown as { db: DatabaseSync }).db;
-    const now = input.now();
+    const now = input.nowUnderWriteLock();
     const check = checkRemeasure(db, now, input.retirementJournalPath);
     if (!check.ok) return { ok: false, code: check.code };
     if (!input.agentStillReady(db)) return { ok: false, code: 'agent-not-ready', state: 'tick-changed' };
-    const { row, window, windowFailing } = check;
+    const { row, window, history, windowFailing } = check;
     const replaced: ReplacementRecord = {
       lifecycleId: row.id, generation: window.generation, start: window.start, end: window.end, extendedAt: window.extendedAt,
       drillBeganAt: row.drillBeganAt, drillDoneAt: row.drillDoneAt, outcome: 'FAIL', windowFailing, replacedAt: now, note: input.note,
     };
-    // cutoverWindow has just validated the whole list, other lifecycles' entries included.
-    const history = JSON.parse(configValue(db, REMEASURES_KEY) ?? '[]') as unknown[];
     setConfigValue(db, REMEASURES_KEY, JSON.stringify([...history, replaced]));
     db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = NULL, drill_began_at = NULL, drill_done_at = NULL WHERE id = ?')
       .run(now + WINDOW_MS, row.id);

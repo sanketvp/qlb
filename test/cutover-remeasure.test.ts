@@ -54,7 +54,6 @@ function configValue(dbPath: string, key: string): string | null {
   } finally { db.close(); }
 }
 
-/** Every lifecycle row and config key except the agent's own heartbeat writes. */
 function snapshot(dbPath: string): string {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -65,21 +64,19 @@ function snapshot(dbPath: string): string {
   } finally { db.close(); }
 }
 
-/** launchd and the agent loop it runs: the agent ticks once a minute while it is loaded and healthy. */
 class Launchd {
   mono = 0;
   loaded = true;
   pid: number | null = PID;
   seq = 1;
   ticking = true;
-  /** A terminal-run loop ticks under its own pid, which launchd does not report. */
-  tickPid: number | null = null;
+  terminalLoopPid: number | null = null;
   oneShot = false;
   printFails = false;
   nextTickAt = 20 * SECOND;
   readonly calls: string[] = [];
-  /** Runs before the n-th `print` that follows the agent's first new tick. */
-  readonly afterTickPrint = new Map<number, () => void>();
+  /** Runs as launchctl answers the second print after the agent's first new tick: readiness makes the first, the pre-commit probe the second. */
+  beforeCommitProbe: () => void = () => {};
   private printsAfterTick = 0;
   private ticked = false;
 
@@ -92,7 +89,7 @@ class Launchd {
     this.calls.push(args[0]!);
     if (args[0] === 'print') {
       assert.deepEqual(args, ['print', `gui/${UID}/${LABEL}`]);
-      if (this.ticked) this.afterTickPrint.get(++this.printsAfterTick)?.();
+      if (this.ticked && ++this.printsAfterTick === 2) this.beforeCommitProbe();
       if (this.printFails) throw Object.assign(new Error('launchctl print failed'), { status: 1 });
       if (!this.loaded) throw Object.assign(new Error('Could not find service'), { status: 113 });
       return `gui/${UID}/${LABEL} = {\n${this.pid === null ? '' : `\tpid = ${this.pid}\n`}\tstate = running\n}\n`;
@@ -113,14 +110,21 @@ class Launchd {
     if (!this.loaded || this.pid === null || !this.ticking || this.mono < this.nextTickAt) return;
     this.seq += 1;
     this.ticked = true;
-    upsertConfig(this.dbPath, 'auto.agentTick', agentTickValue(this.tickPid ?? this.pid, this.seq, this.wall));
+    upsertConfig(this.dbPath, 'auto.agentTick', agentTickValue(this.terminalLoopPid ?? this.pid, this.seq, this.wall));
     this.nextTickAt += MINUTE;
   };
 
   launchctlCalls(): number { return this.calls.length; }
 }
 
-/** flock stand-in: one holder per path, never waits. */
+/** Opens once both callers wait, or as soon as either leaves, so a caller that returns early never strands the other. */
+function pairBarrier(): { wait(): Promise<void>; leave(): void } {
+  let arrived = 0;
+  let open: () => void = () => {};
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  return { wait: () => { if (++arrived === 2) open(); return opened; }, leave: () => open() };
+}
+
 class Locks {
   readonly held = new Set<string>();
   onAcquire: (name: string) => Promise<void> | void = () => {};
@@ -178,7 +182,6 @@ function subject(options: { extended?: boolean; wall?: number } = {}): Subject {
   };
 }
 
-/** The bound outcome a `report cutover` of this window would write. */
 function boundOutcome(s: Subject, fields: Json = {}): void {
   upsertConfig(s.dbPath, 'report.lastOutcome', JSON.stringify({
     lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: s.end, outcome: 'FAIL',
@@ -206,7 +209,6 @@ function report(s: Subject, at: number, doctor = doctorStub(s.dbPath, at)): Prom
   return runExecutingCommand({ command: createReportCutoverCommand({ now: () => at, doctor }), args: ['--json'] }, s.ctx);
 }
 
-/** C4's generation-0 report: a counted relogin inside the window fails AC18. */
 async function failedReport(s: Subject): Promise<Json> {
   const store = openStore(s.dbPath);
   try { recordRelogin(store, { ts: CUTOVER_AT + DAY + 17, provider: 'anthropic', accountId: 'claude-a', kind: 'external-login' }); }
@@ -265,7 +267,6 @@ describe('T4d: qlb cutover remeasure', () => {
   it('1 (P5): refuses in the §4.2 order, each refusal writes nothing, and none before readiness calls launchctl', async () => {
     const s = subject();
     try {
-      // Every guard fails at the start; each step clears the failure just reported, so the next one must win.
       holdRetirementLock(s);
       s.locks.held.add(join(s.home, '.qlb', 'locks', 'drill.lock'));
       sql(s.dbPath, 'UPDATE lifecycle SET note = ?, drill_began_at = ?', RETIREMENT_IN_PROGRESS, CUTOVER_AT + DAY);
@@ -313,7 +314,6 @@ describe('T4d: qlb cutover remeasure', () => {
       assert.equal(await remeasure(s), 0, s.err.join('\n'));
       assert.equal(lastJson(s).generation, 1);
 
-      // Generation 1 has ended: the one replacement is spent.
       s.launchd.wall = cutoverWindowOf(s).end + 1;
       await assertRefused(s, 'replacement-used');
     } finally { s.cleanup(); }
@@ -350,7 +350,6 @@ describe('T4d: qlb cutover remeasure', () => {
       assert.equal(configValue(s.dbPath, 'cutover.rowFloor'), String(replacedAt));
       assert.deepEqual(s.launchd.calls.filter((call) => call !== 'print'), []);
 
-      // What the owner sees next: the same cutoverAt, generation 1, and a report that waits for the new window.
       const status: string[] = [];
       const statusCtx = { ...s.ctx, stdout: (line: string) => status.push(line) };
       assert.equal(await runExecutingCommand({ command: lifecycleCommand, args: ['status', '--json'] }, statusCtx), 0);
@@ -359,6 +358,23 @@ describe('T4d: qlb cutover remeasure', () => {
       reset(s);
       assert.equal(await report(s, replacedAt + HOUR), 3);
       assert.match(s.err.join('\n'), /report cutover refused: window-not-ended/);
+    } finally { s.cleanup(); }
+  });
+
+  it('2: the append keeps every entry of another lifecycle exactly as it was', async () => {
+    const s = subject();
+    try {
+      const other = {
+        lifecycleId: lifecycleRow(s).id + 1, generation: 0, start: CUTOVER_AT - 30 * DAY, end: CUTOVER_AT - 23 * DAY,
+        replacedAt: CUTOVER_AT - 20 * DAY, windowFailing: ['AC18:relogins'], note: 'another lifecycle', extra: { kept: true },
+      };
+      upsertConfig(s.dbPath, 'cutover.remeasures', JSON.stringify([other]));
+      await failedReport(s);
+      assert.equal(await remeasure(s), 0, s.err.join('\n'));
+      const [kept, mine, ...rest] = history(s);
+      assert.deepEqual(kept, other);
+      assert.equal(mine!.lifecycleId, lifecycleRow(s).id);
+      assert.deepEqual(rest, []);
     } finally { s.cleanup(); }
   });
 
@@ -380,7 +396,7 @@ describe('T4d: qlb cutover remeasure', () => {
       ['unloaded', (launchd) => { launchd.loaded = false; launchd.pid = null; }, 'unloaded'],
       ['loaded, ticks failing', (launchd) => { launchd.ticking = false; }, 'loaded-unconfirmed'],
       ['only a one-shot writes the heartbeat', (launchd) => { launchd.ticking = false; launchd.oneShot = true; }, 'loaded-unconfirmed'],
-      ['a terminal loop ticks under its own pid', (launchd) => { launchd.tickPid = OTHER_PID; }, 'loaded-unconfirmed'],
+      ['a terminal loop ticks under its own pid', (launchd) => { launchd.terminalLoopPid = OTHER_PID; }, 'loaded-unconfirmed'],
       ['launchctl print fails', (launchd) => { launchd.printFails = true; }, 'probe-failed'],
     ];
     for (const [name, arrange, state] of cases) {
@@ -408,10 +424,12 @@ describe('T4d: qlb cutover remeasure', () => {
         assert.deepEqual(history(s), [], name);
       } finally { s.cleanup(); }
     }
+  });
+
+  it('4: a later tick from the confirmed pid still commits, however old its wall time reads', async () => {
     const s = subject();
     try {
       boundOutcome(s);
-      // A later tick of the same process is still the confirmed agent, however old its wall time reads.
       reset(s);
       const deps = s.deps({ beforeCommit: () => upsertConfig(s.dbPath, 'auto.agentTick', agentTickValue(PID, 3, s.launchd.wall - DAY)) });
       assert.equal(await remeasure(s, deps), 0, s.err.join('\n'));
@@ -449,12 +467,9 @@ describe('T4d: qlb cutover remeasure', () => {
     const s = subject();
     try {
       boundOutcome(s);
-      let waiting = 0;
-      let release: () => void = () => {};
-      const bothWaiting = new Promise<void>((resolve) => { release = resolve; });
+      const pair = pairBarrier();
       const sleep = async (ms: number): Promise<void> => {
-        if (++waiting === 2) release();
-        await bothWaiting;
+        await pair.wait();
         await s.launchd.sleep(ms);
       };
       const deps = s.deps({ withRetirementLock: bypassRetirementLock, acquireFlock: async () => async () => {}, sleep });
@@ -463,9 +478,8 @@ describe('T4d: qlb cutover remeasure', () => {
         { command: createCutoverCommand(deps), args: ['remeasure', '--note', NOTE, '--json'] },
         { ...s.ctx, stdout: (line) => outputs[index]!.push(line), stderr: (line) => outputs[index]!.push(line) },
       );
-      const codes = await Promise.all([run(0), run(1)]);
+      const codes = await Promise.all([run(0).finally(pair.leave), run(1).finally(pair.leave)]);
       assert.deepEqual([...codes].sort(), [0, 3], outputs.flat().join('\n'));
-      // window-not-ended comes before replacement-used in §4.2, and the winner's commit moved window_end into the future.
       assert.equal((JSON.parse(outputs[codes.indexOf(3)]!.at(-1)!) as Json).code, 'window-not-ended');
       assert.equal(history(s).length, 1);
       assert.equal(cutoverWindowOf(s).generation, 1);
@@ -484,13 +498,12 @@ describe('T4d: qlb cutover remeasure', () => {
         now: () => s.launchd.wall, monotonicNow: () => s.launchd.mono, sleep: s.launchd.sleep, ...extra,
       });
 
-      // Remeasure pauses after its readiness wait and probe; a drill-begin started there is refused without launchctl.
       let reached: () => void = () => {};
       const atCommit = new Promise<void>((resolve) => { reached = resolve; });
       let resume: () => void = () => {};
       const resumed = new Promise<void>((resolve) => { resume = resolve; });
       const pending = remeasure(s, s.deps({ beforeCommit: async () => { reached(); await resumed; } }));
-      await atCommit;
+      assert.equal(await Promise.race([atCommit.then(() => 'paused'), pending]), 'paused', s.err.join('\n'));
       const callsBefore = s.launchd.launchctlCalls();
       const drillOut: string[] = [];
       const drillCtx = { ...s.ctx, stdout: (line: string) => drillOut.push(line), stderr: (line: string) => drillOut.push(line) };
@@ -507,20 +520,19 @@ describe('T4d: qlb cutover remeasure', () => {
       boundOutcome(r);
       const store = openStore(r.dbPath);
       try { seedDrillFailoverReady(store, r.launchd.wall); freshDrillReadings(store, r.launchd.wall); } finally { store.close(); }
-      // drill-begin pauses after its bootout, before it marks the drill, holding drill.lock.
       let reached: () => void = () => {};
       const marking = new Promise<void>((resolve) => { reached = resolve; });
       let resume: () => void = () => {};
       const resumed = new Promise<void>((resolve) => { resume = resolve; });
-      const withSwitchLock = (async (fn: () => Promise<unknown>) => { reached(); await resumed; return fn(); }) as unknown as typeof withClaudeSwitchLock;
+      const pauseAfterBootout = (async (fn: () => Promise<unknown>) => { reached(); await resumed; return fn(); }) as unknown as typeof withClaudeSwitchLock;
       const drillOut: string[] = [];
       const drillCtx = { ...r.ctx, stdout: (line: string) => drillOut.push(line), stderr: (line: string) => drillOut.push(line) };
       const drill = runAutoCommand(['drill-begin', '--json'], drillCtx, {
         runAuto: async () => { throw new Error('not used'); },
-        exec: r.launchd.exec, acquireFlock: r.locks.acquire, withSwitchLock,
+        exec: r.launchd.exec, acquireFlock: r.locks.acquire, withSwitchLock: pauseAfterBootout,
         now: () => r.launchd.wall, monotonicNow: () => r.launchd.mono, sleep: r.launchd.sleep,
       });
-      await marking;
+      assert.equal(await Promise.race([marking.then(() => 'paused'), drill]), 'paused', drillOut.join('\n'));
       assert.equal(r.launchd.loaded, false);
       const callsBefore = r.launchd.launchctlCalls();
       await assertRefused(r, 'drill-busy');
@@ -562,7 +574,6 @@ describe('T4d: qlb cutover remeasure', () => {
       writeFileSync(retirementJournalPath(s.stateDir), '{}');
       await assertRefused(s, 'retirement-journal-present');
       rmSync(retirementJournalPath(s.stateDir));
-      // A dangling link is not proof the journal is gone.
       symlinkSync(join(s.stateDir, 'journal', 'missing-target'), retirementJournalPath(s.stateDir));
       await assertRefused(s, 'retirement-journal-present');
       rmSync(retirementJournalPath(s.stateDir));
@@ -583,8 +594,7 @@ describe('T4d: qlb cutover remeasure', () => {
       const s = subject();
       try {
         boundOutcome(s);
-        // The first print after the agent's new tick is readiness's; the second is the pre-commit probe.
-        s.launchd.afterTickPrint.set(2, () => change(s.launchd));
+        s.launchd.beforeCommitProbe = () => change(s.launchd);
         await assertRefused(s, 'agent-not-ready', s.deps(), state);
         assert.deepEqual(history(s), [], name);
       } finally { s.cleanup(); }
@@ -616,9 +626,9 @@ describe('T4d: remeasure output round-trips through the T4b history validator', 
         boundOutcome(s);
         const input = { note: NOTE, retirementJournalPath: retirementJournalPath(s.stateDir), agentStillReady: () => true };
         const before = snapshot(s.dbPath);
-        assert.deepEqual(remeasureWindow(store, { ...input, now: () => s.end }), { ok: false, code: 'window-not-ended' });
+        assert.deepEqual(remeasureWindow(store, { ...input, nowUnderWriteLock: () => s.end }), { ok: false, code: 'window-not-ended' });
         assert.equal(snapshot(s.dbPath), before);
-        const replaced = remeasureWindow(store, { ...input, now: () => s.end + 1 });
+        const replaced = remeasureWindow(store, { ...input, nowUnderWriteLock: () => s.end + 1 });
         assert.equal(replaced.ok, true, JSON.stringify(replaced));
         const [entry] = history(s);
         assert.deepEqual([entry!.start, entry!.end, entry!.replacedAt, entry!.extendedAt],

@@ -116,20 +116,28 @@ export async function waitForAgentReady(
   }
 }
 
-/** `waitForAgentReady`, plus the tick record that made it `ready`. */
-export async function waitForAgentTick(
-  start: StartRecord,
-  deps: ObserveDeps & { monotonicNow(): number; sleep(ms: number): Promise<void> },
-): Promise<{ agent: AgentState; tick: AgentTick | null }> {
-  let lastRead: string | null = null;
-  const agent = await waitForAgentReady(start, { ...deps, readTick: () => (lastRead = deps.readTick()) });
-  return { agent, tick: agent.state === 'ready' ? parseAgentTick(lastRead) : null };
-}
+export type LoadedAgentTick =
+  | { ok: true; agent: Extract<AgentState, { state: 'ready' }>; tick: AgentTick }
+  | { ok: false; state: AgentState['state'] | 'pid-changed' };
 
 /**
- * Whether `auto.agentTick` on `db` still comes from the process that confirmed readiness: the same pid at the confirmed
- * seq or later. A new process starts again at seq 1, so a reused pid fails until it has ticked as often.
+ * Waits for the agent to be ready, then asks launchd again, because a booted-out agent's last tick stays in the store.
+ * Returns the tick that made it ready only while launchd still runs that pid.
  */
+export async function waitForLoadedAgentTick(
+  start: StartRecord,
+  deps: ObserveDeps & { monotonicNow(): number; sleep(ms: number): Promise<void> },
+): Promise<LoadedAgentTick> {
+  let lastRead: string | null = null;
+  const agent = await waitForAgentReady(start, { ...deps, readTick: () => (lastRead = deps.readTick()) });
+  const tick = parseAgentTick(lastRead);
+  if (agent.state !== 'ready' || tick === null) return { ok: false, state: agent.state };
+  const service = deps.probe();
+  if (service.state !== 'loaded') return { ok: false, state: service.state };
+  if (service.pid !== agent.pid) return { ok: false, state: 'pid-changed' };
+  return { ok: true, agent, tick };
+}
+
 export function stillConfirmedAgent(db: DatabaseSync, confirmed: AgentTick): boolean {
   const tick = parseAgentTick(readConfig(db, AGENT_TICK_KEY));
   return tick !== null && tick.pid === confirmed.pid && tick.seq >= confirmed.seq;

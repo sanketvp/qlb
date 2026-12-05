@@ -718,10 +718,6 @@ export async function runSentinelsRecord(): Promise<ScenarioArtifacts> {
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
-/**
- * Row 25: `qlb cutover remeasure` with the AC41 body as its note: once with --json whose commit fails with the body,
- * then in text form, which stores the replaced window and its note.
- */
 export async function runCutoverRemeasure(): Promise<ScenarioArtifacts> {
   const home = root('remeasure');
   try {
