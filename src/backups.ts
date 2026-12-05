@@ -77,7 +77,6 @@ function inventory(dir: string): { groups: BackupGroup[]; excluded: string[] } {
     group.files.push({ name, path, dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, size: stats.size });
     group.mtimeMs = Math.max(group.mtimeMs, stats.mtimeMs);
     group.bytes += stats.size;
-    group.complete ||= name === match[1];
     groups.set(match[1], group);
   }
   const prunable: BackupGroup[] = [];
@@ -87,6 +86,9 @@ function inventory(dir: string): { groups: BackupGroup[]; excluded: string[] } {
       continue;
     }
     group.files.sort((left, right) => left.name.length - right.name.length);
+    const main = group.files.find((file) => file.name === group.name);
+    if (main) group.mtimeMs = main.mtimeMs;
+    group.complete = main !== undefined;
     prunable.push(group);
   }
   return { groups: prunable, excluded: excluded.sort() };
