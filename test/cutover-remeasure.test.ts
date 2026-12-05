@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 
 import { runExecutingCommand } from '../src/app';
 import { agentTickValue, type AcquireFlock, type LaunchctlExec } from '../src/auto-agent-control';
-import type { withClaudeSwitchLock } from '../src/cc-locks';
+import { withClaudeSwitchLock } from '../src/cc-locks';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import { createCutoverCommand, type CutoverCommandDeps } from '../src/commands/cutover';
 import lifecycleCommand from '../src/commands/lifecycle';
@@ -550,7 +550,11 @@ describe('T4d: qlb cutover remeasure', () => {
       const marking = new Promise<void>((resolve) => { reached = resolve; });
       let resume: () => void = () => {};
       const resumed = new Promise<void>((resolve) => { resume = resolve; });
-      const pauseAfterBootout = (async (fn: () => Promise<unknown>) => { reached(); await resumed; return fn(); }) as unknown as typeof withClaudeSwitchLock;
+      const pauseAfterBootout: typeof withClaudeSwitchLock = async (fn, options) => {
+        reached();
+        await resumed;
+        return withClaudeSwitchLock(fn, options);
+      };
       const drillOut: string[] = [];
       const drillCtx = { ...r.ctx, stdout: (line: string) => drillOut.push(line), stderr: (line: string) => drillOut.push(line) };
       const drill = runAutoCommand(['drill-begin', '--json'], drillCtx, {
