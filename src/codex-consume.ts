@@ -26,6 +26,7 @@ import type { CodexProcess } from './codex-sessions';
 import type { CodexSlots, StashSync } from './codex-slots';
 import { codexStopStoreOn, readBuildStamp, readCodexLatch, sweepCodexStops, type CodexStopContext } from './codex-stop';
 import { phaseForConnection } from './lifecycle';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import type { Store } from './store';
 
 const PROVIDER = 'openai-codex';
@@ -315,7 +316,7 @@ function recordInStore(options: CodexConsumeOptions, store: SqlStore, event: Cod
         if (changed) {
           assertHeld(options);
           db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence)
-            VALUES (?, ?, ?, 'dead', NULL, 'dead')`).run(now, PROVIDER, event.accountId);
+            VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, 'dead', NULL, 'dead')`).run(now, PROVIDER, event.accountId);
         }
       }
       db.exec('COMMIT');
