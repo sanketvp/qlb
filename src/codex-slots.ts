@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { link, open, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { codexFingerprint, codexIdentity, MALFORMED_SLOT_MESSAGE, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
+import { codexDocumentIdentity, codexFingerprint, codexIdentity, codexIdentityKey, MALFORMED_SLOT_MESSAGE, parseCodexAuth, type CodexAuthDocument } from './codex-auth';
 import { isCredentialNotFound } from './credential-backends';
 import { warnNotDurable } from './fsutil';
 import {
@@ -610,21 +610,6 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-type CodexAccountTokens = { id_token?: unknown; account_id?: unknown };
-
-function idTokenAuthClaims(doc: { tokens: CodexAccountTokens }): JsonObject | null {
-  try {
-    if (typeof doc.tokens.id_token !== 'string') return null;
-    const payload = doc.tokens.id_token.split('.')[1];
-    if (!payload) return null;
-    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as unknown;
-    const claims = object(decoded)?.['https://api.openai.com/auth'];
-    return object(claims);
-  } catch {
-    return null;
-  }
-}
-
 /** Resolves the bare ChatGPT account identity for the Codex upstream header. */
 export function codexHeaderAccountId(
   lookup: ((id: string) => CodexSlotRecord | null | undefined) | null,
@@ -637,26 +622,11 @@ export function codexHeaderAccountId(
   return separator === -1 ? id : id.slice(separator + 1);
 }
 
-/** Bare account row identity shared by the Codex adapter and import-active. */
-export function codexBareAccountId(doc: { tokens: CodexAccountTokens }): string | undefined {
-  const accountId = doc.tokens.account_id;
-  if (typeof accountId === 'string' && accountId.length > 0) return accountId;
-  const claim = idTokenAuthClaims(doc)?.chatgpt_account_id;
-  return typeof claim === 'string' && claim.length > 0 ? claim : undefined;
-}
-
 /** Extracts the S29 identity fields without retaining any token values. */
 export function planImportActiveCodex(doc: CodexAuthDocument): CodexImportPlan {
-  const claims = idTokenAuthClaims(doc);
-  const chatgptUserId = claims?.chatgpt_user_id;
-  const accountId = codexBareAccountId(doc);
-  const slotId = codexIdentity(doc);
-  if (!nonEmpty(chatgptUserId) || !nonEmpty(accountId) || !slotId) {
-    throw new Error('Codex auth.json has no S29 identity');
-  }
-  const expected = `${chatgptUserId}:${accountId}`;
-  if (slotId !== expected) throw new Error('Codex auth.json has an invalid S29 identity');
-  return { chatgptUserId, accountId, slotId };
+  const identity = codexDocumentIdentity(doc);
+  if (!identity) throw new Error('Codex auth.json has no S29 identity');
+  return { chatgptUserId: identity.chatgpt_user_id, accountId: identity.account_id, slotId: codexIdentityKey(identity) };
 }
 
 function withDatabase<T>(store: SqlStore, fn: (db: DatabaseSync) => T): T {

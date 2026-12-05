@@ -276,6 +276,14 @@ describe('Codex slots and import-active', () => {
     }
   });
 
+  it('import-active takes the claim account for a whitespace token account id and refuses a padded one', () => {
+    const blank = parsedDocumentWithAccountIds('   ', 'claim-account');
+    assert.deepEqual(planImportActiveCodex(blank), {
+      chatgptUserId: 'fixture-user', accountId: 'claim-account', slotId: 'fixture-user:claim-account',
+    });
+    assert.throws(() => planImportActiveCodex(parsedDocumentWithAccountIds('token-account ', 'claim-account')), /no S29 identity/);
+  });
+
   it('preserves a prior managed document as :prev when re-importing a successor', () => {
     const h = fixture();
     try {

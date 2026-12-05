@@ -51,7 +51,8 @@ export async function runCodexProbeClaims(args: string[]): Promise<number> {
     console.error(`qlb codex probe-claims: error: ${probeReadError(result)}`);
     return 1;
   }
-  console.log(JSON.stringify({ claimNames: idTokenClaimNames(result.doc), hasAuthTime: authTime(result.doc) !== undefined }));
+  const claimNames = idTokenClaimNames(result.doc);
+  console.log(JSON.stringify({ claimNames, hasAuthTime: claimNames.includes('auth_time') }));
   return 0;
 }
 

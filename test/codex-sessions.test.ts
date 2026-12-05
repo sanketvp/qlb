@@ -395,7 +395,7 @@ describe('Codex session process list and holder eras', () => {
       publishedAt: T0, attemptedAt: T0, involved: [A, B],
     };
     const before = { pid: 501, lstart: 'Fri Oct 24 11:59:50 2026', host: 'codex' };
-    assert.deepEqual(renewers(identityA, [before], [fence]), [before]);
+    assert.deepEqual(renewers(A, [before], [fence]), [before]);
   });
 
   it('a malformed recovery fence keeps every slot live', () => {
@@ -491,7 +491,7 @@ describe('Codex session process list and holder eras', () => {
     }
     try {
       const history = readCodexSwitchHistory(dbPath);
-      const holders = renewers(codexIdentityParts(B), [
+      const holders = renewers(B, [
         { pid: 811, lstart: lstarts.afterFirst, host: 'codex' },
         { pid: 812, lstart: lstarts.afterThird, host: 'codex' },
       ], history.rows, history.observations);
@@ -655,17 +655,23 @@ describe('Codex session process list and holder eras', () => {
         row(2, B, C, 'ok', T0 + 10_000),
       ];
       const process = [{ pid: 201, lstart: lstarts.afterFirst, host: 'codex' }];
-      assert.deepEqual(renewers(identityA, process, rows).map(({ pid }) => pid), [201], outcome);
-      assert.deepEqual(renewers(identityB, process, rows).map(({ pid }) => pid), [201], outcome);
+      assert.deepEqual(renewers(A, process, rows).map(({ pid }) => pid), [201], outcome);
+      assert.deepEqual(renewers(B, process, rows).map(({ pid }) => pid), [201], outcome);
     }
+  });
+
+  it('finds the holders of a slot id without a colon', () => {
+    const rows = [row(1, A, 'codex-default', 'ok', T0)];
+    const process = [{ pid: 210, lstart: lstarts.afterFirst, host: 'codex' }];
+    assert.deepEqual(renewers('codex-default', process, rows).map(({ pid }) => pid), [210]);
   });
 
   it('keeps the source of a single failed switch and adds its target as a possible holder', () => {
     const rows = [row(1, A, B, 'failed', T0)];
     const before = [{ pid: 202, lstart: lstarts.before, host: 'codex' }];
     const after = [{ pid: 203, lstart: lstarts.afterFirst, host: 'codex' }];
-    assert.deepEqual(renewers(identityA, before, rows).map(({ pid }) => pid), [202]);
-    assert.deepEqual(renewers(identityB, after, rows).map(({ pid }) => pid), [203]);
+    assert.deepEqual(renewers(A, before, rows).map(({ pid }) => pid), [202]);
+    assert.deepEqual(renewers(B, after, rows).map(({ pid }) => pid), [203]);
   });
 
   it('retains the intermediate target after an ok switch is later reversed', () => {
@@ -675,8 +681,8 @@ describe('Codex session process list and holder eras', () => {
     ];
     const between = [{ pid: 204, lstart: lstarts.afterFirst, host: 'codex' }];
     const before = [{ pid: 205, lstart: lstarts.before, host: 'codex' }];
-    assert.deepEqual(renewers(identityB, between, rows).map(({ pid }) => pid), [204]);
-    assert.deepEqual(renewers(identityA, before, rows).map(({ pid }) => pid), [205]);
+    assert.deepEqual(renewers(B, between, rows).map(({ pid }) => pid), [204]);
+    assert.deepEqual(renewers(A, before, rows).map(({ pid }) => pid), [205]);
   });
 
   it('retains an ok source reintroduced by a later ok row as a possible holder', () => {
@@ -686,7 +692,7 @@ describe('Codex session process list and holder eras', () => {
     ];
     const process = [{ pid: 208, lstart: 'Fri Oct 24 12:00:30 2026', host: 'codex' }];
 
-    assert.deepEqual(renewers(identityA, process, rows).map(({ pid }) => pid), [208]);
+    assert.deepEqual(renewers(A, process, rows).map(({ pid }) => pid), [208]);
   });
 
   it('retains an ok source absent from prior rows as a possible holder', () => {
@@ -696,13 +702,13 @@ describe('Codex session process list and holder eras', () => {
     ];
     const process = [{ pid: 209, lstart: 'Fri Oct 24 12:00:30 2026', host: 'codex' }];
 
-    assert.deepEqual(renewers(identityC, process, rows).map(({ pid }) => pid), [209]);
+    assert.deepEqual(renewers(C, process, rows).map(({ pid }) => pid), [209]);
   });
 
   it('excludes a process starting at the one-second safe boundary after definite replacement', () => {
     const rows = [row(1, A, B, 'ok', T0)];
     const process = [{ pid: 206, lstart: 'Fri Oct 24 12:00:01 2026', host: 'codex' }];
-    assert.deepEqual(renewers(identityA, process, rows), []);
+    assert.deepEqual(renewers(A, process, rows), []);
   });
 
   it('rejects a missing writing-row time, a foreign provider, and an unsafe row id', () => {
@@ -728,7 +734,7 @@ describe('Codex session process list and holder eras', () => {
 
   it('fails safe by treating an unparseable process start as a renewer', () => {
     assert.deepEqual(
-      renewers(identityA, [{ pid: 207, lstart: 'unparseable', host: 'codex' }], switchRows)
+      renewers(A, [{ pid: 207, lstart: 'unparseable', host: 'codex' }], switchRows)
         .map(({ pid }) => pid),
       [207],
     );
@@ -753,7 +759,7 @@ describe('Codex session process list and holder eras', () => {
       )?.identities),
       [[A], [A, B], [B], [B]],
     );
-    assert.deepEqual(renewers(identityB, processes, rows).map(({ pid }) => pid), [302, 303, 304]);
+    assert.deepEqual(renewers(B, processes, rows).map(({ pid }) => pid), [302, 303, 304]);
   });
 
   it('widens an ok row without published_at around its attempted-at boundary', () => {
@@ -764,7 +770,7 @@ describe('Codex session process list and holder eras', () => {
       { pid: 403, lstart: 'Fri Oct 24 12:00:01 2026', host: 'codex' },
     ];
 
-    assert.deepEqual(renewers(identityA, processes, rows).map(({ pid }) => pid), [401, 402]);
+    assert.deepEqual(renewers(A, processes, rows).map(({ pid }) => pid), [401, 402]);
   });
 
   it('does not add observation drift ambiguity when an ok switch explains the transition', () => {
@@ -795,7 +801,7 @@ describe('Codex session process list and holder eras', () => {
     ];
     const process = [{ pid: 421, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' }];
 
-    assert.deepEqual(renewers(identityB, process, [], observations).map(({ pid }) => pid), [421]);
+    assert.deepEqual(renewers(B, process, [], observations).map(({ pid }) => pid), [421]);
   });
 
   it('keeps same-timestamp observation identities possible independent of input order', () => {
@@ -823,7 +829,7 @@ describe('Codex session process list and holder eras', () => {
     assert.ok(holderSets(rows, observations).some((set) =>
       set.identities.includes(B) && set.startsAt === T0 - 1_000 && set.endsAt === null,
     ));
-    assert.deepEqual(renewers(identityB, processes, rows, observations).map(({ pid }) => pid), [441, 442]);
+    assert.deepEqual(renewers(B, processes, rows, observations).map(({ pid }) => pid), [441, 442]);
   });
 
   it('does not close a later target era from an observation between ok switches', () => {
@@ -837,7 +843,7 @@ describe('Codex session process list and holder eras', () => {
     assert.ok(holderSets(rows, observations).some((set) =>
       set.identities.includes(C) && set.startsAt === T0 + 19_000 && set.endsAt === null,
     ));
-    assert.deepEqual(renewers(identityC, process, rows, observations).map(({ pid }) => pid), [451]);
+    assert.deepEqual(renewers(C, process, rows, observations).map(({ pid }) => pid), [451]);
   });
 
   it('lets later observations close a stale open switch-log holder era', () => {
@@ -848,8 +854,8 @@ describe('Codex session process list and holder eras', () => {
     ];
     const process = [{ pid: 431, lstart: 'Fri Oct 24 12:00:22 2026', host: 'codex' }];
 
-    assert.deepEqual(renewers(identityB, process, rows, observations), []);
-    assert.deepEqual(renewers(identityC, process, rows, observations).map(({ pid }) => pid), [431]);
+    assert.deepEqual(renewers(B, process, rows, observations), []);
+    assert.deepEqual(renewers(C, process, rows, observations).map(({ pid }) => pid), [431]);
   });
 
   it('uses observations to bound drift ambiguity and persists observations without credential values', () => {

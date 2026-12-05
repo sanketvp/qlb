@@ -18,11 +18,12 @@ import {
   drillActive,
   drillRowsPresent,
   commitCutover,
-  extendWindow,
+  extendWindowInConnection,
   lifecycleCheck,
   markDrillBegan,
   markDrillDone,
   phase,
+  phaseForConnection,
   retirementLockPath,
   transition,
   withRetirementMutationLock,
@@ -875,9 +876,10 @@ describe('lifecycle (AC49)', () => {
       for (const provider of ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter']) store.setConfig(`pi.${provider}.state`, 'migrated');
       assert.equal(commitCutover(store, { now: 1 }).ok, true);
       const initial = phase(store).windowEnd!;
-      assert.equal(extendWindow(store, initial).ok, true);
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      assert.equal(extendWindowInConnection(db, phase(store), initial).ok, true);
       assert.equal(phase(store).windowEnd, 1 + 14 * 24 * 60 * 60 * 1000);
-      assert.equal(extendWindow(store, initial).code, 'window-already-extended');
+      assert.equal(extendWindowInConnection(db, phase(store), initial).code, 'window-already-extended');
       store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
       store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
       store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
@@ -885,6 +887,33 @@ describe('lifecycle (AC49)', () => {
       assert.equal(markDrillDone(store, initial).ok, true);
       assert.equal(lifecycleCheck(store, 'drill').level, 'PASS');
     } finally { store.close(); }
+  });
+
+  it('T4a-5: two connections extending one window from the same read leave exactly one extension', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-lifecycle-extend-'));
+    const dbPath = join(dir, 'qlb.db');
+    openStore(dbPath).close();
+    const first = new DatabaseSync(dbPath);
+    const second = new DatabaseSync(dbPath);
+    try {
+      first.prepare("INSERT INTO lifecycle (state, began_at, cutover_at, window_end) VALUES ('cutover', 0, 1, ?)").run(1 + 7 * 24 * 60 * 60 * 1000);
+      for (const db of [first, second]) db.exec('PRAGMA busy_timeout = 5000');
+      const firstRead = phaseForConnection(first);
+      const secondRead = phaseForConnection(second);
+      first.exec('BEGIN IMMEDIATE');
+      assert.equal(extendWindowInConnection(first, firstRead, 100).ok, true);
+      first.exec('COMMIT');
+      second.exec('BEGIN IMMEDIATE');
+      assert.equal(extendWindowInConnection(second, secondRead, 200).code, 'window-changed');
+      second.exec('COMMIT');
+      const row = phaseForConnection(second);
+      assert.equal(row.windowEnd, 1 + 14 * 24 * 60 * 60 * 1000);
+      assert.equal(row.extendedAt, 100);
+    } finally {
+      first.close();
+      second.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('drill-done refuses and names the missing facts', () => {
