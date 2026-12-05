@@ -162,7 +162,6 @@ export function agentClock(deps: AgentControlDeps): AgentClock {
   };
 }
 
-/** Test mode never reaches the real launchctl: without a seam there is no exec. */
 export function launchctlExec(env: NodeJS.ProcessEnv, exec: LaunchctlExec | undefined): LaunchctlExec | undefined {
   return exec ?? (env.QLB_TEST_MODE === '1' ? undefined : execFileSync);
 }
@@ -188,8 +187,7 @@ export function drillLockPath(home: string): string {
   return join(home, '.qlb', 'locks', 'drill.lock');
 }
 
-/** Non-blocking: null means another drill command or a remeasure holds the lock. */
-export async function acquireDrillLock(home: string, acquireFlock: AcquireFlock): Promise<CswapLockRelease | null> {
+export async function tryAcquireDrillLock(home: string, acquireFlock: AcquireFlock): Promise<CswapLockRelease | null> {
   const path = drillLockPath(home);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return acquireFlock(path);
@@ -221,13 +219,23 @@ export function agentObserver(exec: LaunchctlExec, dbPath: string, clock: AgentC
   return { probe: () => probeAutoService(exec, process.getuid?.()), readTick: () => readAgentTick(dbPath), ...clock };
 }
 
-/** Reads the start record before the bootstrap, so only a tick the agent writes after it can make it ready. */
 export async function bootstrapAndObserve(exec: LaunchctlExec, plistPath: string, dbPath: string, clock: AgentClock): Promise<AgentState> {
   const observer = agentObserver(exec, dbPath, clock);
-  const start = readStartRecord(observer.readTick);
+  const recordBeforeBootstrap = readStartRecord(observer.readTick);
   bootstrapAutoAgent(exec, plistPath);
   try {
-    return await waitForAgentReady(start, observer);
+    return await waitForAgentReady(recordBeforeBootstrap, observer);
+  } catch {
+    return { state: 'probe-failed' };
+  }
+}
+
+export function observeAgentOnce(exec: LaunchctlExec, dbPath: string, clock: AgentClock): AgentState {
+  const observer = agentObserver(exec, dbPath, clock);
+  const record = readStartRecord(observer.readTick);
+  if (record.kind === 'unknown') return { state: 'probe-failed', reason: record.reason };
+  try {
+    return observeAgent(record.kind === 'tick' ? record.tick : null, observer);
   } catch {
     return { state: 'probe-failed' };
   }

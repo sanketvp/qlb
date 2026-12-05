@@ -160,9 +160,9 @@ The credential-free breaker drill is `qlb auto --once --inject breaker-rows anth
 
 `qlb lifecycle sentinels record [--json]` records the redacted, non-secret output of `claude --version` and its timestamp in QLB's store. It never reads credentials and is available in every lifecycle phase.
 
-An active fire drill can finish with `qlb lifecycle drill-done` only after all four facts were recorded after the drill began: an injected `usage-5xx` failover, a rolled-back `qlb switch anthropic <account_id> --inject fail-step 8`, the injected `breaker-rows` refusal, and an undo hand-back plan. Record the last fact without changing credentials with `QLB_FAULT_INJECTION=1 qlb undo cswap --dry-run --record-drill`; `--record-drill` is accepted only with `--dry-run`. If any fact is missing, `drill-done` exits 3 and names the missing facts. `qlb retire cswap` rechecks this same evidence predicate before retirement.
+An active fire drill can finish with `qlb lifecycle drill-done` only after all four facts were recorded after the drill began: an injected `usage-5xx` failover, a rolled-back `qlb switch anthropic <account_id> --inject fail-step 8`, the injected `breaker-rows` refusal, and an undo hand-back plan. Record the last fact without changing credentials with `QLB_FAULT_INJECTION=1 qlb undo cswap --dry-run --record-drill`; `--record-drill` is accepted only with `--dry-run`. If any fact is missing, `drill-done` exits 3 and names the missing facts. `qlb retire cswap` rechecks this same evidence predicate before retirement. [Fire drill commands](#fire-drill-commands) covers how the drill starts and ends.
 
-Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto ready [--json]`.
+Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]`.
 
 ## `qlb auto ready`
 
@@ -178,6 +178,52 @@ The command reads `launchctl print gui/<uid>/com.modus.qlb-auto` and the `auto.a
 | `probe-failed` | `launchctl print` timed out, failed another way, printed more than one top-level pid, or ran as root; or, with `reason`, the record read at start was unreadable (`start-record-unreadable`) or malformed (`start-record-malformed`), so this run cannot tell a new tick from an old one | `1` |
 
 When the 180 seconds run out, the command reports the last state it observed. With `--json` it prints that state as one object, `{"state":"ready","pid":<P>,"tickAt":<ms>}` or `{"state":"loaded-unconfirmed","pid":<P or null>}`, `{"state":"unloaded"}` or `{"state":"probe-failed"}`, the last with `"reason"` when the start record failed. Without it, it prints `agent ready: pid <P>, ticked at <ISO time>`, `agent not ready: loaded-unconfirmed (pid <P>)` when launchd reports a pid, `agent not ready: probe-failed (<reason>)` when the start record failed, or `agent not ready: <state>`. The record read at start counts as missing only when the store file or the row is proven absent. If that read fails another way (for example `EACCES`) or the row is malformed, the command does not wait: it prints the reason and error to stderr, reports `probe-failed` with that reason, and exits `1`; run it again once the store is readable. A store that becomes unreadable during the wait stops it: the command prints the error to stderr, prints no state, and exits `1`. With `QLB_TEST_MODE=1` the command never calls `launchctl`: it prints `qlb auto ready: refused: exec-seam-required` to stderr and exits `3`. A usage error exits `2` (`usage: qlb auto ready [--json]`).
+
+## Fire drill commands
+
+`qlb auto drill-begin`, `qlb auto drill-abort` and `qlb lifecycle drill-done` start and end the cutover fire drill. Each holds `~/.qlb/locks/drill.lock` while it runs. When another drill command holds that lock, the command exits `3` with `drill-busy` at once, without calling `launchctl` or writing anything. Under the retirement fence each exits `3` with `retirement-in-progress`, also without calling `launchctl`. With `QLB_TEST_MODE=1` and no injected `launchctl`, each exits `3` with `exec-seam-required` and writes nothing.
+
+Each command ends by reporting the automatic agent's state, with the states and readiness rule of [`qlb auto ready`](#qlb-auto-ready). The command reads the start record just before its own `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.modus.qlb-auto.plist`, so a tick the old agent wrote earlier never counts. The exit status of `launchctl bootstrap` is ignored; only the agent's state decides. `agent-not-ready` means the agent did not become `ready` within 180 seconds; the JSON `agent` object names the state it reached: `loaded-unconfirmed`, `unloaded` or `probe-failed`.
+
+### `qlb auto drill-begin [--json]`
+
+Stops the agent and records the drill.
+
+1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when a drill is active (`drill-already-begun`), or when this cutover's drill is already done (`drill-already-done`).
+2. It runs `launchctl bootout gui/<uid>/com.modus.qlb-auto` and waits up to 60 seconds for `~/.qlb/locks/auto.lock` to be free.
+3. It checks that `launchctl print` reports the service unloaded (exit 113). A loaded service, or a probe that fails, refuses `agent-still-loaded`.
+4. In one transaction it records `drill_began_at` and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. It prints the lifecycle row (`--json`) or `auto drill began` and exits `0`. The agent stays stopped.
+
+When any step after the bootout refuses or throws, the command recovers. It releases `auto.lock`, waits until that lock is free or 75 seconds have passed since the bootout, bootstraps the agent, and waits for it:
+
+| After the bootout | Agent | `--json` output | Exit |
+|---|---|---|---|
+| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}` | `3` |
+| refused | not ready | `{"ok":false,"code":"agent-not-ready","refusal":"<refusal>","agent":{…}}` | `1` |
+| threw an error | ready | `{"ok":false,"code":"drill-begin-failed","error":"<redacted>","agent":{…}}` | `1` |
+| threw an error | not ready | `{"ok":false,"code":"agent-not-ready","error":"<redacted>","agent":{…}}` | `1` |
+
+### `qlb auto drill-abort --note "<why>" [--json]`
+
+Ends an active drill without its evidence and starts the agent again. Run it after a failed or interrupted drill, including a crash during `drill-begin`. `--note` is required: without it the command prints `usage: qlb auto drill-abort --note "<why>" [--json]` and exits `2`. It is admitted only in the `cutover` phase; otherwise it exits `3` with the refusal and no `launchctl` call.
+
+In one transaction it clears `drill_began_at`, restores `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt` to their values at `drill-begin` (deleting a key that was absent then), and appends an `aborted` record with the note to `drill.attempts`. With no active drill it changes nothing and reports `"aborted":false`, so a repeat is harmless. Either way it then bootstraps the agent and waits for it:
+
+- Ready: `{"ok":true,"aborted":<true|false>,"agent":{…}}`, exit `0`.
+- Not ready: `{"ok":false,"code":"agent-not-ready","aborted":<true|false>,"agent":{…}}`, exit `1`.
+- If the transaction fails, it writes nothing, still starts the agent, and exits `1` with `drill-abort-failed` (agent ready) or `agent-not-ready`, plus the redacted `error`.
+- If the store cannot be opened, admission is unknown, so it does not bootstrap. It looks at the agent once and exits `1` with `drill-abort-failed`, the redacted `error` and that state.
+
+### `qlb lifecycle drill-done [--json]`
+
+Finishes the active drill once its four facts are recorded since `drill-begin` (see [`qlb auto`](#qlb-auto)). In one transaction it records `drill_done_at`, appends a `done` record to `drill.attempts` and restores both breaker keys. It then bootstraps the agent and waits for it:
+
+- Ready: `{"ok":true,"row":{…},"agent":{…}}`, exit `0`.
+- Not ready: `{"ok":false,"code":"agent-not-ready","row":{…},"agent":{…}}`, exit `1`. The drill stays done (`row.drillDoneAt` is set); fix the agent and confirm with `qlb auto ready`.
+- A refusal exits `3`. It writes nothing and does not call `launchctl`, so a stopped agent stays stopped. `drill-not-active` means no drill is active: none began, it was aborted, or it is already done. To start the agent after a done drill, run `qlb auto drill-abort --note "<why>"`, which changes nothing else when no drill is active. `drill-rows-missing` names the facts still missing.
+- If the store cannot be opened or the transaction fails, it writes nothing and does not bootstrap. It looks at the agent once and exits `1` with `drill-done-failed`, the redacted `error` and that state.
+
+Each `drill.attempts` record is `{"lifecycleId","generation","beganAt","endedAt","outcome","note","factsPresent"}`. `outcome` is `aborted` or `done`, and `factsPresent` names the drill facts recorded since the drill began. If `drill.attempts` holds something that is not a JSON array, the next abort or done copies it to `drill.attempts.unreadable` and starts a new list, so the drill can still end.
 
 ## `qlb auto scope anthropic`
 

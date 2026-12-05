@@ -1,4 +1,7 @@
-import { acquireDrillLock, agentClock, autoAgentPlistPath, bootstrapAndObserve, describeAgent, launchctlExec, type AcquireFlock, type AgentControlDeps } from '../auto-agent-control';
+import {
+  agentClock, autoAgentPlistPath, bootstrapAndObserve, describeAgent, launchctlExec, observeAgentOnce, tryAcquireDrillLock,
+  type AcquireFlock, type AgentControlDeps,
+} from '../auto-agent-control';
 import { readClaudeVersion } from '../claude-version';
 import { productionTryAcquireLock } from '../cswap-agent';
 import { CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, closeLifecycle, markDrillDone, phase, type LifecycleResult } from '../lifecycle';
@@ -31,24 +34,32 @@ function drillRefusal(result: LifecycleResult): string {
     : `lifecycle drill refused: ${result.code}`;
 }
 
+function markDrillDoneInStore(dbPath: string, now: number): LifecycleResult {
+  const store = openStore(dbPath);
+  try { return markDrillDone(store, now); } finally { store.close(); }
+}
+
 async function drillDone(ctx: CommandContext, json: boolean, deps: LifecycleCommandDeps): Promise<number> {
   const exec = launchctlExec(ctx.env, deps.exec);
   if (!exec) {
     emit(ctx, json, { ok: false, code: 'exec-seam-required' }, 'lifecycle drill refused: exec-seam-required');
     return 3;
   }
-  const drillLock = await acquireDrillLock(ctx.home, deps.acquireFlock ?? productionTryAcquireLock);
+  const drillLock = await tryAcquireDrillLock(ctx.home, deps.acquireFlock ?? productionTryAcquireLock);
   if (drillLock === null) {
     emit(ctx, json, { ok: false, code: 'drill-busy' }, 'lifecycle drill refused: drill-busy');
     return 3;
   }
   try {
     const clock = agentClock(deps);
-    const store = openStore(ctx.config.dbPath);
     let result: LifecycleResult;
     try {
-      result = markDrillDone(store, clock.now());
-    } finally { store.close(); }
+      result = markDrillDoneInStore(ctx.config.dbPath, clock.now());
+    } catch (error) {
+      const failure = { ok: false, code: 'drill-done-failed', error: redactError(error, ctx.knownSecrets()), agent: observeAgentOnce(exec, ctx.config.dbPath, clock) };
+      emit(ctx, json, failure, `lifecycle drill-done-failed: ${failure.error}; ${describeAgent(failure.agent)}`);
+      return 1;
+    }
     if (!result.ok) {
       emit(ctx, json, result, drillRefusal(result));
       return 3;

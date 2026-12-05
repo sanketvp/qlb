@@ -563,12 +563,12 @@ export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRo
 }
 
 const DRILL_FACTS = ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'] as const;
-/** Each breaker key the drill disturbs, beside the key holding its value at begin as JSON (`null` when absent). */
 const DRILL_BREAKER_KEYS = [
-  ['auto.anthropic.suspendedUntil', 'drill.preSuspendedUntil'],
-  ['auto.anthropic.lastResumeAt', 'drill.preLastResumeAt'],
+  { live: 'auto.anthropic.suspendedUntil', atBegin: 'drill.preSuspendedUntil' },
+  { live: 'auto.anthropic.lastResumeAt', atBegin: 'drill.preLastResumeAt' },
 ] as const;
 const DRILL_ATTEMPTS_KEY = 'drill.attempts';
+const DRILL_ATTEMPTS_UNREADABLE_KEY = 'drill.attempts.unreadable';
 
 export interface DrillAttempt {
   lifecycleId: number;
@@ -589,33 +589,42 @@ function deleteConfigValue(db: DatabaseSync, key: string): void {
 }
 
 function captureBreakerState(db: DatabaseSync): void {
-  for (const [live, before] of DRILL_BREAKER_KEYS) setConfigValue(db, before, JSON.stringify(configValue(db, live)));
+  for (const { live, atBegin } of DRILL_BREAKER_KEYS) setConfigValue(db, atBegin, JSON.stringify(configValue(db, live)));
 }
 
-function parseCaptured(raw: string | null): { value: string | null } | undefined {
-  if (raw === null) return undefined;
+type BreakerCapture = { kind: 'not-captured' } | { kind: 'unreadable' } | { kind: 'captured'; value: string | null };
+
+function readCapture(raw: string | null): BreakerCapture {
+  if (raw === null) return { kind: 'not-captured' };
   try {
     const value: unknown = JSON.parse(raw);
-    return value === null || typeof value === 'string' ? { value } : undefined;
-  } catch { return undefined; }
+    return value === null || typeof value === 'string' ? { kind: 'captured', value } : { kind: 'unreadable' };
+  } catch { return { kind: 'unreadable' }; }
 }
 
-/** A key with no readable capture was never recorded at begin, so it is left as it is. */
 function restoreBreakerState(db: DatabaseSync): void {
-  for (const [live, before] of DRILL_BREAKER_KEYS) {
-    const captured = parseCaptured(configValue(db, before));
-    deleteConfigValue(db, before);
-    if (captured === undefined) continue;
-    if (captured.value === null) deleteConfigValue(db, live);
-    else setConfigValue(db, live, captured.value);
+  for (const { live, atBegin } of DRILL_BREAKER_KEYS) {
+    const capture = readCapture(configValue(db, atBegin));
+    deleteConfigValue(db, atBegin);
+    if (capture.kind !== 'captured') continue;
+    if (capture.value === null) deleteConfigValue(db, live);
+    else setConfigValue(db, live, capture.value);
   }
+}
+
+function readDrillAttempts(raw: string | null): unknown[] | undefined {
+  if (raw === null) return [];
+  try {
+    const history: unknown = JSON.parse(raw);
+    return Array.isArray(history) ? history : undefined;
+  } catch { return undefined; }
 }
 
 function appendDrillAttempt(db: DatabaseSync, attempt: DrillAttempt): void {
   const raw = configValue(db, DRILL_ATTEMPTS_KEY);
-  const history: unknown = raw === null ? [] : JSON.parse(raw);
-  if (!Array.isArray(history)) throw new Error(`${DRILL_ATTEMPTS_KEY} is not a JSON array`);
-  setConfigValue(db, DRILL_ATTEMPTS_KEY, JSON.stringify([...history, attempt]));
+  const history = readDrillAttempts(raw);
+  if (history === undefined) setConfigValue(db, DRILL_ATTEMPTS_UNREADABLE_KEY, raw!);
+  setConfigValue(db, DRILL_ATTEMPTS_KEY, JSON.stringify([...(history ?? []), attempt]));
 }
 
 function endDrillAttempt(
@@ -668,7 +677,8 @@ export function markDrillDone(store: Store, now: number = Date.now()): Lifecycle
     const admission = assertAdmittedInConnection(db, 'lifecycle-drill-done');
     if (!admission.ok) return admission;
     const current = admission.row!;
-    const drill = drillRowsPresent(db, current.drillBeganAt ?? current.cutoverAt ?? now, now);
+    if (!drillActive(current)) return { ok: false, code: 'drill-not-active', row: current };
+    const drill = drillRowsPresent(db, current.drillBeganAt!, now);
     if (!drill.ok) return { ok: false, code: 'drill-rows-missing', missing: drill.missing, row: current };
     const changed = db.prepare('UPDATE lifecycle SET drill_done_at = ? WHERE id = ? AND state = ?').run(now, current.id, current.state).changes;
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
@@ -677,7 +687,6 @@ export function markDrillDone(store: Store, now: number = Date.now()): Lifecycle
   });
 }
 
-/** Ends an active drill as aborted; with none, it changes nothing, so a repeat is harmless. */
 export function abortDrill(store: Store, note: string, now: number = Date.now()): LifecycleResult & { aborted: boolean } {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;

@@ -13,6 +13,7 @@ import {
 } from './ac41-writer-scenarios';
 
 const REDACTED = '[redacted]';
+const AC41_INVENTORY_ROWS = 24;
 
 function fingerprint(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
@@ -519,8 +520,6 @@ describe('AC41 writer sweep', () => {
   });
 
   it('sweep: no fixture secret survives in any writer', async (t) => {
-    // Every inventory row runs as one named subtest; the parent checks at the end
-    // that all 24 AC41 inventory rows ran (HP-H3-12D completeness).
     const covered: number[] = [];
     const sweepRow = async (title: string, fn: () => Promise<void>): Promise<void> => {
       covered.push(Number(/^row (\d+) /.exec(title)?.[1]));
@@ -779,7 +778,7 @@ describe('AC41 writer sweep', () => {
       assertClean(artifacts);
     });
 
-    assert.deepEqual([...covered].sort((left, right) => left - right), Array.from({ length: 24 }, (_, index) => index + 1));
+    assert.deepEqual([...covered].sort((left, right) => left - right), Array.from({ length: AC41_INVENTORY_ROWS }, (_, index) => index + 1));
   });
 });
 

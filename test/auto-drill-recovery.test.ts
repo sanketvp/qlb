@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -51,11 +51,6 @@ function sql(dbPath: string, statement: string, ...values: Array<string | number
   } finally { db.close(); }
 }
 
-/**
- * One launchd user domain and its `com.modus.qlb-auto` agent, on fake clocks.
- * The agent holds `auto.lock` while it lives and writes a loop tick a second
- * after it starts, then every 60 s, to the real store file.
- */
 class Machine {
   wall = WALL0;
   mono = 0;
@@ -278,6 +273,13 @@ async function begun(f: Fixture): Promise<void> {
 
 const fresh = fixture;
 
+function assertDrillLockHeldThroughObservation(f: Fixture): void {
+  const events = f.machine.events;
+  const released = events.lastIndexOf('release drill.lock');
+  assert.ok(events.lastIndexOf('acquire drill.lock') < events.lastIndexOf('bootstrap'), events.join(','));
+  assert.ok(released > events.lastIndexOf('bootstrap') && released > events.lastIndexOf('print'), events.join(','));
+}
+
 function resetCalls(f: Fixture): void {
   f.machine.calls.length = 0;
   f.machine.events.length = 0;
@@ -378,6 +380,7 @@ describe('T2b drill commands end in an observed agent state', () => {
       assert.equal(out.agent.state, 'ready');
       assert.equal(f.machine.count('bootstrap'), 1);
       assert.equal(row(f).drillBeganAt, null);
+      assertDrillLockHeldThroughObservation(f);
     } finally { f.cleanup(); }
   });
 
@@ -452,6 +455,7 @@ describe('T2b drill commands end in an observed agent state', () => {
       assert.equal(lastJson(f).code, 'agent-not-ready');
       assert.equal(lastJson(f).agent.state, 'loaded-unconfirmed');
       assert.equal(lastJson(f).agent.pid, FIRST_PID);
+      assertDrillLockHeldThroughObservation(f);
 
       await begun(f);
       recordDrillFacts(f, f.machine.wall);
@@ -461,6 +465,7 @@ describe('T2b drill commands end in an observed agent state', () => {
       assert.equal(out.agent.state, 'loaded-unconfirmed');
       assert.equal(typeof out.row.drillDoneAt, 'number');
       assert.equal(row(f).drillDoneAt, out.row.drillDoneAt);
+      assertDrillLockHeldThroughObservation(f);
     } finally { f.cleanup(); }
   });
 
@@ -483,6 +488,71 @@ describe('T2b drill commands end in an observed agent state', () => {
         ['done', ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run']],
       ]);
       assert.doesNotMatch([...f.stdout, ...f.stderr].join('\n'), /database is locked/);
+      assertDrillLockHeldThroughObservation(f);
+    } finally { f.cleanup(); }
+  });
+
+  it('test 9c: drill-done with no active drill, after a done or an abort, refuses drill-not-active and makes no launchctl call', async () => {
+    const f = fresh();
+    try {
+      await begun(f);
+      recordDrillFacts(f, f.machine.wall);
+      assert.equal(await done(f), 0, f.stderr.join('\n'));
+      const doneAt = row(f).drillDoneAt;
+      await f.machine.sleep(MINUTE);
+      resetCalls(f);
+      assert.equal(await done(f), 3);
+      assert.equal(lastJson(f).code, 'drill-not-active');
+      assert.deepEqual(f.machine.calls, []);
+      assert.equal(row(f).drillDoneAt, doneAt);
+      assert.deepEqual(attempts(f).map((attempt) => attempt.outcome), ['done']);
+
+      const g = fresh();
+      try {
+        await begun(g);
+        recordDrillFacts(g, g.machine.wall);
+        assert.equal(await abort(g), 0, g.stderr.join('\n'));
+        resetCalls(g);
+        assert.equal(await done(g), 3);
+        assert.equal(lastJson(g).code, 'drill-not-active');
+        assert.deepEqual(g.machine.calls, []);
+        assert.equal(row(g).drillDoneAt, null);
+        assert.deepEqual(attempts(g).map((attempt) => attempt.outcome), ['aborted']);
+      } finally { g.cleanup(); }
+    } finally { f.cleanup(); }
+  });
+
+  it('test 9d: a store that cannot be opened, or a drill-done that throws, reports the agent as it stands and never bootstraps', async () => {
+    const f = fresh();
+    try {
+      await begun(f);
+      const unopenable = join(f.root, 'not-a-store');
+      mkdirSync(unopenable);
+      const ctx: CommandContext = { ...f.ctx, config: { ...f.ctx.config, dbPath: unopenable } };
+      resetCalls(f);
+      assert.equal(await runAutoCommand(['drill-abort', '--note', 'x', '--json'], ctx, f.deps()), 1);
+      const aborted = lastJson(f);
+      assert.equal(aborted.code, 'drill-abort-failed');
+      assert.equal(typeof aborted.error, 'string');
+      assert.equal(aborted.agent.state, 'probe-failed');
+      const lifecycle = createLifecycleCommand({ exec: f.machine.exec, acquireFlock: f.machine.acquireFlock, now: () => f.machine.wall, monotonicNow: () => f.machine.mono, sleep: f.machine.sleep });
+      assert.equal(await lifecycle.execute!(['drill-done', '--json'], ctx), 1);
+      assert.equal(lastJson(f).code, 'drill-done-failed');
+      assert.equal(lastJson(f).agent.state, 'probe-failed');
+      assert.equal(f.machine.count('bootstrap'), 0);
+
+      recordDrillFacts(f, f.machine.wall);
+      sql(f.dbPath, "CREATE TRIGGER drill_done_fails BEFORE UPDATE OF drill_done_at ON lifecycle BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+      resetCalls(f);
+      assert.equal(await lifecycle.execute!(['drill-done', '--json'], f.ctx), 1);
+      const failed = lastJson(f);
+      assert.equal(failed.code, 'drill-done-failed');
+      assert.match(failed.error, /disk I\/O error/);
+      assert.deepEqual(failed.agent, { state: 'unloaded' });
+      assert.equal(f.machine.count('bootstrap'), 0);
+      assert.equal(row(f).drillDoneAt, null);
+      assert.equal(row(f).drillBeganAt, WALL0);
+      assert.ok(!f.machine.locks.has(f.machine.drillLock));
     } finally { f.cleanup(); }
   });
 
@@ -641,6 +711,17 @@ describe('T2b drill commands end in an observed agent state', () => {
       assert.match(out.error, /EEXIST|ENOTDIR/);
       assert.equal(f.machine.count('bootstrap'), 1);
       assert.equal(row(f).drillBeganAt, null);
+    } finally { f.cleanup(); }
+  });
+
+  it('test 19b: a throw after the drill is marked never bootstraps over the active drill', async () => {
+    const f = fresh();
+    const ctx: CommandContext = { ...f.ctx, stdout: () => { throw new Error('stdout closed'); } };
+    try {
+      await assert.rejects(runAutoCommand(['drill-begin', '--json'], ctx, f.deps()), /stdout closed/);
+      assert.equal(f.machine.count('bootstrap'), 0);
+      assert.equal(row(f).drillBeganAt, WALL0);
+      assert.ok(!f.machine.locks.has(f.machine.drillLock));
     } finally { f.cleanup(); }
   });
 

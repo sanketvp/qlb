@@ -4,8 +4,8 @@ import { dirname, join } from 'node:path';
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 
 import {
-  acquireDrillLock, agentClock, agentObserver, autoAgentPlistPath, autoLockPath, bootoutAutoAgent, bootstrapAndObserve, describeAgent,
-  launchctlExec, probeAutoService, readStartRecord, waitForAgentReady,
+  agentClock, agentObserver, autoAgentPlistPath, autoLockPath, bootoutAutoAgent, bootstrapAndObserve, describeAgent,
+  launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
   type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
@@ -276,7 +276,6 @@ function refuse(ctx: CommandContext, name: string, json: boolean, code: string):
   return 3;
 }
 
-/** Bootout through mark; the auto-lock lease is released on every exit, before any recovery. */
 async function stopAgentAndMark(ctx: CommandContext, store: Store, exec: LaunchctlExec, deps: AutoCommandDeps, clock: AgentClock): Promise<LifecycleResult> {
   const bootout = bootoutAutoAgent(exec);
   if (!bootout.ok) return { ok: false, code: bootout.code };
@@ -300,7 +299,7 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   const json = args[0] === '--json';
   const exec = launchctlExec(ctx.env, deps.exec);
   if (!exec) return refuse(ctx, 'drill-begin', json, 'exec-seam-required');
-  const drillLock = await acquireDrillLock(ctx.home, deps.acquireFlock);
+  const drillLock = await tryAcquireDrillLock(ctx.home, deps.acquireFlock);
   if (drillLock === null) return refuse(ctx, 'drill-begin', json, 'drill-busy');
   try {
     const store = openStore(ctx.config.dbPath);
@@ -312,17 +311,17 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
 
       const clock = agentClock(deps);
       const bootoutAt = clock.monotonicNow();
-      let failure: { code: string } | { error: unknown };
+      let marked: LifecycleResult | { thrown: unknown };
       try {
-        const marked = await stopAgentAndMark(ctx, store, exec, deps, clock);
-        if (marked.ok) {
-          ctx.stdout(json ? JSON.stringify(marked.row) : 'auto drill began');
-          return 0;
-        }
-        failure = { code: marked.code ?? 'not-admitted' };
+        marked = await stopAgentAndMark(ctx, store, exec, deps, clock);
       } catch (error) {
-        failure = { error };
+        marked = { thrown: error };
       }
+      if ('ok' in marked && marked.ok) {
+        ctx.stdout(json ? JSON.stringify(marked.row) : 'auto drill began');
+        return 0;
+      }
+      const failure = 'thrown' in marked ? { error: marked.thrown } : { code: marked.code ?? 'not-admitted' };
       const settled = await waitForAutoLock(autoLockPath(ctx.home), bootoutAt + AUTO_LOCK_SETTLE_MS, deps.acquireFlock, clock);
       await settled?.();
       const agent = await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
@@ -367,33 +366,45 @@ async function drillAbort(ctx: CommandContext, args: string[], deps: AutoCommand
   const { json } = options;
   const exec = launchctlExec(ctx.env, deps.exec);
   if (!exec) return refuse(ctx, 'drill-abort', json, 'exec-seam-required');
-  const drillLock = await acquireDrillLock(ctx.home, deps.acquireFlock);
+  const drillLock = await tryAcquireDrillLock(ctx.home, deps.acquireFlock);
   if (drillLock === null) return refuse(ctx, 'drill-abort', json, 'drill-busy');
   try {
     const clock = agentClock(deps);
-    const store = openStore(ctx.config.dbPath);
-    let outcome: { aborted: boolean } | { error: unknown };
-    try {
-      const result = abortDrill(store, options.note, clock.now());
-      if (!result.ok) return refuse(ctx, 'drill-abort', json, result.code ?? 'not-admitted');
-      outcome = { aborted: result.aborted };
-    } catch (error) {
-      outcome = { error };
-    } finally {
-      store.close();
-    }
-    const agent = await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
+    const outcome = abortInStore(ctx.config.dbPath, options.note, clock.now());
+    if ('refusal' in outcome) return refuse(ctx, 'drill-abort', json, outcome.refusal);
+    const agent = 'error' in outcome && !outcome.storeOpened
+      ? observeAgentOnce(exec, ctx.config.dbPath, clock)
+      : await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
     return reportDrillAbort(ctx, json, outcome, agent);
   } finally {
     await drillLock();
   }
 }
 
-function reportDrillAbort(ctx: CommandContext, json: boolean, outcome: { aborted: boolean } | { error: unknown }, agent: AgentState): number {
+type AbortOutcome = { refusal: string } | { aborted: boolean } | { error: unknown; storeOpened: boolean };
+
+function abortInStore(dbPath: string, note: string, now: number): AbortOutcome {
+  let store: Store;
+  try {
+    store = openStore(dbPath);
+  } catch (error) {
+    return { error, storeOpened: false };
+  }
+  try {
+    const result = abortDrill(store, note, now);
+    return result.ok ? { aborted: result.aborted } : { refusal: result.code ?? 'not-admitted' };
+  } catch (error) {
+    return { error, storeOpened: true };
+  } finally {
+    store.close();
+  }
+}
+
+function reportDrillAbort(ctx: CommandContext, json: boolean, outcome: Exclude<AbortOutcome, { refusal: string }>, agent: AgentState): number {
   const ready = agent.state === 'ready';
   if ('error' in outcome) {
     const error = redactError(outcome.error, ctx.knownSecrets());
-    const code = ready ? 'drill-abort-failed' : 'agent-not-ready';
+    const code = outcome.storeOpened && !ready ? 'agent-not-ready' : 'drill-abort-failed';
     if (json) ctx.stdout(JSON.stringify({ ok: false, code, aborted: false, error, agent }));
     else ctx.stderr(`qlb auto drill-abort: ${code}: ${error}; ${describeAgent(agent)}`);
     return 1;

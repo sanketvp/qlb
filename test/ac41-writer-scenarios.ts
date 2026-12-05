@@ -536,6 +536,7 @@ export async function runLifecycleDrillDone(): Promise<ScenarioArtifacts> {
     const dbPath = join(home, 'qlb.db');
     const store = cutoverStore(dbPath);
     try {
+      if (!markDrillBegan(store, 22).ok) throw new Error('drill-begin refused in the row 19 fixture');
       store.recordSwitch({ ts: 25, provider: 'anthropic', toAccount: 'ac41', trigger: 'failover', outcome: 'refused', injected: true, detail: AC41_BODY, error: AC41_BODY });
     } finally { store.close(); }
     const { ctx, take } = commandContext(home, dbPath);
@@ -549,10 +550,6 @@ export async function runLifecycleDrillDone(): Promise<ScenarioArtifacts> {
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
-/**
- * Row 24: `qlb auto drill-abort` (text and --json) whose bootstrap and probe fail with the body,
- * and `qlb auto drill-begin` whose `markDrillBegan` throws a SQLite error carrying the body.
- */
 export async function runAutoDrillAbortBeginFailure(): Promise<ScenarioArtifacts> {
   const home = root('drill-abort');
   try {
