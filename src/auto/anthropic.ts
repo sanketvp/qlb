@@ -1,6 +1,7 @@
 // Scheduled Claude usage collection for the automatic-switch loop.
 
 import {
+  expiredClaudeLogin,
   extractAccessToken,
   isOAuthTokenExpired,
   parseCredentialBlob,
@@ -8,7 +9,7 @@ import {
   type ParsedUsageResponse,
 } from '../anthropic-oauth';
 import { isWipedOauthBlob } from '../cc-classify';
-import { CLAUDE_LOGIN_EXPIRED_KEY, expiredClaudeLogin, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from '../claude-login-expiry';
+import { CLAUDE_LOGIN_EXPIRED_KEY, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from '../claude-login-expiry';
 import { consumeClaudeSlotOrStash, type ConsumeGateDeps, type StashAdoption } from '../cc-consume';
 import {
   cacheProfileVerdict,

@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
   credentialFingerprint,
+  expiredClaudeLogin,
   needsFreshenBeforeSwitch,
   parseCredentialBlob,
   type JsonObject,
@@ -56,7 +57,7 @@ import { injectionDetail } from './fault-injection';
 import { isSuccessor, lineageOrder } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
-import { CLAUDE_RELOGIN_STEP, expiredClaudeLogin } from './claude-login-expiry';
+import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
 import { CLAUDE_WIPED_EPISODE_KEY, type Store } from './store';
 
 export type ClaudeSwitchPreconditionReason =
