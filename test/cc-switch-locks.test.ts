@@ -14,6 +14,7 @@ import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { MockKeychain } from '../src/keychain';
 import { openStore } from '../src/store';
 import { credential as buildCredential, twoSlotFixture } from '../test-support/claude-fixtures';
+import { recordTimerWaits } from '../test-support/timer-waits';
 
 const SLOT_NOW = 1_000_000;
 const ACCOUNT = 'fixture-user';
@@ -96,13 +97,6 @@ function waitClock(): LockClock {
   };
 }
 
-/** Routes the switch's credential locks through `clock`. */
-function lockClock(deps: ClaudeSwitchDeps): LockClock {
-  const clock = waitClock();
-  deps.locks = { ...deps.locks, credential: (options, fn) => withClaudeCredentialLocks({ ...options, clock }, fn) };
-  return clock;
-}
-
 function stale(path: string, ageMs: number): void {
   mkdirSync(path, { recursive: true });
   const timestamp = new Date(Date.now() - ageMs);
@@ -121,7 +115,8 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
       stale(subject.lockPaths.oauthRefreshLockDir, 30_000);
       const liveBefore = fingerprint(await subject.backend.get(subject.paths.keychainService, ACCOUNT));
       const configBefore = fingerprint(readFileSync(subject.paths.globalConfigPath, 'utf8'));
-      const clock = lockClock(subject.deps);
+      const clock = waitClock();
+      subject.deps.locks = { credential: (options, fn) => withClaudeCredentialLocks({ ...options, clock }, fn) };
       const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
       const elapsed = clock.now();
 
@@ -141,12 +136,17 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
     const subject = await switchFixture();
     try {
       stale(subject.lockPaths.oauthRefreshLockDir, 61_000);
-      const clock = lockClock(subject.deps);
-      const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
-      const elapsed = clock.now();
+      const waits = recordTimerWaits();
+      let result;
+      try {
+        result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
+      } finally {
+        waits.restore();
+      }
+      const waited = waits.waitedMs();
 
       assert.equal(result.outcome, 'ok');
-      assert.ok(elapsed < 2_000, `stale credential-lock takeover took ${elapsed.toFixed(0)}ms, expected under 2 s`);
+      assert.ok(waited < 2_000, `stale credential-lock takeover waited ${waited}ms, expected under 2 s`);
       assert.equal(existsSync(`${subject.lockPaths.oauthRefreshLockDir}${TAKEOVER_SUFFIX}`), false);
     } finally {
       subject.store.close();
@@ -178,7 +178,9 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
     let mostInside = 0;
     let waiterAcquired = false;
     let switchAcquired = false;
+    const switchWaits = recordTimerWaits(() => contender.getStore() === 'switch');
     t.after(async () => {
+      switchWaits.restore();
       releaseSwitch?.();
       releaseWaiterAfterRetake?.();
       releaseBothStaleStats?.();
@@ -234,7 +236,6 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
         return originalRmdir(...args);
       };
 
-      const clock = lockClock(subject.deps);
       switchRun = contender.run('switch', () => switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' }));
       waiterRun = contender.run('waiter', () => withClaudeCredentialLocks(
         { configDir: subject.paths.configHome, env: subject.env, clock: waitClock() },
@@ -253,12 +254,12 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
         () => { throw new Error('waiter settled before switch reached step 4'); },
         () => { throw new Error('waiter settled before switch reached step 4: rejected'); },
       )]);
-      const elapsed = clock.now();
+      const waited = switchWaits.waitedMs();
 
       assert.equal(staleStats, 2, 'both contenders must observe the stale lock before takeover');
       assert.equal(staleLockRemovals, 1, 'exactly one stale lock removal is allowed');
       assert.equal(switchAcquired, true);
-      assert.ok(elapsed < 2_000, `stale credential-lock takeover took ${elapsed.toFixed(0)}ms, expected under 2 s`);
+      assert.ok(waited < 2_000, `stale credential-lock takeover waited ${waited}ms, expected under 2 s`);
       releaseSwitch();
       const [result] = await Promise.all([switchRun, waiterRun]);
       assert.equal(result.outcome, 'ok');
@@ -278,12 +279,17 @@ describe('Claude switch credential lock timing (K5-7 / AC3)', () => {
     try {
       stale(subject.lockPaths.oauthRefreshLockDir, 61_000);
       stale(`${subject.lockPaths.oauthRefreshLockDir}${TAKEOVER_SUFFIX}`, 5_001);
-      const clock = lockClock(subject.deps);
-      const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
-      const elapsed = clock.now();
+      const waits = recordTimerWaits();
+      let result;
+      try {
+        result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
+      } finally {
+        waits.restore();
+      }
+      const waited = waits.waitedMs();
 
       assert.equal(result.outcome, 'ok');
-      assert.ok(elapsed < 2_000, `stale takeover-dir reclaim took ${elapsed.toFixed(0)}ms, expected under 2 s`);
+      assert.ok(waited < 2_000, `stale takeover-dir reclaim waited ${waited}ms, expected under 2 s`);
       assert.equal(existsSync(`${subject.lockPaths.oauthRefreshLockDir}${TAKEOVER_SUFFIX}`), false);
     } finally {
       subject.store.close();
