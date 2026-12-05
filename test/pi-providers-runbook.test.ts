@@ -597,7 +597,7 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
     const order = ['Destination Keychain item', 'Step 1: Native turn', 'Step 2: Drain', 'Step 3: Stage'].map((heading) => text.indexOf(`### ${heading}\n`));
     assert.ok(order[0]! >= 0);
     assert.deepEqual([...order].sort((a, b) => a - b), order);
-    assert.doesNotMatch(text, /\brepeat steps\b|\bsteps? \d[^.\n]*\bagain\b/i, 'a retry never jumps straight back to a numbered step');
+    assert.doesNotMatch(text, /\b(?:repeat|re-?run|run) steps? \d|\bsteps? \d(?:, \d)*(?: and \d)? again\b/i, 'a retry never jumps straight back to a numbered step');
     assert.equal((text.match(/repeat from the \[destination check\]\(#destination-keychain-item\)/g) ?? []).length, 2, 'the expired-token and commit-drift retries');
     assert.doesNotMatch(text, /keychainDisposition|spare|old copy/i, 'a kept item is never described as safe to replace');
   });
