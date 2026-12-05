@@ -15,6 +15,8 @@ import {
   type ExecFileSyncFn,
 } from '../src/credential-backends';
 
+delete process.env.SECRET_SERVICE_BUS_NAME;
+
 const FAKE_SECRET_TOOL = `#!/bin/sh
 [ "$1" = search ] && : > "$FAKE_STATE/searched"
 case "$FAKE_SECRET_TOOL_MODE:$1" in
