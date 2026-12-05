@@ -299,23 +299,20 @@ describe('qlb undo cswap --dry-run', () => {
     }
   });
 
-  it('a qlb-add slot is refused by name', async () => {
+  it('a qlb-add slot whose stored oauthAccount does not name it is refused before credential reads', async () => {
     const f = fixture();
     try {
       addSlot(f, { accountId: 'account-added', number: 2, email: 'added@example.test', refresh: 'refresh-added', source: 'qlb-add', active: true });
       addSlot(f, { accountId: 'account-added-too', number: 3, email: 'also-added@example.test', refresh: 'refresh-added-too', source: 'qlb-add' });
 
       assert.equal(await runUndoCswapCommand(['--dry-run'], context(f), { keychain: f.keychain, backupDir: f.backup }), 3);
-      assert.deepEqual(f.output, ['ERR:qlb undo cswap: refused: qlb-add slots 2 (added@example.test), 3 (also-added@example.test)']);
+      assert.deepEqual(f.output, ['ERR:qlb undo cswap: refused: qlb-add-identity-mismatch slot 2 (added@example.test)']);
       f.output.length = 0;
       assert.equal(await dryRun(f), 3);
       assert.deepEqual(JSON.parse(f.output[0]!), {
         dryRun: true,
-        refused: 'qlb-add-slot',
-        slots: [
-          { accountNumber: 2, email: 'added@example.test' },
-          { accountNumber: 3, email: 'also-added@example.test' },
-        ],
+        refused: 'qlb-add-identity-mismatch',
+        slots: [{ accountNumber: 2, email: 'added@example.test' }],
       });
       assert.equal(f.keychain.reads.length, 0, 'a refused qlb-add slot must not read credentials');
     } finally {
@@ -1806,7 +1803,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', source: 'qlb-add', active: true });
       assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
-        name: 'undo:lineage-match', level: 'FAIL', message: 'refused: qlb-add-slot',
+        name: 'undo:lineage-match', level: 'FAIL', message: 'refused: qlb-add-identity-mismatch',
       });
     } finally { close(f); }
   });

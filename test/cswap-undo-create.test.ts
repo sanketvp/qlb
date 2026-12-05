@@ -509,6 +509,8 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
         assert.equal(await resume(f, { plan: async () => planWith(f, qlbAdd(conflict.writes)) }), 3, `${conflict.name}: ${f.output.join('\n')}`);
         assert.deepEqual(JSON.parse(f.output.at(-1)!), {
           dryRun: false, refused: conflict.refused, slots: [{ accountNumber: Q.number, email: Q.email }],
+          conflictPath: conflict.refused === 'qlb-add-config-conflict' ? configPath(f) : f.sequencePath,
+          nextStep: 'qlb undo cswap --resume',
         }, conflict.name);
         assert.deepEqual(f.keychain.writes.filter(({ service }) => service === 'claude-swap'), [], conflict.name);
         assert.equal(await f.keychain.get('claude-swap', Q_ITEM).catch(() => null), item, conflict.name);
@@ -540,6 +542,8 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
         assert.equal(await resume(f, { resyncActive: async () => race.inject(f) }), 3, f.output.join('\n'));
         assert.deepEqual(JSON.parse(f.output.at(-1)!), {
           dryRun: false, refused: race.refused, slots: [{ accountNumber: Q.number, email: Q.email }],
+          conflictPath: race.refused === 'qlb-add-config-conflict' ? configPath(f) : f.sequencePath,
+          nextStep: 'qlb undo cswap --resume',
         });
         race.kept(f);
         assert.equal(sequenceOf(f).activeAccountNumber, A.number);
