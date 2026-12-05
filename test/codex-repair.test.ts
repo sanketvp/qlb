@@ -413,7 +413,8 @@ describe('qlb codex repair never reinstalls a login QLB already moved past (SAN-
       assert.equal(await h.run([S], live(login('new'))), 0);
       assert.equal(slotRow(h)!.fingerprint, fp('new'));
       damage(h, undefined);
-      await assertRefusedUnchanged(h, 'g', 'G after a restore to a new login');
+      // F's spend row is pruned and F is no ancestor of the new head; only its edge F→G proves it spent.
+      await assertRefusedUnchanged(h, 'head', 'F after a restore to a new login');
     } finally { h.close(); }
   });
 
