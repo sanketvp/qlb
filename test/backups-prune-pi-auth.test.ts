@@ -144,15 +144,19 @@ describe('qlb backups prune: Pi auth copies', () => {
     assert.equal(reasons(json.piAuth).get(absent[1]), 'only-copy');
   });
 
-  it('prunes an old copy when a copy kept for another reason holds the same login', async () => {
+  it('keeps the last stable copy of a login even when a copy migrate rewrites also holds it', async () => {
     const fx = fixture();
     const old = copy(fx, { refresh: 'shared', days: 90 });
     const recent = copy(fx, { refresh: 'shared', days: 3 });
+    const configured = copy(fx, { authPath: fx.piAuthJsonPath, refresh: 'shared', days: 300 });
 
     const { json } = await prune(fx);
 
-    assert.deepEqual(json.piAuth.pruned.map(({ path }) => path), [old]);
+    assert.deepEqual(json.piAuth.pruned, []);
+    assert.equal(reasons(json.piAuth).get(old), 'only-copy');
     assert.equal(reasons(json.piAuth).get(recent), 'recent');
+    assert.equal(reasons(json.piAuth).get(configured), 'rollback-path');
+    assert.equal(exists(fx, old), true);
   });
 
   it('keeps copies under 30 days old and copies dated in the future', async () => {
