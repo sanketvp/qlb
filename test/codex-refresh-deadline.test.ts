@@ -1,6 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { pbkdf2, pbkdf2Sync } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type RequestListener } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -10,7 +11,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { createServer as createTlsServer } from 'node:tls';
-import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
+import { brotliCompressSync, constants as zlibConstants, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 
 import { codexRefreshHoldCheck } from '../src/checks/codex-refresh-hold';
 import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
@@ -663,16 +664,28 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
       }
 
       const grant = Buffer.from(GRANT);
+      const gzipLayers = (raw: Buffer, layers: number) => Array.from({ length: layers }).reduce<Buffer>((body) => gzipSync(body), raw);
+      // A non-final stored block whose length's low byte is 0x9c, so the raw stream opens with the zlib header bytes 78 9c.
+      const rawDeflateOpeningLikeZlib = (raw: Buffer) => {
+        const padded = Buffer.concat([raw, Buffer.alloc(0x9c, ' ')]);
+        const rest = padded.subarray(0x9c);
+        return Buffer.concat([
+          Buffer.from([0x78, 0x9c, 0x00, 0x63, 0xff]), padded.subarray(0, 0x9c),
+          Buffer.from([0x01, rest.length & 0xff, rest.length >> 8, ~rest.length & 0xff, (~rest.length >> 8) & 0xff]), rest,
+        ]);
+      };
       const encodings: readonly (readonly [string, string | readonly string[], (raw: Buffer) => Buffer])[] = [
         ['gzip', 'gzip', (raw) => gzipSync(raw)],
         ['x-gzip', 'x-gzip', (raw) => gzipSync(raw)],
         ['upper-case GZIP', 'GZIP', (raw) => gzipSync(raw)],
         ['zlib deflate', 'deflate', (raw) => deflateSync(raw)],
         ['raw deflate', 'deflate', (raw) => deflateRawSync(raw)],
+        ['raw deflate that opens with the zlib header bytes 78 9c', 'deflate', rawDeflateOpeningLikeZlib],
         ['br', 'br', (raw) => brotliCompressSync(raw)],
         ['identity', 'identity', (raw) => raw],
         ['deflate then gzip', 'deflate, gzip', (raw) => gzipSync(deflateSync(raw))],
         ['deflate then br on two header lines', ['deflate', 'br'], (raw) => brotliCompressSync(deflateSync(raw))],
+        ['four gzip layers', 'gzip, gzip, gzip, gzip', (raw) => gzipLayers(raw, 4)],
       ];
       for (const [label, encoding, encode] of encodings) {
         it(`a 200 grant encoded as ${label} is refreshed and saved after one identity-only POST`, async () => {
@@ -717,6 +730,11 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
         ['a 200 with an unknown encoding after gzip', 200, 'gzip, snappy', gzipSync(grant)],
         ['a 200 that decodes past the size cap', 200, 'gzip', gzipSync(Buffer.concat([grant, Buffer.alloc(16 * 1024 * 1024, ' ')]))],
         ['a 400 that decodes past the size cap', 400, 'gzip', gzipSync(Buffer.concat([refused('invalid_grant'), Buffer.alloc(16 * 1024 * 1024, ' ')]))],
+        ['a 200 deflate body that is neither zlib nor raw deflate', 200, 'deflate', Buffer.from('not deflate at all')],
+        ['a 200 zlib deflate grant followed by stray bytes', 200, 'deflate', Buffer.concat([deflateSync(grant), Buffer.from('stray')])],
+        ['a 200 in five gzip layers', 200, 'gzip, gzip, gzip, gzip, gzip', gzipLayers(grant, 5)],
+        ['a 200 whose two layers decode past the size cap together', 200, 'deflate, gzip',
+          gzipSync(deflateSync(Buffer.concat([grant, Buffer.alloc(600 * 1024, ' ')]), { level: zlibConstants.Z_NO_COMPRESSION }))],
       ];
       for (const [label, status, encoding, body] of held) {
         it(`${label} is spend-held, keeps the old token and slot, and is not sent again`, async () => {
@@ -733,6 +751,42 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
             h.close();
           }
         });
+      }
+    });
+
+    it('a decode still running at the deadline is spend-held at the deadline, not when the decode ends', async () => {
+      // Fill the zlib worker pool once the request arrives, so decoding the whole multi-layer grant cannot finish before the deadline.
+      const deadlineMs = 300;
+      const workers = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+      const probe = performance.now();
+      pbkdf2Sync('fixture', 'salt', 20_000, 32, 'sha256');
+      const iterations = Math.ceil(20_000 * 2_000 / Math.max(1, performance.now() - probe));
+      const busy: Promise<void>[] = [];
+      const h = harness();
+      const server = createServer((request, response) => {
+        request.resume();
+        request.on('end', () => {
+          for (let i = 0; i < workers; i += 1) busy.push(new Promise((resolve) => pbkdf2('fixture', 'salt', iterations, 32, 'sha256', () => resolve())));
+          response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip, gzip' }).end(gzipSync(gzipSync(Buffer.from(GRANT))));
+        });
+      });
+      const close = track(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const started = performance.now();
+        const result = await within(h.consume(to(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`, deadlineMs)));
+        const elapsed = performance.now() - started;
+        let poolFreed = false;
+        void Promise.all(busy).then(() => { poolFreed = true; });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(result.status, 'spend-held');
+        assert.equal(poolFreed, false, `the refresh waited ${Math.round(elapsed)} ms, until the decode could run`);
+        assert.ok(elapsed < 1_500, `spend-held after ${Math.round(elapsed)} ms`);
+        assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+      } finally {
+        await Promise.all(busy);
+        await close();
+        h.close();
       }
     });
 
