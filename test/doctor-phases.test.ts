@@ -171,19 +171,17 @@ describe('claude:login-expiry doctor check', () => {
     });
   });
 
-  it('passes a passed sign-in date when a usage poll or QLB refresh succeeded after it', () => {
+  it('passes a passed sign-in date when the latest usage poll succeeded after it', () => {
     const dbPath = fixture();
     insertSlot(dbPath, 'polled');
-    insertSlot(dbPath, 'refreshed');
-    insertSlot(dbPath, 'recovered');
+    insertSlot(dbPath, 'repolled');
     recordUsageFetch(dbPath, 'polled', NOW - HOUR_MS);
-    recordLineage(dbPath, 'refreshed', NOW - HOUR_MS, 'post');
-    recordUsageFetch(dbPath, 'recovered', NOW - 3 * HOUR_MS, NOW - 1.5 * HOUR_MS);
-    recordLineage(dbPath, 'recovered', NOW - HOUR_MS, 'post');
+    recordUsageFetch(dbPath, 'repolled', NOW - HOUR_MS / 2);
+    recordLineage(dbPath, 'repolled', NOW - HOUR_MS, 'post');
     const stale = credentialWithRefreshTokenExpiry(NOW - 2 * HOUR_MS);
-    assert.deepEqual(claudeLoginExpiryCheck(dbPath, keychain(['polled', stale], ['recovered', stale], ['refreshed', stale]), NOW), {
+    assert.deepEqual(claudeLoginExpiryCheck(dbPath, keychain(['polled', stale], ['repolled', stale]), NOW), {
       name: 'claude:login-expiry', level: 'PASS',
-      message: 'Claude login expiry is valid; stored Claude sign-in date passed, login still in use: polled (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z), recovered (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z), refreshed (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z)',
+      message: 'Claude login expiry is valid; stored Claude sign-in date passed, login still in use: polled (2025-12-31T22:00:00Z, last used 2025-12-31T23:00:00Z), repolled (2025-12-31T22:00:00Z, last used 2025-12-31T23:30:00Z)',
     });
   });
 
@@ -196,6 +194,8 @@ describe('claude:login-expiry doctor check', () => {
     insertSlot(dbPath, 'rejected');
     insertSlot(dbPath, 'rotated-then-rejected');
     insertSlot(dbPath, 'stash-adopted');
+    insertSlot(dbPath, 'rotated');
+    recordLineage(dbPath, 'rotated', NOW - HOUR_MS, 'post');
     recordUsageFetch(dbPath, 'rejected', NOW - HOUR_MS, NOW - HOUR_MS / 2);
     recordLineage(dbPath, 'rotated-then-rejected', NOW - HOUR_MS, 'post');
     recordUsageFetch(dbPath, 'rotated-then-rejected', NOW - 3 * HOUR_MS, NOW - HOUR_MS / 2);
@@ -209,11 +209,11 @@ describe('claude:login-expiry doctor check', () => {
     const stale = credentialWithRefreshTokenExpiry(NOW - 2 * HOUR_MS);
     const row = claudeLoginExpiryCheck(dbPath, keychain(
       ['before', stale], ['at', stale], ['readded', stale], ['other', stale], ['rejected', stale],
-      ['rotated-then-rejected', stale], ['stash-adopted', stale],
+      ['rotated', stale], ['rotated-then-rejected', stale], ['stash-adopted', stale],
     ), NOW);
     assert.deepEqual(row, {
       name: 'claude:login-expiry', level: 'WARN',
-      message: 'stored Claude sign-in date passed with no later working login on record: at (2025-12-31T22:00:00Z), before (2025-12-31T22:00:00Z), other (2025-12-31T22:00:00Z), readded (2025-12-31T22:00:00Z), rejected (2025-12-31T22:00:00Z), rotated-then-rejected (2025-12-31T22:00:00Z), stash-adopted (2025-12-31T22:00:00Z)',
+      message: 'stored Claude sign-in date passed with no later working login on record: at (2025-12-31T22:00:00Z), before (2025-12-31T22:00:00Z), other (2025-12-31T22:00:00Z), readded (2025-12-31T22:00:00Z), rejected (2025-12-31T22:00:00Z), rotated (2025-12-31T22:00:00Z), rotated-then-rejected (2025-12-31T22:00:00Z), stash-adopted (2025-12-31T22:00:00Z)',
     });
   });
 
