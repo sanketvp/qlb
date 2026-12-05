@@ -14,7 +14,7 @@ import { readClaudeSlots, type ClaudeSlots } from '../cc-slots';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
-import { abortDrill, assertAdmitted, assertAdmittedInConnection, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
+import { abortDrill, assertAdmitted, assertAdmittedInConnection, cutoverWindow, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
 import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStore, type Store } from '../store';
@@ -304,6 +304,8 @@ async function drillPrecheck(
 ): Promise<{ refusal: DrillRefusal } | { failover: DrillFailover; drillAlreadyDone: boolean }> {
   const admission = assertAdmitted(store, 'auto:drill-begin');
   if (!admission.ok) return { refusal: { code: admission.code ?? 'not-admitted' } };
+  const window = cutoverWindow((store as unknown as { db: Parameters<typeof cutoverWindow>[0] }).db, admission.row!);
+  if (!window.ok) return { refusal: { code: window.code } };
   if (drillActive(admission.row!)) return { refusal: { code: 'drill-already-begun' } };
   const drillAlreadyDone = admission.row!.drillDoneAt != null;
   if (drillAlreadyDone && !check) return { refusal: { code: 'drill-already-done' } };
