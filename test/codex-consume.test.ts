@@ -1321,6 +1321,28 @@ describe('Codex stash ordering (Q32) and spend-row retention — CX16a', () => {
     }
   });
 
+  it('a spend row whose send time cannot be read is kept when a kept answer is adopted', async () => {
+    const h = managedFixture();
+    const account = h.plan.slotId;
+    const spendKey = `codex.spend.${account}.${codexFingerprint(h.initial)}`;
+    const db = new DatabaseSync(h.store.dbPath);
+    try {
+      db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(spendKey, 'not-a-time');
+      await h.slots.stashUnclaimedDurably('kept-answer',
+        withLastRefresh(document('refresh-a', 'access-kept'), new Date(issued(0)).toISOString()), codexFingerprint(h.initial), account);
+      const adopted = await consumeCodexSlot({
+        accountId: account, snapshot: h.initial, trigger: 'force', force: true, slots: h.slots, store: h.store,
+        holders: async () => [], now: () => issued(1), transport: async () => { throw new Error('must adopt, not POST'); },
+      });
+      assert.equal(adopted.status, 'fresh');
+      assert.equal((db.prepare('SELECT value FROM config WHERE key = ?').get(spendKey) as { value: string } | undefined)?.value, 'not-a-time');
+    } finally {
+      db.close();
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+
   it('prunes a spend row only once its token rotated and committed, keeping the predecessor and every unresolved spend', async () => {
     const h = managedFixture();
     const db = new DatabaseSync(h.store.dbPath);

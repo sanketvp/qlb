@@ -22,7 +22,7 @@ import {
   type RequestDescription,
   type CodexAuthDocument as OAuthCodexAuthDocument,
 } from './codex-oauth';
-import { codexFingerprint, codexIdentity, isMalformedCodexSlot, needsRefresh, type CodexAuthDocument } from './codex-auth';
+import { codexFingerprint, codexIdentity, isMalformedCodexSlot, lastRefreshAt, needsRefresh, type CodexAuthDocument } from './codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { isCredentialNotFound } from './credential-backends';
 import type { CodexProcess } from './codex-sessions';
@@ -453,13 +453,18 @@ function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
 }
 
 /**
- * SAN-309. A spend row is resolved once a transition from its token committed:
- * a kept token was answered, so it is unspent and its row goes now; a rotated
- * one's row goes once it is neither the slot's token nor the one it replaced.
- * An unresolved spend keeps its row.
+ * SAN-309. A spend row is resolved once a transition from its token committed.
+ * A kept token's row goes when the answer was issued no earlier than the send
+ * the row records (a later send is still unanswered); a rotated token's row
+ * goes once it is neither the slot's token nor the one it replaced. An
+ * unresolved spend, or a row whose send time cannot be read, keeps its row.
  */
-function pruneResolvedSpends(db: DatabaseSync, accountId: string, head: string, predecessor: string): void {
-  if (head === predecessor) db.prepare('DELETE FROM config WHERE key = ?').run(codexSpendKey(accountId, head));
+function pruneResolvedSpends(db: DatabaseSync, accountId: string, successor: CodexAuthDocument, head: string, predecessor: string): void {
+  const answeredAt = lastRefreshAt(successor);
+  if (head === predecessor && answeredAt !== null) {
+    db.prepare(`DELETE FROM config WHERE key = ? AND value <> '' AND value NOT GLOB '*[^0-9]*'
+      AND CAST(value AS INTEGER) <= ?`).run(codexSpendKey(accountId, head), answeredAt);
+  }
   db.prepare(`DELETE FROM config WHERE key IN (
     SELECT 'codex.spend.' || account_id || '.' || from_fp FROM lineage_log
     WHERE provider = ? AND account_id = ? AND cause IN ('post', 'stash-adopt')
@@ -681,7 +686,7 @@ async function persistTransition(
     db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'post')`)
       .run(now, PROVIDER, options.accountId, current.fingerprint, successorFp, cause, options.by ?? 'qlb-cli');
-    pruneResolvedSpends(db, options.accountId, successorFp, current.fingerprint);
+    pruneResolvedSpends(db, options.accountId, successor, successorFp, current.fingerprint);
     if (c9) {
       const receipt = db.prepare(`INSERT INTO config (key, value) VALUES ('codex.l13.aForcedRefresh', 'ok')
         ON CONFLICT(key) DO NOTHING`).run();
