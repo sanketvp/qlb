@@ -9,7 +9,7 @@ import { parseArgs, prepareCommandArgv, runMigrate } from '../src/app';
 import { executePiRollback } from '../src/commands/pi-rollback';
 import { config } from '../src/config';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { stagingOwnerPath } from '../src/migration';
+import { createSingleGrantMigration, stagingOwnerPath } from '../src/migration';
 import { resolveCommand } from '../src/registry';
 import {
   createDrillFixture,
@@ -62,7 +62,7 @@ async function refusedCli(argv: string[]): Promise<{ opts: MigrateOpts; message:
   return { opts, message: error.message, exitCode: error.exitCode };
 }
 
-function migrateArgv(f: DrillFixture, sub: string, provider: OAuthProvider): string[] {
+function migrateArgv(f: DrillFixture, sub: string, provider: OAuthProvider | 'openai-codex'): string[] {
   return ['migrate', sub, '--provider', provider, '--pool-file', join(f.agentDir, 'anthropic-pool.json'), '--auth-json', f.authJsonPath, '--owner-file', f.ownerPath, '--db', f.dbPath];
 }
 
@@ -174,6 +174,69 @@ describe('qlb migrate refusals name a next step that parses and is safe from tha
       assert.equal(statusJson(f.migration('xai')).state, 'NATIVE');
     });
   }
+
+  describe('openai-codex: the staged item is the only copy once Pi has no login', () => {
+    const CODEX_ID = 'fixture-user:fixture-account';
+    const codexItem = { service: qlbKeychainService('openai-codex', CODEX_ID), account: CODEX_ID };
+    const codexGrant = (tag: string) => ({
+      type: 'oauth',
+      access: `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify({
+        'https://api.openai.com/auth': { chatgpt_user_id: 'fixture-user', chatgpt_account_id: 'fixture-account' },
+      })).toString('base64url')}.sig`,
+      refresh: `codex-${tag}-refresh`,
+      expires: Date.now() + 3_600_000,
+      accountId: 'fixture-account',
+    });
+    const codexMigration = (f: DrillFixture) => createSingleGrantMigration(f.store, platformKeychain, 'openai-codex', f.authJsonPath, f.ownerPath, 'openai-codex');
+    const stagedCodexItem = (): string | undefined => {
+      try { return platformKeychain.getSync(codexItem.service, codexItem.account); } catch { return undefined; }
+    };
+    const setAuth = (f: DrillFixture, auth: Record<string, unknown>) => writeFileSync(f.authJsonPath, JSON.stringify(auth, null, 2) + '\n');
+    const withCodexLogin = (f: DrillFixture) => setAuth(f, { ...JSON.parse(readFileSync(f.authJsonPath, 'utf8')) as Record<string, unknown>, 'openai-codex': codexGrant('native') });
+
+    async function refusedKeepingTheOnlyCopy(f: DrillFixture, sub: string): Promise<string[]> {
+      const staged = stagedCodexItem();
+      const journal = f.store.getMigration('pi-openai-codex')?.detail_json;
+      const refused = await refusedCli(migrateArgv(f, sub, 'openai-codex'));
+      assert.match(refused.message, /^pi-login-missing: Pi's auth.json has no usable openai-codex login \(entry missing\)/);
+      assert.equal(refused.exitCode, 3);
+      assert.match(refused.message, /Nothing was changed/);
+      const commands = await adviceCommands(refused.message, refused.opts);
+      assert.deepEqual(migrateSubs(commands), ['rollback']);
+      assert.ok(staged, 'a staged copy exists');
+      assert.equal(stagedCodexItem(), staged, `${sub}: the staged copy is kept`);
+      assert.equal(f.store.getMigration('pi-openai-codex')?.detail_json, journal, `${sub}: the journal is unchanged`);
+      return commands[0]!;
+    }
+
+    async function rollbackAfterNativeLogin(f: DrillFixture, rollback: string[]): Promise<void> {
+      setAuth(f, { 'openai-codex': codexGrant('relogin') });
+      assert.equal(await run(parseArgs(prepareCommandArgv(['node', ...rollback])) as MigrateOpts, rollback.slice(1)), 0);
+      assert.equal(statusJson(codexMigration(f)).state, 'NATIVE');
+    }
+
+    it('commit refuses, the printed rollback refuses too while Pi has no login, and works after a native login', async () => {
+      const f = fixture();
+      withCodexLogin(f);
+      await stageAndRehearse(codexMigration(f));
+      setAuth(f, {});
+
+      const rollback = await refusedKeepingTheOnlyCopy(f, 'commit');
+      assert.deepEqual(await refusedKeepingTheOnlyCopy(f, 'rollback'), rollback, 'the rollback names itself again');
+      await rollbackAfterNativeLogin(f, rollback);
+    });
+
+    for (const sub of ['resume', 'rollback'] as const) {
+      it(`${sub} of a MIRRORED migration with no Pi login keeps the staged copy and names a rollback that works`, async () => {
+        const f = fixture();
+        withCodexLogin(f);
+        codexMigration(f).stage();
+        setAuth(f, {});
+
+        await rollbackAfterNativeLogin(f, await refusedKeepingTheOnlyCopy(f, sub));
+      });
+    }
+  });
 
   it('rollback-in-progress names a resume that finishes the rollback', async () => {
     const f = fixture();
