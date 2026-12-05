@@ -1,7 +1,8 @@
 import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 
-import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
+import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, readOnlyStore, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 import { projectDrillFailover, type DrillFailover, type DrillFailoverForecast } from '../auto/anthropic';
 
 import {
@@ -14,10 +15,10 @@ import { readClaudeSlots, type ClaudeSlots } from '../cc-slots';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
-import { abortDrill, assertAdmitted, assertAdmittedInConnection, cutoverWindow, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
+import { abortDrill, assertAdmittedInConnection, cutoverWindow, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
 import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
-import { openStore, type Store } from '../store';
+import { openReadOnlyStore, openStore, type Store } from '../store';
 
 type AutoCommandOptions = RunAutoOptions & { json: boolean };
 
@@ -288,8 +289,11 @@ function refuse(ctx: CommandContext, name: string, json: boolean, refusal: strin
   return 3;
 }
 
-async function forecastDrillFailover(store: Store, now: number): Promise<DrillFailoverForecast> {
-  const db = (store as unknown as { db: Parameters<typeof readClaudeSlots>[0] }).db;
+function storeConnection(store: Store): DatabaseSync {
+  return (store as unknown as { db: DatabaseSync }).db;
+}
+
+async function forecastDrillFailover(db: DatabaseSync, store: Store, now: number): Promise<DrillFailoverForecast> {
   const slots = { listSlots: () => readClaudeSlots(db) } as ClaudeSlots;
   return projectDrillFailover({ store, slots, now: () => now, models: anthropicModelScope(store) });
 }
@@ -300,33 +304,34 @@ function forecastRefusal(forecast: Extract<DrillFailoverForecast, { ready: false
 
 /** drill-begin's read-only precheck. `--check` forecasts past a done drill, because a remeasure clears it. */
 async function drillPrecheck(
-  store: Store, now: number, check: boolean,
+  db: DatabaseSync, store: Store, now: number, check: boolean,
 ): Promise<{ refusal: DrillRefusal } | { failover: DrillFailover; drillAlreadyDone: boolean }> {
-  const admission = assertAdmitted(store, 'auto:drill-begin');
+  const admission = assertAdmittedInConnection(db, 'auto:drill-begin');
   if (!admission.ok) return { refusal: { code: admission.code ?? 'not-admitted' } };
-  const window = cutoverWindow((store as unknown as { db: Parameters<typeof cutoverWindow>[0] }).db, admission.row!);
+  const window = cutoverWindow(db, admission.row!);
   if (!window.ok) return { refusal: { code: window.code } };
   if (drillActive(admission.row!)) return { refusal: { code: 'drill-already-begun' } };
   const drillAlreadyDone = admission.row!.drillDoneAt != null;
   if (drillAlreadyDone && !check) return { refusal: { code: 'drill-already-done' } };
-  const forecast = await forecastDrillFailover(store, now);
+  const forecast = await forecastDrillFailover(db, store, now);
   if (!forecast.ready) return { refusal: forecastRefusal(forecast) };
   return { failover: forecast.failover, drillAlreadyDone };
 }
 
+/** A forecast changes nothing: no store is created, migrated, chmodded or switched to WAL. */
 async function drillBeginCheck(ctx: CommandContext, json: boolean, deps: AutoCommandDeps): Promise<number> {
-  // A forecast creates nothing: with no store there is no cutover to forecast.
-  if (!existsSync(ctx.config.dbPath)) return refuse(ctx, 'drill-begin', json, 'no-store');
-  const store = openStore(ctx.config.dbPath);
+  const opened = openReadOnlyStore(ctx.config.dbPath);
+  if (!('db' in opened)) return refuse(ctx, 'drill-begin', json, opened.reason);
   try {
-    const precheck = await drillPrecheck(store, agentClock(deps).now(), true);
+    const store = readOnlyStore(opened.db, ctx.config.dbPath);
+    const precheck = await drillPrecheck(opened.db, store, agentClock(deps).now(), true);
     if ('refusal' in precheck) return refuse(ctx, 'drill-begin', json, precheck.refusal);
     const { failover, drillAlreadyDone } = precheck;
     if (json) ctx.stdout(JSON.stringify({ ok: true, ...(drillAlreadyDone ? { drillAlreadyDone } : {}), failover }));
     else ctx.stdout(`drill failover ready: ${failover.from} -> ${failover.to}; inject up to ${failover.injectionsMax}${drillAlreadyDone ? '; this window\'s drill is already done' : ''}`);
     return 0;
   } finally {
-    store.close();
+    opened.db.close();
   }
 }
 
@@ -358,7 +363,7 @@ async function forecastAndMarkUnderSwitchLock(ctx: CommandContext, store: Store,
   try {
     return await (deps.withSwitchLock ?? withClaudeSwitchLock)(async (held): Promise<Marked> => {
       // The agent may have switched before it stopped, so forecast again on the state it left.
-      const forecast = await forecastDrillFailover(store, clock.now());
+      const forecast = await forecastDrillFailover(storeConnection(store), store, clock.now());
       if (!forecast.ready) return { ok: false, refusal: forecastRefusal(forecast) };
       held.assertHeld();
       const marked = markDrillBegan(store, clock.now());
@@ -387,7 +392,7 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
     const store = openStore(ctx.config.dbPath);
     try {
       const clock = agentClock(deps);
-      const precheck = await drillPrecheck(store, clock.now(), false);
+      const precheck = await drillPrecheck(storeConnection(store), store, clock.now(), false);
       if ('refusal' in precheck) return refuse(ctx, 'drill-begin', json, precheck.refusal);
 
       const bootoutAt = clock.monotonicNow();

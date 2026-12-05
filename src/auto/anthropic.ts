@@ -24,7 +24,7 @@ import { withClaudeCredentialLocks } from '../cc-locks';
 import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
 import { ClaudeSlots, claudeSpendHold } from '../cc-slots';
-import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
+import { decideAutoswitch, RECOVERY_HORIZON_MS, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
 import { switchClaude, targetOauthAccount, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { admitBreakerRowsWrite } from '../lifecycle';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
@@ -466,6 +466,9 @@ function breakerDrillDecision(input: AutoswitchInput): AutoswitchDecision {
 /** Peer readings count for 300 s; the drill's first steps must still see them 120 s after the forecast. */
 const DRILL_FORECAST_MARGIN_MS = 120_000;
 
+/** The usage status the injected tick records in place of a real poll. */
+const INJECTED_STATUS = 'http-500';
+
 export type DrillFailover = { from: string; to: string; injectionsMax: number };
 
 export type DrillFailoverForecast =
@@ -477,10 +480,46 @@ function decisionReason(decision: AutoswitchDecision): string {
 }
 
 /**
+ * The instants at which the decision can differ from its neighbours: both ends, every whole second (poll and
+ * freshness terms use whole seconds), and either side of each stored bucket reset and its recovery-horizon edge.
+ */
+function forecastInstants(deps: Pick<AnthropicTickDeps, 'store' | 'slots'>, start: number, end: number): number[] {
+  const instants = new Set([start, end]);
+  for (let second = Math.ceil(start / 1000) * 1000; second < end; second += 1000) instants.add(second);
+  for (const slot of deps.slots.listSlots()) {
+    for (const reading of Object.values(deps.store.getAllSnapshots(slot.accountId))) {
+      if (reading.resetAt === undefined || !Number.isFinite(reading.resetAt)) continue;
+      for (const edge of [reading.resetAt, reading.resetAt - RECOVERY_HORIZON_MS]) {
+        for (const at of [edge - 1, edge]) if (at > start && at < end) instants.add(at);
+      }
+    }
+  }
+  return [...instants].sort((left, right) => left - right);
+}
+
+/**
+ * The inactive peers an injected tick at `deps.now()` may poll for real: every due one, as back-to-back ticks poll
+ * them in turn, or else the one an on-demand refresh picks. Their answer is unknown until the tick runs.
+ */
+function injectedTickPolls(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'models'>, activeId: string): string[] {
+  const nowS = Math.floor(deps.now() / 1000);
+  const slots = deps.slots.listSlots().filter((slot) => slot.archivedAt == null);
+  const polls = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
+  const inactiveIds = slots.filter((slot) => !slot.dead && slot.accountId !== activeId).map((slot) => slot.accountId);
+  const due = inactiveIds.filter((id) => dueCandidate([id], polls, nowS) !== null);
+  if (due.length > 0) return due;
+  if (!needsCandidateRefresh(decisionInput(deps, new Set(), { [activeId]: INJECTED_STATUS }))) return [];
+  const onDemand = onDemandCandidate(inactiveIds, polls, nowS);
+  return onDemand === null ? [] : [onDemand];
+}
+
+/**
  * Forecast the fire drill's three switch steps on the stored state, with the agent's own decision code: (a) the
- * injected failover, (b) the switch back to the active account, (c) the breaker drill. Each must hold now and
- * `DRILL_FORECAST_MARGIN_MS` later, and (a) must pick the same target at both. Expired logins are the ones the last live tick recorded, as `qlb auto --dry-run`
- * reads them, so no credential is read. Persists nothing.
+ * injected failover, (b) the switch back to the active account, (c) the breaker drill. Each must hold at every instant
+ * of the next `DRILL_FORECAST_MARGIN_MS` where the decision can change, and (a) must pick one target throughout, both
+ * on the stored readings and with every peer the injected tick would poll failing as the active one does. Expired
+ * logins are the ones the last live tick recorded, as `qlb auto --dry-run` reads them, so no credential is read.
+ * Persists nothing.
  */
 export async function projectDrillFailover(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'models'>): Promise<DrillFailoverForecast> {
   const slots = deps.slots.listSlots();
@@ -491,15 +530,21 @@ export async function projectDrillFailover(deps: Pick<AnthropicTickDeps, 'store'
   }
   const expired = new Set((await expiredInactiveLogins({ ...deps, recordedLoginExpiry: true })).map((login) => login.accountId));
   const nowMs = deps.now();
-  const instants = [nowMs, nowMs + DRILL_FORECAST_MARGIN_MS];
+  const instants = forecastInstants(deps, nowMs, nowMs + DRILL_FORECAST_MARGIN_MS);
   let to: string | null = null;
   for (const at of instants) {
-    const failover = lastInjectedDecision(decisionInput({ ...deps, now: () => at }, expired, 'http-500'));
-    if (failover.kind !== 'switch' || failover.reason !== 'failover') return { ready: false, step: 'a', reason: decisionReason(failover) };
-    const target = slots.find((slot) => slot.accountId === failover.targetId);
-    if (targetOauthAccount(target?.configJson, failover.targetId) === null) return { ready: false, step: 'a', reason: 'target-invalid' };
-    if (to !== null && to !== failover.targetId) return { ready: false, step: 'a', reason: 'target-changes' };
-    to = failover.targetId;
+    const atDeps = { ...deps, now: () => at };
+    const polled = injectedTickPolls(atDeps, from);
+    const injected = { [from]: INJECTED_STATUS };
+    const outcomes = polled.length === 0 ? [injected] : [injected, { ...injected, ...Object.fromEntries(polled.map((id) => [id, INJECTED_STATUS])) }];
+    for (const statuses of outcomes) {
+      const failover = lastInjectedDecision(decisionInput(atDeps, expired, statuses));
+      if (failover.kind !== 'switch' || failover.reason !== 'failover') return { ready: false, step: 'a', reason: decisionReason(failover) };
+      const target = slots.find((slot) => slot.accountId === failover.targetId);
+      if (targetOauthAccount(target?.configJson, failover.targetId) === null) return { ready: false, step: 'a', reason: 'target-invalid' };
+      if (to !== null && to !== failover.targetId) return { ready: false, step: 'a', reason: 'target-changes' };
+      to = failover.targetId;
+    }
   }
   for (const at of instants) {
     const breaker = breakerDrillDecision(decisionInput({ ...deps, now: () => at }));
@@ -568,8 +613,8 @@ async function expiredInactiveLogins(deps: Pick<AnthropicTickDeps, 'store' | 'sl
   return expired;
 }
 
-/** `activeStatus` projects a poll result the active account has not recorded yet, as an injected tick records it. */
-function decisionInput(deps: AnthropicTickDeps, excluded: ReadonlySet<string> = new Set(), activeStatus?: string): AutoswitchInput {
+/** `statuses` projects poll results the accounts have not recorded yet, as a tick that polls them would record them. */
+function decisionInput(deps: AnthropicTickDeps, excluded: ReadonlySet<string> = new Set(), statuses: Readonly<Record<string, string>> = {}): AutoswitchInput {
   const nowMs = deps.now();
   const nowS = Math.floor(nowMs / 1000);
   const settings = deps.store.getAutoswitchSettings();
@@ -577,16 +622,16 @@ function decisionInput(deps: AnthropicTickDeps, excluded: ReadonlySet<string> = 
   const include = autoBucketIncludes(deps.models ?? []);
   const slots = deps.slots.listSlots();
   const stored = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
-  const polls = activeStatus === undefined || activeAccountId === null ? stored : {
-    ...stored,
-    [activeAccountId]: {
-      ...(stored[activeAccountId] ?? {
-        accountId: activeAccountId, lastFetchAt: null, nextDueAt: null, pollIntervalS: null, consecutiveFailures: 0,
+  const polls = { ...stored };
+  for (const [accountId, lastStatus] of Object.entries(statuses)) {
+    polls[accountId] = {
+      ...(stored[accountId] ?? {
+        accountId, lastFetchAt: null, nextDueAt: null, pollIntervalS: null, consecutiveFailures: 0,
         backoffUntil: null, last429At: null, heldUntil: null,
       }),
-      lastAttemptAt: nowS, lastStatus: activeStatus,
-    },
-  };
+      lastAttemptAt: nowS, lastStatus,
+    };
+  }
   const activeSlot = slots.find((slot) => slot.accountId === activeAccountId);
   const activeHeld = activeSlot !== undefined && spendHeld(deps.store, activeSlot);
   const healthTickAt = configNumber(deps.store, `${AUTO_PREFIX}healthTickAt`);

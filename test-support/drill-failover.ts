@@ -19,9 +19,13 @@ export function seedDrillFailoverReady(store: Store, now: number): void {
   freshDrillReadings(store, now);
 }
 
-/** Readings a second old at `now`, as the agent's polls would leave them; the agent compares in whole seconds. */
+/**
+ * Readings a second old at `now`, as the agent's polls would leave them: the agent compares in whole seconds, and each
+ * poll plans the next one, so no account is due and an injected tick polls only the active account.
+ */
 export function freshDrillReadings(store: Store, now: number): void {
   for (const [accountId, usedPct] of [['active', 20], ['next', 10]] as const) {
     store.upsertSnapshot(accountId, '5h', { usedPct, fetchedAt: now - 1_000, source: 'provider-poll', confidence: 'authoritative' });
+    store.writeUsagePollPlans('anthropic', { [accountId]: { nextDueAt: Math.floor(now / 1000) + 600, pollIntervalS: 600 } });
   }
 }
