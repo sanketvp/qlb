@@ -2055,6 +2055,35 @@ describe('TB-C11: a pool command whose auth.json directory is missing refuses ex
     assert.equal(before.missingDir, false);
   }
 
+  it('commit, resume and rollback, when the pool, owner map and auth.json share the missing directory', async () => {
+    for (const command of ['commit', 'resume', 'rollback'] as const) {
+      const h = setup();
+      try {
+        const agent = join(h.dir, 'agent');
+        mkdirSync(agent);
+        const poolPath = join(agent, 'anthropic-pool.json');
+        const authPath = join(agent, 'auth.json');
+        writeFileSync(poolPath, fixturePool(), { mode: 0o600 });
+        writeFileSync(authPath, JSON.stringify({ anthropic: NATIVE }, null, 2) + '\n', { mode: 0o600 });
+        const migration = new Migration(h.store, h.kc, poolPath, join(agent, 'qlb-owner.json'), undefined, {
+          authJsonPath: authPath,
+          initialActiveAlias: 'member-0001',
+          anthropicPoolTransport: uuidPoolTransport(FIXTURE_ACCOUNTS.map((account) => ({ access: account.credentials.access, uuid: account.accountUuid })), []),
+        });
+        migration.stage();
+        await migration.rehearse(mockRehearse([]));
+        if (command !== 'commit') assert.equal(migration.commit().state, 'QLB_OWNED');
+
+        renameSync(agent, `${agent}.moved`);
+        assertRefusesDirMissing(h, command, migration, agent);
+        renameSync(`${agent}.moved`, agent);
+        assert.equal(migration[command]().state, command === 'rollback' ? 'VALIDATED' : 'QLB_OWNED', `${command} works once the directory is back`);
+      } finally {
+        h.cleanup();
+      }
+    }
+  });
+
   it('commit, with a file where the auth.json directory should be', async () => {
     const h = setup();
     try {
