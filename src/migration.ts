@@ -350,8 +350,9 @@ export interface MigrationConfig {
   /** Anthropic pool rollback's Pi auth.json path; defaults to Pi's canonical path. */
   authJsonPath?: string;
   /**
-   * The CLI's prepared path plan. When present, every mutating command first
-   * refuses a migration whose recorded path identity differs from it.
+   * The CLI's prepared path plan. When present, every mutating command checks
+   * it against the recorded identity on entry and re-checks it before each
+   * durable write.
    */
   pathPlan?: MigratePathPlan;
   /** S2 test seam; defaults to a real synchronous wall-clock sleep. */
