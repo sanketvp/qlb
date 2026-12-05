@@ -297,6 +297,25 @@ describe('Codex usage parsing', () => {
     ]);
   });
 
+  it('a resets_at naming a date or time that does not exist gives no reset time', () => {
+    assert.deepEqual(parseUsage(200, JSON.stringify({
+      rate_limits: {
+        primary: { used_percent: 10, resets_at: '2026-02-30T00:00:00Z' },
+        secondary: { used_percent: 20, resets_at: '2026-10-24T24:00:00Z' },
+      },
+    })), [
+      { bucket: 'primary', usedPct: 10 },
+      { bucket: 'secondary', usedPct: 20 },
+    ]);
+  });
+
+  it('a resets_at string that is not an ISO 8601 timestamp with a UTC offset gives no reset time', () => {
+    for (const resetsAt of ['2026-12-05T10:11:12', '2026-12-05 10:11:12Z', '2026-12-05T10:11:12z', 'Sat, 05 Dec 2026 10:11:12 GMT']) {
+      assert.deepEqual(parseUsage(200, JSON.stringify({ rate_limits: { primary: { used_percent: 10, resets_at: resetsAt } } })),
+        [{ bucket: 'primary', usedPct: 10 }], resetsAt);
+    }
+  });
+
   it('accepts camelCase rate-limit spelling', () => {
     assert.deepEqual(parseUsage(200, JSON.stringify({
       rateLimits: { primary: { usedPercent: 1, resetAt: 1_704_069_000_000 } },

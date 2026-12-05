@@ -71,10 +71,10 @@ function journalFixture(overrides: Partial<CodexSwitchJournal> = {}): CodexSwitc
     adoptingTarget: [],
     trigger: 'manual',
     decision: null,
-    openSessions: [{ pid: 501, lstart: 'Fri Oct 24 11:59:50 2026', host: 'codex' }],
+    openSessions: [{ pid: 501, lstart: 'Sat Oct 24 11:59:50 2026', host: 'codex' }],
     outgoing: { sha256: 'outgoing-sha', inode: 123 },
     publishedAt: T0,
-    owner: { pid: 999999, lstart: 'Fri Oct 24 11:59:00 2026', state: 'released' },
+    owner: { pid: 999999, lstart: 'Sat Oct 24 11:59:00 2026', state: 'released' },
     ...overrides,
   };
 }
@@ -84,10 +84,10 @@ function psLine(pid: number, lstart: string, command: string): string {
 }
 
 const lstarts = {
-  before: 'Fri Oct 24 11:59:50 2026',
-  afterFirst: 'Fri Oct 24 12:00:05 2026',
-  afterSecond: 'Fri Oct 24 12:00:20 2026',
-  afterThird: 'Fri Oct 24 12:00:30 2026',
+  before: 'Sat Oct 24 11:59:50 2026',
+  afterFirst: 'Sat Oct 24 12:00:05 2026',
+  afterSecond: 'Sat Oct 24 12:00:20 2026',
+  afterThird: 'Sat Oct 24 12:00:30 2026',
 };
 
 const switchRows = [
@@ -412,7 +412,7 @@ describe('Codex session process list and holder eras', () => {
       id: -1, provider: 'openai-codex', fromAccountId: A, toAccountId: B, outcome: 'in-flight',
       publishedAt: T0, attemptedAt: T0, involved: [A, B],
     };
-    const before = { pid: 501, lstart: 'Fri Oct 24 11:59:50 2026', host: 'codex' };
+    const before = { pid: 501, lstart: 'Sat Oct 24 11:59:50 2026', host: 'codex' };
     assert.deepEqual(renewers(A, [before], [fence]), [before]);
   });
 
@@ -684,6 +684,15 @@ describe('Codex session process list and holder eras', () => {
     assert.deepEqual(renewers('codex-default', process, rows).map(({ pid }) => pid), [210]);
   });
 
+  it('counts a process whose lstart names an impossible date as a holder of every identity', () => {
+    const rows = [row(1, A, B, 'ok', T0)];
+    for (const lstart of ['Mon Feb 30 12:00:00 2026', 'Sat Oct 24 24:00:00 2026']) {
+      const process = [{ pid: 211, lstart, host: 'codex' }];
+      assert.deepEqual(renewers(A, process, rows).map(({ pid }) => pid), [211], lstart);
+      assert.deepEqual(renewers(B, process, rows).map(({ pid }) => pid), [211], lstart);
+    }
+  });
+
   it('keeps the source of a single failed switch and adds its target as a possible holder', () => {
     const rows = [row(1, A, B, 'failed', T0)];
     const before = [{ pid: 202, lstart: lstarts.before, host: 'codex' }];
@@ -708,7 +717,7 @@ describe('Codex session process list and holder eras', () => {
       row(1, A, B, 'ok', T0),
       row(2, A, C, 'ok', T0 + 60_000),
     ];
-    const process = [{ pid: 208, lstart: 'Fri Oct 24 12:00:30 2026', host: 'codex' }];
+    const process = [{ pid: 208, lstart: 'Sat Oct 24 12:00:30 2026', host: 'codex' }];
 
     assert.deepEqual(renewers(A, process, rows).map(({ pid }) => pid), [208]);
   });
@@ -718,14 +727,14 @@ describe('Codex session process list and holder eras', () => {
       row(1, A, B, 'ok', T0),
       row(2, C, 'account-d', 'ok', T0 + 60_000),
     ];
-    const process = [{ pid: 209, lstart: 'Fri Oct 24 12:00:30 2026', host: 'codex' }];
+    const process = [{ pid: 209, lstart: 'Sat Oct 24 12:00:30 2026', host: 'codex' }];
 
     assert.deepEqual(renewers(C, process, rows).map(({ pid }) => pid), [209]);
   });
 
   it('excludes a process starting at the one-second safe boundary after definite replacement', () => {
     const rows = [row(1, A, B, 'ok', T0)];
-    const process = [{ pid: 206, lstart: 'Fri Oct 24 12:00:01 2026', host: 'codex' }];
+    const process = [{ pid: 206, lstart: 'Sat Oct 24 12:00:01 2026', host: 'codex' }];
     assert.deepEqual(renewers(A, process, rows), []);
   });
 
@@ -761,10 +770,10 @@ describe('Codex session process list and holder eras', () => {
   it('uses the published-at transition interval for conservative holder sets (AC56)', () => {
     const rows = [row(1, A, B, 'ok', T0, T0 + 5_000)];
     const processes: CodexProcess[] = [
-      { pid: 301, lstart: 'Fri Oct 24 11:59:58 2026', host: 'codex' },
-      { pid: 302, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' },
-      { pid: 303, lstart: 'Fri Oct 24 12:00:03 2026', host: 'codex' },
-      { pid: 304, lstart: 'Fri Oct 24 12:00:07 2026', host: 'codex' },
+      { pid: 301, lstart: 'Sat Oct 24 11:59:58 2026', host: 'codex' },
+      { pid: 302, lstart: 'Sat Oct 24 12:00:00 2026', host: 'codex' },
+      { pid: 303, lstart: 'Sat Oct 24 12:00:03 2026', host: 'codex' },
+      { pid: 304, lstart: 'Sat Oct 24 12:00:07 2026', host: 'codex' },
     ];
 
     assert.deepEqual(holderSets(rows, []).map(({ identities }) => identities), [
@@ -783,9 +792,9 @@ describe('Codex session process list and holder eras', () => {
   it('widens an ok row without published_at around its attempted-at boundary', () => {
     const rows = [row(1, A, B, 'ok', null, T0)];
     const processes: CodexProcess[] = [
-      { pid: 401, lstart: 'Fri Oct 24 11:59:59 2026', host: 'codex' },
-      { pid: 402, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' },
-      { pid: 403, lstart: 'Fri Oct 24 12:00:01 2026', host: 'codex' },
+      { pid: 401, lstart: 'Sat Oct 24 11:59:59 2026', host: 'codex' },
+      { pid: 402, lstart: 'Sat Oct 24 12:00:00 2026', host: 'codex' },
+      { pid: 403, lstart: 'Sat Oct 24 12:00:01 2026', host: 'codex' },
     ];
 
     assert.deepEqual(renewers(A, processes, rows).map(({ pid }) => pid), [401, 402]);
@@ -798,10 +807,10 @@ describe('Codex session process list and holder eras', () => {
       { ts: T0 + 5_000, identity: B, lineageFp: 'b', by: 'tool' },
     ];
     const processes: CodexProcess[] = [
-      { pid: 411, lstart: 'Fri Oct 24 11:59:58 2026', host: 'codex' },
-      { pid: 412, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' },
-      { pid: 413, lstart: 'Fri Oct 24 12:00:03 2026', host: 'codex' },
-      { pid: 414, lstart: 'Fri Oct 24 12:00:07 2026', host: 'codex' },
+      { pid: 411, lstart: 'Sat Oct 24 11:59:58 2026', host: 'codex' },
+      { pid: 412, lstart: 'Sat Oct 24 12:00:00 2026', host: 'codex' },
+      { pid: 413, lstart: 'Sat Oct 24 12:00:03 2026', host: 'codex' },
+      { pid: 414, lstart: 'Sat Oct 24 12:00:07 2026', host: 'codex' },
     ];
     const sets = holderSets(rows, observations);
 
@@ -817,7 +826,7 @@ describe('Codex session process list and holder eras', () => {
       { ts: T0 + 500, identity: A, lineageFp: 'a', by: 'tool' },
       { ts: T0 + 1_000, identity: B, lineageFp: 'b', by: 'tool' },
     ];
-    const process = [{ pid: 421, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' }];
+    const process = [{ pid: 421, lstart: 'Sat Oct 24 12:00:00 2026', host: 'codex' }];
 
     assert.deepEqual(renewers(B, process, [], observations).map(({ pid }) => pid), [421]);
   });
@@ -840,8 +849,8 @@ describe('Codex session process list and holder eras', () => {
     const rows = [row(1, A, B, 'ok', T0)];
     const observations = [{ ts: T0 - 60_000, identity: A, lineageFp: 'a', by: 'tool' }];
     const processes: CodexProcess[] = [
-      { pid: 441, lstart: 'Fri Oct 24 12:00:07 2026', host: 'codex' },
-      { pid: 442, lstart: 'Fri Oct 24 12:30:00 2026', host: 'codex' },
+      { pid: 441, lstart: 'Sat Oct 24 12:00:07 2026', host: 'codex' },
+      { pid: 442, lstart: 'Sat Oct 24 12:30:00 2026', host: 'codex' },
     ];
 
     assert.ok(holderSets(rows, observations).some((set) =>
@@ -856,7 +865,7 @@ describe('Codex session process list and holder eras', () => {
       row(2, B, C, 'ok', T0 + 20_000),
     ];
     const observations = [{ ts: T0 + 10_000, identity: B, lineageFp: 'b', by: 'tool' }];
-    const process = [{ pid: 451, lstart: 'Fri Oct 24 12:00:25 2026', host: 'codex' }];
+    const process = [{ pid: 451, lstart: 'Sat Oct 24 12:00:25 2026', host: 'codex' }];
 
     assert.ok(holderSets(rows, observations).some((set) =>
       set.identities.includes(C) && set.startsAt === T0 + 19_000 && set.endsAt === null,
@@ -870,7 +879,7 @@ describe('Codex session process list and holder eras', () => {
       { ts: T0 + 10_000, identity: B, lineageFp: 'b', by: 'tool' },
       { ts: T0 + 20_000, identity: C, lineageFp: 'c', by: 'tool' },
     ];
-    const process = [{ pid: 431, lstart: 'Fri Oct 24 12:00:22 2026', host: 'codex' }];
+    const process = [{ pid: 431, lstart: 'Sat Oct 24 12:00:22 2026', host: 'codex' }];
 
     assert.deepEqual(renewers(B, process, rows, observations), []);
     assert.deepEqual(renewers(C, process, rows, observations).map(({ pid }) => pid), [431]);

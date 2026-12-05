@@ -57,7 +57,7 @@ function slots(initial: CodexAuthDocument) {
   };
 }
 
-const holder: CodexProcess = { pid: 741, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' };
+const holder: CodexProcess = { pid: 741, lstart: 'Sat Oct 24 12:00:00 2026', host: 'codex' };
 
 function recoveryJournal(overrides: Partial<CodexSwitchJournal> = {}): CodexSwitchJournal {
   return {

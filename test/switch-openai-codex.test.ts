@@ -179,6 +179,17 @@ describe('qlb switch openai-codex command (C6-24)', () => {
     assert.equal(await subject().execute!(['b:account', '--unknown'], run.ctx), 2);
   });
 
+  it('a slot id containing whitespace exits 2 before the store opens', async () => {
+    for (const target of [' b:account', 'b:account ', 'b: account', 'b:\taccount', 'b:account\n']) {
+      const run = context();
+      let opened = false;
+      const command = subject({ openStore: () => { opened = true; throw new Error('store opened'); } });
+      assert.equal(await command.execute!([target], run.ctx), 2, JSON.stringify(target));
+      assert.equal(opened, false, JSON.stringify(target));
+      assert.deepEqual(run.stderr, ['usage: qlb switch openai-codex <slot-id> [--trigger manual] [--json]']);
+    }
+  });
+
   it('--trigger proactive exits 2', async () => {
     const run = context();
     assert.equal(await subject().execute!(['b:account', '--trigger', 'proactive'], run.ctx), 2);

@@ -124,6 +124,18 @@ describe('codex repair: classifier (T1)', () => {
 });
 
 describe('qlb codex repair', () => {
+  it('a slot id containing whitespace exits 2 before the Keychain or the live login is read', async () => {
+    for (const slotId of [' s:account', 's:account ', 's: account', 's:\taccount']) {
+      const stderr: string[] = [];
+      const ctx = { stdout: () => {}, stderr: (line: string) => stderr.push(line) } as unknown as CommandContext;
+      const unused = (): never => { throw new Error('dependency used'); };
+      assert.equal(await runCodexRepairCommand([slotId], ctx, {
+        keychain: { getSync: unused, setSync: unused }, readLive: unused,
+      }), 2, JSON.stringify(slotId));
+      assert.deepEqual(stderr, ['usage: qlb codex repair <slot-id> | qlb codex repair --check [--json]']);
+    }
+  });
+
   it('restores a missing item from a live login at the head and leaves the row as it was (T2, T9)', async () => {
     const h = harness();
     try {
