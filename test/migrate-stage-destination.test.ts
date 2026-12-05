@@ -442,12 +442,15 @@ describe('pre-commit rollback keeps the staged copy when Pi no longer holds a lo
 
         const commit = refusal(() => f.migration(provider).commit());
         assert.match(commit.message, new RegExp(`^native entry missing since stage: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
+        assert.ok(commit.message.includes(`then \`qlb migrate rollback --provider ${provider}\` or stage again`), commit.message);
 
         const rollback = refusal(() => f.migration(provider).rollback());
         assert.match(rollback.message, new RegExp(`^pi-login-missing: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
         assert.ok(rollback.message.includes(`${destination(provider)} (account qlb)`), rollback.message);
         assert.equal(rollback.exitCode, 3);
-        assert.match(refusal(() => f.migration(provider).resume()).message, /^native entry missing since stage: /, 'resume of a staged VALIDATED migration goes forward to commit');
+        const resume = refusal(() => f.migration(provider).resume());
+        assert.match(resume.message, /^native entry missing since stage: /, 'resume of a staged VALIDATED migration goes forward to commit');
+        assert.ok(resume.message.includes(`then \`qlb migrate rollback --provider ${provider}\` or stage again`), resume.message);
         assert.equal(readItem(destination(provider)), staged, 'the staged copy is kept');
         assert.equal(statusJson(f.migration(provider)).state, 'VALIDATED');
 
@@ -490,4 +493,86 @@ describe('pre-commit rollback keeps the staged copy when Pi no longer holds a lo
     assert.equal(f.migration('xai').rollback().state, 'NATIVE');
     assert.equal(readItem(destination('xai')), undefined);
   });
+});
+
+describe('stage refuses when Pi holds no usable login, so the only copy of the grant survives', () => {
+  const gaps = [
+    ['entry missing', () => undefined],
+    ['refresh missing or empty', () => ({ type: 'oauth', access: 'pi-access', refresh: '', expires: 4_102_444_800_000 })],
+    ['QLB placeholder', () => piPlaceholder()],
+  ] as const;
+
+  function assertStageRefusedKeeping(f: DrillFixture, provider: OAuthProvider, state: string, staged: string | undefined): void {
+    const journal = f.store.getMigration(`pi-${provider}`)?.detail_json;
+    const refused = refusal(() => f.migration(provider).stage());
+    assert.match(refused.message, new RegExp(`^pi-login-missing: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
+    assert.ok(refused.message.includes('Log in to Pi natively'), refused.message);
+    assert.equal(refused.exitCode, 3);
+    assert.equal(readItem(destination(provider)), staged, 'the item is byte-identical');
+    assert.equal(f.store.getMigration(`pi-${provider}`)?.detail_json, journal, 'the journal is unchanged');
+  }
+
+  for (const provider of ['xai', 'kimi-coding'] as const) {
+    for (const [state, entry] of gaps) {
+      it(`${provider}: ${state} — stage, rehearse, lose the login, commit and rollback refuse, then stage refuses too`, async () => {
+        const f = fixture();
+        await stageAndRehearse(f.migration(provider));
+        const staged = readItem(destination(provider));
+        assert.ok(staged);
+        writeAuthEntry(f, provider, entry());
+        refusal(() => f.migration(provider).commit());
+        refusal(() => f.migration(provider).rollback());
+
+        assertStageRefusedKeeping(f, provider, state, staged);
+        assert.equal(statusJson(f.migration(provider)).state, 'VALIDATED');
+        assert.ok(existsSync(stagingOwnerPath(f.ownerPath, provider)), 'the staging owner file stays');
+
+        writeAuthEntry(f, provider, nativeGrant(provider, 'relogin'));
+        assert.equal(f.migration(provider).rollback().state, 'NATIVE', 'with a login back in Pi, rollback runs');
+      });
+    }
+
+    it(`${provider}: stage run straight after rehearse over a QLB placeholder refuses and keeps the item`, async () => {
+      const f = fixture();
+      await stageAndRehearse(f.migration(provider));
+      const staged = readItem(destination(provider));
+      writeAuthEntry(f, provider, piPlaceholder());
+
+      assertStageRefusedKeeping(f, provider, 'QLB placeholder', staged);
+      assert.equal(statusJson(f.migration(provider)).state, 'VALIDATED');
+    });
+
+    it(`${provider}: re-stage from MIRRORED over a QLB placeholder refuses and keeps the item`, () => {
+      const f = fixture();
+      f.migration(provider).stage();
+      const staged = readItem(destination(provider));
+      assert.ok(staged);
+      writeAuthEntry(f, provider, piPlaceholder());
+
+      assertStageRefusedKeeping(f, provider, 'QLB placeholder', staged);
+      assert.equal(statusJson(f.migration(provider)).state, 'MIRRORED');
+    });
+
+    it(`${provider}: a first stage over a QLB placeholder refuses and stages nothing`, () => {
+      const f = fixture();
+      writeAuthEntry(f, provider, piPlaceholder());
+
+      assertStageRefusedKeeping(f, provider, 'QLB placeholder', undefined);
+      assertNothingStaged(f, provider);
+    });
+  }
+
+  for (const key of ['', '   '] as const) {
+    it(`openrouter: an empty native key (${JSON.stringify(key)}) after rehearse refuses re-stage and keeps the item`, async () => {
+      const f = fixture();
+      await stageAndRehearse(f.migration('openrouter'));
+      const staged = readItem(destination('openrouter'));
+      assert.ok(staged);
+      const empty = createStaticKeyMigration(f.store, platformKeychain, 'openrouter', f.ownerPath, () => key);
+
+      assert.throws(() => empty.stage());
+      assert.equal(readItem(destination('openrouter')), staged, 'the item is byte-identical');
+      assert.equal(statusJson(f.migration('openrouter')).state, 'VALIDATED');
+    });
+  }
 });
