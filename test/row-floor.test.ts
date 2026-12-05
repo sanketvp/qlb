@@ -14,7 +14,7 @@ import { claudePaths } from '../src/cc-paths';
 import { ProbeVerdictMemo, type LiveIdentity } from '../src/cc-resync';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
-import { createReportCutoverCommand } from '../src/commands/report-cutover';
+import { createReportCutoverCommand, type ReportCutoverCommandDeps } from '../src/commands/report-cutover';
 import { defaultConfig } from '../src/config';
 import { appendHealthLog } from '../src/health-log';
 import { MockKeychain } from '../src/keychain';
@@ -71,10 +71,10 @@ function seedPassingWindow(subject: Subject, cutoverAt = CUTOVER_AT): void {
 
 async function report(subject: Subject): Promise<{ exit: number | null; rows: ReportRow[]; windowFailing: string[] }> {
   subject.output.length = 0;
-  const doctor = async () => {
+  const doctor: ReportCutoverCommandDeps['doctor'] = async () => {
     const id = withDb(subject.dbPath, (db) => Number(db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json)
       VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(NOW).lastInsertRowid));
-    return { command: 'doctor', overall: 'PASS', checks: [], providers: [], s64: { overall: 'PASS', autoAgent: 'PASS' }, healthLogId: id } as never;
+    return { command: 'doctor', overall: 'PASS', checks: [], providers: [], s64: { overall: 'PASS', autoAgent: 'PASS' }, healthLogId: id };
   };
   const exit = await runExecutingCommand({ command: createReportCutoverCommand({ now: () => NOW, doctor }), args: ['--json'] }, subject.context);
   const outcome = JSON.parse(withDb(subject.dbPath, (db) => (db.prepare("SELECT value FROM config WHERE key = 'report.lastOutcome'").get() as { value: string }).value));
@@ -89,7 +89,7 @@ function storedFloor(subject: Subject): number {
   return Number(withDb(subject.dbPath, (db) => (db.prepare("SELECT value FROM config WHERE key = 'cutover.rowFloor'").get() as { value: string }).value));
 }
 
-const WINDOW_TABLE_INSERT = /\b(?:INSERT|REPLACE)\b(?:\s+OR\s+\w+)?\s+INTO\s+["'`[]?(relogin_events|switch_log|health_log)\b/gi;
+const WINDOW_TABLE_INSERT = /\b(?:INSERT|REPLACE)\b(?:\s+OR\s+\w+)?\s+INTO\s+(?:["'`[]?main["'`\]]?\s*\.\s*)?["'`[]?(relogin_events|switch_log|health_log)\b/gi;
 const CLAMPED_INSERT = /^INSERT\s+INTO\s+(?:relogin_events|switch_log|health_log)\s*\(\s*ts\s*,[^)]*\)\s*VALUES\s*\(\s*\$\{ROW_FLOOR_TS_SQL\}\s*,/i;
 
 test('T4c-1: every insert into relogin_events, switch_log and health_log in src/ stores its ts through ROW_FLOOR_TS_SQL', () => {
@@ -300,7 +300,7 @@ test('T4c-4: a manual non-injected switch whose rolled-back row commits after th
   }
 });
 
-test('T4c-5: a doctor that started before window_end and appends its dead-slot row after the finalize is dated at or after the floor', async () => {
+test('T4c-5: a doctor that started before window_end and appends its dead-slot row after the finalize is dated at or after the floor, and its FAIL counts against the rerun receipt, not the window', async () => {
   const subject = fixture();
   try {
     seedPassingWindow(subject);
@@ -313,6 +313,8 @@ test('T4c-5: a doctor that started before window_end and appends its dead-slot r
     assert.equal(status(second.rows, 'AC21:health-log'), 'PASS');
     assert.equal(status(second.rows, 'AC21:dead-slots'), 'PASS');
     assert.deepEqual(second.windowFailing, []);
+    assert.equal(status(second.rows, 'health:final-24h'), 'FAIL');
+    assert.equal(second.exit, 1);
   } finally { subject.close(); }
 });
 
