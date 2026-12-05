@@ -1916,6 +1916,8 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
         assert.equal(plain.resume().state, 'VALIDATED');
         assert.equal(readFileSync(custom, 'utf8'), variant.bytes, 'a document QLB cannot read is not QLB\'s to remove');
         assert.equal(existsSync(backup), false);
+        const detail = JSON.parse(h.store.getMigration(PI_POOL_STORE)!.detail_json) as Record<string, unknown>;
+        assert.equal(Object.hasOwn(detail, 'customOwnerDocumentLeft'), false, 'the mark ends with the rollback, so a later cycle does not inherit it');
         assert.equal(plain.status().resumeAction, variant.statusAfterRollback(custom));
       } finally {
         h.cleanup();
