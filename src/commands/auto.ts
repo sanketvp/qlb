@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
@@ -311,6 +311,8 @@ async function drillPrecheck(
 }
 
 async function drillBeginCheck(ctx: CommandContext, json: boolean, deps: AutoCommandDeps): Promise<number> {
+  // A forecast creates nothing: with no store there is no cutover to forecast.
+  if (!existsSync(ctx.config.dbPath)) return refuse(ctx, 'drill-begin', json, 'no-store');
   const store = openStore(ctx.config.dbPath);
   try {
     const precheck = await drillPrecheck(store, agentClock(deps).now(), true);

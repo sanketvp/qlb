@@ -479,7 +479,7 @@ function decisionReason(decision: AutoswitchDecision): string {
 /**
  * Forecast the fire drill's three switch steps on the stored state, with the agent's own decision code: (a) the
  * injected failover, (b) the switch back to the active account, (c) the breaker drill. Each must hold now and
- * `DRILL_FORECAST_MARGIN_MS` later. Expired logins are the ones the last live tick recorded, as `qlb auto --dry-run`
+ * `DRILL_FORECAST_MARGIN_MS` later, and (a) must pick the same target at both. Expired logins are the ones the last live tick recorded, as `qlb auto --dry-run`
  * reads them, so no credential is read. Persists nothing.
  */
 export async function projectDrillFailover(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'models'>): Promise<DrillFailoverForecast> {
@@ -498,7 +498,8 @@ export async function projectDrillFailover(deps: Pick<AnthropicTickDeps, 'store'
     if (failover.kind !== 'switch' || failover.reason !== 'failover') return { ready: false, step: 'a', reason: decisionReason(failover) };
     const target = slots.find((slot) => slot.accountId === failover.targetId);
     if (targetOauthAccount(target?.configJson, failover.targetId) === null) return { ready: false, step: 'a', reason: 'target-invalid' };
-    to ??= failover.targetId;
+    if (to !== null && to !== failover.targetId) return { ready: false, step: 'a', reason: 'target-changes' };
+    to = failover.targetId;
   }
   for (const at of instants) {
     const breaker = breakerDrillDecision(decisionInput({ ...deps, now: () => at }));
