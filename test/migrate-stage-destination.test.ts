@@ -7,6 +7,7 @@ import { afterEach, describe, it } from 'node:test';
 
 import { parseArgs, prepareCommandArgv, runMigrate } from '../src/app';
 import { config } from '../src/config';
+import { piPlaceholder } from '../src/pi-placeholder';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import {
   ADAPTER_ACCOUNT_IDS,
@@ -24,6 +25,7 @@ import {
   nativeGrant,
   readJson,
   refusal,
+  stageAndRehearse,
   statusJson,
   writeAuthEntry,
   type DrillFixture,
@@ -417,4 +419,66 @@ describe('no-restore-source names a resume command that works from that state', 
       assert.deepEqual(readJson(f.authJsonPath).xai, relogin, 'the native login is kept');
     });
   }
+});
+
+describe('pre-commit rollback keeps the staged copy when Pi no longer holds a login', () => {
+  function withoutRefresh(f: DrillFixture, provider: OAuthProvider): Record<string, unknown> {
+    const { refresh: _refresh, ...entry } = readJson<Record<string, Record<string, unknown>>>(f.authJsonPath)[provider] ?? {};
+    return entry;
+  }
+
+  for (const provider of ['xai', 'kimi-coding'] as const) {
+    for (const [state, entry] of [
+      ['entry missing', () => undefined],
+      ['refresh missing or empty', (f: DrillFixture) => withoutRefresh(f, provider)],
+      ['QLB placeholder', () => piPlaceholder()],
+    ] as const) {
+      it(`${provider}: ${state} after rehearse refuses commit, rollback and resume, and keeps the item`, async () => {
+        const f = fixture();
+        await stageAndRehearse(f.migration(provider));
+        const staged = readItem(destination(provider));
+        assert.ok(staged);
+        writeAuthEntry(f, provider, entry(f));
+
+        const commit = refusal(() => f.migration(provider).commit());
+        assert.match(commit.message, new RegExp(`^native entry missing since stage: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
+
+        const rollback = refusal(() => f.migration(provider).rollback());
+        assert.match(rollback.message, new RegExp(`^pi-login-missing: Pi's auth.json has no usable ${provider} login \\(${state}\\)`));
+        assert.ok(rollback.message.includes(`${destination(provider)} (account qlb)`), rollback.message);
+        assert.equal(rollback.exitCode, 3);
+        assert.match(refusal(() => f.migration(provider).resume()).message, /^native entry missing since stage: /, 'resume of a staged VALIDATED migration goes forward to commit');
+        assert.equal(readItem(destination(provider)), staged, 'the staged copy is kept');
+        assert.equal(statusJson(f.migration(provider)).state, 'VALIDATED');
+
+        writeAuthEntry(f, provider, nativeGrant(provider, 'relogin'));
+        assert.equal(f.migration(provider).rollback().state, 'NATIVE');
+        assert.equal(readItem(destination(provider)), undefined, 'with a login back in Pi, rollback deletes the staged copy');
+      });
+    }
+  }
+
+  it('resume of a MIRRORED migration takes the pre-commit rollback path and refuses the same way', () => {
+    const f = fixture();
+    f.migration('kimi-coding').stage();
+    const staged = readItem(destination('kimi-coding'));
+    writeAuthEntry(f, 'kimi-coding', undefined);
+
+    const refused = refusal(() => f.migration('kimi-coding').resume());
+
+    assert.match(refused.message, /^pi-login-missing: Pi's auth.json has no usable kimi-coding login \(entry missing\)/);
+    assert.equal(refused.exitCode, 3);
+    assert.equal(readItem(destination('kimi-coding')), staged);
+    assert.equal(statusJson(f.migration('kimi-coding')).state, 'MIRRORED');
+  });
+
+  it('a changed but usable Pi login still reads as changed, and rollback deletes the staged copy', async () => {
+    const f = fixture();
+    await stageAndRehearse(f.migration('xai'));
+    writeAuthEntry(f, 'xai', nativeGrant('xai', 'relogin'));
+
+    assert.match(refusal(() => f.migration('xai').commit()).message, /^native entry changed since stage; re-run stage$/);
+    assert.equal(f.migration('xai').rollback().state, 'NATIVE');
+    assert.equal(readItem(destination('xai')), undefined);
+  });
 });
