@@ -1,13 +1,17 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { execFileSync, spawn } from 'node:child_process';
+import { pbkdf2, pbkdf2Sync } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type RequestListener } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { createServer as createNetServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
+import { createServer as createTlsServer } from 'node:tls';
+import { brotliCompressSync, constants as zlibConstants, deflateRawSync, deflateSync, gzipSync } from 'node:zlib';
 
 import { codexRefreshHoldCheck } from '../src/checks/codex-refresh-hold';
 import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
@@ -68,13 +72,19 @@ function track(server: Server): () => Promise<void> {
   };
 }
 
-async function tokenServer(answer: Answer, onPost?: () => void): Promise<TokenServer> {
+interface TlsFixture {
+  key: Buffer;
+  cert: Buffer;
+}
+
+async function tokenServer(answers: Answer | ((post: number) => Answer), onPost?: (listener: Server) => void, tls?: TlsFixture): Promise<TokenServer> {
   let posts = 0;
-  const server = createServer((request, response) => {
+  const handler: RequestListener = (request, response) => {
     request.resume();
     request.on('end', () => {
       posts += 1;
-      onPost?.();
+      onPost?.(server);
+      const answer = typeof answers === 'function' ? answers(posts) : answers;
       if (answer === 'silent') return;
       if (answer === 'drop') {
         request.socket.destroy();
@@ -87,11 +97,32 @@ async function tokenServer(answer: Answer, onPost?: () => void): Promise<TokenSe
       }
       response.writeHead(answer.status, { 'Content-Type': 'application/json' }).end(answer.body);
     });
-  });
+  };
+  const server = tls ? createHttpsServer(tls, handler) : createServer(handler);
   const close = track(server);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`;
-  return { url, transport: to(url, typeof answer === 'string' ? UNANSWERED_DEADLINE_MS : undefined), posts: () => posts, close };
+  const url = `${tls ? 'https' : 'http'}://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`;
+  return { url, transport: to(url, typeof answers === 'string' ? UNANSWERED_DEADLINE_MS : undefined), posts: () => posts, close };
+}
+
+function selfSignedCertificate(): TlsFixture {
+  const dir = mkdtempSync(join(tmpdir(), 'qlb-codex-tls-'));
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+      '-subj', '/CN=localhost', '-days', '1', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+    return { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function withoutCertificateCheck<T>(work: () => Promise<T>): Promise<T> {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
+    return await work();
+  } finally {
+    delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  }
 }
 
 async function rawServer(onSocket: (socket: Socket) => void): Promise<{ url: (scheme: 'http' | 'https') => string; connections: () => number; close: () => Promise<void> }> {
@@ -428,6 +459,402 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
         }
       });
     }
+  });
+
+  describe('a refresh puts one POST on the wire', () => {
+    for (const [label, onPost] of [
+      ['the listener then stops accepting', (listener: Server) => { listener.close(); }],
+      ['a new connection would be granted', undefined],
+    ] as const) {
+      it(`a 421 is held and never sent again when ${label}`, async () => {
+        const h = harness();
+        const server = await tokenServer((post) => post === 1 ? { status: 421, body: '{}' } : { status: 200, body: GRANT }, onPost);
+        try {
+          assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+          assert.equal(server.posts(), 1);
+          assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+          assert.equal(server.posts(), 1);
+          assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    it('a listener that accepts and closes before reading is spend-held: the request bytes may have reached it', async () => {
+      const h = harness();
+      const server = await rawServer((socket) => socket.destroy());
+      try {
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal(server.connections(), 1);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    it('a TLS handshake still unfinished at the deadline is transient and the token is sent again', async () => {
+      const h = harness();
+      const stalled = await rawServer(() => undefined);
+      const granting = await tokenServer({ status: 200, body: GRANT });
+      try {
+        assert.equal((await within(h.consume(to(stalled.url('https'), UNANSWERED_DEADLINE_MS)))).status, 'transient');
+        assert.equal((await within(h.consume(granting.transport))).status, 'refreshed');
+        assert.equal(granting.posts(), 1);
+      } finally {
+        await stalled.close();
+        await granting.close();
+        h.close();
+      }
+    });
+
+    for (const [label, after] of [['keeps the connection open', () => undefined], ['closes the connection', (socket: Socket) => socket.end()]] as const) {
+      it(`a 101 answer that ${label} is spend-held by the deadline`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: fixture\r\n\r\n');
+            after(socket);
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+          assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+          assert.equal(server.connections(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    for (const [label, after] of [['closes the connection', (socket: Socket) => socket.end()], ['keeps it open', () => undefined]] as const) {
+      it(`a whole 200 grant followed by stray bytes is refreshed when the server then ${label}`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(GRANT)}\r\n\r\n${GRANT}stray`);
+            after(socket);
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'refreshed');
+          assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
+          assert.equal(server.connections(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    for (const [label, cut] of [['closes', (socket: Socket) => socket.end()], ['resets', (socket: Socket) => socket.resetAndDestroy()]] as const) {
+      it(`a 200 whose body the server ${label} part way is spend-held and not sent again`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(GRANT)}\r\n\r\n${GRANT.slice(0, 10)}`, () => cut(socket));
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+          assert.equal(server.connections(), 1);
+          assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    const refusal = (code: string) => JSON.stringify({ error: { code, message: 'fixture refusal' } });
+    for (const [status, body] of [[401, refusal('refresh_token_reused')], [400, refusal('invalid_grant')]] as const) {
+      // Linux reports a reset behind a partial no-length body as a clean end of stream, so a close is the portable form of that cut.
+      for (const [label, cut] of [
+        ['resets', (socket: Socket) => socket.resetAndDestroy()],
+        ['closes', (socket: Socket) => socket.end()],
+        ['stalls past the deadline', () => undefined],
+      ] as const) {
+        it(`a ${status} with no length whose body the server ${label} part way is spend-held and not sent again`, async () => {
+          const h = harness();
+          const server = await rawServer((socket) => {
+            socket.once('data', () => {
+              socket.write(`HTTP/1.1 ${status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${body.slice(0, 10)}`, () => cut(socket));
+            });
+          });
+          try {
+            assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+            assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'spend-held');
+            assert.equal(server.connections(), 1);
+            assert.equal(slotRow(h).dead, 0);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+    }
+
+    for (const [status, body, outcome] of [[200, GRANT, 'refreshed'], [400, refusal('invalid_grant'), 'dead'], [401, refusal('refresh_token_reused'), 'dead']] as const) {
+      it(`a whole ${status} with no length that the server then closes is ${outcome}`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.end(`HTTP/1.1 ${status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${body}`);
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, outcome);
+          assert.equal(server.connections(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    it('a 400 with no length whose body is a bare number is spend-held, since a cut number still parses', async () => {
+      const h = harness();
+      const server = await rawServer((socket) => {
+        socket.once('data', () => socket.end('HTTP/1.1 400 Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n12'));
+      });
+      try {
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal(slotRow(h).dead, 0);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    for (const [label, framing] of [['a length','Content-Length: 4\r\n\r\nnope'], ['chunks', 'Transfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n0\r\n\r\n']] as const) {
+      it(`a whole 401 framed by ${label} with a body that is not JSON is dead`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => socket.end(`HTTP/1.1 401 Fixture\r\nConnection: close\r\n${framing}`));
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, 'dead');
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    describe('a compressed response is decoded before it is classified', () => {
+      // Each server compresses whatever the request's Accept-Encoding says, as a server may.
+      async function encodedServer(status: number, encoding: string | readonly string[], body: Buffer) {
+        let posts = 0;
+        const accepted: (string | undefined)[] = [];
+        const server = createServer((request, response) => {
+          request.resume();
+          request.on('end', () => {
+            posts += 1;
+            accepted.push(request.headers['accept-encoding']);
+            response.writeHead(status, { 'Content-Type': 'application/json', 'Content-Encoding': typeof encoding === 'string' ? encoding : [...encoding] }).end(body);
+          });
+        });
+        const close = track(server);
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        return { transport: to(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`), posts: () => posts, accepted, close };
+      }
+
+      const grant = Buffer.from(GRANT);
+      const gzipLayers = (raw: Buffer, layers: number) => Array.from({ length: layers }).reduce<Buffer>((body) => gzipSync(body), raw);
+      // A non-final stored block whose length's low byte is 0x9c, so the raw stream opens with the zlib header bytes 78 9c.
+      const rawDeflateOpeningLikeZlib = (raw: Buffer) => {
+        const padded = Buffer.concat([raw, Buffer.alloc(0x9c, ' ')]);
+        const rest = padded.subarray(0x9c);
+        return Buffer.concat([
+          Buffer.from([0x78, 0x9c, 0x00, 0x63, 0xff]), padded.subarray(0, 0x9c),
+          Buffer.from([0x01, rest.length & 0xff, rest.length >> 8, ~rest.length & 0xff, (~rest.length >> 8) & 0xff]), rest,
+        ]);
+      };
+      const encodings: readonly (readonly [string, string | readonly string[], (raw: Buffer) => Buffer])[] = [
+        ['gzip', 'gzip', (raw) => gzipSync(raw)],
+        ['x-gzip', 'x-gzip', (raw) => gzipSync(raw)],
+        ['upper-case GZIP', 'GZIP', (raw) => gzipSync(raw)],
+        ['zlib deflate', 'deflate', (raw) => deflateSync(raw)],
+        ['raw deflate', 'deflate', (raw) => deflateRawSync(raw)],
+        ['raw deflate that opens with the zlib header bytes 78 9c', 'deflate', rawDeflateOpeningLikeZlib],
+        ['br', 'br', (raw) => brotliCompressSync(raw)],
+        ['identity', 'identity', (raw) => raw],
+        ['deflate then gzip', 'deflate, gzip', (raw) => gzipSync(deflateSync(raw))],
+        ['deflate then br on two header lines', ['deflate', 'br'], (raw) => brotliCompressSync(deflateSync(raw))],
+        ['four gzip layers', 'gzip, gzip, gzip, gzip', (raw) => gzipLayers(raw, 4)],
+      ];
+      for (const [label, encoding, encode] of encodings) {
+        it(`a 200 grant encoded as ${label} is refreshed and saved after one identity-only POST`, async () => {
+          const h = harness();
+          const server = await encodedServer(200, encoding, encode(grant));
+          try {
+            assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+            assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
+            assert.equal(server.posts(), 1);
+            assert.deepEqual(server.accepted, ['identity']);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+
+      const refused = (code: string) => Buffer.from(JSON.stringify({ error: { code, message: 'fixture refusal' } }));
+      for (const [status, code] of [[400, 'invalid_grant'], [401, 'refresh_token_reused']] as const) {
+        it(`a gzip ${status} ${code} marks the slot dead`, async () => {
+          const h = harness();
+          const server = await encodedServer(status, 'gzip', gzipSync(refused(code)));
+          try {
+            assert.equal((await within(h.consume(server.transport))).status, 'dead');
+            assert.equal(slotRow(h).dead, 1);
+            assert.equal(server.posts(), 1);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+
+      const truncated = (raw: Buffer) => { const packed = gzipSync(raw); return packed.subarray(0, packed.length - 12); };
+      const held: readonly (readonly [string, number, string | readonly string[], Buffer])[] = [
+        ['a malformed gzip 200', 200, 'gzip', truncated(grant)],
+        ['a malformed gzip 400', 400, 'gzip', truncated(refused('invalid_grant'))],
+        ['a malformed gzip 401', 401, 'gzip', truncated(refused('refresh_token_reused'))],
+        ['a 401 that is not gzip at all', 401, 'gzip', Buffer.from('not gzip')],
+        ['a 200 in an unknown encoding', 200, 'compress', grant],
+        ['a 400 in an unknown encoding', 400, 'zstd', refused('invalid_grant')],
+        ['a 200 with an unknown encoding after gzip', 200, 'gzip, snappy', gzipSync(grant)],
+        ['a 200 that decodes past the size cap', 200, 'gzip', gzipSync(Buffer.concat([grant, Buffer.alloc(16 * 1024 * 1024, ' ')]))],
+        ['a 400 that decodes past the size cap', 400, 'gzip', gzipSync(Buffer.concat([refused('invalid_grant'), Buffer.alloc(16 * 1024 * 1024, ' ')]))],
+        ['a 200 deflate body that is neither zlib nor raw deflate', 200, 'deflate', Buffer.from('not deflate at all')],
+        ['a 200 zlib deflate grant followed by stray bytes', 200, 'deflate', Buffer.concat([deflateSync(grant), Buffer.from('stray')])],
+        ['a 200 in five gzip layers', 200, 'gzip, gzip, gzip, gzip, gzip', gzipLayers(grant, 5)],
+        ['a 200 whose two layers decode past the size cap together', 200, 'deflate, gzip',
+          gzipSync(deflateSync(Buffer.concat([grant, Buffer.alloc(600 * 1024, ' ')]), { level: zlibConstants.Z_NO_COMPRESSION }))],
+      ];
+      for (const [label, status, encoding, body] of held) {
+        it(`${label} is spend-held, keeps the old token and slot, and is not sent again`, async () => {
+          const h = harness();
+          const server = await encodedServer(status, encoding, body);
+          try {
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+            assert.equal(server.posts(), 1);
+            assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+            assert.equal(slotRow(h).dead, 0);
+          } finally {
+            await server.close();
+            h.close();
+          }
+        });
+      }
+    });
+
+    it('a decode still running at the deadline is spend-held at the deadline, not when the decode ends', async () => {
+      // Fill the zlib worker pool once the request arrives, so decoding the whole multi-layer grant cannot finish before the deadline.
+      const deadlineMs = 300;
+      const workers = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+      const probe = performance.now();
+      pbkdf2Sync('fixture', 'salt', 20_000, 32, 'sha256');
+      const iterations = Math.ceil(20_000 * 2_000 / Math.max(1, performance.now() - probe));
+      const busy: Promise<void>[] = [];
+      const h = harness();
+      const server = createServer((request, response) => {
+        request.resume();
+        request.on('end', () => {
+          for (let i = 0; i < workers; i += 1) busy.push(new Promise((resolve) => pbkdf2('fixture', 'salt', iterations, 32, 'sha256', () => resolve())));
+          response.writeHead(200, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip, gzip' }).end(gzipSync(gzipSync(Buffer.from(GRANT))));
+        });
+      });
+      const close = track(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const started = performance.now();
+        const result = await within(h.consume(to(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`, deadlineMs)));
+        const elapsed = performance.now() - started;
+        let poolFreed = false;
+        void Promise.all(busy).then(() => { poolFreed = true; });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(result.status, 'spend-held');
+        assert.equal(poolFreed, false, `the refresh waited ${Math.round(elapsed)} ms, until the decode could run`);
+        assert.ok(elapsed < 1_500, `spend-held after ${Math.round(elapsed)} ms`);
+        assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+      } finally {
+        await Promise.all(busy);
+        await close();
+        h.close();
+      }
+    });
+
+    it('a later refresh in the same process opens its own connection, so a drop after its request is spend-held', async () => {
+      const h = harness();
+      const server = await tokenServer((post) => post === 1 ? { status: 200, body: GRANT } : 'drop');
+      try {
+        assert.equal((await within(h.consume(server.transport))).status, 'refreshed');
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+        assert.equal(server.posts(), 2);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    describe('over TLS', () => {
+      const certificate = selfSignedCertificate();
+
+      it('a 200 is refreshed with one POST', async () => {
+        const h = harness();
+        const server = await tokenServer({ status: 200, body: GRANT }, undefined, certificate);
+        try {
+          assert.equal((await withoutCertificateCheck(() => within(h.consume(server.transport)))).status, 'refreshed');
+          assert.equal(server.posts(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+
+      it('a connection dropped after the request is spend-held and not sent again', async () => {
+        const h = harness();
+        const server = await tokenServer('drop', undefined, certificate);
+        try {
+          await withoutCertificateCheck(async () => {
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+            assert.equal((await within(h.consume(server.transport))).status, 'spend-held');
+          });
+          assert.equal(server.posts(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+
+      it('a rejected certificate is transient and the listener receives no request byte', async () => {
+        const h = harness();
+        let received = 0;
+        const listener = createTlsServer(certificate, (socket) => {
+          socket.on('error', () => undefined);
+          socket.on('data', (chunk: Buffer) => { received += chunk.length; });
+        });
+        const disconnected = new Promise<void>((resolve) => listener.once('connection', (socket: Socket) => socket.once('close', () => resolve())));
+        const close = track(listener);
+        await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+        try {
+          const url = `https://127.0.0.1:${(listener.address() as AddressInfo).port}/oauth/token`;
+          assert.equal((await within(h.consume(to(url)))).status, 'transient');
+          await within(disconnected);
+          assert.equal(received, 0);
+        } finally {
+          await close();
+          h.close();
+        }
+      });
+    });
   });
 
   describe('callers', () => {
