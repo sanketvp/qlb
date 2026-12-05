@@ -21,11 +21,20 @@ export interface L13AttemptKeys {
   aSessionBinding: L13SessionBinding;
 }
 
+/**
+ * What the transport did with one admitted send. `sendCodexRefresh` throws `CodexRefreshNotSent` only when the
+ * socket never connected; a response `reached` the provider with its HTTP status; any other throw may have sent the
+ * request (consume answers `spend-held`), so it is `unknown`.
+ */
+export type L13Transport = { kind: 'not-sent' } | { kind: 'reached'; status: number } | { kind: 'unknown' };
+
 export type L13Attempt =
   | (L13AttemptKeys & { phase: 'begun' })
   | (L13AttemptKeys & { phase: 'message-marked'; messageAfterExpAt: number })
-  /** The send check admitted the attempt's one C9 POST at `sentAt`. */
-  | (L13AttemptKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number })
+  /** The send check admitted the attempt's one C9 POST at `sentAt`; `transport` is its outcome once recorded. */
+  | (L13AttemptKeys & {
+    phase: 'sent'; messageAfterExpAt: number; sentAt: number; transport: Exclude<L13Transport, { kind: 'not-sent' }> | null;
+  })
   | (L13AttemptKeys & {
     phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: string | null;
   });
@@ -108,10 +117,12 @@ export type L13BeginRefusal =
 export type L13Refusal =
   | L13BeginRefusal | 'already-verified' | 'finding-recorded' | 'c9-in-progress' | 'already-marked'
   | 'before-exp' | 'not-marked' | 'already-sent' | 'message-too-recent' | 'manual-row-missing' | 'b-not-live' | L13C9Refusal
-  /** The attempt's one POST reached the provider and failed transiently: only `--begin --restart` goes on. */
-  | 'restart-required';
+  /** The attempt's one POST may have reached the provider and did not refresh A: only `--begin --restart` goes on. */
+  | 'restart-required'
+  /** A transport outcome for an attempt with no admitted send awaiting one. */
+  | 'no-pending-send';
 
-export type L13OkCode = 'begun' | 'marked' | 'proceed' | 'posted' | 'released' | 'recorded' | 'refreshed' | 'verified';
+export type L13OkCode = 'begun' | 'marked' | 'proceed' | 'posted' | 'released' | 'outcome-recorded' | 'recorded' | 'refreshed' | 'verified';
 
 export type L13Outcome =
   | { class: 'ok'; code: L13OkCode }
@@ -170,8 +181,11 @@ export type L13Event =
   | (L13EventCommon & { kind: 'pre-switch'; bLive: boolean; evidence: L13Evidence })
   /** The send check under the locks; an admitted send moves the attempt to `sent` before its POST. */
   | { kind: 'send'; c9: L13C9Request; facts: L13SendFacts }
-  /** The consume path proved the admitted POST never left; its spend-hold release moves `sent` back to `message-marked`. */
-  | { kind: 'not-sent'; attemptId: string }
+  /**
+   * The transport outcome of the attempt's admitted send, accepted once and only while that send has none. `not-sent`
+   * moves `sent` back to `message-marked` in the transaction that releases the spend hold; any other keeps it `sent`.
+   */
+  | { kind: 'transport'; attemptId: string; transport: L13Transport }
   /** The consume path's persist transaction writing a `sent` attempt's receipt keys. */
   | (L13EventCommon & { kind: 'persist'; successorFp: string })
   | (L13EventCommon & { kind: 'forced'; result: L13ConsumeResult; evidence: L13Evidence })
@@ -530,23 +544,34 @@ function send(state: L13State, event: Extract<L13Event, { kind: 'send' }>): L13S
   const refusal = c9SendAdmitted(state.attempt, event.c9, event.facts);
   if (refusal !== null) return unchanged(state, refused(refusal));
   const open = state.attempt;
-  const attempt = open?.phase === 'message-marked' ? { ...open, phase: 'sent' as const, sentAt: event.facts.now } : open;
+  const attempt = open?.phase === 'message-marked' ? { ...open, phase: 'sent' as const, sentAt: event.facts.now, transport: null } : open;
   return { state: { ...state, attempt }, outcome: ok('posted'), posts: 1 };
 }
 
-function notSent(state: L13State, attempt: L13Attempt): L13StepResult {
-  if (attempt.phase !== 'sent') return unchanged(state, INERT);
-  const { sentAt: _sentAt, ...marked } = attempt;
-  return changed({ ...state, attempt: { ...marked, phase: 'message-marked' } }, 'released');
+function transport(state: L13State, attempt: L13Attempt, outcome: L13Transport): L13StepResult {
+  if (attempt.phase !== 'sent' || attempt.transport !== null) return unchanged(state, refused('no-pending-send'));
+  if (outcome.kind === 'not-sent') {
+    const { sentAt: _sentAt, transport: _transport, ...marked } = attempt;
+    return changed({ ...state, attempt: { ...marked, phase: 'message-marked' } }, 'released');
+  }
+  return changed({ ...state, attempt: { ...attempt, transport: outcome } }, 'outcome-recorded');
 }
 
 function persist(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { kind: 'persist' }>): L13StepResult {
   if (attempt.phase !== 'sent') return unchanged(state, INERT);
-  const refreshedAttempt: L13Attempt = { ...attempt, phase: 'refreshed', forcedRefreshAt: event.now, successorFp: event.successorFp };
+  const { transport: _transport, ...sent } = attempt;
+  const refreshedAttempt: L13Attempt = { ...sent, phase: 'refreshed', forcedRefreshAt: event.now, successorFp: event.successorFp };
   return changed({ ...state, attempt: refreshedAttempt }, 'recorded');
 }
 
-function forced(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { kind: 'forced' }>): L13StepResult {
+/** A forced-refresh answer ends the transport: a send with no recorded outcome is `unknown` from then on. */
+function settle(attempt: L13Attempt): L13Attempt {
+  return attempt.phase === 'sent' && attempt.transport === null ? { ...attempt, transport: { kind: 'unknown' } } : attempt;
+}
+
+function forced(before: L13State, open: L13Attempt, event: Extract<L13Event, { kind: 'forced' }>): L13StepResult {
+  const attempt = settle(open);
+  const state = attempt === open ? before : { ...before, attempt };
   const outcome = classifyForcedRefresh(event.result, attempt.aLineageFp);
   switch (outcome.class) {
     case 'finding':
@@ -591,8 +616,8 @@ export function l13Step(state: L13State, event: L13Event): L13StepResult {
       return mark(state, attempt, event);
     case 'pre-switch':
       return preSwitch(state, attempt, event);
-    case 'not-sent':
-      return notSent(state, attempt);
+    case 'transport':
+      return transport(state, attempt, event.transport);
     case 'persist':
       return persist(state, attempt, event);
     case 'forced':
