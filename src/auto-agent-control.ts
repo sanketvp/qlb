@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 
 import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import { openStoreConnection, readConfig } from './store';
@@ -23,9 +23,28 @@ export type AgentState =
   | { state: 'ready'; pid: number; tickAt: number }
   | { state: 'loaded-unconfirmed'; pid: number | null }
   | { state: 'unloaded' }
-  | { state: 'probe-failed' };
+  | { state: 'probe-failed'; reason?: StartRecordProblem };
 
 interface AgentTick { pid: number; seq: number; at: number }
+
+type StartRecordProblem = 'start-record-unreadable' | 'start-record-malformed';
+
+/** The record read before waiting. Only `absent`, proven by a successful read, lets any pid's first tick count. */
+export type StartRecord =
+  | { kind: 'absent' }
+  | { kind: 'tick'; tick: AgentTick }
+  | { kind: 'unknown'; reason: StartRecordProblem; detail: string };
+
+export function readStartRecord(readTick: () => string | null): StartRecord {
+  let raw: string | null;
+  try { raw = readTick(); } catch (error) {
+    return { kind: 'unknown', reason: 'start-record-unreadable', detail: (error as Error).message };
+  }
+  if (raw === null) return { kind: 'absent' };
+  const tick = parseAgentTick(raw);
+  if (tick === null) return { kind: 'unknown', reason: 'start-record-malformed', detail: 'auto.agentTick is not a {pid, seq, at} record' };
+  return { kind: 'tick', tick };
+}
 
 export function agentTickValue(pid: number, seq: number, at: number): string {
   return JSON.stringify({ pid, seq, at });
@@ -68,12 +87,12 @@ export interface ObserveDeps {
   now(): number;
 }
 
-/** `before` is the raw `auto.agentTick` the caller read when it started waiting. */
-export function observeAgent(before: string | null, deps: ObserveDeps): AgentState {
+/** `before` is the start record, or null when none existed. */
+export function observeAgent(before: AgentTick | null, deps: ObserveDeps): AgentState {
   const service = deps.probe();
   if (service.state !== 'loaded') return service;
   const tick = service.pid === null ? null : parseAgentTick(deps.readTick());
-  if (tick === null || tick.pid !== service.pid || !writtenSince(tick, parseAgentTick(before))
+  if (tick === null || tick.pid !== service.pid || !writtenSince(tick, before)
     || tick.at > deps.now() + AUTO_HEARTBEAT_FUTURE_SKEW_MS) {
     return { state: 'loaded-unconfirmed', pid: service.pid };
   }
@@ -81,9 +100,11 @@ export function observeAgent(before: string | null, deps: ObserveDeps): AgentSta
 }
 
 export async function waitForAgentReady(
-  before: string | null,
+  start: StartRecord,
   deps: ObserveDeps & { monotonicNow(): number; sleep(ms: number): Promise<void> },
 ): Promise<AgentState> {
+  if (start.kind === 'unknown') return { state: 'probe-failed', reason: start.reason };
+  const before = start.kind === 'tick' ? start.tick : null;
   const deadline = deps.monotonicNow() + READY_TIMEOUT_MS;
   for (;;) {
     const observed = observeAgent(before, deps);
@@ -93,8 +114,12 @@ export async function waitForAgentReady(
   }
 }
 
+/** Null only when the store or the row is proven missing; any other failure throws. */
 export function readAgentTick(dbPath: string): string | null {
-  if (!existsSync(dbPath)) return null;
+  try { statSync(dbPath); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
   const db = openStoreConnection(dbPath, true);
   try { return readConfig(db, AGENT_TICK_KEY); } finally { db.close(); }
 }

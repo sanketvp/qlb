@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 
-import { probeAutoService, readAgentTick, waitForAgentReady, type AgentState, type LaunchctlExec } from '../auto-agent-control';
+import { probeAutoService, readAgentTick, readStartRecord, waitForAgentReady, type AgentState, type LaunchctlExec } from '../auto-agent-control';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
@@ -295,7 +295,9 @@ async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommand
     return 3;
   }
   const readTick = (): string | null => readAgentTick(ctx.config.dbPath);
-  const agent = await waitForAgentReady(readTick(), {
+  const start = readStartRecord(readTick);
+  if (start.kind === 'unknown') ctx.stderr(`qlb auto ready: ${start.reason}: ${start.detail}`);
+  const agent = await waitForAgentReady(start, {
     probe: () => probeAutoService(exec, process.getuid?.()),
     readTick,
     now: deps.now ?? Date.now,
@@ -309,6 +311,7 @@ async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommand
 function agentText(agent: AgentState): string {
   if (agent.state === 'ready') return `agent ready: pid ${agent.pid}, ticked at ${new Date(agent.tickAt).toISOString()}`;
   if (agent.state === 'loaded-unconfirmed' && agent.pid !== null) return `agent not ready: loaded-unconfirmed (pid ${agent.pid})`;
+  if (agent.state === 'probe-failed' && agent.reason !== undefined) return `agent not ready: probe-failed (${agent.reason})`;
   return `agent not ready: ${agent.state}`;
 }
 

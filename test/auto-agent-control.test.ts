@@ -94,14 +94,15 @@ describe('observeAgent', () => {
   });
 
   it('accepts only a record written after the start record, whatever its date: another pid, or a higher seq from the same pid', () => {
-    const observe = (before: string | null, raw: string) => observeAgent(before, { probe: loaded, readTick: () => raw, now: () => START }).state;
+    const observe = (before: string | null, raw: string) =>
+      observeAgent(before === null ? null : JSON.parse(before), { probe: loaded, readTick: () => raw, now: () => START }).state;
     const before = tick(P, 7, START);
     assert.equal(observe(before, before), 'loaded-unconfirmed');
     assert.equal(observe(before, tick(P, 7, START + 30_000)), 'loaded-unconfirmed');
     assert.equal(observe(before, tick(P, 6, START + 30_000)), 'loaded-unconfirmed');
     assert.equal(observe(before, tick(P, 8, START - 600_000)), 'ready');
     assert.equal(observe(tick(Q, 50, START), tick(P, 1, START - 600_000)), 'ready');
-    assert.equal(observe('not json', tick(P, 1, START - 600_000)), 'ready');
+    assert.equal(observe(null, tick(P, 1, START - 600_000)), 'ready');
     assert.equal(observe(before, tick(P, 8, START + 60_001)), 'loaded-unconfirmed');
     assert.equal(observe(before, tick(P, 8, START + 60_000)), 'ready');
   });
