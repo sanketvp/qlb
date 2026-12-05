@@ -41,21 +41,29 @@ function parseArgs(args: string[]): ProbeArgs | undefined {
 
 const BUCKETS = ['primary', 'secondary'] as const;
 const NOT_PARSED = 'not parsed';
+/** One year: a longer window is not a usage window, and printing it could echo an arbitrary number. */
+const MAX_WINDOW_MIN = 525_600;
 
 type Bucket = (typeof BUCKETS)[number];
 type BucketEvidence =
   | typeof NOT_PARSED
-  | { root: UsageRoot; usedPct: number; clamped: boolean; resetAtPresent: boolean; windowMin: number | null };
+  | { root: UsageRoot; usedPct: number; clamped: boolean; resetAtPresent: boolean; windowMin: number | 'out-of-range' | null };
 
+function boundedWindowMin(windowMin: number | undefined): number | 'out-of-range' | null {
+  if (windowMin === undefined) return null;
+  return Number.isInteger(windowMin) && windowMin >= 1 && windowMin <= MAX_WINDOW_MIN ? windowMin : 'out-of-range';
+}
+
+/** Gauge numbers are rounded or range-checked so they cannot carry an arbitrary response number. */
 function bucketEvidence(matches: UsageWindowMatch[], bucket: Bucket): BucketEvidence {
   const match = matches.find((candidate) => candidate.window.bucket === bucket);
   if (!match) return NOT_PARSED;
   return {
     root: match.root,
-    usedPct: match.window.usedPct,
+    usedPct: Math.round(match.window.usedPct),
     clamped: match.window.clamped === true,
     resetAtPresent: match.window.resetAt !== undefined,
-    windowMin: match.window.windowMin ?? null,
+    windowMin: boundedWindowMin(match.window.windowMin),
   };
 }
 

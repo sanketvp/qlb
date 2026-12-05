@@ -25,7 +25,7 @@ const MAX_ITEMS = 3;
 export type UsageShape =
   | 'string' | 'number' | 'boolean' | 'null' | '<deeper>'
   | { array: number; items: UsageShape[] }
-  | { [key: string]: UsageShape };
+  | { [key: string]: UsageShape | number };
 
 /** `empty`, `non-json` and `no-response` describe a body that has no JSON shape. */
 export type ResponseShape = UsageShape | 'empty' | 'non-json' | 'no-response';
@@ -45,10 +45,12 @@ function shapeOf(value: unknown, depth: number): UsageShape {
   if (Array.isArray(value)) {
     return { array: value.length, items: value.slice(0, MAX_ITEMS).map((item) => shapeOf(item, depth + 1)) };
   }
-  const entries = Object.entries(value).slice(0, MAX_KEYS);
+  const all = Object.entries(value);
+  const entries = all.slice(0, MAX_KEYS);
   const names = safeKeys(entries.map(([key]) => key));
-  const shape: { [key: string]: UsageShape } = {};
+  const shape: { [key: string]: UsageShape | number } = {};
   entries.forEach(([, child], index) => { shape[names[index]] = shapeOf(child, depth + 1); });
+  if (all.length > MAX_KEYS) shape['<more-keys>'] = all.length - MAX_KEYS;
   return shape;
 }
 
