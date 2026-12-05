@@ -1,4 +1,5 @@
 import { redactJson, redactSecrets } from './redact';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import { openStoreConnection } from './store';
 
 export interface HealthLogInput {
@@ -29,7 +30,7 @@ export function appendHealthLog(dbPath: string, input: HealthLogInput): number {
   try {
     const result = db.prepare(`
       INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json, release_sha)
-      VALUES (?, ?, ?, ?, ?, ?)
+      VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, ?, ?, ?)
     `).run(
       input.ts ?? Date.now(),
       redactSecrets(input.phase, []),
