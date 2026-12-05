@@ -350,13 +350,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     if (!credential) record(inactiveId, previous, null, undefined, readFailure, false);
     else {
       let skipped = false;
-      const accessExpired = isOAuthTokenExpired(parseCredentialBlob(credential)?.oauth?.expiresAt, nowS * 1000);
-      if (accessExpired
-        && expiredClaudeLogin(credential, nowS * 1000, () => deps.store.latestClaudeRefreshAt(inactiveId)) !== null) {
-        // Only Anthropic's answer strikes a login dead; the passed date only withholds the refresh.
-        record(inactiveId, previous, null, undefined, 'login-expired', false);
-        skipped = true;
-      } else if (accessExpired) {
+      const expiresAt = parseCredentialBlob(credential)?.oauth?.expiresAt;
+      if (isOAuthTokenExpired(expiresAt, nowS * 1000)) {
         // The active row and Claude Code's live lineage can change between the
         // candidate selection above and a refresh POST. Re-check both at spend time.
         const login = await otherActiveLogin(inactiveId);
@@ -368,6 +363,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
           const consumed = await consumeClaudeSlotOrStash({
             ...deps.consumeDeps, slots: deps.slots, now: () => nowS * 1000,
             stashAdoption: (stash) => stashAdoption(inactiveId, stash),
+            // Only Anthropic's answer strikes a login dead; a passed date only withholds the refresh.
+            loginExpired: (spend) => expiredClaudeLogin(spend, nowS * 1000, () => deps.store.latestClaudeRefreshAt(inactiveId)) !== null,
             withCredentialLocks: deps.fetchActiveDeps.withCredentialLocks ?? ((fn) => withClaudeCredentialLocks({
               configDir: (liveOptions.paths ?? claudePaths(liveOptions)).configHome, env: liveOptions.env,
             }, fn)),
@@ -382,7 +379,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
             record(inactiveId, previous, null, undefined, `consume-${consumed.kind}`, false, false, 3600);
             skipped = true;
           } else if (consumed.kind !== 'refreshed' && consumed.kind !== 'current') {
-            record(inactiveId, previous, null, undefined, consumed.kind === 'systemic' ? 'invalid_client' : `consume-${consumed.kind}`, false);
+            const status = consumed.kind === 'systemic' ? 'invalid_client' : consumed.kind === 'login-expired' ? 'login-expired' : `consume-${consumed.kind}`;
+            record(inactiveId, previous, null, undefined, status, false);
             skipped = true;
           } else {
             credential = consumed.credential ?? null;
