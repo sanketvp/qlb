@@ -571,7 +571,12 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
 
     const refusal = (code: string) => JSON.stringify({ error: { code, message: 'fixture refusal' } });
     for (const [status, body] of [[401, refusal('refresh_token_reused')], [400, refusal('invalid_grant')]] as const) {
-      for (const [label, cut] of [['resets', (socket: Socket) => socket.resetAndDestroy()], ['stalls past the deadline', () => undefined]] as const) {
+      // Linux reports a reset behind a partial no-length body as a clean end of stream, so a close is the portable form of that cut.
+      for (const [label, cut] of [
+        ['resets', (socket: Socket) => socket.resetAndDestroy()],
+        ['closes', (socket: Socket) => socket.end()],
+        ['stalls past the deadline', () => undefined],
+      ] as const) {
         it(`a ${status} with no length whose body the server ${label} part way is spend-held and not sent again`, async () => {
           const h = harness();
           const server = await rawServer((socket) => {
@@ -590,6 +595,24 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
           }
         });
       }
+    }
+
+    for (const [status, body, outcome] of [[200, GRANT, 'refreshed'], [400, refusal('invalid_grant'), 'dead'], [401, refusal('refresh_token_reused'), 'dead']] as const) {
+      it(`a whole ${status} with no length that the server then closes is ${outcome}`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.end(`HTTP/1.1 ${status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${body}`);
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, outcome);
+          assert.equal(server.connections(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
     }
 
     describe('a compressed response is decoded before it is classified', () => {
