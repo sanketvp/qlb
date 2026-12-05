@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 
 import { agentTickValue, drillLockPath, type LaunchctlExec } from '../src/auto-agent-control';
 import { anthropicBreakerRowsDrill, anthropicTick, pollAnthropic, type AnthropicPollDeps } from '../src/auto/anthropic';
+import { withClaudeSwitchLock } from '../src/cc-locks';
 import { readClaudeSlots, SqliteClaudeSlotRepository, type ClaudeSlot, type ClaudeSlots } from '../src/cc-slots';
 import { targetOauthAccount, type ClaudeSwitchResult } from '../src/cc-switch';
 import { CLAUDE_LOGIN_EXPIRED_KEY } from '../src/claude-login-expiry';
@@ -16,6 +17,7 @@ import { defaultConfig } from '../src/config';
 import { beginCutover, phase, transition } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
+import { openCutoverWindow } from '../test-support/drill-facts';
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -122,6 +124,7 @@ function fixture(peers: Account[] = [{ id: 'c1', pct: 10 }], active: Account = {
   try {
     beginCutover(store, WALL0 - 2 * DAY);
     assert.equal(transition(store, 'cutover', WALL0 - DAY).ok, true);
+    openCutoverWindow(store, WALL0 - DAY);
     store.setActiveLogin('anthropic', active.id, 'fixture', WALL0 - DAY);
     const repository = SqliteClaudeSlotRepository.open(config.dbPath);
     try {
@@ -373,6 +376,31 @@ describe('qlb auto drill-begin failover preflight (T2c)', () => {
       const begun = await begin(f);
       assert.equal(begun.code, 0, f.stderr.join('\n'));
       assert.deepEqual(begun.json.failover, { from: 'c1', to: 'a0', injectionsMax: 3 });
+    } finally { f.cleanup(); }
+  });
+
+  it('a switch holding the Claude switch lock when drill-begin reaches it lands first; the forecast under the lock names its account', async () => {
+    const f = fixture([{ id: 'c1', pct: 10 }], { id: 'a0', pct: 20 });
+    try {
+      let reached!: () => void;
+      const lockReached = new Promise<void>((resolve) => { reached = resolve; });
+      let holding!: () => void;
+      const held = new Promise<void>((resolve) => { holding = resolve; });
+      const switching = withClaudeSwitchLock(async () => {
+        holding();
+        await lockReached;
+        withStore(f, (store) => store.setActiveLogin('anthropic', 'c1', 'fixture', f.launchd.wall));
+      }, { home: f.ctx.home });
+      await held;
+      const withSwitchLock: typeof withClaudeSwitchLock = (fn, options) => {
+        reached();
+        return withClaudeSwitchLock(fn, options);
+      };
+      f.stdout.length = 0;
+      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, Object.assign(f.deps(), { withSwitchLock }));
+      await switching;
+      assert.equal(code, 0, f.stderr.join('\n'));
+      assert.deepEqual(JSON.parse(f.stdout.at(-1)!).failover, { from: 'c1', to: 'a0', injectionsMax: 3 });
     } finally { f.cleanup(); }
   });
 

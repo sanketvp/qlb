@@ -21,6 +21,7 @@ import { macosKeychainAccountName } from '../src/keychain-allowlist';
 import { claudePaths } from '../src/cc-paths';
 import { claudeLockPaths } from '../src/cc-locks';
 import { FileKeychain } from '../test-support/file-keychain';
+import { openCutoverWindow } from '../test-support/drill-facts';
 import { runPiGate } from '../src/pi-gate';
 import { undoLineageMatchCheck } from '../src/checks/undo-lineage-match';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
@@ -31,6 +32,7 @@ import {
   abortCutoverBegin,
   beginCutover,
   closeLifecycle,
+  markDrillBegan,
   phase,
   assertAdmitted,
   startCutoverBegin,
@@ -356,17 +358,22 @@ describe('qlb undo cswap --dry-run', () => {
     }
   });
 
-  it('--dry-run --record-drill writes only drill.undoDryRunAt after a successful plan', async () => {
+  it('--dry-run --record-drill writes only drill.undoDryRunAt, bound to the active attempt, after a successful plan', async () => {
     const f = fixture();
     try {
       beginUndo(f);
+      const store = openStore(f.dbPath);
+      try {
+        openCutoverWindow(store, 2);
+        assert.equal(markDrillBegan(store, 3).ok, true);
+      } finally { store.close(); }
       const recordContext = { ...context(f), env: { ...context(f).env, QLB_FAULT_INJECTION: '1' } };
       assert.equal(await runUndoCswapCommand(['--dry-run', '--record-drill'], recordContext, {
         keychain: f.keychain, backupDir: f.backup, plan: async () => ({ slots: [], deleteEnc: [], skippedDead: [], activeAccountNumber: null }), now: () => 123,
       }), 0);
       const db = openStoreConnection(f.dbPath, true);
       try {
-        assert.equal((db.prepare("SELECT value FROM config WHERE key = 'drill.undoDryRunAt'").get() as { value: string }).value, '123');
+        assert.match((db.prepare("SELECT value FROM config WHERE key = 'drill.undoDryRunAt'").get() as { value: string }).value, /^1:0:[0-9a-f-]{36}:123$/);
         assert.equal((db.prepare('SELECT count(*) AS count FROM switch_log').get() as { count: number }).count, 0);
         assert.equal((db.prepare('SELECT count(*) AS count FROM active_login').get() as { count: number }).count, 0);
       } finally { db.close(); }

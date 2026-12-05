@@ -16,7 +16,6 @@ import {
   beginRetirementFence,
   clearRetirementFence,
   drillActive,
-  drillRowsPresent,
   commitCutover,
   extendWindowInConnection,
   lifecycleCheck,
@@ -42,6 +41,7 @@ import { defaultConfig } from '../src/config';
 import { doctorQlb } from '../src/diagnostics';
 import { gateLifecycleAdmissionCode, runExecutingCommand } from '../src/app';
 import type { CswapAgent } from '../src/cswap-agent';
+import { FAIL_STEP_8_STEPS, openCutoverWindow, recordDrillFacts } from '../test-support/drill-facts';
 
 function fixtureStore() {
   return openStore(join(mkdtempSync(join(tmpdir(), 'qlb-lifecycle-')), 'qlb.db'));
@@ -142,6 +142,7 @@ describe('lifecycle (AC49)', () => {
     try {
       beginCutover(store, 1);
       assert.equal(transition(store, 'cutover', 2).ok, true);
+      openCutoverWindow(store, 2);
       assert.equal(markDrillBegan(store, 3).ok, true);
       assert.equal(phase(store).drillBeganAt, 3);
     } finally { store.close(); }
@@ -887,10 +888,7 @@ describe('lifecycle (AC49)', () => {
       assert.equal(phase(store).windowEnd, 1 + 14 * 24 * 60 * 60 * 1000);
       assert.equal(extendWindowInConnection(db, phase(store), initial).code, 'window-already-extended');
       assert.equal(markDrillBegan(store, initial - 1).ok, true);
-      store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      store.recordSwitch({ ts: initial, provider: 'anthropic', toAccount: 'claude-b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      store.setConfig('drill.undoDryRunAt', String(initial));
+      recordDrillFacts(store, initial);
       assert.equal(markDrillDone(store, initial).ok, true);
       assert.equal(lifecycleCheck(store, 'drill').level, 'PASS');
     } finally { store.close(); }
@@ -924,10 +922,8 @@ describe('lifecycle (AC49)', () => {
   });
 
   it('drill-done refuses and names the missing facts', () => {
-    const store = fixtureStore();
+    const store = drillStore();
     try {
-      beginCutover(store, 10);
-      assert.equal(transition(store, 'cutover', 20).ok, true);
       assert.equal(markDrillBegan(store, 25).ok, true);
       const before = phase(store);
       assert.deepEqual(markDrillDone(store, 30), {
@@ -938,49 +934,43 @@ describe('lifecycle (AC49)', () => {
   });
 
   it('drill-done succeeds with the three rows and the undo dry-run marker inside the drill window', () => {
-    const store = fixtureStore();
+    const store = drillStore();
     try {
-      beginCutover(store, 10);
-      assert.equal(transition(store, 'cutover', 20).ok, true);
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      store.setConfig('drill.undoDryRunAt', '50');
+      recordDrillFacts(store, 50);
       assert.equal(markDrillDone(store, 60).ok, true);
     } finally { store.close(); }
   });
 
-  it('drill-done ignores rows before drill_began_at', () => {
-    const store = fixtureStore();
+  it('drill-done ignores rows committed before drill-begin, even dated at its begin', () => {
+    const store = drillStore();
     try {
-      beginCutover(store, 10);
-      assert.equal(transition(store, 'cutover', 20).ok, true);
+      store.recordSwitch({ ts: 40, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.recordSwitch({ ts: 39, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      const result = drillRowsPresent((store as unknown as { db: DatabaseSync }).db, 40, 60);
-      assert.ok(result.missing.includes('usage-5xx'));
+      assert.ok(markDrillDone(store, 60).missing!.includes('usage-5xx'));
     } finally { store.close(); }
   });
 
   it('seed rows satisfy neither the usage-5xx nor the breaker fact', () => {
-    const store = fixtureStore();
+    const store = drillStore();
     try {
+      assert.equal(markDrillBegan(store, 40).ok, true);
       store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:breaker-rows:seed' });
-      const result = drillRowsPresent((store as unknown as { db: DatabaseSync }).db, 40, 60);
-      assert.ok(result.missing.includes('usage-5xx'));
-      assert.ok(result.missing.includes('breaker-rows'));
+      const { missing } = markDrillDone(store, 60);
+      assert.ok(missing!.includes('usage-5xx'));
+      assert.ok(missing!.includes('breaker-rows'));
     } finally { store.close(); }
   });
 
   it('the predicate filters refused and rolled-back rows on ts', () => {
-    const store = fixtureStore();
+    const store = drillStore();
     try {
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', committedAt: 1 });
+      assert.equal(markDrillBegan(store, 40).ok, true);
+      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', committedAt: 1, stepsJson: JSON.stringify(FAIL_STEP_8_STEPS) });
       store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker', committedAt: 1 });
-      const result = drillRowsPresent((store as unknown as { db: DatabaseSync }).db, 40, 60);
-      assert.ok(!result.missing.includes('fail-step-8'));
-      assert.ok(!result.missing.includes('breaker-rows'));
+      const { missing } = markDrillDone(store, 60);
+      assert.ok(!missing!.includes('fail-step-8'));
+      assert.ok(!missing!.includes('breaker-rows'));
     } finally { store.close(); }
   });
 
@@ -994,6 +984,7 @@ describe('lifecycle (AC49)', () => {
     const store = fixtureStore();
     beginCutover(store, 10);
     assert.equal(transition(store, 'cutover', 20).ok, true);
+    openCutoverWindow(store, 20);
     return store;
   }
 
@@ -1012,10 +1003,7 @@ describe('lifecycle (AC49)', () => {
     const store = drillStore();
     try {
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      store.setConfig('drill.undoDryRunAt', '50');
+      recordDrillFacts(store, 50);
       assert.equal(markDrillDone(store, 60).ok, true);
       const result = markDrillBegan(store, 70);
       assert.equal(result.ok, false);
@@ -1090,10 +1078,7 @@ describe('lifecycle (AC49)', () => {
       assert.equal(markDrillBegan(store, 40).ok, true);
       injectDrillSuspension(store, 999);
       store.setConfig('auto.anthropic.lastResumeAt', '998');
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      store.setConfig('drill.undoDryRunAt', '50');
+      recordDrillFacts(store, 50);
       assert.equal(markDrillDone(store, 60).ok, true);
       assert.equal(configRow(store, 'auto.anthropic.suspendedUntil'), null);
       assert.equal(store.getConfig('auto.anthropic.lastResumeAt'), '456');
@@ -1105,10 +1090,7 @@ describe('lifecycle (AC49)', () => {
     const store = drillStore();
     try {
       assert.equal(markDrillBegan(store, 40).ok, true);
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8' });
-      store.recordSwitch({ ts: 50, provider: 'anthropic', toAccount: 'b', trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-      store.setConfig('drill.undoDryRunAt', '50');
+      recordDrillFacts(store, 50);
       assert.equal(markDrillDone(store, 60).ok, true);
       store.setConfig('auto.anthropic.suspendedUntil', '999');
       assert.equal(markDrillDone(store, 70).code, 'drill-not-active');

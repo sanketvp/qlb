@@ -28,6 +28,7 @@ import importCswapCommand from '../src/commands/import-cswap';
 import lifecycleCommand, { createLifecycleCommand } from '../src/commands/lifecycle';
 import { runUndoCswapCommand } from '../src/commands/undo-cswap';
 import { beginCutover, markDrillBegan, transition } from '../src/lifecycle';
+import { openCutoverWindow } from '../test-support/drill-facts';
 import { defaultConfig } from '../src/config';
 import { doctorQlb } from '../src/diagnostics';
 import { MockKeychain } from '../src/keychain';
@@ -489,6 +490,7 @@ function cutoverStore(dbPath: string): ReturnType<typeof openStore> {
   const store = openStore(dbPath);
   beginCutover(store, 10);
   transition(store, 'cutover', 20);
+  openCutoverWindow(store, 20);
   return store;
 }
 
@@ -548,6 +550,7 @@ export async function runLifecycleDrillDone(): Promise<ScenarioArtifacts> {
     const command = createLifecycleCommand({
       exec: () => { throw Object.assign(new Error(AC41_BODY), { status: 5 }); },
       acquireFlock: async () => async () => {},
+      now: () => 30,
     });
     const text = take(await runExecutingCommand({ command, args: ['drill-done'] }, ctx));
     const json = take(await runExecutingCommand({ command, args: ['drill-done', '--json'] }, ctx));
@@ -597,12 +600,14 @@ export async function runAutoDrillAbortBeginFailure(): Promise<ScenarioArtifacts
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
 
-/** Row 20: `qlb undo cswap --dry-run --record-drill` (text and --json) with a Claude slot email holding the AC41 body. */
 export async function runUndoRecordDrill(): Promise<ScenarioArtifacts> {
   const home = root('undo-drill');
   try {
     const dbPath = join(home, 'qlb.db');
-    cutoverStore(dbPath).close();
+    const drill = cutoverStore(dbPath);
+    try {
+      if (!markDrillBegan(drill, 22).ok) throw new Error('drill-begin refused in the row 20 fixture');
+    } finally { drill.close(); }
     const db = new DatabaseSync(dbPath);
     try {
       db.prepare(`INSERT INTO claude_slots (account_id, slot_num, email, config_json, fingerprint, added_at, source)

@@ -20,7 +20,9 @@ import { appendHealthLog } from '../src/health-log';
 import { MockKeychain } from '../src/keychain';
 import type { CommandContext } from '../src/registry';
 import { raiseRowFloorInConnection } from '../src/row-floor';
+import { markDrillBegan, markDrillDone } from '../src/lifecycle';
 import { openStore, type Store } from '../src/store';
+import { recordDrillFacts } from '../test-support/drill-facts';
 
 const ROOT = join(__dirname, '..', '..');
 const DAY = 24 * 60 * 60 * 1000;
@@ -52,21 +54,21 @@ function withDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
 
 function seedPassingWindow(subject: Subject, cutoverAt = CUTOVER_AT): void {
   withDb(subject.dbPath, (db) => {
-    db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end, drill_began_at) VALUES ('cutover', ?, ?, ?, ?)`)
-      .run(cutoverAt, cutoverAt, cutoverAt + 7 * DAY, cutoverAt);
+    db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end) VALUES ('cutover', ?, ?, ?)`)
+      .run(cutoverAt, cutoverAt, cutoverAt + 7 * DAY);
     db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(cutoverAt + 1);
     for (let index = 0; index < 10; index++) {
       db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`)
         .run(cutoverAt + 2 + index, `a-${index}`);
     }
-    for (const [outcome, detail, trigger, error] of [
-      ['ok', 'fault-injection:usage-5xx', 'failover', null],
-      ['rolled-back', 'fault-injection:fail-step-8', 'manual', null],
-      ['refused', 'fault-injection:breaker-rows', 'failover', 'breaker'],
-    ]) db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected, detail, error) VALUES (?, 'anthropic', 'drill', ?, ?, 1, ?, ?)`).run(NOW, trigger, outcome, detail, error);
-    db.prepare(`INSERT INTO config (key, value) VALUES ('drill.undoDryRunAt', ?)`).run(String(NOW));
     db.prepare(`INSERT INTO config (key, value) VALUES ('cutover.piDeferredAt', ?)`).run(String(cutoverAt));
   });
+  const store = openStore(subject.dbPath);
+  try {
+    assert.equal(markDrillBegan(store, cutoverAt + 1_000).ok, true);
+    recordDrillFacts(store, cutoverAt + 2_000);
+    assert.equal(markDrillDone(store, cutoverAt + 3_000).ok, true);
+  } finally { store.close(); }
 }
 
 async function report(subject: Subject): Promise<{ exit: number | null; rows: ReportRow[]; windowFailing: string[] }> {

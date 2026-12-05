@@ -13,7 +13,7 @@ import { listUnclaimedKeychainServices, platformKeychain } from '../keychain';
 import { isCredentialNotFound } from '../credential-backends';
 import { defaultPiMigratePaths } from '../pi-migrate';
 import { fsyncDirSync, fsyncFileSync } from '../fsutil';
-import { drillRowsPresent, phase } from '../lifecycle';
+import { phaseForConnection, recordedDrillFacts } from '../lifecycle';
 import { openStore, openStoreConnection, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 
@@ -112,11 +112,7 @@ export function productionDependencies(
     reportReceiptPasses: () => store.getConfig('report.receiptAt') != null,
     drillRowsPresent: () => {
       const db = openStoreConnection(store.dbPath, true);
-      try {
-        const row = phase(store);
-        const now = Date.now();
-        return drillRowsPresent(db, row.drillBeganAt ?? row.cutoverAt ?? now, now).ok;
-      } finally { db.close(); }
+      try { return recordedDrillFacts(db, phaseForConnection(db)).ok; } finally { db.close(); }
     },
     hasUnadoptedStash,
     claudeSlotsPass: () => {

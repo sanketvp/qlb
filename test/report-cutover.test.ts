@@ -37,24 +37,17 @@ function seed(subject: ReturnType<typeof fixture>, options: { piDeferred?: boole
   try {
     const cutoverAt = NOW - 15 * DAY;
     const windowEnd = cutoverAt + 7 * DAY;
-    db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end, drill_began_at) VALUES ('cutover', ?, ?, ?, ?)`)
-      .run(cutoverAt, cutoverAt, windowEnd, cutoverAt);
+    db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end) VALUES ('cutover', ?, ?, ?)`)
+      .run(cutoverAt, cutoverAt, windowEnd);
     db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', ?, '[]', ?)`)
       .run(cutoverAt + 1, options.healthOverall ?? 'PASS', JSON.stringify(options.deadSlots ?? []));
     for (let index = 0; index < (options.switches ?? 10); index++) {
       db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`)
         .run(cutoverAt + 2 + index, `a-${index}`);
     }
-    if (options.drill) {
-      for (const [outcome, detail, trigger, error] of [
-        ['ok', 'fault-injection:usage-5xx', 'failover', null],
-        ['rolled-back', 'fault-injection:fail-step-8', 'manual', null],
-        ['refused', 'fault-injection:breaker-rows', 'failover', 'breaker'],
-      ]) db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected, detail, error) VALUES (?, 'anthropic', 'drill', ?, ?, 1, ?, ?)`).run(NOW, trigger, outcome, detail, error);
-      db.prepare(`INSERT INTO config (key, value) VALUES ('drill.undoDryRunAt', ?)`).run(String(NOW));
-    }
     if (options.piDeferred) db.prepare(`INSERT INTO config (key, value) VALUES ('cutover.piDeferredAt', ?)`).run(String(cutoverAt));
   } finally { db.close(); }
+  if (options.drill) seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: IN_WINDOW, markerAt: WINDOW_START + 2_000 });
 }
 
 function passingDoctor(dbPath: string, options: { overall?: 'PASS' | 'FAIL'; autoAgent?: 'PASS' | 'FAIL' } = {}): ReportCutoverCommandDeps['doctor'] {
@@ -274,7 +267,6 @@ test('a deferred receipt becomes an all-PASS receipt after real post-window evid
     subject.output.length = 0;
     const db = new DatabaseSync(subject.dbPath);
     setPiMigrated(db, NOW);
-    db.prepare('UPDATE lifecycle SET drill_done_at = ?').run(NOW);
     db.prepare("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(NOW));
     db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, injected)
       VALUES (?, 'openai-codex', 'from', 'to', 'proactive', 'ok', 0)`).run(NOW);
@@ -580,6 +572,7 @@ test('missing fire-drill facts fail the report', async () => {
   const subject = fixture();
   try {
     seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: {}, markerAt: WINDOW_START + 2_000 });
     assert.equal(await run(subject), 1);
     const report = JSON.parse(subject.output[0]!);
     assert.equal(report.rows.find((value: { name: string }) => value.name === 'drill:four-facts').code, 'drill-rows-missing');
@@ -598,6 +591,156 @@ test('breaker seed rows do not satisfy the fire-drill breaker fact', async () =>
     const report = JSON.parse(subject.output[0]!);
     assert.equal(report.rows.find((value: { name: string }) => value.name === 'drill:four-facts').code, 'drill-rows-missing');
   } finally { subject.close(); }
+});
+
+type DrillFact = 'usage-5xx' | 'fail-step-8' | 'breaker-rows';
+const DRILL_FACT_ROWS: Record<DrillFact, [outcome: string, detail: string, trigger: string, error: string | null, steps: string | null]> = {
+  'usage-5xx': ['ok', 'fault-injection:usage-5xx', 'failover', null, null],
+  'fail-step-8': ['rolled-back', 'fault-injection:fail-step-8', 'manual', 'injected', JSON.stringify({ reversed: ['config', 7], restoreFailures: [] })],
+  'breaker-rows': ['refused', 'fault-injection:breaker-rows', 'failover', 'breaker', null],
+};
+const WINDOW_START = NOW - 15 * DAY;
+
+function insertDrillFact(db: DatabaseSync, fact: DrillFact, ts: number): void {
+  const [outcome, detail, trigger, error, steps] = DRILL_FACT_ROWS[fact];
+  db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected, detail, error, steps_json)
+    VALUES (?, 'anthropic', 'drill', ?, ?, 1, ?, ?, ?)`).run(ts, trigger, outcome, detail, error, steps);
+}
+
+function seedDrillAttempt(subject: ReturnType<typeof fixture>, options: {
+  beganAt: number; doneAt: number | null; facts: Partial<Record<DrillFact, number>>; factsBefore?: Partial<Record<DrillFact, number>>;
+  markerAt: number; marker?: (lifecycleId: number, ts: number) => string;
+}): void {
+  const db = new DatabaseSync(subject.dbPath);
+  try {
+    for (const [fact, ts] of Object.entries(options.factsBefore ?? {})) insertDrillFact(db, fact as DrillFact, ts);
+    const { id } = db.prepare('SELECT id FROM lifecycle ORDER BY id DESC LIMIT 1').get() as { id: number };
+    const { afterSwitchId } = db.prepare('SELECT COALESCE(MAX(id), 0) AS afterSwitchId FROM switch_log').get() as { afterSwitchId: number };
+    db.prepare('UPDATE lifecycle SET drill_began_at = ?, drill_done_at = ? WHERE id = ?').run(options.beganAt, options.doneAt, id);
+    db.prepare(`INSERT INTO config (key, value) VALUES ('drill.attempt', ?)`).run(JSON.stringify({ token: 'attempt-1', afterSwitchId }));
+    for (const [fact, ts] of Object.entries(options.facts)) insertDrillFact(db, fact as DrillFact, ts);
+    const marker = options.marker?.(id, options.markerAt) ?? `${id}:0:attempt-1:${options.markerAt}`;
+    db.prepare(`INSERT INTO config (key, value) VALUES ('drill.undoDryRunAt', ?)`).run(marker);
+  } finally { db.close(); }
+}
+
+const IN_WINDOW = { 'usage-5xx': WINDOW_START + 2_000, 'fail-step-8': WINDOW_START + 2_000, 'breaker-rows': WINDOW_START + 2_000 };
+
+async function drillRow(subject: ReturnType<typeof fixture>): Promise<{ status: string; code?: string; message: string }> {
+  subject.output.length = 0;
+  await run(subject);
+  return JSON.parse(subject.output[0]!).rows.find((value: { name: string }) => value.name === 'drill:four-facts');
+}
+
+test('T3: the four facts of the done attempt inside the window pass drill:four-facts', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: IN_WINDOW, markerAt: WINDOW_START + 2_000 });
+    assert.equal((await drillRow(subject)).status, 'PASS');
+  } finally { subject.close(); }
+});
+
+test('T3 test 6: four bound facts with drill_done_at NULL fail drill:four-facts as drill-not-recorded', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: null, facts: IN_WINDOW, markerAt: WINDOW_START + 2_000 });
+    const drill = await drillRow(subject);
+    assert.deepEqual([drill.status, drill.code], ['FAIL', 'drill-not-recorded']);
+  } finally { subject.close(); }
+});
+
+test('T3: a drill_done_at outside the window fails drill:four-facts as drill-not-recorded', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_END + 1, facts: IN_WINDOW, markerAt: WINDOW_START + 2_000 });
+    const drill = await drillRow(subject);
+    assert.deepEqual([drill.status, drill.code], ['FAIL', 'drill-not-recorded']);
+  } finally { subject.close(); }
+});
+
+test('T3 (Sol #581): a late injected breaker row clamped after window_end never supplies the breaker fact on a rerun', async () => {
+  for (const doneAt of [null, WINDOW_START + 3_000]) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true });
+      seedDrillAttempt(subject, {
+        beganAt: WINDOW_START + 1_000, doneAt,
+        facts: { 'usage-5xx': WINDOW_START + 2_000, 'fail-step-8': WINDOW_START + 2_000 }, markerAt: WINDOW_START + 2_000,
+      });
+      const first = await drillRow(subject);
+      assert.equal(first.status, 'FAIL', `done ${doneAt}`);
+      const store = openStore(subject.dbPath);
+      try {
+        const [outcome, detail, trigger, error] = DRILL_FACT_ROWS['breaker-rows'];
+        const id = store.recordSwitch({ ts: WINDOW_START + 2_000, provider: 'anthropic', toAccount: 'drill', trigger, outcome, injected: true, detail, error });
+        const stored = (store as unknown as { db: DatabaseSync }).db.prepare('SELECT ts FROM switch_log WHERE id = ?').get(id) as { ts: number };
+        assert.ok(stored.ts > WINDOW_END, 'the report finalize raised the row floor past window_end');
+      } finally { store.close(); }
+      const rerun = await drillRow(subject);
+      assert.deepEqual([rerun.status, rerun.code], doneAt === null ? ['FAIL', 'drill-not-recorded'] : ['FAIL', 'drill-rows-missing'], `done ${doneAt}`);
+      if (doneAt !== null) assert.match(rerun.message, /missing fire-drill facts: breaker-rows$/);
+    } finally { subject.close(); }
+  }
+});
+
+test('T3: a fact written after drill-done is not a fact of the attempt', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, {
+      beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000,
+      facts: { ...IN_WINDOW, 'usage-5xx': WINDOW_START + 4_000 }, markerAt: WINDOW_START + 2_000,
+    });
+    const drill = await drillRow(subject);
+    assert.deepEqual([drill.status, drill.message], ['FAIL', 'missing fire-drill facts: usage-5xx']);
+  } finally { subject.close(); }
+});
+
+test('T3: an injected switch committed before the attempt began is not a fact of it, even inside its time span', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true });
+    seedDrillAttempt(subject, {
+      beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000,
+      factsBefore: { 'usage-5xx': WINDOW_START + 2_000 },
+      facts: { 'fail-step-8': WINDOW_START + 2_000, 'breaker-rows': WINDOW_START + 2_000 }, markerAt: WINDOW_START + 2_000,
+    });
+    const drill = await drillRow(subject);
+    assert.deepEqual([drill.status, drill.message], ['FAIL', 'missing fire-drill facts: usage-5xx']);
+  } finally { subject.close(); }
+});
+
+test('T3: an undo marker bound to another lifecycle row, another generation, or a bare timestamp does not count', async () => {
+  const markers: Array<[string, (lifecycleId: number, ts: number) => string]> = [
+    ['another lifecycle row', (id, ts) => `${id + 1}:0:attempt-1:${ts}`],
+    ['another generation', (id, ts) => `${id}:1:attempt-1:${ts}`],
+    ['another token', (id, ts) => `${id}:0:attempt-0:${ts}`],
+    ['a bare timestamp', (_id, ts) => String(ts)],
+  ];
+  for (const [name, marker] of markers) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true });
+      seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: IN_WINDOW, markerAt: WINDOW_START + 2_000, marker });
+      const drill = await drillRow(subject);
+      assert.deepEqual([drill.status, drill.message], ['FAIL', 'missing fire-drill facts: undo-dry-run'], name);
+    } finally { subject.close(); }
+  }
+});
+
+test('T3: an undo marker dated after drill-done or outside the window does not count', async () => {
+  for (const markerAt of [WINDOW_START + 4_000, WINDOW_START - 1]) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true });
+      seedDrillAttempt(subject, { beganAt: WINDOW_START + 1_000, doneAt: WINDOW_START + 3_000, facts: IN_WINDOW, markerAt });
+      const drill = await drillRow(subject);
+      assert.deepEqual([drill.status, drill.message], ['FAIL', 'missing fire-drill facts: undo-dry-run'], String(markerAt));
+    } finally { subject.close(); }
+  }
 });
 
 test('republish failures do not count against AC19', async () => {
