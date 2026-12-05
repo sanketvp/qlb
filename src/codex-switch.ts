@@ -962,7 +962,6 @@ export async function probeCodexSwitchJournal<T = undefined>(options: CodexSwitc
 
 export type CodexSwitchResult = {
   outcome: 'ok' | 'noop' | 'failed' | 'refused' | 'reverted-by-codex';
-  /** The source recorded by the engine after recovery and under its locks. */
   from: string | null;
   reason?: string; message?: string;
   switchId?: number; attemptId?: string;
@@ -1708,8 +1707,6 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
   const doctorRefusal = doctorGateRefusal(deps, input, recordedFrom, lifecycleId);
   if (doctorRefusal) return doctorRefusal;
   const recovery = await reconcileCodexRecovery(deps);
-  // Recovery may have committed an earlier journal and changed the active
-  // source. All results below must report that engine-observed value.
   recordedFrom = deps.store.getCodexActiveLogin();
   if (recovery.state === 'fenced') return switchResult(recordedFrom, recovery.reason, recovery.message);
   const preflight = await preflightCodexLive(deps);
