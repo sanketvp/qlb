@@ -69,6 +69,7 @@ export interface AutoDependencies {
   home?: string;
   config?: QlbConfig;
   now?: () => number;
+  pid?: number;
   log?: (line: string) => void;
   assertAdmitted?: typeof assertAdmitted;
   listCswapProcesses?: () => CswapProcess[];

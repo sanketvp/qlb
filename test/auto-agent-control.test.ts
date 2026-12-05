@@ -1,0 +1,339 @@
+import '../test-support/runtime-guard';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+
+import { runAuto } from '../src/auto';
+import type { AnthropicTickResult } from '../src/auto/anthropic';
+import { observeAgent, probeAutoService, type LaunchctlExec } from '../src/auto-agent-control';
+import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
+import { defaultConfig } from '../src/config';
+import type { CommandContext } from '../src/registry';
+import { openStore, type Store } from '../src/store';
+import { startCollecting } from '../test-support/child-output';
+
+const UID = 501;
+const SERVICE = `gui/${UID}/com.modus.qlb-auto`;
+const P = 4242;
+const Q = 5151;
+const START = 1_700_000_000_000;
+
+function printOutput(pid: number | null): string {
+  return [
+    `${SERVICE} = {`,
+    '\tactive count = 1',
+    '\tpath = /fixture/Library/LaunchAgents/com.modus.qlb-auto.plist',
+    '\ttype = LaunchAgent',
+    `\tstate = ${pid === null ? 'not running' : 'running'}`,
+    '',
+    '\tprogram = /fixture/bin/node',
+    '\targuments = {',
+    '\t\t/fixture/bin/node',
+    '\t\tpid = 999',
+    '\t}',
+    '',
+    ...(pid === null ? [] : [`\tpid = ${pid}`]),
+    '\tlast exit code = (never exited)',
+    '}',
+    '',
+  ].join('\n');
+}
+
+const launchctlStatus = (status: number) => Object.assign(new Error(`launchctl exited ${status}`), { status });
+
+describe('probeAutoService', () => {
+  it('runs a read-only launchctl print of the qlb-auto service in the caller\'s gui domain', () => {
+    const calls: Array<{ file: string; args: string[]; options: unknown }> = [];
+    probeAutoService((file, args, options) => { calls.push({ file, args, options }); return printOutput(P); }, UID);
+    assert.deepEqual(calls, [{
+      file: '/bin/launchctl', args: ['print', SERVICE],
+      options: { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 },
+    }]);
+  });
+
+  it('reads exit 113 as unloaded, exit 0 as loaded with the top-level pid line, and anything else as probe-failed', () => {
+    const probe = (exec: LaunchctlExec) => probeAutoService(exec, UID);
+    assert.deepEqual(probe(() => { throw launchctlStatus(113); }), { state: 'unloaded' });
+    assert.deepEqual(probe(() => printOutput(P)), { state: 'loaded', pid: P });
+    assert.deepEqual(probe(() => printOutput(null)), { state: 'loaded', pid: null });
+    assert.deepEqual(probe(() => `${printOutput(P)}\tpid = ${Q}\n`), { state: 'probe-failed' });
+    assert.deepEqual(probe(() => { throw Object.assign(new Error('spawnSync /bin/launchctl ETIMEDOUT'), { code: 'ETIMEDOUT', status: null }); }), { state: 'probe-failed' });
+    assert.deepEqual(probe(() => { throw launchctlStatus(5); }), { state: 'probe-failed' });
+    assert.deepEqual(probe(() => { throw Object.assign(new Error('spawnSync /bin/launchctl ENOENT'), { code: 'ENOENT' }); }), { state: 'probe-failed' });
+  });
+
+  it('never probes root\'s gui domain, which is not the one the agent runs in', () => {
+    let calls = 0;
+    const exec: LaunchctlExec = () => { calls += 1; return printOutput(P); };
+    assert.deepEqual(probeAutoService(exec, 0), { state: 'probe-failed' });
+    assert.deepEqual(probeAutoService(exec, undefined), { state: 'probe-failed' });
+    assert.equal(calls, 0);
+  });
+});
+
+describe('observeAgent', () => {
+  const loaded = () => ({ state: 'loaded' as const, pid: P });
+
+  it('never reads an empty, malformed or partial tick record as ready', () => {
+    for (const raw of [null, '', 'not json', String(START + 1), 'null', '[]', '{}',
+      JSON.stringify({ pid: String(P), at: START + 1 }), JSON.stringify({ pid: P, at: String(START + 1) }), JSON.stringify({ pid: P })]) {
+      assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw }), { state: 'loaded-unconfirmed', pid: P }, String(raw));
+    }
+  });
+
+  it('accepts a tick record carrying more fields than pid and at', () => {
+    const raw = JSON.stringify({ pid: P, at: START + 1, buildSha: 'fixture', lstart: 'fixture' });
+    assert.deepEqual(observeAgent(START, { probe: loaded, readTick: () => raw }), { state: 'ready', pid: P, tickAt: START + 1 });
+  });
+});
+
+type FakeService = { kind: 'unloaded' } | { kind: 'loaded'; pid: number | null } | { kind: 'failed' };
+
+function fakeLaunchctl(service: () => FakeService): LaunchctlExec {
+  return (file, args) => {
+    assert.equal(file, '/bin/launchctl');
+    assert.equal(args[0], 'print');
+    assert.equal(args[1]!.endsWith('/com.modus.qlb-auto'), true);
+    const current = service();
+    if (current.kind === 'unloaded') throw launchctlStatus(113);
+    if (current.kind === 'failed') throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT', status: null });
+    return printOutput(current.pid);
+  };
+}
+
+function quietSignals() {
+  let handler: (() => void) | undefined;
+  return {
+    on: (_signal: 'SIGTERM', listener: () => void) => { handler = listener; },
+    removeListener: () => { handler = undefined; },
+    emit: () => handler?.(),
+  };
+}
+
+const stay: AnthropicTickResult = { decision: { kind: 'stay', reason: 'below-threshold', unhealthyTicks: 0 } };
+
+/** One iteration of the real agent loop, then SIGTERM; it writes through the real store. */
+async function agentLoopTick(store: Store, pid: number, at: number, outcome: 'ok' | 'throws' = 'ok'): Promise<void> {
+  const term = quietSignals();
+  await runAuto({}, {
+    pid, now: () => at, signals: term, log: () => {},
+    assertAdmitted: () => ({ ok: true }), listCswapProcesses: () => [],
+    makeLiveBinding: () => ({
+      store, close: () => {}, reconcile: async () => {}, poll: async () => [],
+      tick: async () => {
+        term.emit();
+        if (outcome === 'throws') throw new Error('fixture network down');
+        return stay;
+      },
+    }),
+  });
+}
+
+/** `qlb auto --once`, which every fault injection uses: it shares the lock and heartbeat with the agent. */
+async function oneShotTick(store: Store, at: number): Promise<void> {
+  await runAuto({ once: true }, {
+    now: () => at, log: () => {},
+    assertAdmitted: () => ({ ok: true }), listCswapProcesses: () => [],
+    makeLiveBinding: () => ({ store, close: () => {}, reconcile: async () => {}, poll: async () => [], tick: async () => stay }),
+  });
+}
+
+interface ReadyRun { code: number; stdout: string[]; stderr: string[]; elapsedMs: number }
+
+function harness() {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-auto-ready-'));
+  const home = join(root, 'home');
+  const config = defaultConfig(home);
+  const ctx = (stdout: string[], stderr: string[]): CommandContext => ({
+    stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line),
+    env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home }, config,
+    loadConfig: () => config, home, registerSecret: () => undefined, deliverSecret: () => undefined, knownSecrets: () => [],
+  });
+  return {
+    root, home, config,
+    /** Runs `qlb auto ready` on a fake clock; `whileWaiting` runs at every poll interval, as the world moves on. */
+    async ready(args: string[], service: () => FakeService, whileWaiting: (now: number) => Promise<void> = async () => {}): Promise<ReadyRun> {
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      let wall = START;
+      let monotonic = 0;
+      const deps: AutoCommandDeps = {
+        runAuto: async () => { throw new Error('ready must not run the agent'); },
+        acquireFlock: async () => { throw new Error('ready must not take the auto lock'); },
+        exec: fakeLaunchctl(service),
+        now: () => wall,
+        monotonicNow: () => monotonic,
+        sleep: async (ms) => {
+          wall += ms;
+          monotonic += ms;
+          await whileWaiting(wall);
+        },
+      };
+      const code = await runAutoCommand(['ready', ...args], ctx(stdout, stderr), deps);
+      return { code, stdout, stderr, elapsedMs: monotonic };
+    },
+    close: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function seededStore(config: ReturnType<typeof defaultConfig>): Store {
+  return openStore(config.dbPath);
+}
+
+describe('qlb auto ready (T2a)', () => {
+  it('3: an unloaded service is not ready while a one-shot keeps advancing the heartbeat', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'unloaded' }), (now) => oneShotTick(store, now));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'unloaded' }]);
+      assert.equal(Number(store.getConfig('auto.heartbeatAt')) > START, true, 'the one-shot ticked during the wait');
+      assert.equal(store.getConfig('auto.agentTick'), null);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('3: a loaded service is not ready when only a one-shot ticks', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), (now) => oneShotTick(store, now));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('4: a loaded service whose every loop tick throws reads loaded-unconfirmed, not unloaded', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), (now) => agentLoopTick(store, P, now, 'throws'));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+      assert.equal(store.getConfig('auto.agentTick'), null);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('5: a tick from a loop whose pid launchd does not report is not ready', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), (now) => agentLoopTick(store, Q, now));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+      assert.equal(JSON.parse(store.getConfig('auto.agentTick')!).pid, Q);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('6: a tick from the registered pid dated at or before the command started is not ready, and gives up at 180 s', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      await agentLoopTick(store, P, START);
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+      assert.equal(run.elapsedMs, 180_000);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('6: a tick from the registered pid written after the command started is ready', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      await agentLoopTick(store, P, START - 30_000);
+      let ticked = false;
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (now) => {
+        if (!ticked && now >= START + 4_000) {
+          ticked = true;
+          await agentLoopTick(store, P, now);
+        }
+      });
+      assert.equal(run.code, 0, run.stderr.join('\n'));
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 4_000 }]);
+      assert.equal(run.elapsedMs, 4_000);
+      assert.deepEqual(run.stderr, []);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('6: a service between respawns (loaded, no pid) is never ready, even with a fresh tick', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: null }), (now) => agentLoopTick(store, P, now));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: null }]);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('7: a failed kickstart (old release keeps a fresh heartbeat, no agentTick) reads loaded-unconfirmed', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const oldRelease = async (now: number) => { store.setConfig('auto.heartbeatAt', String(now)); };
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), oldRelease);
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('reports the last state observed when the probe keeps failing', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'failed' }), (now) => agentLoopTick(store, P, now));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'probe-failed' }]);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('becomes ready once the service is bootstrapped and its own process ticks', async () => {
+    const h = harness();
+    const store = seededStore(h.config);
+    let service: FakeService = { kind: 'unloaded' };
+    try {
+      const run = await h.ready([], () => service, async (now) => {
+        if (now >= START + 6_000 && service.kind === 'unloaded') service = { kind: 'loaded', pid: P };
+        else if (service.kind === 'loaded') await agentLoopTick(store, P, now);
+      });
+      assert.equal(run.code, 0);
+      assert.deepEqual(run.stdout, [`agent ready: pid ${P}, ticked at ${new Date(START + 8_000).toISOString()}`]);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('prints the not-ready state as text without --json, and needs no store or admission', async () => {
+    const h = harness();
+    try {
+      const run = await h.ready([], () => ({ kind: 'loaded', pid: P }));
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout, [`agent not ready: loaded-unconfirmed (pid ${P})`]);
+      assert.equal(existsSync(h.config.dbPath), false, 'ready opens the store read-only and never creates it');
+    } finally { h.close(); }
+  });
+
+  it('rejects extra arguments with usage exit 2', async () => {
+    const h = harness();
+    try {
+      const run = await h.ready(['--once'], () => ({ kind: 'loaded', pid: P }));
+      assert.equal(run.code, 2);
+      assert.deepEqual(run.stderr, ['usage: qlb auto ready [--json]']);
+    } finally { h.close(); }
+  });
+
+  it('8: test mode without an exec seam refuses exec-seam-required with exit 3 before touching the store', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-ready-seam-'));
+    try {
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(__dirname, '..', 'src', 'cli.js'), 'auto', 'ready'], {
+        env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root }, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const result = await startCollecting(child).result();
+      assert.equal(result.code, 3);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'qlb auto ready: refused: exec-seam-required\n');
+      assert.equal(existsSync(defaultConfig(root).dbPath), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});

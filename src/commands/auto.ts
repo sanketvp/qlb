@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 
+import { type LaunchctlExec } from '../auto-agent-control';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
@@ -20,8 +21,9 @@ export interface AutoCommandDeps {
   openStore?: typeof openStore;
   acquireFlock(lockPath: string): Promise<CswapLockRelease | null>;
   /** Platform seam for drill-begin; absent in test mode so tests cannot boot the real agent. */
-  exec?: (file: string, args: string[], options: { stdio: ['ignore', 'pipe', 'ignore']; timeout: number }) => void;
+  exec?: LaunchctlExec;
   now?: () => number;
+  monotonicNow?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -248,7 +250,7 @@ function bootoutAutoAgent(ctx: CommandContext, deps: AutoCommandDeps): BootoutRe
   try {
     const uid = process.getuid?.() ?? 0;
     exec('/bin/launchctl', ['bootout', `gui/${uid}/com.modus.qlb-auto`], {
-      stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
     });
     return { ok: true };
   } catch (error) {

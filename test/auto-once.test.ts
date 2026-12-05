@@ -291,6 +291,69 @@ describe('qlb auto --once (G12)', () => {
     }
   });
 
+  it('only the agent loop writes auto.agentTick with its pid, after each tick in the normal and C-swap-alive branches (T2a)', async () => {
+    const run = async (options: { once?: boolean }, cswapAliveFrom: number, pid?: number) => {
+      const writes: Array<[string, unknown]> = [];
+      const signals = new EventEmitter();
+      let clock = 1_000;
+      let iterations = 0;
+      await runAuto(options, {
+        ...(pid === undefined ? {} : { pid }),
+        makeLiveBinding: () => ({
+          store: { setConfig: (key: string, value: string) => { writes.push([key, key === 'auto.agentTick' ? JSON.parse(value) : value]); } },
+          close: () => {}, reconcile: async () => {}, poll: async () => [],
+          tick: async () => ({ decision: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } }),
+        }),
+        assertAdmitted: () => ({ ok: true }),
+        listCswapProcesses: () => (iterations++ >= cswapAliveFrom ? [{ pid: 1 }] : []),
+        now: () => clock, log: () => {}, signals: signals as unknown as NodeJS.Process,
+        setTimeout: (callback) => {
+          if (iterations >= 2) signals.emit('SIGTERM');
+          clock += 60_000;
+          callback();
+          return undefined as unknown as ReturnType<typeof setTimeout>;
+        },
+      });
+      return writes;
+    };
+
+    assert.deepEqual(await run({}, 1, 4242), [
+      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, at: 1_000 }],
+      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, at: 61_000 }],
+    ]);
+    assert.deepEqual(await run({}, 0, 4242), [
+      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, at: 1_000 }],
+      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, at: 61_000 }],
+    ]);
+    assert.deepEqual((await run({}, 1)).filter(([key]) => key === 'auto.agentTick').map(([, value]) => (value as { pid: number }).pid), [process.pid, process.pid]);
+    assert.deepEqual(await run({ once: true }, 1, 4242), [['auto.heartbeatAt', '1000']]);
+    assert.deepEqual(await run({ once: true }, 0, 4242), [['auto.heartbeatAt', '1000']]);
+  });
+
+  it('auto --dry-run never writes auto.agentTick (T2a)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-dry-agent-tick-'));
+    const home = join(root, 'home');
+    const config = defaultConfig(home);
+    const store = openStore(config.dbPath);
+    beginCutover(store, 1);
+    assert.equal(transition(store, 'cutover', 2).ok, true);
+    store.close();
+    const stderr: string[] = [];
+    const ctx: CommandContext = {
+      stdout: () => undefined, stderr: (line) => stderr.push(line), env: testEnv(home), config,
+      loadConfig: () => config, home, registerSecret: () => undefined, deliverSecret: () => undefined, knownSecrets: () => [],
+    };
+    try {
+      for (const args of [['--dry-run'], ['--once', '--dry-run']]) {
+        assert.equal(await runAutoCommand(args, ctx, {
+          runAuto, acquireFlock: async () => { throw new Error('dry run must not lock'); },
+        }), 0, stderr.join('\n'));
+      }
+      const reopened = openStore(config.dbPath);
+      try { assert.equal(reopened.getConfig('auto.agentTick'), null); } finally { reopened.close(); }
+    } finally { close(root); }
+  });
+
   it('drill-begin issues the exact /bin/launchctl bootout argv with a 5 s timeout, waits for auto.lock and records drill_began_at', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-auto-drill-begin-'));
     const home = join(root, 'home');
@@ -321,7 +384,7 @@ describe('qlb auto --once (G12)', () => {
       }), 0);
       assert.deepEqual(execCalls, [{
         file: '/bin/launchctl', args: ['bootout', `gui/${process.getuid?.() ?? 0}/com.modus.qlb-auto`],
-        options: { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 },
+        options: { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 },
       }]);
       assert.equal(probes, 2);
       assert.deepEqual(stdout, ['auto drill began']);
