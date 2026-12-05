@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { constants as fsConstants, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, copyFileSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,11 +13,15 @@ import {
   codexIdentityParts,
   holderEras,
   holderSets,
+  codexHomeIdentity,
   inspectCodexProcess,
   installedCodexBinary,
+  launchedHome,
   list,
   provenLiveness,
   readCodexSessionBinding,
+  trustedCodexBinary,
+  type CodexPaneLaunch,
   readCodexSwitchHistory,
   renewers,
   stillTheSameProcess,
@@ -958,7 +962,7 @@ describe('inspectCodexProcess', () => {
           + `f12\nn${linkedHome}/log/codex-tui.log\nf13\nn${f.home}/state_5.sqlite\n`,
       };
       const facts = await inspectCodexProcess(4242, { runPs: runner(answers, calls), runLsof: runner(answers, calls) });
-      assert.deepEqual(facts, { exe: realpathSync.native(f.binary), args: ['--no-daemon'], codexHome: null });
+      assert.deepEqual(facts, { exe: realpathSync.native(f.binary), args: ['--no-daemon'] });
       assert.deepEqual(calls.map(([command, args]) => `${command} ${args.join(' ')}`).sort(), Object.keys(answers).sort());
     } finally {
       rmSync(f.root, { recursive: true, force: true });
@@ -987,7 +991,7 @@ describe('inspectCodexProcess', () => {
 
   it('reads no arguments when ps fails', async () => {
     const facts = await inspectCodexProcess(9, { runPs: runner({}), runLsof: runner({ [LSOF(9)]: '' }) });
-    assert.deepEqual(facts, { exe: null, args: null, codexHome: null });
+    assert.deepEqual(facts, { exe: null, args: null });
   });
 
   it('reads a live process\'s program file, not the argv[0] it was started with', { skip: process.platform !== 'darwin' && 'macOS only' }, async () => {
@@ -1028,6 +1032,53 @@ describe('installedCodexBinary', () => {
       assert.equal(installedCodexBinary(path), realpathSync.native(target));
       assert.equal(installedCodexBinary(['relative', join(root, 'empty')].join(delimiter)), null);
       assert.equal(installedCodexBinary(''), null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('launchedHome', () => {
+  it('names the watched home only for the launched pid and start time, while the row is open and the home is the same directory', () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'qlb-codex-launched-')));
+    try {
+      const home = join(root, 'watched');
+      mkdirSync(home);
+      const launch: CodexPaneLaunch = {
+        pid: 4242, lstart: 'Wed Mar 5 11:50:00 2031', exe: '/install/codex/bin/codex', codexHome: home,
+        homeId: codexHomeIdentity(home)!, launchedAt: 1, endedAt: null,
+      };
+      const pane = { pid: 4242, lstart: launch.lstart };
+      assert.equal(launchedHome(launch, pane, home), home);
+      assert.equal(launchedHome(null, pane, home), null, 'no launch row');
+      assert.equal(launchedHome(launch, { ...pane, pid: 4243 }, home), null, 'another pid');
+      assert.equal(launchedHome(launch, { ...pane, lstart: 'Wed Mar 5 11:55:00 2031' }, home), null, 'the pid was reused');
+      assert.equal(launchedHome({ ...launch, endedAt: 2 }, pane, home), null, 'the launched child exited');
+      assert.equal(launchedHome(launch, pane, join(root, 'other')), null, 'QLB now watches another home');
+      renameSync(home, join(root, 'old-watched'));
+      mkdirSync(home);
+      assert.equal(launchedHome(launch, pane, home), null, 'the home directory was replaced');
+      rmSync(home, { recursive: true });
+      assert.equal(launchedHome(launch, pane, home), null, 'the home is gone');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('trustedCodexBinary', () => {
+  it('trusts only a binary its package manifest names as the entrypoint', () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'qlb-codex-trusted-')));
+    try {
+      const binary = join(root, 'cask', 'bin', 'codex');
+      mkdirSync(join(root, 'cask', 'bin'), { recursive: true });
+      writeFileSync(binary, '');
+      assert.equal(trustedCodexBinary(binary), null, 'no manifest');
+      writeFileSync(join(root, 'cask', 'codex-package.json'), JSON.stringify({ version: '0.174.0', entrypoint: 'bin/other' }));
+      assert.equal(trustedCodexBinary(binary), null, 'the manifest names another entrypoint');
+      writeFileSync(join(root, 'cask', 'codex-package.json'), JSON.stringify({ version: '0.174.0', entrypoint: 'bin/codex' }));
+      assert.equal(trustedCodexBinary(binary), binary);
+      assert.equal(trustedCodexBinary(null), null);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

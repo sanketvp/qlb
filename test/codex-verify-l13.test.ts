@@ -1,21 +1,23 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { codexFirstSwitchCheck, codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
 import { LIFECYCLE_STATES, type LifecycleState } from '../src/checks/lifecycle-phase';
 import { codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
-import { applyL13Step, readL13StatusFacts } from '../src/codex-l13-store';
+import { applyL13Step, readL13Launch, readL13StatusFacts, recordL13Launch } from '../src/codex-l13-store';
 import * as codexSessions from '../src/codex-sessions';
-import type { CodexProcess, CodexProcessFacts } from '../src/codex-sessions';
+import { codexHomeIdentity, installedCodexBinary, processLstart, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { withCodexSwitchLocks } from '../src/codex-switch';
 import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
@@ -317,6 +319,11 @@ interface Rig {
   clock: { now: number };
   ids: string[];
   aDoc: CodexAuthDocument;
+  root: string;
+  /** The launch row the rig seeds for pane 1, as `--launch` would have recorded it. */
+  launch: CodexPaneLaunch;
+  setLaunch(launch: CodexPaneLaunch | null): void;
+  launchRow(): CodexPaneLaunch | null;
   run(args: string[], overrides?: Partial<VerifyL13Deps>): Promise<number>;
   sql(statement: string, ...params: Array<string | number | null>): void;
   config(key: string): string | null;
@@ -324,8 +331,8 @@ interface Rig {
   close(): void;
 }
 
-function rig(): Rig {
-  const root = mkdtempSync(join(tmpdir(), 'qlb-verify-l13-cx7-'));
+function rig(at = T): Rig {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'qlb-verify-l13-cx7-')));
   const home = join(root, 'home');
   const qlbHome = join(root, 'qlb');
   const codexHome = join(root, 'codex');
@@ -343,13 +350,14 @@ function rig(): Rig {
     registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
   };
   const store = openStore(config.dbPath);
-  const aDoc = codexDoc('user-a', 'account-a');
-  const bDoc = codexDoc('user-b', 'account-b');
+  const times = { exp: at + 30 * MIN, lastRefresh: new Date(at - 30 * MIN).toISOString() };
+  const aDoc = codexDoc('user-a', 'account-a', times);
+  const bDoc = codexDoc('user-b', 'account-b', times);
   try {
-    importActiveCodexSlot(bDoc, { store, keychain: platformKeychain, now: () => T - 180 * MIN });
-    importActiveCodexSlot(aDoc, { store, keychain: platformKeychain, now: () => T - 20 * MIN });
-    store.setActiveLogin('openai-codex', A, 'import', T - 20 * MIN);
-    store.recordCodexObservation({ identity: A, lineageFp: codexFingerprint(aDoc), by: 'qlb-switch', now: T - 20 * MIN });
+    importActiveCodexSlot(bDoc, { store, keychain: platformKeychain, now: () => at - 180 * MIN });
+    importActiveCodexSlot(aDoc, { store, keychain: platformKeychain, now: () => at - 20 * MIN });
+    store.setActiveLogin('openai-codex', A, 'import', at - 20 * MIN);
+    store.recordCodexObservation({ identity: A, lineageFp: codexFingerprint(aDoc), by: 'qlb-switch', now: at - 20 * MIN });
   } finally {
     store.close();
   }
@@ -357,23 +365,35 @@ function rig(): Rig {
     const db = openStoreConnection(config.dbPath);
     try { db.prepare(statement).run(...params); } finally { db.close(); }
   };
-  sql('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)', 'cutover', T - DAY_MS, T - DAY_MS);
+  sql('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)', 'cutover', at - DAY_MS, at - DAY_MS);
   writeFileSync(authPath, JSON.stringify(aDoc));
-  const panes: CodexProcess[] = [{ pid: PANE, lstart: lstartOf(T - 10 * MIN), host: 'codex' }];
-  const facts = new Map<number, CodexProcessFacts>([[PANE, { exe: CODEX_BIN, args: ['--no-daemon'], codexHome: realpathSync(codexHome) }]]);
-  const clock = { now: T };
+  const panes: CodexProcess[] = [{ pid: PANE, lstart: lstartOf(at - 10 * MIN), host: 'codex' }];
+  const facts = new Map<number, CodexProcessFacts>([[PANE, { exe: CODEX_BIN, args: ['--no-daemon'] }]]);
+  const launch: CodexPaneLaunch = {
+    pid: PANE, lstart: panes[0]!.lstart, exe: CODEX_BIN, codexHome, homeId: codexHomeIdentity(codexHome)!, launchedAt: at - 10 * MIN, endedAt: null,
+  };
+  const setLaunch = (row: CodexPaneLaunch | null): void => {
+    if (row === null) sql("DELETE FROM config WHERE key = 'codex.l13Launch'");
+    else recordL13Launch(config.dbPath, () => {}, row);
+  };
+  setLaunch(launch);
+  const clock = { now: at };
   const ids = ['a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32)];
   const readConfig = (key: string): string | null => {
     const db = openStoreConnection(config.dbPath, true);
     try { return (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null; } finally { db.close(); }
   };
   return {
-    dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql,
+    root, dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql, launch, setLaunch,
     config: readConfig,
+    launchRow: () => {
+      const db = openStoreConnection(config.dbPath, true);
+      try { return readL13Launch(db); } finally { db.close(); }
+    },
     l13Keys: () => {
       const db = openStoreConnection(config.dbPath, true);
       try {
-        return Object.fromEntries((db.prepare("SELECT key, value FROM config WHERE key LIKE 'codex.l13%' ORDER BY key").all() as Array<{ key: string; value: string | null }>)
+        return Object.fromEntries((db.prepare("SELECT key, value FROM config WHERE key LIKE 'codex.l13.%' OR key = 'codex.l13VerifiedAt' ORDER BY key").all() as Array<{ key: string; value: string | null }>)
           .map(({ key, value }) => [key, value]));
       } finally { db.close(); }
     },
@@ -384,7 +404,7 @@ function rig(): Rig {
       journalDir,
       listProcesses: async () => panes,
       processLstart: async (pid) => panes.find((pane) => pane.pid === pid)?.lstart ?? null,
-      inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null, codexHome: null },
+      inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
       ...overrides,
@@ -393,8 +413,8 @@ function rig(): Rig {
   };
 }
 
-async function withRig(body: (r: Rig) => Promise<void>): Promise<void> {
-  const r = rig();
+async function withRig(body: (r: Rig) => Promise<void>, at = T): Promise<void> {
+  const r = rig(at);
   try { await body(r); } finally { r.close(); }
 }
 
@@ -547,14 +567,33 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
   }));
 
   for (const [name, facts] of [
-    ['for a session under a foreign CODEX_HOME', { codexHome: '/elsewhere/.codex' }],
     ['when pane 1 runs another codex executable', { exe: '/opt/other/bin/codex' }],
     ['when pane 1 was started without --no-daemon', { args: [] }],
-    ['when the Codex home cannot be read', { codexHome: null }],
     ['when pane 1 has arguments besides --no-daemon', { args: ['explain', '--no-daemon'] }],
   ] as const) {
     it(`--begin refuses a-session-unbound ${name}`, async () => withRig(async (r) => {
       r.facts.set(PANE, { ...r.facts.get(PANE)!, ...facts });
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), /refused: a-session-unbound/);
+      assert.deepEqual(r.l13Keys(), {});
+    }));
+  }
+
+  for (const [name, change] of [
+    ['when QLB did not launch pane 1', (r: Rig) => r.setLaunch(null)],
+    ['when the launched child has exited, even while ps still shows its pid and start time', (r: Rig) => r.setLaunch({ ...r.launch, endedAt: T - MIN })],
+    ['when pane 1\'s pid was reused by another process', (r: Rig) => { r.panes[0] = { ...r.panes[0]!, lstart: lstartOf(T - 5 * MIN) }; }],
+    ['when the launch row names another Codex home', (r: Rig) => r.setLaunch({ ...r.launch, codexHome: join(r.codexHome, 'elsewhere') })],
+    ['when the launched Codex home was replaced by another directory', replaceHome],
+    ['when QLB now watches another Codex home', (r: Rig) => {
+      const moved = `${r.codexHome}-moved`;
+      mkdirSync(moved);
+      writeFileSync(join(moved, 'auth.json'), JSON.stringify(r.aDoc));
+      r.ctx.config.codexAuthJsonPath = join(moved, 'auth.json');
+    }],
+  ] as const) {
+    it(`--begin refuses a-session-unbound ${name}`, async () => withRig(async (r) => {
+      change(r);
       assert.equal(await r.run(['--begin']), 3);
       assert.match(stderrOf(r), /refused: a-session-unbound/);
       assert.deepEqual(r.l13Keys(), {});
@@ -723,6 +762,21 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
     assert.equal(r.config('codex.l13.lastClose'), `proof-gap:a-session-gone:${T + 31 * MIN}`);
   }));
 
+  for (const [name, change] of [
+    ['the launched child has exited, even while ps still shows its pid and start time', (r: Rig) => r.setLaunch({ ...r.launch, endedAt: T + 2 * MIN })],
+    ['the launched Codex home was replaced after --begin', replaceHome],
+    ['a later launch row names another pane', (r: Rig) => r.setLaunch({ ...r.launch, pid: PANE + 1 })],
+  ] as const) {
+    it(`--mark-message closes a-session-gone when ${name}`, async () => withRig(async (r) => {
+      await begunAndSwitched(r);
+      change(r);
+      r.clock.now = T + 31 * MIN;
+      assert.equal(await r.run(['--mark-message']), 1);
+      assert.equal(r.out.at(-1), 'PROOF-GAP a-session-gone');
+      assert.equal(r.config('codex.l13.lastClose'), `proof-gap:a-session-gone:${T + 31 * MIN}`);
+    }));
+  }
+
   it('--mark-message with a present NULL recovery fence row and pane 1 gone refuses switch-in-flight and keeps the attempt', async () => withRig(async (r) => {
     await begunAndSwitched(r);
     nullFence(r);
@@ -770,13 +824,19 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
   }));
 });
 
-describe('CX7 qlb codex verify-l13 --status', () => {
-  async function statusJson(r: Rig): Promise<Record<string, any>> {
-    r.out.length = 0;
-    assert.equal(await r.run(['--status', '--json']), 0, stderrOf(r));
-    return JSON.parse(r.out.at(-1)!) as Record<string, any>;
-  }
+async function statusJson(r: Rig): Promise<Record<string, any>> {
+  r.out.length = 0;
+  assert.equal(await r.run(['--status', '--json']), 0, stderrOf(r));
+  return JSON.parse(r.out.at(-1)!) as Record<string, any>;
+}
 
+const replaceHome = (r: Rig): void => {
+  renameSync(r.codexHome, `${r.codexHome}.old`);
+  mkdirSync(r.codexHome);
+  writeFileSync(r.authPath, JSON.stringify(r.aDoc));
+};
+
+describe('CX7 qlb codex verify-l13 --status', () => {
   it('--status writes nothing', async () => withRig(async (r) => {
     assert.equal(await r.run(['--begin']), 0);
     const before = readFileSync(r.dbPath);
@@ -825,24 +885,52 @@ describe('CX7 qlb codex verify-l13 --status', () => {
     assert.deepEqual(report.session, { observation: 'unobserved', evidence: { status: 'unavailable', gaps: ['version-unpinned'] } });
   }));
 
-  it('--status says pane binding is unavailable in this build and that --begin refuses a-session-unbound', async () => {
-    const unbound = /pane binding is unavailable in this build.*--begin refuses a-session-unbound/;
-    const lastRefresh = T - 9 * DAY_MS;
-    const blackout = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(lastRefresh).toISOString() });
-    const long = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(T - 7 * DAY_MS).toISOString() });
-    for (const doc of [null, long, blackout]) {
+  it('--status names the pane binding launch-required, bound or gone, and writes nothing', async () => {
+    const launchedAt = new Date(T - 10 * MIN).toISOString();
+    for (const [name, change, binding, endedAt] of [
+      ['no launch row', (r: Rig) => r.setLaunch(null), 'launch-required', null],
+      ['the launched child runs', () => {}, 'bound', null],
+      ['the launched child exited', (r: Rig) => r.setLaunch({ ...r.launch, endedAt: T - MIN }), 'gone', new Date(T - MIN).toISOString()],
+      ['pane 1\'s pid was reused', (r: Rig) => { r.panes[0] = { ...r.panes[0]!, lstart: lstartOf(T - 5 * MIN) }; }, 'gone', null],
+      ['pane 1\'s pid is gone', (r: Rig) => { r.panes.length = 0; }, 'gone', null],
+      ['the launched Codex home was replaced', replaceHome, 'gone', null],
+    ] as const) {
       await withRig(async (r) => {
-        if (doc !== null) writeFileSync(r.authPath, JSON.stringify(doc));
+        change(r);
+        const before = readFileSync(r.dbPath);
         const report = await statusJson(r);
-        assert.equal(report.binding, 'unavailable-in-this-build');
-        assert.match(report.next, unbound);
-        assert.match(report.procedure.steps, unbound);
-        assert.doesNotMatch(report.next, /then (run )?--begin/);
+        assert.equal(report.binding, binding, name);
+        assert.deepEqual(report.launch, binding === 'launch-required' ? null : { pid: PANE, launchedAt, endedAt }, name);
         r.out.length = 0;
         assert.equal(await r.run(['--status']), 0);
-        assert.ok(r.out.includes('pane binding: unavailable-in-this-build; --begin refuses a-session-unbound'), r.out.join('\n'));
-        assert.match(r.out.at(-1)!, unbound);
+        assert.ok(r.out.some((line) => line.startsWith(`pane binding: ${binding}`)), `${name}: ${r.out.join('\n')}`);
+        assert.deepEqual(readFileSync(r.dbPath), before, name);
       });
+    }
+  });
+
+  it('--status steps name --launch until pane 1 is bound, then --begin, and never call the binding unavailable', async () => {
+    const short = null;
+    const long = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(T - 7 * DAY_MS).toISOString() });
+    const blackout = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(T - 9 * DAY_MS).toISOString() });
+    for (const [doc, procedure, unbound, bound] of [
+      [short, 'short', /start pane 1 with qlb codex verify-l13 --launch.*then run --begin in the window/, /^pane 1 is bound: run --begin in the window/],
+      [long, 'long', /start pane 1 with qlb codex verify-l13 --launch before the pane deadline/, /^pane 1 is bound: send nothing in it.*then run --begin/],
+      [blackout, 'blackout', /pane 1 is not bound and the pane deadline has passed.*this token's window cannot be used/, /^pane 1 is bound: send nothing in it.*then run --begin/],
+    ] as const) {
+      for (const launched of [false, true]) {
+        await withRig(async (r) => {
+          if (doc !== null) writeFileSync(r.authPath, JSON.stringify(doc));
+          if (!launched) r.setLaunch(null);
+          const report = await statusJson(r);
+          assert.equal(report.procedure.name, procedure);
+          assert.match(report.next, launched ? bound : unbound, `${procedure} ${launched}`);
+          assert.equal(report.procedure.steps, report.next);
+          r.out.length = 0;
+          assert.equal(await r.run(['--status']), 0);
+          assert.doesNotMatch(r.out.join('\n'), /unavailable-in-this-build|binding is unavailable/);
+        });
+      }
     }
   });
 
@@ -1010,4 +1098,185 @@ describe('CX7 D28 procedure', () => {
     assert.deepEqual(l13Procedure({ ...long, now: paneDeadline }), { name: 'next-cycle' });
     assert.deepEqual(l13Procedure({ ...long, now: paneDeadline, freshASession: true }), { name: 'blackout', paneDeadline });
   });
+});
+
+/** A stand-in for Codex: it notes its own pid and arguments in the home it was started with, then idles until told to exit. */
+const FAKE_CODEX = `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const home = process.env.CODEX_HOME;
+fs.writeFileSync(path.join(home, 'fake-codex-launched.json'), JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }));
+const timer = setInterval(() => { if (fs.existsSync(path.join(home, 'fake-codex-exit'))) clearInterval(timer); }, 20);
+setTimeout(() => process.exit(2), 60000).unref();
+`;
+
+interface FakeCodex { binary: string; pathDir: string }
+
+function fakeCodex(parent: string, { manifest = true, executable = true } = {}): FakeCodex {
+  const cask = join(parent, 'cask');
+  mkdirSync(join(cask, 'bin'), { recursive: true });
+  const binary = join(cask, 'bin', 'codex');
+  writeFileSync(binary, FAKE_CODEX);
+  chmodSync(binary, executable ? 0o755 : 0o644);
+  if (manifest) writeFileSync(join(cask, 'codex-package.json'), JSON.stringify({ version: '0.174.0', entrypoint: 'bin/codex' }));
+  const pathDir = join(parent, 'path-bin');
+  mkdirSync(pathDir);
+  symlinkSync(binary, join(pathDir, 'codex'));
+  return { binary, pathDir };
+}
+
+async function waitFor<T>(read: () => T | null, what: string): Promise<T> {
+  const deadline = performance.now() + 15_000;
+  for (;;) {
+    const value = read();
+    if (value !== null) return value;
+    if (performance.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await sleep(20);
+  }
+}
+
+const markerOf = (r: Rig): { pid: number; argv: string[] } | null => {
+  const path = join(r.codexHome, 'fake-codex-launched.json');
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as { pid: number; argv: string[] } : null;
+};
+
+/** A rig with no Codex process and no launch row, so `--launch` is admitted. */
+async function withLaunchRig(body: (r: Rig, fake: FakeCodex, deps: Partial<VerifyL13Deps>) => Promise<void>, at = T): Promise<void> {
+  await withRig(async (r) => {
+    r.panes.length = 0;
+    r.setLaunch(null);
+    const fake = fakeCodex(r.root);
+    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), processLstart: (pid) => processLstart(pid) });
+  }, at);
+}
+
+const launchedNothing = (r: Rig): void => {
+  assert.equal(markerOf(r), null, 'no Codex was started');
+  assert.equal(r.launchRow(), null, 'no launch row was written');
+};
+
+describe('CX7b qlb codex verify-l13 --launch', () => {
+  it('--launch starts the manifest-owned Codex with exactly --no-daemon on the watched home, records the child, and --begin binds it', async () => {
+    const at = Math.floor(Date.now() / 1_000) * 1_000;
+    await withLaunchRig(async (r, fake, deps) => {
+      const launching = r.run(['--launch'], deps);
+      const launched = await waitFor(() => r.launchRow(), 'the launch row');
+      const marker = await waitFor(() => markerOf(r), 'the fake Codex marker in the watched home');
+      assert.deepEqual(marker.argv, ['--no-daemon']);
+      assert.equal(launched.pid, marker.pid);
+      assert.equal(launched.lstart, await processLstart(marker.pid));
+      assert.equal(launched.exe, realpathSync(fake.binary));
+      assert.equal(launched.codexHome, r.codexHome);
+      assert.equal(launched.homeId, codexHomeIdentity(r.codexHome));
+      assert.equal(launched.endedAt, null);
+      assert.ok(r.out.some((line) => line.startsWith('launching pane 1:')), r.out.join('\n'));
+
+      r.panes.push({ pid: launched.pid, lstart: launched.lstart, host: 'codex' });
+      r.facts.set(launched.pid, { exe: launched.exe, args: ['--no-daemon'] });
+      assert.equal((await statusJson(r)).binding, 'bound');
+      assert.equal(await r.run(['--begin'], deps), 0, stderrOf(r));
+      assert.equal(r.config('codex.l13.aSessionBinding'), 'bound');
+      assert.deepEqual(JSON.parse(r.config('codex.l13.aSession')!), { pid: launched.pid, lstart: launched.lstart, exe: launched.exe, codexHome: r.codexHome });
+
+      writeFileSync(join(r.codexHome, 'fake-codex-exit'), '');
+      assert.equal(await launching, 0, stderrOf(r));
+      assert.equal(typeof r.launchRow()?.endedAt, 'number', 'the child\'s exit closed the launch row');
+      assert.ok(r.out.includes(`pane 1 (pid ${launched.pid}) exited; its launch binding is closed`), r.out.join('\n'));
+      assert.equal((await statusJson(r)).binding, 'gone', 'ps still lists the pid, but the row is closed');
+      r.clock.now = at + 31 * MIN;
+      assert.equal(await r.run(['--mark-message'], deps), 1);
+      assert.equal(r.out.at(-1), 'PROOF-GAP a-session-gone');
+    }, at);
+  });
+
+  it('--launch refuses flag-off before it resolves Codex or opens the store', async () => withLaunchRig(async (r, _fake, deps) => {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${r.dbPath}${suffix}`, { force: true });
+    assert.equal(await r.run(['--launch'], { ...deps, flagEnabled: false, codexBinary: null }), 3);
+    assert.match(stderrOf(r), /--launch refused: flag-off/);
+    assert.equal(existsSync(r.dbPath), false);
+    assert.equal(markerOf(r), null);
+  }));
+
+  it('--launch with the shipped flag refuses flag-off and starts nothing', async () => withLaunchRig(async (r) => {
+    if (CODEX_SWITCH_COMMAND_ENABLED) return;
+    assert.equal(await createCodexVerifyL13Command().execute!(['--launch'], r.ctx), 3);
+    assert.match(stderrOf(r), /--launch refused: flag-off/);
+    launchedNothing(r);
+  }));
+
+  for (const [name, binary] of [
+    ['no codex is on PATH', (): string | null => null],
+    ['the codex on PATH has no package manifest', (r: Rig) => installedCodexBinary(fakeCodex(join(r.root, 'bare'), { manifest: false }).pathDir)],
+  ] as const) {
+    it(`--launch refuses codex-untrusted when ${name}`, async () => withLaunchRig(async (r, _fake, deps) => {
+      assert.equal(await r.run(['--launch'], { ...deps, codexBinary: binary(r) }), 3);
+      assert.match(stderrOf(r), /--launch refused: codex-untrusted/);
+      launchedNothing(r);
+    }));
+  }
+
+  it('--launch refuses codex-home-unresolved when the watched Codex file is not auth.json', async () => withLaunchRig(async (r, _fake, deps) => {
+    writeFileSync(join(r.codexHome, 'other.json'), JSON.stringify(r.aDoc));
+    r.ctx.config.codexAuthJsonPath = join(r.codexHome, 'other.json');
+    assert.equal(await r.run(['--launch'], deps), 3);
+    assert.match(stderrOf(r), /--launch refused: codex-home-unresolved/);
+    launchedNothing(r);
+  }));
+
+  for (const [name, change, refusal] of [
+    ['A\'s live grant is not its slot\'s', (r: Rig) => writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { refresh: 'fixture-refresh-other' }))), /refused: a-not-adopted/],
+    ['A is not the live login', (r: Rig) => writeFileSync(r.authPath, JSON.stringify(codexDoc('user-b', 'account-b'))), /refused: a-not-live/],
+    ['A\'s grant is spend-held', (r: Rig) => r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN)), /refused: a-spend-held; recover with: /],
+    ['another Codex process may hold A', (r: Rig) => r.panes.push({ pid: 5151, lstart: lstartOf(T - 5 * MIN), host: 'codex' }), /refused: a-sessions-many \(pids 5151\)/],
+    ['the stop latch is set', (r: Rig) => r.sql("INSERT INTO codex_stage_events (kind, recorded_at) VALUES ('from-a-newer-build', ?)", T - MIN), /refused: stop-latched/],
+    ['a switch watch is open', (r: Rig) => r.sql("INSERT INTO codex_watch (switch_id, provider, outgoing, target, next_at, until) VALUES (1, 'openai-codex', ?, ?, ?, ?)", B, A, T, T + 5 * MIN), /refused: watch-open/],
+    ['the receipt is already recorded', (r: Rig) => r.sql("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?)", String(T - DAY_MS)), /refused: already-verified/],
+    ['the lifecycle phase is not cutover', (r: Rig) => r.sql("UPDATE lifecycle SET state = 'retired'"), /refused: phase=retired/],
+  ] as const) {
+    it(`--launch refuses, starting nothing, when ${name}`, async () => withLaunchRig(async (r, _fake, deps) => {
+      change(r);
+      assert.equal(await r.run(['--launch'], deps), 3);
+      assert.match(stderrOf(r), refusal);
+      launchedNothing(r);
+    }));
+  }
+
+  it('--launch refuses launch-failed and records nothing when Codex cannot be started', async () => withLaunchRig(async (r, _fake, deps) => {
+    const unrunnable = fakeCodex(join(r.root, 'unrunnable'), { executable: false });
+    assert.equal(await r.run(['--launch'], { ...deps, codexBinary: installedCodexBinary(unrunnable.pathDir) }), 3);
+    assert.match(stderrOf(r), /--launch refused: launch-failed/);
+    launchedNothing(r);
+  }));
+
+  it('--launch records nothing when the child was reaped before its start time was read, since its pid may be reused', async () => withLaunchRig(async (r, _fake, deps) => {
+    writeFileSync(join(r.codexHome, 'fake-codex-exit'), '');
+    let child: ChildProcess | undefined;
+    const exit = await r.run(['--launch'], {
+      ...deps,
+      spawnPane: (binary, args, env) => (child = spawn(binary, [...args], { env, stdio: 'ignore' })),
+      processLstart: async () => {
+        if (child!.exitCode === null && child!.signalCode === null) await once(child!, 'exit');
+        return lstartOf(T);
+      },
+    });
+    assert.equal(exit, 3);
+    assert.match(stderrOf(r), /--launch refused: launch-exited/);
+    assert.equal(r.launchRow(), null);
+  }));
+
+  it('--launch stops pane 1 and records nothing when the switch lock is lost before the launch row commits', async () => withLaunchRig(async (r, _fake, deps) => {
+    const lost = new Error('codex switch lock lost');
+    let child: ChildProcess | undefined;
+    await assert.rejects(r.run(['--launch'], {
+      ...deps,
+      spawnPane: (binary, args, env) => (child = spawn(binary, [...args], { env, stdio: 'ignore' })),
+      withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: r.ctx.env } }, (assertHeld) => fn(() => {
+        if (child !== undefined) throw lost;
+        assertHeld();
+      })),
+    }), lost);
+    assert.equal(r.launchRow(), null);
+    assert.ok(child !== undefined && (child.exitCode !== null || child.signalCode !== null), 'pane 1 was stopped and reaped');
+  }));
 });

@@ -13,6 +13,7 @@ import {
   classifyForcedRefresh,
   decideL13Receipt,
   beginRefusal,
+  launchRefusal,
   l13Step,
   type L13Attempt,
   type L13AttemptKeys,
@@ -274,6 +275,28 @@ test('every Lean begin check matches beginRefusal', () => {
   for (const entry of ofRule('begin')) {
     assert.deepEqual(beginRefusal(snapshot(entry.input)), entry.expected, entry.name);
   }
+});
+
+/** `--launch` checks begin's gate and A's grant in begin's order, then refuses any process that may already hold A. */
+const LAUNCH_SHARES = new Set(['time-invalid', 'flag-off', 'stop-latched', 'a-not-live', 'a-not-adopted', 'watch-open', 'fence-set']);
+
+test('every Lean begin case gives launchRefusal begin\'s gate answer, and an admitted begin\'s pane refuses a second launch', () => {
+  let shared = 0;
+  let admitted = 0;
+  for (const entry of ofRule('begin')) {
+    const input = snapshot(entry.input);
+    const begin = beginRefusal(input);
+    const launch = launchRefusal(L13_INITIAL_STATE, input);
+    if (begin !== null && LAUNCH_SHARES.has(begin.code)) {
+      shared += 1;
+      assert.deepEqual(launch, begin, entry.name);
+    } else if (begin === null) {
+      admitted += 1;
+      const holdingA = input.sessions.filter((session) => session.holders.includes(input.activeLogin!)).map((session) => session.pid);
+      assert.deepEqual(launch, { code: 'a-sessions-many', pids: holdingA.sort((x, y) => x - y) }, entry.name);
+    }
+  }
+  assert.ok(shared > 0 && admitted > 0, `the fixture exercises both (shared ${shared}, admitted ${admitted})`);
 });
 
 test('every Lean trace gives the same outcomes, POST counts and final state in l13Step', () => {

@@ -12,6 +12,7 @@ import {
   decideL13Receipt,
   insideInterval,
   l13Step,
+  launchRefusal,
   type L13Attempt,
   type L13AttemptKeys,
   type L13BeginSnapshot,
@@ -299,6 +300,37 @@ const beginRows: [string, Partial<L13BeginSnapshot>, ReturnType<typeof beginRefu
 for (const [name, over, expected] of beginRows) {
   test(`beginRefusal: ${name}`, () => {
     assert.deepEqual(beginRefusal(snapshot(over)), expected);
+  });
+}
+
+const launchable = (over: Partial<L13BeginSnapshot> = {}): L13BeginSnapshot => snapshot({
+  aJwtExp: 100_000 + 2 * 24 * 60 * 60_000, sessions: [{ pid: 102, holders: [B], startedAt: 10_000, binding: 'unknown' }], ...over,
+});
+
+const launchRows: [string, L13State, Partial<L13BeginSnapshot>, ReturnType<typeof launchRefusal>][] = [
+  ['admits a live, adopted A that no Codex process may hold, outside the --begin window', L13_INITIAL_STATE, {}, null],
+  ['an open attempt does not refuse: the start-over flow launches a fresh pane 1 before --begin --restart',
+    { ...L13_INITIAL_STATE, attempt: begun }, {}, null],
+  ['a-sessions-many: every process that may hold A is named, bound or not', L13_INITIAL_STATE, {
+    sessions: [{ pid: 207, holders: [A, B], startedAt: 50_000, binding: 'unknown' }, { pid: 101, holders: [A], startedAt: 50_000, binding: 'bound' }],
+  }, { code: 'a-sessions-many', pids: [101, 207] }],
+  ['flag-off comes before already-verified', { ...L13_INITIAL_STATE, verifiedAt: 1 }, { flagEnabled: false }, { code: 'flag-off' }],
+  ['already-verified', { ...L13_INITIAL_STATE, verifiedAt: 1 }, {}, { code: 'already-verified' }],
+  ['finding-recorded', { ...L13_INITIAL_STATE, finding: { code: 'reverted-by-codex', at: 1 } }, {}, { code: 'finding-recorded' }],
+  ['stop-latched', L13_INITIAL_STATE, { stopLatched: true }, { code: 'stop-latched' }],
+  ['a-not-live', L13_INITIAL_STATE, { liveIdentity: B }, { code: 'a-not-live' }],
+  ['a-not-adopted', L13_INITIAL_STATE, { liveFp: 'fp-other' }, { code: 'a-not-adopted' }],
+  ['watch-open', L13_INITIAL_STATE, { watchOpen: true }, { code: 'watch-open' }],
+  ['fence-set', L13_INITIAL_STATE, { fenceSet: true }, { code: 'fence-set' }],
+  ['a-spend-held', L13_INITIAL_STATE, { aSpendHeld: true }, { code: 'a-spend-held' }],
+  ['pi-shares-a', L13_INITIAL_STATE, { pi: 'shares' }, { code: 'pi-shares-a' }],
+  ['pi-unreadable', L13_INITIAL_STATE, { pi: 'unknown' }, { code: 'pi-unreadable' }],
+  ['time-invalid: A\'s grant time is unknown', L13_INITIAL_STATE, { aGrantAt: NaN }, { code: 'time-invalid' }],
+];
+
+for (const [name, state, over, expected] of launchRows) {
+  test(`launchRefusal: ${name}`, () => {
+    assert.deepEqual(launchRefusal(state, launchable(over)), expected);
   });
 }
 
