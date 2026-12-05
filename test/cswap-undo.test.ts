@@ -1666,7 +1666,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
   it('is N/A before undo begins', async () => {
     const f = fixture();
     try {
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'N/A', message: 'not applicable: lifecycle row was not produced by undo',
       });
     } finally { close(f); }
@@ -1676,7 +1676,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
     const f = fixture();
     try {
       completedUndo(f);
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back', restorePending: true }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back', restorePending: true }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'N/A', message: 'not applicable in phase=rolled-back',
       });
     } finally { close(f); }
@@ -1690,7 +1690,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
         const begun = startCutoverBegin(store, OWNER, 1);
         assert.equal(abortCutoverBegin(store, begun.id, OWNER, 'fixture', 123).ok, true);
       } finally { store.close(); }
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'aborted' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'aborted' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'N/A', message: 'not applicable: lifecycle row was not produced by undo',
       });
     } finally { close(f); }
@@ -1702,7 +1702,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-equal', active: true });
       f.keychain.set('claude-swap', 'account-1-a@example.test', credentialWithRefresh('different-access', 'refresh-equal'));
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'PASS', message: 'all undo credential lineages match',
       });
       assert.deepEqual(f.keychain.writes, [
@@ -1718,7 +1718,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', active: true });
       f.keychain.set('claude-swap', 'account-1-a@example.test', credentialWithRefresh('account-a', 'refresh-stale'));
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'WARN', message: 'slot 1: credential lineage changed after hand-back',
       });
     } finally { close(f); }
@@ -1729,7 +1729,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
     try {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', active: true });
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'FAIL', message: 'slot 1: C-swap credential missing',
       });
     } finally { close(f); }
@@ -1741,7 +1741,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', active: true });
       f.keychain.set('claude-swap', 'account-1-a@example.test', 'not a credential');
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'FAIL', message: 'slot 1: C-swap credential malformed',
       });
     } finally { close(f); }
@@ -1753,7 +1753,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', active: true });
       f.keychain.set('claude-swap', 'account-1-a@example.test', '{}');
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'WARN', message: 'slot 1: credential lineage changed after hand-back',
       });
     } finally { close(f); }
@@ -1766,7 +1766,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-equal', active: true });
       f.keychain.set('claude-swap', 'account-1-a@example.test', credentialWithRefresh('account-a', 'refresh-equal'));
       writeFileSync(join(f.backup, 'credentials', '.creds-1-a@example.test.enc'), 'fixture');
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'FAIL', message: 'slot 1: encrypted credential remains',
       });
     } finally { close(f); }
@@ -1779,7 +1779,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', active: true });
       f.keychain.set('claude-swap', 'account-1-a@example.test', credentialWithRefresh('account-a', 'refresh-stale'));
       writeFileSync(join(f.backup, 'credentials', '.creds-1-a@example.test.enc'), 'fixture');
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'FAIL', message: 'slot 1: encrypted credential remains',
       });
     } finally { close(f); }
@@ -1803,7 +1803,7 @@ describe('qlb undo lineage-match doctor diagnostic', () => {
     try {
       completedUndo(f);
       addSlot(f, { accountId: 'account-a', number: 1, email: 'a@example.test', refresh: 'refresh-current', source: 'qlb-add', active: true });
-      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup), {
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, join(f.backup, 'sequence.json')), {
         name: 'undo:lineage-match', level: 'FAIL', message: 'refused: qlb-add-identity-mismatch',
       });
     } finally { close(f); }

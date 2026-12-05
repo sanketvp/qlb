@@ -989,7 +989,7 @@ export async function doctorQlb(
     codexFirstSwitchDoctorCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now(), CODEX_SWITCH_COMMAND_ENABLED),
     codexStopLatchCheck(config.dbPath),
     undoIncompleteCheck(config.dbPath, lifecycle),
-    await undoLineageMatchCheck(config.dbPath, lifecycle, options.keychain ?? platformKeychain, dirname(config.cswapSequencePath)),
+    await undoLineageMatchCheck(config.dbPath, lifecycle, options.keychain ?? platformKeychain, config.cswapSequencePath),
     lifecyclePhaseCheck(lifecycle),
     relogin7dCheck(config.dbPath, phase),
   );

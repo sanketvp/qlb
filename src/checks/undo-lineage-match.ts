@@ -1,4 +1,4 @@
-import { join } from 'node:path';
+import { dirname } from 'node:path';
 
 import { cswapQlbAddArtifacts } from '../cswap-artifacts';
 import { CswapUndoRefusalError, planHandBack, readPlanState } from '../cswap-undo';
@@ -20,7 +20,7 @@ export async function undoLineageMatchCheck(
   dbPath: string,
   lifecycle: LifecyclePhaseResult,
   keychain: Pick<ClaudeSlotBackend, 'get'>,
-  backupDir: string,
+  sequencePath: string,
 ): Promise<HealthCheck> {
   const name = 'undo:lineage-match';
   if (!lifecycle.available) return { name, level: 'WARN', message: 'lifecycle phase unavailable; undo lineage cannot be evaluated' };
@@ -31,7 +31,8 @@ export async function undoLineageMatchCheck(
 
   try {
     if (readUndoBeganAt(dbPath) == null) return { name, level: 'N/A', message: 'not applicable: lifecycle row was not produced by undo' };
-    const qlbAddArtifacts = cswapQlbAddArtifacts(backupDir, join(backupDir, 'sequence.json'));
+    const backupDir = dirname(sequencePath);
+    const qlbAddArtifacts = cswapQlbAddArtifacts(backupDir, sequencePath);
     const plan = await planHandBack({ ...readPlanState(dbPath), backupDir, keychain, qlbAddArtifacts });
     const encrypted = plan.deleteEnc[0];
     if (encrypted) return { name, level: 'FAIL', message: `slot ${encryptedSlot(encrypted)}: encrypted credential remains` };

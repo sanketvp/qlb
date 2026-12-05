@@ -1,12 +1,10 @@
-// C-swap's backup-folder files that a hand-back reads and writes: sequence.json
-// and the per-account config files. Credential bytes never pass through here.
-
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { productionTryAcquireLock } from './cswap-agent';
 import {
   CswapUndoSequenceError,
+  sameCswapAccount,
   type CswapArtifactState,
   type ExecuteHandBackDependencies,
   type QlbAddArtifacts,
@@ -32,10 +30,11 @@ function requireAccount(sequence: CswapSequence, accountNumber: number): void {
   if (!(String(accountNumber) in sequence.accounts)) throw new CswapUndoSequenceError('malformed');
 }
 
-function sequenceNumbers(sequence: CswapSequence): unknown[] {
-  if (sequence.sequence === undefined) return [];
-  if (!Array.isArray(sequence.sequence)) throw new CswapUndoSequenceError('malformed');
-  return sequence.sequence;
+/** C-swap's own add indexes `sequence` and sorts it as integers, so a member write needs exactly that. */
+function memberNumbers(sequence: CswapSequence): number[] {
+  const numbers = sequence.sequence;
+  if (!Array.isArray(numbers) || !numbers.every(Number.isSafeInteger)) throw new CswapUndoSequenceError('malformed');
+  return numbers as number[];
 }
 
 async function updateSequence(sequencePath: string, update: (current: CswapSequence) => CswapSequence | null): Promise<void> {
@@ -66,22 +65,17 @@ export function cswapSetActiveAccountNumber(sequencePath: string): ExecuteHandBa
   };
 }
 
-/** C-swap names an account by (email, organization); QLB's importer refuses a repeated uuid. */
-function sameAccount(record: Record<string, unknown>, member: QlbAddTarget['member']): boolean {
-  return record.uuid === member.uuid
-    || (record.email === member.email && (record.organizationUuid ?? '') === member.organizationUuid);
-}
-
 function memberState(sequence: CswapSequence, slot: QlbAddTarget): CswapArtifactState {
+  const numbers = memberNumbers(sequence);
   const key = String(slot.accountNumber);
   const elsewhere = Object.entries(sequence.accounts)
-    .some(([number, record]) => number !== key && isRecord(record) && sameAccount(record, slot.member));
+    .some(([number, record]) => number !== key && isRecord(record) && sameCswapAccount(record, slot.member));
   if (elsewhere) return 'conflict';
   const record = sequence.accounts[key];
   if (record === undefined) return 'missing';
   if (!isRecord(record) || record.email !== slot.member.email || record.uuid !== slot.member.uuid
     || (record.organizationUuid ?? '') !== slot.member.organizationUuid) return 'conflict';
-  return sequenceNumbers(sequence).includes(slot.accountNumber) ? 'match' : 'missing';
+  return numbers.includes(slot.accountNumber) ? 'match' : 'missing';
 }
 
 function configState(path: string, slot: QlbAddTarget): CswapArtifactState {
@@ -121,11 +115,11 @@ export function cswapQlbAddArtifacts(backupDir: string, sequencePath: string): Q
         found = memberState(current, slot);
         if (found !== 'missing') return null;
         const key = String(slot.accountNumber);
-        const numbers = sequenceNumbers(current);
+        const numbers = memberNumbers(current);
         return {
           ...current,
           accounts: { ...current.accounts, [key]: current.accounts[key] ?? slot.member },
-          sequence: numbers.includes(slot.accountNumber) ? numbers : [...numbers, slot.accountNumber].sort((a, b) => Number(a) - Number(b)),
+          sequence: numbers.includes(slot.accountNumber) ? numbers : [...numbers, slot.accountNumber].sort((a, b) => a - b),
         };
       });
       return found;

@@ -822,17 +822,18 @@ Each provider has a different native strategy, shown as `strategy:`: Anthropic's
 
 Hands every live Claude slot back to C-swap and returns the lifecycle to `rolled-back` (from `cutover`) or `aborted` (from `cutting-over`). `--dry-run` prints the plan and writes nothing. `--resume` continues an undo that stopped in `undoing`. Flags: `[--dry-run [--record-drill] | --resume] [--json]`.
 
-An imported slot plans `update` or `noop` from its C-swap Keychain item. A slot that `qlb claude add` created (`source = qlb-add`) needs three C-swap artifacts: the Keychain item `account-<N>-<email>`, the file `configs/.claude-config-<N>-<email>.json`, and the `sequence.json` member at `<N>`. The plan reads all three. It plans `noop` when all three match, and otherwise `create` with `writes` naming each artifact that is missing; for the Keychain item, also rotated or malformed. A crash between writes leaves a partial entry, and `--resume` plans it again and writes only what is still missing. The dry run prints `slot <N>: create account-<N>-<email> (writes: keychain, config, member)`. The JSON lists `source`, `writes`, `oauthAccount` and `member` for each such slot, `skippedDead` for each dead slot the undo leaves alone, and `deleteEnc` for each encrypted C-swap fallback it deletes.
+An imported slot plans `update` or `noop` from its C-swap Keychain item. A slot that `qlb claude add` created (`source = qlb-add`) needs three C-swap artifacts: the Keychain item `account-<N>-<email>`, the file `configs/.claude-config-<N>-<email>.json`, and the `sequence.json` member at `<N>`. The plan reads all three. It plans `noop` when all three match, and otherwise `create` with `writes` naming each artifact that is missing; for the Keychain item, also rotated or malformed. A crash between writes leaves a partial entry, and `--resume` plans it again and writes only what is still missing. The dry run prints `slot <N>: create account-<N>-<email> (writes: keychain, config, member) fingerprint=<prefix>`. The JSON lists `source`, `writes`, `oauthAccount` and `member` for each such slot, `skippedDead` for each dead slot the undo leaves alone, and `deleteEnc` for each encrypted C-swap fallback it deletes.
 
 | Refusal (exit 3) | Cause |
 |---|---|
 | `qlb-add-dead-active` | QLB's active Claude account is a dead `qlb-add` slot. |
 | `qlb-add-email-missing` | A `qlb-add` slot has no email in its row or in its stored `oauthAccount`. |
 | `qlb-add-identity-mismatch` | A `qlb-add` slot's stored `oauthAccount` names another account id or email. |
+| `qlb-add-duplicate-account` | Two `qlb-add` slots name one C-swap account (same uuid, or same email and organization). |
 | `qlb-add-config-conflict` | C-swap's config file for `<N>` names another account. |
 | `sequence-member-conflict` | `sequence.json` holds another account at `<N>`, or holds this account (same uuid, or same email and organization) at another number. |
 
-A planned conflict refuses before any C-swap write. A conflict that appears while the undo writes refuses at that write and can leave a partial entry. Either way, the refusal names the conflicting file (`conflictPath`) and the next step (`nextStep`): resolve that C-swap entry, then run `qlb undo cswap --resume`. A real run checks for conflicts only after it has fenced the lifecycle in `undoing`, so `--resume` is the only way on; a dry run names `qlb undo cswap --dry-run` instead.
+A real run checks for these refusals before it fences the lifecycle in `undoing` or stops the QLB agent, and a conflict refuses before any credential read or C-swap write. A conflict that appears while the undo writes refuses at that write and can leave a partial entry. Either way, the refusal names the conflicting file (`conflictPath`) and the next step (`nextStep`): resolve that C-swap entry, then run `qlb undo cswap` again, or `qlb undo cswap --resume` once the lifecycle is in `undoing`. A dry run names `qlb undo cswap --dry-run`. When any live slot is a `qlb-add` slot, `sequence.json` must hold a `sequence` list of whole account numbers; otherwise the undo refuses with `C-swap sequence.json is malformed` before any write.
 
 ## `qlb retire native`
 

@@ -184,19 +184,23 @@ async function defaultPendingStash(home: string): Promise<string | null> {
   return service ?? null;
 }
 
-function conflictRepair(options: Options, error: CswapUndoRefusalError, backupDir: string, sequencePath: string): { conflictPath: string; nextStep: string } | null {
+function realRunNextStep(ctx: CommandContext): string {
+  const store = openStore(ctx.config.dbPath);
+  try { return phase(store).state === 'undoing' ? 'qlb undo cswap --resume' : 'qlb undo cswap'; } finally { store.close(); }
+}
+
+function conflictRepair(ctx: CommandContext, options: Options, error: CswapUndoRefusalError, backupDir: string): { conflictPath: string; nextStep: string } | null {
   const slot = error.slots[0];
   if (!slot || (error.code !== 'qlb-add-config-conflict' && error.code !== 'sequence-member-conflict')) return null;
   return {
-    conflictPath: error.code === 'qlb-add-config-conflict' ? cswapConfigPath(backupDir, slot) : sequencePath,
-    // A real run refuses a conflict only after its undoing fence, so only --resume is admitted next.
-    nextStep: options.dryRun ? 'qlb undo cswap --dry-run' : 'qlb undo cswap --resume',
+    conflictPath: error.code === 'qlb-add-config-conflict' ? cswapConfigPath(backupDir, slot) : ctx.config.cswapSequencePath,
+    nextStep: options.dryRun ? 'qlb undo cswap --dry-run' : realRunNextStep(ctx),
   };
 }
 
-function refusal(ctx: CommandContext, options: Options, error: CswapUndoRefusalError, backupDir: string, sequencePath: string): number {
+function refusal(ctx: CommandContext, options: Options, error: CswapUndoRefusalError, backupDir: string): number {
   if (error.slots.length > 0) {
-    const repair = conflictRepair(options, error, backupDir, sequencePath);
+    const repair = conflictRepair(ctx, options, error, backupDir);
     if (options.json) ctx.stdout(JSON.stringify({ dryRun: options.dryRun, refused: error.code, slots: error.slots, ...repair }));
     else {
       const slots = error.slots.map((slot) => `${slot.accountNumber} (${slot.email || 'no email'})`).join(', ');
@@ -567,7 +571,7 @@ export async function runUndoCswapCommand(
     reportComplete(ctx, options, result.plan, result.skipped, finished.state, finished.lifecycleId);
     return 0;
   } catch (error) {
-    if (error instanceof CswapUndoRefusalError) return refusal(ctx, options, error, backupDir, ctx.config.cswapSequencePath);
+    if (error instanceof CswapUndoRefusalError) return refusal(ctx, options, error, backupDir);
     if (error instanceof CswapUndoDrainError) {
       ctx.stderr(`qlb undo cswap: refused: drain timeout (${drainMessage(error)})`);
       return 3;

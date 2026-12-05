@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -151,11 +151,11 @@ function close(f: Fixture): void {
   rmSync(f.root, { recursive: true, force: true });
 }
 
-function context(f: Fixture): CommandContext {
+function context(f: Fixture, env: Record<string, string> = {}): CommandContext {
   return {
     stdout: (line) => f.output.push(line),
     stderr: (line) => f.output.push(`ERR:${line}`),
-    env: { QLB_TEST_MODE: '1', QLB_HOME: f.home, HOME: f.home, USER: 'fixture-user' },
+    env: { QLB_TEST_MODE: '1', QLB_HOME: f.home, HOME: f.home, USER: 'fixture-user', ...env },
     config: { dbPath: f.dbPath, cswapSequencePath: f.sequencePath } as CommandContext['config'],
     loadConfig: () => { throw new Error('not used'); },
     home: f.home,
@@ -167,10 +167,10 @@ function context(f: Fixture): CommandContext {
 
 type UndoDependencies = NonNullable<Parameters<typeof runUndoCswapCommand>[2]>;
 
-async function run(f: Fixture, args: string[], overrides: Partial<UndoDependencies> = {}): Promise<number> {
+async function run(f: Fixture, args: string[], overrides: Partial<UndoDependencies> = {}, env: Record<string, string> = {}): Promise<number> {
   let now = 10;
   f.output.length = 0;
-  return runUndoCswapCommand(args, context(f), {
+  return runUndoCswapCommand(args, context(f, env), {
     keychain: f.keychain,
     backupDir: f.backup,
     bootoutQlbAgent: () => ({ ok: true }),
@@ -240,6 +240,11 @@ function fileOrNull(path: string): string | null {
   return existsSync(path) ? readFileSync(path, 'utf8') : null;
 }
 
+function drillRecorded(f: Fixture): boolean {
+  const db = openStoreConnection(f.dbPath);
+  try { return db.prepare("SELECT 1 FROM config WHERE key = 'drill.undoDryRunAt'").get() !== undefined; } finally { db.close(); }
+}
+
 describe('undo cswap: the planner classifies qlb-add slots from three artifacts (S48, T5b)', () => {
   it('HIGH 6, inactive: a crash before the member write resumes with exactly the member write', async () => {
     const f = fixture({ active: 'imported' });
@@ -299,7 +304,7 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
       seed: (f) => writeSequence(f, (s) => { s.accounts['7'] = { ...Q_MEMBER, uuid: 'account-z' }; }) },
   ];
   for (const active of ['imported', 'qlb-add'] as const) {
-    it(`HIGH 6, conflict (${active} active): a conflicting config or member refuses at plan time with no destination write`, async () => {
+    it(`HIGH 6, conflict (${active} active): a conflicting config or member refuses before the fence with no destination write`, async () => {
       for (const conflict of conflicts) {
         const f = fixture({ active });
         try {
@@ -309,13 +314,15 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
           const refusal = { refused: conflict.refused, slots: [{ accountNumber: Q.number, email: Q.email }], conflictPath: conflict.path(f) };
           assert.equal(await dryRun(f), 3, `${conflict.name}: ${f.output.join('\n')}`);
           assert.deepEqual(lastJson(f), { dryRun: true, ...refusal, nextStep: 'qlb undo cswap --dry-run' }, conflict.name);
+          let bootouts = 0;
+          assert.equal(await undo(f, { bootoutQlbAgent: () => { bootouts += 1; return { ok: true }; } }), 3, `${conflict.name}: ${f.output.join('\n')}`);
+          assert.deepEqual(lastJson(f), { dryRun: false, ...refusal, nextStep: 'qlb undo cswap' }, conflict.name);
           assert.equal(f.keychain.reads, 0, `${conflict.name}: a conflict refuses before any credential read`);
-          assert.equal(await undo(f), 3, `${conflict.name}: ${f.output.join('\n')}`);
-          assert.deepEqual(lastJson(f), { dryRun: false, ...refusal, nextStep: 'qlb undo cswap --resume' }, conflict.name);
+          assert.equal(bootouts, 0, `${conflict.name}: a conflict refuses before the QLB agent stops`);
+          assert.equal(lifecycleState(f), 'cutover', conflict.name);
           assert.equal(f.keychain.cswapWrites(), 0, conflict.name);
           assert.equal(fileOrNull(configPath(f)), config, conflict.name);
           assert.equal(readFileSync(f.sequencePath, 'utf8'), sequence, conflict.name);
-          assert.equal(lifecycleState(f), 'undoing', conflict.name);
         } finally { close(f); }
       }
     });
@@ -408,6 +415,7 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
             assert.equal(lastJson<{ refused: string }>(f).refused, want.refused, label);
             assert.equal(await undo(f), 3, label);
             assert.equal(lastJson<{ refused: string }>(f).refused, want.refused, label);
+            assert.equal(lifecycleState(f), 'cutover', label);
             assert.equal(f.keychain.cswapWrites(), 0, label);
             assert.equal(readFileSync(f.sequencePath, 'utf8'), sequence, label);
             assert.equal(fileOrNull(configPath(f)), configBytes, label);
@@ -456,8 +464,12 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
       assert.equal(await undo(f), 0, f.output.join('\n'));
       await assertHandedBack(f);
       assert.equal(existsSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`)), false);
-      const check = () => undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.backup);
+      const check = (sequencePath = f.sequencePath) => undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, sequencePath);
       assert.deepEqual(await check(), { name: 'undo:lineage-match', level: 'PASS', message: 'all undo credential lineages match' });
+      const custom = join(f.backup, 'custom-sequence.json');
+      renameSync(f.sequencePath, custom);
+      assert.deepEqual(await check(custom), { name: 'undo:lineage-match', level: 'PASS', message: 'all undo credential lineages match' });
+      renameSync(custom, f.sequencePath);
 
       const sequence = readFileSync(f.sequencePath, 'utf8');
       writeSequence(f, (s) => { delete s.accounts['2']; });
@@ -525,6 +537,58 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
         assert.equal(lifecycleState(f), 'cutover');
       } finally { close(f); }
     }
+  });
+
+  const malformedSequences: Array<{ name: string; mutate: (s: Record<string, unknown>) => void }> = [
+    { name: 'a string sequence', mutate: (s) => { s.sequence = '1,3'; } },
+    { name: 'an object sequence', mutate: (s) => { s.sequence = { 0: 1, 1: 3 }; } },
+    { name: 'a string account number', mutate: (s) => { s.sequence = [1, '3']; } },
+    { name: 'no sequence field', mutate: (s) => { delete s.sequence; } },
+  ];
+  it('a qlb-add slot refuses a malformed sequence[] before the fence, with no write and no drill record', async () => {
+    for (const malformed of malformedSequences) {
+      const f = fixture({ active: 'imported' });
+      try {
+        writeSequence(f, (s) => malformed.mutate(s as unknown as Record<string, unknown>));
+        const sequence = readFileSync(f.sequencePath, 'utf8');
+        const refused = ['ERR:qlb undo cswap: refused: C-swap sequence.json is malformed'];
+        assert.equal(await run(f, ['--dry-run', '--record-drill'], {}, { QLB_FAULT_INJECTION: '1' }), 3, malformed.name);
+        assert.deepEqual(f.output, refused, malformed.name);
+        assert.equal(drillRecorded(f), false, malformed.name);
+        assert.equal(await undo(f), 3, malformed.name);
+        assert.deepEqual(f.output, refused, malformed.name);
+        assert.equal(f.keychain.reads, 0, malformed.name);
+        assert.equal(lifecycleState(f), 'cutover', malformed.name);
+        assert.equal(f.keychain.cswapWrites(), 0, malformed.name);
+        assert.equal(fileOrNull(configPath(f)), null, malformed.name);
+        assert.equal(readFileSync(f.sequencePath, 'utf8'), sequence, malformed.name);
+      } finally { close(f); }
+    }
+  });
+
+  it('two qlb-add slots that C-swap would name as one account refuse before any read or write', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      const db = openStoreConnection(f.dbPath);
+      try {
+        db.prepare("UPDATE claude_slots SET source = 'qlb-add', email = ?, config_json = ?, added_at = ? WHERE account_id = ?").run(
+          Q.email, JSON.stringify({ oauthAccount: { ...Q_OAUTH, accountUuid: C.accountId } }), Q_ADDED_AT, C.accountId,
+        );
+      } finally { db.close(); }
+      writeSequence(f, (s) => { delete s.accounts[String(C.number)]; s.sequence = [A.number]; });
+      const sequence = readFileSync(f.sequencePath, 'utf8');
+      const refusal = { refused: 'qlb-add-duplicate-account', slots: [{ accountNumber: Q.number, email: Q.email }, { accountNumber: C.number, email: Q.email }] };
+      assert.equal(await dryRun(f), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), { dryRun: true, ...refusal });
+      assert.equal(await undo(f), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), { dryRun: false, ...refusal });
+      assert.equal(await run(f, []), 3);
+      assert.deepEqual(f.output, ['ERR:qlb undo cswap: refused: qlb-add-duplicate-account slot 2 (q@example.test), 3 (q@example.test)']);
+      assert.equal(f.keychain.reads, 0);
+      assert.equal(lifecycleState(f), 'cutover');
+      assert.equal(f.keychain.cswapWrites(), 0);
+      assert.equal(readFileSync(f.sequencePath, 'utf8'), sequence);
+    } finally { close(f); }
   });
 
   it('a migrated Pi provider is still refused by name when a qlb-add slot is present', async () => {

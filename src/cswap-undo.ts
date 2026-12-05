@@ -122,7 +122,7 @@ export interface CswapUndoRefusalSlot {
 export class CswapUndoRefusalError extends Error {
   constructor(
     readonly code: 'pi-migrated' | 'active-slot-missing' | 'qlb-add-dead-active' | 'qlb-add-email-missing'
-      | 'qlb-add-identity-mismatch' | 'qlb-add-config-conflict' | 'sequence-member-conflict',
+      | 'qlb-add-identity-mismatch' | 'qlb-add-duplicate-account' | 'qlb-add-config-conflict' | 'sequence-member-conflict',
     readonly provider?: string,
     readonly slots: CswapUndoRefusalSlot[] = [],
   ) {
@@ -208,7 +208,6 @@ function cswapTimestamp(ms: number): string {
   return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** The C-swap entry a live `qlb-add` slot hands back, built from its row alone. */
 function qlbAddTarget(slot: HandBackSlot): QlbAddTarget {
   const accountNumber = requireSlotNumber(slot);
   const oauthAccount = storedOauthAccount(slot);
@@ -232,6 +231,17 @@ function qlbAddTarget(slot: HandBackSlot): QlbAddTarget {
       added: cswapTimestamp(slot.addedAt),
     },
   };
+}
+
+type CswapAccountFields = { email?: unknown; uuid?: unknown; organizationUuid?: unknown };
+
+/** C-swap names an account by (email, organization). */
+function sameEmailAndOrganization(record: CswapAccountFields, member: CswapSequenceMember): boolean {
+  return record.email === member.email && (record.organizationUuid ?? '') === member.organizationUuid;
+}
+
+export function sameCswapAccount(record: CswapAccountFields, member: CswapSequenceMember): boolean {
+  return record.uuid === member.uuid || sameEmailAndOrganization(record, member);
 }
 
 function bySlotNumber<T extends { slotNum: number | null }>(slots: T[]): T[] {
@@ -294,12 +304,18 @@ export function validateHandBackStructure(deps: Pick<PlanHandBackDependencies, '
   const allSlots = deps.slots();
   const activeAccountId = deps.activeAccountId();
   const active = activeAccountId === null ? null : allSlots.find((slot) => slot.accountId === activeAccountId);
-  // A dead qlb-add slot has no C-swap entry to restore, so C-swap cannot make it active.
   if (active?.source === 'qlb-add' && active.dead) {
     throw new CswapUndoRefusalError('qlb-add-dead-active', undefined, [{ accountNumber: requireSlotNumber(active), email: printableEmail(active.email) ?? '' }]);
   }
   const live = bySlotNumber(allSlots.filter((slot) => !slot.dead));
-  for (const slot of live) if (slot.source === 'qlb-add') qlbAddTarget(slot);
+  const targets = live.filter((slot) => slot.source === 'qlb-add').map(qlbAddTarget);
+  for (const [index, target] of targets.entries()) {
+    const twin = targets.slice(index + 1).find((other) => sameCswapAccount(other.member, target.member));
+    if (twin) {
+      throw new CswapUndoRefusalError('qlb-add-duplicate-account', undefined, [target, twin]
+        .map(({ accountNumber, email }) => ({ accountNumber, email })));
+    }
+  }
 
   const migrated = deps.migratedPiProviders().sort();
   if (migrated.length > 0) throw new CswapUndoRefusalError('pi-migrated', migrated[0]);
@@ -326,11 +342,25 @@ async function destinationStateOf(
   return credentialLineage(destination, accountNumber) === currentLineage ? 'match' : 'rotated';
 }
 
+type QlbAddClassification = { target: QlbAddTarget; config: CswapArtifactState; member: CswapArtifactState };
+
+async function classifyOrRefuseQlbAddSlots(
+  deps: Pick<PlanHandBackDependencies, 'slots' | 'qlbAddArtifacts'>,
+): Promise<Map<string, QlbAddClassification>> {
+  const classified = new Map<string, QlbAddClassification>();
+  for (const slot of bySlotNumber(deps.slots().filter((candidate) => !candidate.dead && candidate.source === 'qlb-add'))) {
+    const target = qlbAddTarget(slot);
+    const config = refuseConflict(target, 'qlb-add-config-conflict', await deps.qlbAddArtifacts.configState(target));
+    const member = refuseConflict(target, 'sequence-member-conflict', await deps.qlbAddArtifacts.memberState(target));
+    classified.set(slot.accountId, { target, config, member });
+  }
+  return classified;
+}
+
 /**
  * Builds a fresh hand-back plan. The QLB Keychain slot is read for every
  * lineage comparison because `claude_slots.fingerprint` is metadata that can
- * lag an in-flight refresh successor. Every qlb-add conflict refuses before
- * the first credential read.
+ * lag an in-flight refresh successor.
  */
 export async function planHandBack(deps: PlanHandBackDependencies): Promise<HandBackPlan> {
   validateHandBackStructure(deps);
@@ -339,14 +369,7 @@ export async function planHandBack(deps: PlanHandBackDependencies): Promise<Hand
   const activeAccountId = deps.activeAccountId();
   const active = activeAccountId === null ? null : allSlots.find((slot) => slot.accountId === activeAccountId);
   const listCredentials = deps.listCredentials ?? readdirSync;
-  const qlbAdd = new Map<string, { target: QlbAddTarget; config: CswapArtifactState; member: CswapArtifactState }>();
-  for (const slot of live) {
-    if (slot.source !== 'qlb-add') continue;
-    const target = qlbAddTarget(slot);
-    const config = refuseConflict(target, 'qlb-add-config-conflict', await deps.qlbAddArtifacts.configState(target));
-    const member = refuseConflict(target, 'sequence-member-conflict', await deps.qlbAddArtifacts.memberState(target));
-    qlbAdd.set(slot.accountId, { target, config, member });
-  }
+  const qlbAdd = await classifyOrRefuseQlbAddSlots(deps);
   const plans: HandBackSlotPlan[] = [];
   const deleteEnc: string[] = [];
   for (const slot of live) {
@@ -501,6 +524,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
   // remains possible. The fresh plan below is still authoritative for writes.
   if (!resume) {
     validateHandBackStructure(deps);
+    await classifyOrRefuseQlbAddSlots(deps);
     const active = deps.activeAccountId();
     if (active !== null) {
       const slot = deps.slots().find((candidate) => candidate.accountId === active);
