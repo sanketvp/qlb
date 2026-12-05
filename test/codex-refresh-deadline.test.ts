@@ -549,6 +549,26 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
       });
     }
 
+    for (const [label, cut] of [['closes', (socket: Socket) => socket.end()], ['resets', (socket: Socket) => socket.resetAndDestroy()]] as const) {
+      it(`a 200 whose body the server ${label} part way is spend-held and not sent again`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(GRANT)}\r\n\r\n${GRANT.slice(0, 10)}`, () => cut(socket));
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+          assert.equal(server.connections(), 1);
+          assert.equal(h.slotDocument().tokens.refresh_token, h.a0.tokens.refresh_token);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
     it('a server that compresses whenever the request allows it still yields a readable grant', async () => {
       const h = harness();
       let posts = 0;
@@ -625,11 +645,13 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
           socket.on('error', () => undefined);
           socket.on('data', (chunk: Buffer) => { received += chunk.length; });
         });
+        const disconnected = new Promise<void>((resolve) => listener.once('connection', (socket: Socket) => socket.once('close', () => resolve())));
         const close = track(listener);
         await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
         try {
           const url = `https://127.0.0.1:${(listener.address() as AddressInfo).port}/oauth/token`;
           assert.equal((await within(h.consume(to(url)))).status, 'transient');
+          await within(disconnected);
           assert.equal(received, 0);
         } finally {
           await close();
