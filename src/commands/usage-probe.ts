@@ -7,7 +7,7 @@ import {
 } from '../usage/kimi-coding';
 
 export interface UsageProbeCommandDeps {
-  probe?: () => Promise<CodexUsageProbeResult>;
+  probe?: (options?: { evidence?: boolean }) => Promise<CodexUsageProbeResult>;
   kimiProbe?: (options?: KimiCodingUsageProbeDeps) => Promise<KimiCodingUsageProbeResult>;
   piAuthJsonPath?: string;
   write?: (line: string) => void;

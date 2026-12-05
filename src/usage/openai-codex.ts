@@ -43,6 +43,8 @@ export interface CodexUsageProbeDeps {
   fetchFn?: FetchFn;
   /** Returns active-account snapshots ordered newest first. */
   readRollout?: (activeAccountId: string) => Promise<RolloutSnapshot[]>;
+  /** Records a value-free shape of each HTTP response for `usage probe --evidence`. */
+  evidence?: boolean;
 }
 
 interface Attempt {
