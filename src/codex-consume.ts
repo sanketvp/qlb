@@ -155,7 +155,7 @@ export class CodexRefreshNotSent extends Error {
   }
 }
 
-const FETCH_DEFAULT_HEADERS = { accept: '*/*', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node' };
+const REFRESH_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node' };
 
 export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
   const url = new URL(request.url);
@@ -165,17 +165,17 @@ export async function sendCodexRefresh(request: RequestDescription, deadlineMs =
     let answered = false;
     const outgoing = (secure ? httpsRequest : httpRequest)(url, {
       method: request.method,
-      headers: { ...FETCH_DEFAULT_HEADERS, ...request.headers },
+      headers: { ...REFRESH_HEADERS, ...request.headers },
       agent: false,
       signal: AbortSignal.timeout(deadlineMs),
     }, (response) => {
       answered = true;
       text(response).then((body) => resolve({ status: response.statusCode ?? 0, body }), reject);
     });
-    const fail = (error: unknown) => reject(connected ? error : new CodexRefreshNotSent());
+    const fail = (error: unknown) => { if (!answered) reject(connected ? error : new CodexRefreshNotSent()); };
     outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
     outgoing.on('error', fail);
-    outgoing.once('close', () => { if (!answered) fail(new Error('Codex refresh closed without a response')); });
+    outgoing.once('close', () => fail(new Error('Codex refresh closed without a response')));
     outgoing.end(request.body);
   });
 }
