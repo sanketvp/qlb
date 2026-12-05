@@ -1768,6 +1768,34 @@ describe('a wiped live Claude login seen by the active poll (T6, S69)', () => {
     ]);
   });
 
+  it('records a wipe of a newly active account while another account\'s episode is open', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    f.store.setActiveLogin('anthropic', 'inactive', 'manual', NOW + 100);
+    f.now(NOW + 300);
+    f.store.writeUsagePollPlans('anthropic', {
+      inactive: { nextDueAt: NOW + 300, pollIntervalS: 300 },
+      active: { nextDueAt: NOW + 10_000, pollIntervalS: 300 },
+    });
+    await pollAnthropic(f.deps());
+    assert.deepEqual(relogins(f).map((row) => [row.accountId, row.ts]), [['active', NOW * 1000], ['inactive', (NOW + 300) * 1000]]);
+  });
+
+  it('keeps the poll result when the wipe cannot be recorded, and records it at the next poll', async () => {
+    const f = await fixture();
+    const control = await fixture();
+    const record = f.store.recordClaudeWipeEpisode.bind(f.store);
+    f.store.recordClaudeWipeEpisode = () => { throw new Error('fixture database busy'); };
+    const accounts = await pollActiveAt(f, NOW, wiped);
+    const controlAccounts = await pollActiveAt(control, NOW, wiped);
+    assert.deepEqual(relogins(f), []);
+    assert.deepEqual(f.store.listUsagePolls('anthropic'), control.store.listUsagePolls('anthropic'));
+    assert.deepEqual(accounts, controlAccounts);
+    f.store.recordClaudeWipeEpisode = record;
+    await pollActiveAt(f, NOW + 300, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [(NOW + 300) * 1000]);
+  });
+
   it('keeps a wiped episode open across polls that could not read the live login', async () => {
     const f = await fixture();
     await pollActiveAt(f, NOW, wiped);

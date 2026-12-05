@@ -250,7 +250,7 @@ describe('Claude switch classification routing (K9)', () => {
     const wiped = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: NOW + 3_600_000 } });
     for (const [polled, expected] of [['account-a', 0], ['account-b', 1]] as const) {
       const store = openStore(':memory:');
-      store.observeClaudeLiveLogin({ accountId: polled, wiped: true, ts: NOW - 1 });
+      store.recordClaudeWipeEpisode({ accountId: polled, wiped: true, ts: NOW - 1 });
       const subject = await fixture({ live: wiped, resolveProfile: async () => null, getConfig: (key) => store.getConfig(key) });
 
       const result = await switchClaude(subject.deps, subject.input);
