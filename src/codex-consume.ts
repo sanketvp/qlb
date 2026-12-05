@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -183,6 +183,26 @@ function decodedBody(raw: Buffer, contentEncoding: string | undefined): string {
   return new TextDecoder().decode(body);
 }
 
+function framed(headers: IncomingHttpHeaders): boolean {
+  return headers['content-length'] !== undefined || headers['transfer-encoding']?.split(',').at(-1)?.trim().toLowerCase() === 'chunked';
+}
+
+function wholeJsonObject(body: string): boolean {
+  try {
+    const value: unknown = JSON.parse(body);
+    return typeof value === 'object' && value !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** An unframed body ends at the close, and Linux reports a reset there as a clean end, so only a body that delimits itself is proven whole. */
+function wholeBody(incoming: IncomingMessage, raw: Buffer): string {
+  const body = decodedBody(raw, incoming.headers['content-encoding']);
+  if (!framed(incoming.headers) && !wholeJsonObject(body)) throw new Error('Codex refresh response ended at a close without a whole body');
+  return body;
+}
+
 export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
   const url = new URL(request.url);
   const secure = url.protocol === 'https:';
@@ -196,7 +216,7 @@ export async function sendCodexRefresh(request: RequestDescription, deadlineMs =
       signal: AbortSignal.timeout(deadlineMs),
     }, (incoming) => {
       response = incoming;
-      buffer(incoming).then((raw) => ({ status: incoming.statusCode ?? 0, body: decodedBody(raw, incoming.headers['content-encoding']) })).then(resolve, reject);
+      buffer(incoming).then((raw) => ({ status: incoming.statusCode ?? 0, body: wholeBody(incoming, raw) })).then(resolve, reject);
     });
     const fail = (error: unknown) => { if (!response?.complete) reject(connected ? error : new CodexRefreshNotSent()); };
     outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
