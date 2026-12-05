@@ -7,7 +7,7 @@ import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
 import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, phase, phaseForConnection, type LifecycleOperation } from './lifecycle';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
-import { config, resolveConfig, stripConfigArgs } from './config';
+import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
 import { hasLegacyPiOwnerEntry, readPiOwnerProviders } from './pi-migrate';
 import { discoverCommands, resolveCommand, type CommandContext, type CommandDefinition } from './registry';
@@ -1695,6 +1695,26 @@ function piOwnerClaimsAnthropic(path: string): boolean {
 }
 const FORWARD_MIGRATE_SUBS = new Set(['stage', 'rehearse', 'commit', 'resume']);
 
+function shellWord(word: string): string {
+  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+}
+
+function migrateResumeCommand(opts: MigrateOpts): string {
+  const words = ['qlb', ...configArgs(process.argv), 'migrate', 'resume', '--provider', opts.provider, '--auth-json', opts.authJson, '--owner-file', opts.ownerFile];
+  if (opts.db !== undefined) words.push('--db', opts.db);
+  if (opts.confirmRealCutover) words.push('--confirm-real-cutover');
+  return words.map(shellWord).join(' ');
+}
+
+function withResumeAdvice<T>(opts: MigrateOpts, run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (!(error instanceof Error) || dataProperty(error, 'code') !== 'no-restore-source') throw error;
+    throw Object.assign(new Error(`${error.message} with \`${migrateResumeCommand(opts)}\``, { cause: error }), { exitCode: 3 });
+  }
+}
+
 export async function runMigrate(opts: MigrateOpts): Promise<number> {
   const paths = prepareMigratePathAdmission(opts);
   if (opts.phase === 'preflight') {
@@ -1789,10 +1809,10 @@ export async function runMigrate(opts: MigrateOpts): Promise<number> {
         status = mig.commit();
         break;
       case 'rollback':
-        status = mig.rollback();
+        status = withResumeAdvice(opts, () => mig.rollback());
         break;
       case 'resume':
-        status = mig.resume();
+        status = withResumeAdvice(opts, () => mig.resume());
         break;
       case 'status':
         status = mig.status();

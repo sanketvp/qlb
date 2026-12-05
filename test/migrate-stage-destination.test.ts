@@ -79,7 +79,6 @@ function stagedGrantBytes(provider: OAuthProvider): string {
   });
 }
 
-/** Cuts over, then hands back after Pi wrote a newer login, so the rollback keeps QLB's copy. */
 async function keptCopy(f: DrillFixture, provider: OAuthProvider): Promise<{ kept: string; cleanedAt: number }> {
   await cutOver(f, provider);
   writeAuthEntry(f, provider, nativeGrant(provider, 'relogin'));
@@ -246,7 +245,6 @@ describe('migrate stage over a copy a hand-back kept (OQ-7 c1)', () => {
 });
 
 describe('a refreshed grant that a hand-back kept is never destroyed by a later sitting', () => {
-  /** commit, a smoke turn refreshes the QLB grant, Pi /login, rollback keeps the refreshed grant as its only copy. */
   async function refreshedKeptGrant(f: DrillFixture): Promise<{ refreshed: string; cleanedAt: number }> {
     await cutOver(f, 'xai');
     expireQlbGrant('xai');
@@ -339,18 +337,24 @@ describe('stage guard edge cases', () => {
     assert.deepEqual(f.store.getMigration('pi-xai'), before);
   });
 
-  it('a keep journal that names the legacy per-account item does not authorize replacing the shared item', () => {
-    const f = fixture();
-    f.store.upsertMigration('pi-xai', 'NATIVE', JSON.stringify({
-      accounts: [{ id: ADAPTER_ACCOUNT_IDS.xai, provider: 'xai', label: 'Grok (xAI)', fingerprint: 'fp' }],
-      lastRollback: { keychainDisposition: 'keep', cleanedAt: 1 },
-    }));
-    const foreign = JSON.stringify({ unrelated: 'pre-existing' });
-    plant(destination('xai'), foreign);
+  for (const [name, account, disposition] of [
+    ['a keep journal that names the legacy per-account item', {}, 'keep'],
+    ['a journal whose hand-back deleted its copy', { keychain: { service: 'qlb:xai:default', account: 'qlb' } }, 'delete'],
+  ] as const) {
+    it(`${name} does not authorize replacing the shared item`, () => {
+      const f = fixture();
+      f.store.upsertMigration('pi-xai', 'NATIVE', JSON.stringify({
+        accounts: [{ id: ADAPTER_ACCOUNT_IDS.xai, provider: 'xai', label: 'Grok (xAI)', fingerprint: 'fp', ...account }],
+        lastRollback: { keychainDisposition: disposition, cleanedAt: 1 },
+      }));
+      const foreign = JSON.stringify({ unrelated: 'pre-existing' });
+      plant(destination('xai'), foreign);
 
-    assert.match(refusal(() => f.migration('xai').stage()).message, /^destination-occupied: /);
-    assert.equal(readItem(destination('xai')), foreign);
-  });
+      assert.match(refusal(() => f.migration('xai').stage()).message, /^destination-occupied: /);
+      assert.equal(readItem(destination('xai')), foreign);
+      assert.equal(readItem(keptStash('xai', 1)), undefined);
+    });
+  }
 });
 
 describe('no-restore-source names a resume command that works from that state', () => {

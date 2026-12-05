@@ -167,17 +167,27 @@ export function resolveConfig(options: ResolveConfigOptions = {}): QlbConfig {
   return result;
 }
 
-export function stripConfigArgs(argv: string[]): string[] {
+function partitionConfigArgs(argv: string[]): { configFlags: string[]; rest: string[] } {
   const flags = new Set(['--config', ...Object.values(FIELD_META).map((meta) => meta.flag)]);
-  const out = argv.slice(0, 2);
+  const configFlags: string[] = [];
+  const rest = argv.slice(0, 2);
   for (let i = 2; i < argv.length; i++) {
     if (flags.has(argv[i])) {
+      configFlags.push(...argv.slice(i, i + 2));
       i += 1;
       continue;
     }
-    out.push(argv[i]);
+    rest.push(argv[i]);
   }
-  return out;
+  return { configFlags, rest };
+}
+
+export function stripConfigArgs(argv: string[]): string[] {
+  return partitionConfigArgs(argv).rest;
+}
+
+export function configArgs(argv: string[]): string[] {
+  return partitionConfigArgs(argv).configFlags;
 }
 
 export const config = resolveConfig();
