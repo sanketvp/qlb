@@ -216,9 +216,9 @@ function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'ho
   };
 }
 
-/* A deliberately small read-only Store facade. anthropicTick's dry path calls
- * only these readers before returning, so this connection cannot persist state. */
-function readOnlyStore(db: DatabaseSync, dbPath: string): Store {
+/* A deliberately small read-only Store facade. anthropicTick's dry path and the drill
+ * forecast call only these readers, so this connection cannot persist state. */
+export function readOnlyStore(db: DatabaseSync, dbPath: string): Store {
   const store: Pick<Store, 'dbPath' | 'getConfig' | 'hasConfig' | 'getAutoswitchSettings' | 'getActiveLogin' | 'getAllSnapshots'
     | 'listUsagePolls' | 'latestCommittedAnthropicAutoswitchAt' | 'listAnthropicAutoswitchBreakerRows'> = {
     dbPath,

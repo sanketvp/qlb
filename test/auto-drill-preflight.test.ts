@@ -114,8 +114,8 @@ interface Fixture {
 interface Account { id: string; pct?: number; ageMs?: number; resetInMs?: number; config?: string; buckets?: Record<string, number> }
 
 /**
- * A cutover with the active account `a0` and peers, every reading fresh. Peers are scheduled not due, so an injected
- * one-shot polls only the active account.
+ * A cutover with the active account `a0` and peers, every reading fresh. Every account is scheduled not due, so an
+ * injected one-shot polls only the active account.
  */
 function fixture(peers: Account[] = [{ id: 'c1', pct: 10 }], active: Account = { id: 'a0', pct: 20 }): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'qlb-drill-preflight-'));
@@ -144,7 +144,8 @@ function fixture(peers: Account[] = [{ id: 'c1', pct: 10 }], active: Account = {
       }
     }
     const nowS = Math.floor(WALL0 / 1000);
-    store.writeUsagePollPlans('anthropic', Object.fromEntries(peers.map((peer) => [peer.id, { nextDueAt: nowS + 600, pollIntervalS: 600 }])));
+    // The active account too: once a test switches away from it, it is a peer the injected tick must not find due.
+    store.writeUsagePollPlans('anthropic', Object.fromEntries([active, ...peers].map((account) => [account.id, { nextDueAt: nowS + 600, pollIntervalS: 600 }])));
   } finally { store.close(); }
   const launchd = new Launchd(config.dbPath);
   sql(config.dbPath, 'INSERT INTO config (key, value) VALUES (?, ?)', 'auto.agentTick', agentTickValue(launchd.pid, 1, WALL0 - 30 * SECOND));
@@ -567,6 +568,21 @@ describe('qlb auto drill-begin --check and forecast hardening (SAN-320)', () => 
       withStore(f, (store) => {
         for (const [label, usedPct, resetIn] of [['5h', 60, 30 * SECOND], ['7d', 10, 90 * SECOND]] as const) {
           store.upsertSnapshot('c1', label, { usedPct, fetchedAt: WALL0 - MINUTE, source: 'provider-poll', confidence: 'authoritative', resetAt: WALL0 + resetIn });
+        }
+      });
+      await assertRefused(f, 'a', 'target-changes');
+    } finally { f.cleanup(); }
+  });
+
+  it('under consume-first, a target that changes between two weekly resets inside one second refuses target-changes', async () => {
+    const f = fixture([{ id: 'c1', pct: 10 }, { id: 'c2', pct: 20 }]);
+    try {
+      // Weekly resets 100 ms and 200 ms into a second 30 s ahead: c1 ranks first before both and after both, c2 between.
+      const second = Math.ceil(WALL0 / SECOND) * SECOND + 30 * SECOND;
+      sql(f.dbPath, 'INSERT INTO config (key, value) VALUES (?, ?)', 'autoswitch.strategy', 'consume-first');
+      withStore(f, (store) => {
+        for (const [id, resetAt] of [['c1', second + 100], ['c2', second + 200]] as const) {
+          store.upsertSnapshot(id, '7d', { usedPct: 30, fetchedAt: WALL0 - MINUTE, source: 'provider-poll', confidence: 'authoritative', resetAt });
         }
       });
       await assertRefused(f, 'a', 'target-changes');
