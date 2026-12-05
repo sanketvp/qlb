@@ -20,18 +20,48 @@ export interface HandBackSlot {
   dead: number;
 }
 
-export type HandBackAction = 'update' | 'noop';
 export type HandBackDestinationState = 'match' | 'rotated' | 'missing' | 'malformed';
 
-export interface HandBackSlotPlan {
+interface HandBackSlotFields {
   accountId: string;
   accountNumber: number;
   email: string;
   item: string;
-  action: HandBackAction;
   destinationState: HandBackDestinationState;
   fingerprint: string;
 }
+
+export interface ImportedSlotPlan extends HandBackSlotFields {
+  source?: never;
+  action: 'update' | 'noop';
+}
+
+export type QlbAddArtifact = 'keychain' | 'config' | 'member';
+
+/** C-swap's `sequence.json` record for one account. */
+export interface CswapSequenceMember {
+  email: string;
+  uuid: string;
+  organizationUuid: string;
+  organizationName: string;
+  added: string;
+  alias?: string;
+}
+
+/**
+ * S48: a QLB-added account that C-swap receives as three artifacts. `writes`
+ * governs the config file and the member; the Keychain item is decided by
+ * lineage at write time, like every imported entry.
+ */
+export interface QlbAddSlotPlan extends HandBackSlotFields {
+  source: 'qlb-add';
+  action: 'create' | 'noop';
+  writes: QlbAddArtifact[];
+  oauthAccount: Record<string, unknown>;
+  member: CswapSequenceMember;
+}
+
+export type HandBackSlotPlan = ImportedSlotPlan | QlbAddSlotPlan;
 
 export interface HandBackPlan {
   slots: HandBackSlotPlan[];
@@ -84,7 +114,7 @@ export interface CswapUndoRefusalSlot {
 
 export class CswapUndoRefusalError extends Error {
   constructor(
-    readonly code: 'qlb-add-slot' | 'pi-migrated' | 'active-slot-missing',
+    readonly code: 'qlb-add-slot' | 'pi-migrated' | 'active-slot-missing' | 'qlb-add-config-conflict' | 'sequence-member-conflict',
     readonly provider?: string,
     readonly slots: CswapUndoRefusalSlot[] = [],
   ) {
@@ -246,7 +276,7 @@ export async function planHandBack(deps: PlanHandBackDependencies): Promise<Hand
         ? 'malformed'
         : credentialLineage(destination, accountNumber) === currentLineage ? 'match' : 'rotated';
     }
-    const action: HandBackAction = destinationState === 'match' ? 'noop' : 'update';
+    const action: ImportedSlotPlan['action'] = destinationState === 'match' ? 'noop' : 'update';
     plans.push({
       accountId: slot.accountId,
       accountNumber,
