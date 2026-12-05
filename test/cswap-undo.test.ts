@@ -214,6 +214,7 @@ describe('qlb undo cswap --dry-run', () => {
           action: 'update', destinationState: 'rotated', fingerprint: prefix('refresh-current'),
         }],
         deleteEnc: [join(f.backup, 'credentials', '.creds-1-a@example.test.enc')],
+        skippedDead: [],
         activeAccountNumber: 1,
         dryRun: true,
       });
@@ -361,7 +362,7 @@ describe('qlb undo cswap --dry-run', () => {
       beginUndo(f);
       const recordContext = { ...context(f), env: { ...context(f).env, QLB_FAULT_INJECTION: '1' } };
       assert.equal(await runUndoCswapCommand(['--dry-run', '--record-drill'], recordContext, {
-        keychain: f.keychain, backupDir: f.backup, plan: async () => ({ slots: [], deleteEnc: [], activeAccountNumber: null }), now: () => 123,
+        keychain: f.keychain, backupDir: f.backup, plan: async () => ({ slots: [], deleteEnc: [], skippedDead: [], activeAccountNumber: null }), now: () => 123,
       }), 0);
       const db = openStoreConnection(f.dbPath, true);
       try {
@@ -394,7 +395,7 @@ describe('qlb undo cswap --dry-run', () => {
       assert.equal(await runExecutingCommand(match, context(f)), 0);
       assert.equal(existsSync(f.dbPath), false);
       assert.deepEqual(JSON.parse(f.output[0]!), {
-        slots: [], deleteEnc: [], activeAccountNumber: null, dryRun: true,
+        slots: [], deleteEnc: [], skippedDead: [], activeAccountNumber: null, dryRun: true,
       });
     } finally { close(f); }
   });
@@ -474,7 +475,7 @@ describe('qlb undo cswap --dry-run', () => {
       assert.equal(await runExecutingCommand(match, context(f)), 0);
       assert.deepEqual(snapshot(f.root), before, 'the resolver and lifecycle dry-run admission must remain read-only');
       assert.deepEqual(JSON.parse(f.output[0]!), {
-        slots: [], deleteEnc: [], activeAccountNumber: null, dryRun: true,
+        slots: [], deleteEnc: [], skippedDead: [], activeAccountNumber: null, dryRun: true,
       });
     } finally {
       close(f);
@@ -1564,7 +1565,7 @@ describe('qlb undo cswap hand-back', () => {
       addSlot(f, { accountId: 'dead-add', number: 1, email: 'dead@example.test', refresh: 'refresh-dead', source: 'qlb-add', active: true, dead: true });
       let bootouts = 0;
       assert.equal(await undo(f, { bootoutQlbAgent: () => { bootouts += 1; return { ok: true }; } }), 3);
-      assert.match(f.output[0]!, /qlb-add slots 1 \(dead@example\.test\)/);
+      assert.equal(f.output[0], 'ERR:qlb undo cswap: refused: qlb-add-dead-active slot 1 (dead@example.test)');
       assert.equal(bootouts, 0);
       const store = openStore(f.dbPath);
       try { assert.equal(phase(store).state, 'cutover'); } finally { store.close(); }

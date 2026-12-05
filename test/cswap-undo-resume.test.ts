@@ -309,6 +309,7 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
           const refusal = { refused: conflict.refused, slots: [{ accountNumber: Q.number, email: Q.email }], conflictPath: conflict.path(f) };
           assert.equal(await dryRun(f), 3, `${conflict.name}: ${f.output.join('\n')}`);
           assert.deepEqual(lastJson(f), { dryRun: true, ...refusal, nextStep: 'qlb undo cswap --dry-run' }, conflict.name);
+          assert.equal(f.keychain.reads, 0, `${conflict.name}: a conflict refuses before any credential read`);
           assert.equal(await undo(f), 3, `${conflict.name}: ${f.output.join('\n')}`);
           assert.deepEqual(lastJson(f), { dryRun: false, ...refusal, nextStep: 'qlb undo cswap --resume' }, conflict.name);
           assert.equal(f.keychain.cswapWrites(), 0, conflict.name);

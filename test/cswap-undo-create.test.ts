@@ -174,7 +174,7 @@ function qlbAdd(writes: QlbAddArtifact[], credential = currentCredential(Q)): Ql
 }
 
 function planWith(f: Fixture, entry: QlbAddSlotPlan): HandBackPlan {
-  return { slots: [imported(A), entry, imported(C)], deleteEnc: [], activeAccountNumber: f.active.number };
+  return { slots: [imported(A), entry, imported(C)], deleteEnc: [], skippedDead: [], activeAccountNumber: f.active.number };
 }
 
 async function observedPlan(f: Fixture): Promise<HandBackPlan> {

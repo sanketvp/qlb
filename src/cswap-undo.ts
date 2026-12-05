@@ -18,6 +18,8 @@ export interface HandBackSlot {
   fingerprint: string | null;
   source: string | null;
   dead: number;
+  configJson: string;
+  addedAt: number;
 }
 
 export type HandBackDestinationState = 'match' | 'rotated' | 'missing' | 'malformed';
@@ -55,11 +57,20 @@ export interface QlbAddSlotPlan extends HandBackSlotFields {
   member: CswapSequenceMember;
 }
 
+export type QlbAddTarget = Pick<QlbAddSlotPlan, 'accountId' | 'accountNumber' | 'email' | 'item' | 'oauthAccount' | 'member'>;
+
 export type HandBackSlotPlan = ImportedSlotPlan | QlbAddSlotPlan;
+
+export interface SkippedDeadSlot {
+  accountId: string;
+  accountNumber: number | null;
+  email: string | null;
+}
 
 export interface HandBackPlan {
   slots: HandBackSlotPlan[];
   deleteEnc: string[];
+  skippedDead: SkippedDeadSlot[];
   activeAccountNumber: number | null;
 }
 
@@ -72,6 +83,7 @@ export interface PlanHandBackDependencies {
   /** Fresh QLB slot read. Its lineage, not the SQLite cache, is authoritative. */
   readSlotCredential?: (accountId: string) => Promise<string>;
   listCredentials?: (path: string) => string[];
+  qlbAddArtifacts: Pick<QlbAddArtifacts, 'configState' | 'memberState'>;
 }
 
 /** Fresh readonly lifecycle state shared by undo admission and doctor checks. */
@@ -88,7 +100,8 @@ export function readPlanState(dbPath: string, missingIsEmpty = false): Pick<Plan
     } finally { db.close(); }
   };
   return {
-    slots: () => read((db) => db.prepare(`SELECT account_id AS accountId, slot_num AS slotNum, email, fingerprint, source, dead
+    slots: () => read((db) => db.prepare(`SELECT account_id AS accountId, slot_num AS slotNum, email, fingerprint, source, dead,
+      config_json AS configJson, added_at AS addedAt
       FROM claude_slots WHERE archived_at IS NULL ORDER BY slot_num, account_id`).all() as unknown as ReturnType<PlanHandBackDependencies['slots']>),
     activeAccountId: () => read((db) => {
       const active = db.prepare("SELECT account_id AS accountId FROM active_login WHERE provider = 'anthropic'").get() as { accountId: string | null } | undefined;
@@ -108,7 +121,8 @@ export interface CswapUndoRefusalSlot {
 
 export class CswapUndoRefusalError extends Error {
   constructor(
-    readonly code: 'qlb-add-slot' | 'pi-migrated' | 'active-slot-missing' | 'qlb-add-config-conflict' | 'sequence-member-conflict',
+    readonly code: 'pi-migrated' | 'active-slot-missing' | 'qlb-add-dead-active' | 'qlb-add-email-missing'
+      | 'qlb-add-identity-mismatch' | 'qlb-add-config-conflict' | 'sequence-member-conflict',
     readonly provider?: string,
     readonly slots: CswapUndoRefusalSlot[] = [],
   ) {
@@ -154,15 +168,74 @@ export class CswapUndoSequenceError extends Error {
   }
 }
 
-function requireSlotCoordinate(slot: HandBackSlot, requireEmail = true): { accountNumber: number; email: string } {
+const UNSAFE_EMAIL = /[\x00-\x1f\x7f\\/:]/;
+
+function requireSlotNumber(slot: HandBackSlot): number {
   if (!Number.isSafeInteger(slot.slotNum) || slot.slotNum == null || slot.slotNum < 1) {
     throw new Error('Claude hand-back slot coordinates are invalid');
   }
-  if (!slot.email || /[\x00-\x1f\x7f\\/:]/.test(slot.email)) {
-    if (!requireEmail) return { accountNumber: slot.slotNum, email: '' };
-    throw new Error('Claude hand-back slot coordinates are invalid');
+  return slot.slotNum;
+}
+
+function requireSlotCoordinate(slot: HandBackSlot): { accountNumber: number; email: string } {
+  const accountNumber = requireSlotNumber(slot);
+  if (!slot.email || UNSAFE_EMAIL.test(slot.email)) throw new Error('Claude hand-back slot coordinates are invalid');
+  return { accountNumber, email: slot.email };
+}
+
+function printableEmail(email: string | null): string | null {
+  return email && !UNSAFE_EMAIL.test(email) ? email : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function storedOauthAccount(slot: HandBackSlot): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(slot.configJson);
+    return isRecord(parsed) && isRecord(parsed.oauthAccount) ? parsed.oauthAccount : null;
+  } catch { return null; }
+}
+
+function stringField(record: Record<string, unknown> | null, key: string): string {
+  const value = record?.[key];
+  return typeof value === 'string' ? value : '';
+}
+
+/** C-swap's `get_timestamp()` format, `%Y-%m-%dT%H:%M:%SZ`. */
+function cswapTimestamp(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/** The C-swap entry a live `qlb-add` slot hands back, built from its row alone. */
+function qlbAddTarget(slot: HandBackSlot): QlbAddTarget {
+  const accountNumber = requireSlotNumber(slot);
+  const oauthAccount = storedOauthAccount(slot);
+  const email = slot.email || stringField(oauthAccount, 'emailAddress');
+  if (!email) throw new CswapUndoRefusalError('qlb-add-email-missing', undefined, [{ accountNumber, email: '' }]);
+  if (UNSAFE_EMAIL.test(email)) throw new Error('Claude hand-back slot coordinates are invalid');
+  if (!oauthAccount || oauthAccount.accountUuid !== slot.accountId || oauthAccount.emailAddress !== email) {
+    throw new CswapUndoRefusalError('qlb-add-identity-mismatch', undefined, [{ accountNumber, email }]);
   }
-  return { accountNumber: slot.slotNum, email: slot.email };
+  return {
+    accountId: slot.accountId,
+    accountNumber,
+    email,
+    item: `account-${accountNumber}-${email}`,
+    oauthAccount,
+    member: {
+      email,
+      uuid: slot.accountId,
+      organizationUuid: stringField(oauthAccount, 'organizationUuid'),
+      organizationName: stringField(oauthAccount, 'organizationName'),
+      added: cswapTimestamp(slot.addedAt),
+    },
+  };
+}
+
+function bySlotNumber<T extends { slotNum: number | null }>(slots: T[]): T[] {
+  return [...slots].sort((left, right) => (left.slotNum ?? Number.MAX_SAFE_INTEGER) - (right.slotNum ?? Number.MAX_SAFE_INTEGER));
 }
 
 function credentialLineage(credential: string, accountNumber: number): string {
@@ -217,76 +290,93 @@ async function sourceCredential(deps: PlanHandBackDependencies, accountId: strin
   return deps.keychain.get(`qlb:anthropic:${accountId}`, 'qlb');
 }
 
-/**
- * Builds a fresh hand-back plan. The QLB Keychain slot is read for every
- * lineage comparison because `claude_slots.fingerprint` is metadata that can
- * lag an in-flight refresh successor.
- */
 export function validateHandBackStructure(deps: Pick<PlanHandBackDependencies, 'slots' | 'activeAccountId' | 'migratedPiProviders'>): void {
   const allSlots = deps.slots();
   const activeAccountId = deps.activeAccountId();
-  const qlbAdd = allSlots
-    // A dead imported slot can be left alone, but a dead qlb-add slot cannot
-    // become C-swap's active account: it has no C-swap provenance to restore.
-    .filter((slot) => slot.source === 'qlb-add' && (!slot.dead || slot.accountId === activeAccountId))
-    .map((slot) => requireSlotCoordinate(slot, false))
-    .map(({ accountNumber, email }) => ({ accountNumber, email }))
-    .sort((left, right) => left.accountNumber - right.accountNumber);
-  if (qlbAdd.length > 0) throw new CswapUndoRefusalError('qlb-add-slot', undefined, qlbAdd);
-  const slots = allSlots.filter((slot) => slot.source !== 'qlb-add' && !slot.dead);
+  const active = activeAccountId === null ? null : allSlots.find((slot) => slot.accountId === activeAccountId);
+  // A dead qlb-add slot has no C-swap entry to restore, so C-swap cannot make it active.
+  if (active?.source === 'qlb-add' && active.dead) {
+    throw new CswapUndoRefusalError('qlb-add-dead-active', undefined, [{ accountNumber: requireSlotNumber(active), email: printableEmail(active.email) ?? '' }]);
+  }
+  const live = bySlotNumber(allSlots.filter((slot) => !slot.dead));
+  for (const slot of live) if (slot.source === 'qlb-add') qlbAddTarget(slot);
 
   const migrated = deps.migratedPiProviders().sort();
   if (migrated.length > 0) throw new CswapUndoRefusalError('pi-migrated', migrated[0]);
 
-  const active = activeAccountId === null ? null : allSlots.find((slot) => slot.accountId === activeAccountId);
-  if ((slots.length > 0 && activeAccountId === null) || (activeAccountId !== null && !active)) {
+  if ((live.length > 0 && activeAccountId === null) || (activeAccountId !== null && !active)) {
     throw new CswapUndoRefusalError('active-slot-missing');
   }
 
-  for (const slot of slots) requireSlotCoordinate(slot);
-  if (active) requireSlotCoordinate(active);
+  for (const slot of live) if (slot.source !== 'qlb-add') requireSlotCoordinate(slot);
+  if (active && active.source !== 'qlb-add') requireSlotCoordinate(active);
 }
 
+async function destinationStateOf(
+  keychain: Pick<ClaudeSlotBackend, 'get'>,
+  item: string,
+  currentLineage: string,
+  accountNumber: number,
+): Promise<HandBackDestinationState> {
+  const destination = await optionalCswapCredential(keychain, item);
+  if (destination === null) return 'missing';
+  // A corrupt fallback must not prevent recovery: the current credential
+  // replaces it and the readable bytes are retained as .prev by writeSlot.
+  if (parseCredentialBlob(destination) === null) return 'malformed';
+  return credentialLineage(destination, accountNumber) === currentLineage ? 'match' : 'rotated';
+}
+
+/**
+ * Builds a fresh hand-back plan. The QLB Keychain slot is read for every
+ * lineage comparison because `claude_slots.fingerprint` is metadata that can
+ * lag an in-flight refresh successor. Every qlb-add conflict refuses before
+ * the first credential read.
+ */
 export async function planHandBack(deps: PlanHandBackDependencies): Promise<HandBackPlan> {
   validateHandBackStructure(deps);
   const allSlots = deps.slots();
-  const slots = allSlots.filter((slot) => slot.source !== 'qlb-add' && !slot.dead);
+  const live = bySlotNumber(allSlots.filter((slot) => !slot.dead));
   const activeAccountId = deps.activeAccountId();
   const active = activeAccountId === null ? null : allSlots.find((slot) => slot.accountId === activeAccountId);
   const listCredentials = deps.listCredentials ?? readdirSync;
+  const qlbAdd = new Map<string, { target: QlbAddTarget; config: CswapArtifactState; member: CswapArtifactState }>();
+  for (const slot of live) {
+    if (slot.source !== 'qlb-add') continue;
+    const target = qlbAddTarget(slot);
+    const config = refuseConflict(target, 'qlb-add-config-conflict', await deps.qlbAddArtifacts.configState(target));
+    const member = refuseConflict(target, 'sequence-member-conflict', await deps.qlbAddArtifacts.memberState(target));
+    qlbAdd.set(slot.accountId, { target, config, member });
+  }
   const plans: HandBackSlotPlan[] = [];
   const deleteEnc: string[] = [];
-  for (const slot of [...slots].sort((left, right) => (left.slotNum ?? Number.MAX_SAFE_INTEGER) - (right.slotNum ?? Number.MAX_SAFE_INTEGER))) {
-    const { accountNumber, email } = requireSlotCoordinate(slot);
+  for (const slot of live) {
+    const added = qlbAdd.get(slot.accountId);
+    const { accountNumber, email } = added?.target ?? requireSlotCoordinate(slot);
     const item = `account-${accountNumber}-${email}`;
-    const currentCredential = await sourceCredential(deps, slot.accountId);
-    const currentLineage = credentialLineage(currentCredential, accountNumber);
-    const destination = await optionalCswapCredential(deps.keychain, item);
-    // A corrupt fallback must not prevent recovery: the current credential
-    // replaces it and the readable bytes are retained as .prev by writeSlot.
-    let destinationState: HandBackDestinationState = 'missing';
-    if (destination !== null) {
-      destinationState = parseCredentialBlob(destination) === null
-        ? 'malformed'
-        : credentialLineage(destination, accountNumber) === currentLineage ? 'match' : 'rotated';
+    const currentLineage = credentialLineage(await sourceCredential(deps, slot.accountId), accountNumber);
+    const destinationState = await destinationStateOf(deps.keychain, item, currentLineage, accountNumber);
+    const fields = { accountId: slot.accountId, accountNumber, email, item, destinationState, fingerprint: fingerprintPrefix(currentLineage) };
+    if (added) {
+      const writes: QlbAddArtifact[] = [];
+      if (destinationState !== 'match') writes.push('keychain');
+      if (added.config === 'missing') writes.push('config');
+      if (added.member === 'missing') writes.push('member');
+      plans.push({
+        ...fields, source: 'qlb-add', action: writes.length > 0 ? 'create' : 'noop', writes,
+        oauthAccount: added.target.oauthAccount, member: added.target.member,
+      });
+    } else {
+      plans.push({ ...fields, action: destinationState === 'match' ? 'noop' : 'update' });
     }
-    const action: ImportedSlotPlan['action'] = destinationState === 'match' ? 'noop' : 'update';
-    plans.push({
-      accountId: slot.accountId,
-      accountNumber,
-      email,
-      item,
-      action,
-      destinationState,
-      fingerprint: fingerprintPrefix(currentLineage),
-    });
     deleteEnc.push(...encryptedCredentials(listCredentials, deps.backupDir, accountNumber));
   }
 
   return {
     slots: plans,
     deleteEnc,
-    activeAccountNumber: active == null ? null : requireSlotCoordinate(active).accountNumber,
+    skippedDead: bySlotNumber(allSlots.filter((slot) => slot.dead))
+      .map((slot) => ({ accountId: slot.accountId, accountNumber: slot.slotNum, email: printableEmail(slot.email) })),
+    activeAccountNumber: active == null ? null : requireSlotNumber(active),
   };
 }
 
@@ -298,10 +388,10 @@ export interface HandBackDrainState {
 export type CswapArtifactState = 'missing' | 'match' | 'conflict';
 
 export interface QlbAddArtifacts {
-  configState: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
-  memberState: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
-  writeMissingConfig: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
-  addMissingMember: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
+  configState: (slot: QlbAddTarget) => Promise<CswapArtifactState>;
+  memberState: (slot: QlbAddTarget) => Promise<CswapArtifactState>;
+  writeMissingConfig: (slot: QlbAddTarget) => Promise<CswapArtifactState>;
+  addMissingMember: (slot: QlbAddTarget) => Promise<CswapArtifactState>;
 }
 
 export interface ExecuteHandBackDependencies extends PlanHandBackDependencies {
@@ -349,7 +439,7 @@ async function writeSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPl
 }
 
 function refuseConflict(
-  slot: QlbAddSlotPlan,
+  slot: Pick<QlbAddTarget, 'accountNumber' | 'email'>,
   code: 'qlb-add-config-conflict' | 'sequence-member-conflict',
   state: CswapArtifactState,
 ): CswapArtifactState {
@@ -415,7 +505,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
     if (active !== null) {
       const slot = deps.slots().find((candidate) => candidate.accountId === active);
       if (slot) {
-        await deps.validateActiveSequence?.(requireSlotCoordinate(slot).accountNumber, { memberPlanned: slot.source === 'qlb-add' });
+        await deps.validateActiveSequence?.(requireSlotNumber(slot), { memberPlanned: slot.source === 'qlb-add' });
       }
     }
   }
