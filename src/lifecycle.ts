@@ -611,6 +611,13 @@ function restoreLastResumeAt(db: DatabaseSync): void {
   else setConfigValue(db, live, capture.value);
 }
 
+/** A non-numeric value holds forever, as `qlb switch` reads it (`breaker-open`). */
+function suspendedUntilMs(value: string | null): number {
+  if (value === null || value === '') return Number.NEGATIVE_INFINITY;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
 /**
  * Removes the suspension the drill's injection wrote, keeps a genuine one, and puts back a pre-drill suspension only
  * while it is still in force: writing an expired one back would make the next tick move `lastSuspensionEnd` past
@@ -622,9 +629,9 @@ function restoreSuspension(db: DatabaseSync, now: number): void {
   const live = configValue(db, SUSPENDED_UNTIL.live);
   deleteConfigValue(db, SUSPENDED_UNTIL.atBegin);
   deleteConfigValue(db, DRILL_INJECTED_SUSPENSION_KEY);
-  const inForce = (value: string | null): value is string => value !== null && value !== '' && Number(value) > now;
   const kept = [capture.kind === 'captured' ? capture.value : null, live === own ? null : live]
-    .filter(inForce).sort((a, b) => Number(b) - Number(a))[0];
+    .filter((value): value is string => suspendedUntilMs(value) > now)
+    .sort((a, b) => suspendedUntilMs(b) - suspendedUntilMs(a))[0];
   if (kept !== undefined) setConfigValue(db, SUSPENDED_UNTIL.live, kept);
   else if (live !== null && live === own) deleteConfigValue(db, SUSPENDED_UNTIL.live);
 }
@@ -641,12 +648,16 @@ export function drillAttemptId(row: LifecycleRow | undefined): string | null {
 
 /**
  * Run inside the breaker-rows injection's write transaction: true when the drill attempt it was admitted under is
- * unchanged. Inside a drill it records the suspension as the drill's own, so the drill's end can remove it.
+ * unchanged. Inside a drill it records the suspension as the drill's own when the write changes it, so the drill's end
+ * can remove it; a suspension already in force that the injection only repeats stays someone else's.
  */
 export function admitBreakerRowsWrite(store: Store, admittedUnder: string | null, suspendedUntil: number): boolean {
   const db = (store as unknown as { db: DatabaseSync }).db;
   if (drillAttemptId(phaseForConnection(db)) !== admittedUnder) return false;
-  if (admittedUnder !== null) setConfigValue(db, DRILL_INJECTED_SUSPENSION_KEY, String(suspendedUntil));
+  const written = String(suspendedUntil);
+  if (admittedUnder !== null && configValue(db, SUSPENDED_UNTIL.live) !== written) {
+    setConfigValue(db, DRILL_INJECTED_SUSPENSION_KEY, written);
+  }
   return true;
 }
 
