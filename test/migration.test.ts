@@ -1955,6 +1955,27 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
     }
   });
 
+  it('a v1 document QLB cannot open right after the v2 write fails closed, and resume finishes once it can be read', { skip: process.getuid?.() === 0 }, async () => {
+    const h = setup();
+    const custom = join(h.dir, 'custom-owner.json');
+    try {
+      await dualClaim(h);
+      const raced = migrationAt(h, custom, { beforePoolLegacyUnlink: () => chmodSync(custom, 0o000) });
+      const error = refusal(() => raced.resume());
+      assert.equal(error.message, `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then run the same command again`);
+      assert.equal(error.code, 'owner-file-unreadable');
+      assert.equal(error.exitCode, 3);
+      assert.equal(error.next, undefined, 'a read error is not the conversion race');
+
+      chmodSync(custom, 0o600);
+      assert.equal(migrationAt(h, custom).resume().state, 'QLB_OWNED');
+      assert.equal(existsSync(custom), false, 'QLB\'s converted v1 claim is retired');
+    } finally {
+      if (existsSync(custom)) chmodSync(custom, 0o600);
+      h.cleanup();
+    }
+  });
+
   const BEFORE_PUBLICATION: { name: string; bytes: string; refusal: (custom: string) => string }[] = [
     {
       name: 'unparseable',
@@ -2081,13 +2102,13 @@ describe('TB-C11: a pool command whose auth.json directory is missing refuses ex
     }
   });
 
-  it('commit, with a file where the auth.json directory should be', async () => {
+  it('commit, with a file above the auth.json directory (ENOTDIR)', async () => {
     const h = setup();
     try {
       await staged(h);
       const file = join(h.dir, 'not-a-directory');
       writeFileSync(file, 'not a directory\n');
-      const migration = new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, { authJsonPath: join(file, 'auth.json') } as MigrationConfig);
+      const migration = new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, { authJsonPath: join(file, 'agent', 'auth.json') } as MigrationConfig);
       const before = world(h, file);
       assert.throws(() => migration.commit(), (error: Error & { exitCode?: unknown; code?: unknown }) => {
         assert.equal(error.code, 'pi-auth-dir-missing');
