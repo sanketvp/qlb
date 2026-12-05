@@ -497,14 +497,16 @@ export function beginRefusal(snapshot: L13BeginSnapshot): L13BeginAnswer | null 
 
 const GATE_REFUSALS: ReadonlySet<L13BeginRefusal> = new Set(['time-invalid', 'flag-off', 'stop-latched']);
 
-export type L13LaunchRefusal = L13GrantRefusal | 'already-verified' | 'finding-recorded' | 'a-spend-held' | 'pi-shares-a' | 'pi-unreadable';
+export type L13LaunchRefusal =
+  | L13GrantRefusal | 'already-verified' | 'finding-recorded' | 'a-window' | 'a-spend-held' | 'pi-shares-a' | 'pi-unreadable';
 
 export type L13LaunchAnswer = { code: L13LaunchRefusal } | { code: 'a-sessions-many'; pids: number[] };
 
 /**
- * The first `--launch` refusal, or null: `--begin`'s checks on A's grant without the window (pane 1 may start days before
- * it) or pane 1 (not started yet), and no Codex process that may already hold A. An open attempt does not refuse: the
- * start-over flow launches a fresh pane 1 and then runs `--begin --restart`.
+ * The first `--launch` refusal, or null: `--begin`'s checks on A's grant without pane 1 (not started yet) or the end of the
+ * window (pane 1 may start days before it), and no Codex process that may already hold A. Once under 10 minutes of A's
+ * token remain, the window has passed and a new Codex would refresh A, so that refuses `a-window`. An open attempt does
+ * not refuse: the start-over flow launches a fresh pane 1 and then runs `--begin --restart`.
  */
 export function launchRefusal(state: L13State, snapshot: L13BeginSnapshot): L13LaunchAnswer | null {
   const grant = checkGrant(snapshot);
@@ -512,6 +514,7 @@ export function launchRefusal(state: L13State, snapshot: L13BeginSnapshot): L13L
   if (state.verifiedAt !== null) return { code: 'already-verified' };
   if (state.finding !== null) return { code: 'finding-recorded' };
   if (typeof grant === 'string') return { code: grant };
+  if (snapshot.aJwtExp < snapshot.now + L13_BEGIN_WINDOW_MS.min) return { code: 'a-window' };
   if (snapshot.aSpendHeld) return { code: 'a-spend-held' };
   const holdingA = snapshot.sessions.filter((session) => session.holders.includes(grant.a));
   if (holdingA.length > 0) return { code: 'a-sessions-many', pids: sortedPids(holdingA) };

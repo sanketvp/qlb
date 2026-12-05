@@ -31,6 +31,7 @@ import {
   type PsRunner,
 } from '../src/codex-sessions';
 import { codexIdentityKey, type CodexIdentity } from '../src/codex-auth';
+import { installedCodexVersion } from '../src/codex-session-refusal';
 
 const identityA: CodexIdentity = { chatgpt_user_id: 'user-a', account_id: 'account-a' };
 const identityB: CodexIdentity = { chatgpt_user_id: 'user-b', account_id: 'account-b' };
@@ -1079,6 +1080,20 @@ describe('trustedCodexBinary', () => {
       writeFileSync(join(root, 'cask', 'codex-package.json'), JSON.stringify({ version: '0.174.0', entrypoint: 'bin/codex' }));
       assert.equal(trustedCodexBinary(binary), binary);
       assert.equal(trustedCodexBinary(null), null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a manifest-owned binary whose path has whitespace, since ps output cannot match it', () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'qlb-codex-trusted-')));
+    try {
+      const binary = join(root, 'my cask', 'bin', 'codex');
+      mkdirSync(join(root, 'my cask', 'bin'), { recursive: true });
+      writeFileSync(binary, '');
+      writeFileSync(join(root, 'my cask', 'codex-package.json'), JSON.stringify({ version: '0.174.0', entrypoint: 'bin/codex' }));
+      assert.equal(installedCodexVersion(binary), '0.174.0', 'the manifest owns it');
+      assert.equal(trustedCodexBinary(binary), null);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

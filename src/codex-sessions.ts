@@ -815,9 +815,12 @@ export function launchedHome(
   return watchedHome !== null && launch.codexHome === watchedHome && codexHomeIdentity(watchedHome) === launch.homeId ? watchedHome : null;
 }
 
-/** `binary` when the Codex package manifest beside its `bin/` names it as the entrypoint, else null. */
+/**
+ * `binary` when the Codex package manifest beside its `bin/` names it as the entrypoint and its path has no whitespace,
+ * else null: `ps -o args=` splits on whitespace, so a process started from such a path could never be matched.
+ */
 export function trustedCodexBinary(binary: string | null): string | null {
-  return binary !== null && installedCodexVersion(binary) !== null ? binary : null;
+  return binary !== null && !/\s/.test(binary) && installedCodexVersion(binary) !== null ? binary : null;
 }
 
 export function installedCodexBinary(path = process.env.PATH ?? ''): string | null {

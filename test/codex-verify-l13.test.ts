@@ -1208,6 +1208,7 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
   for (const [name, binary] of [
     ['no codex is on PATH', (): string | null => null],
     ['the codex on PATH has no package manifest', (r: Rig) => installedCodexBinary(fakeCodex(join(r.root, 'bare'), { manifest: false }).pathDir)],
+    ['the manifest-owned codex has whitespace in its path', (r: Rig) => installedCodexBinary(fakeCodex(join(r.root, 'with space')).pathDir)],
   ] as const) {
     it(`--launch refuses codex-untrusted when ${name}`, async () => withLaunchRig(async (r, _fake, deps) => {
       assert.equal(await r.run(['--launch'], { ...deps, codexBinary: binary(r) }), 3);
@@ -1233,6 +1234,7 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
     ['a switch watch is open', (r: Rig) => r.sql("INSERT INTO codex_watch (switch_id, provider, outgoing, target, next_at, until) VALUES (1, 'openai-codex', ?, ?, ?, ?)", B, A, T, T + 5 * MIN), /refused: watch-open/],
     ['the receipt is already recorded', (r: Rig) => r.sql("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?)", String(T - DAY_MS)), /refused: already-verified/],
     ['the lifecycle phase is not cutover', (r: Rig) => r.sql("UPDATE lifecycle SET state = 'retired'"), /refused: phase=retired/],
+    ['A\'s access token expires in under 10 minutes, leaving no --begin window', (r: Rig) => { r.clock.now = T + 21 * MIN; }, /refused: a-window/],
   ] as const) {
     it(`--launch refuses, starting nothing, when ${name}`, async () => withLaunchRig(async (r, _fake, deps) => {
       change(r);
@@ -1247,6 +1249,31 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
     assert.equal(await r.run(['--launch'], { ...deps, codexBinary: installedCodexBinary(unrunnable.pathDir) }), 3);
     assert.match(stderrOf(r), /--launch refused: launch-failed/);
     launchedNothing(r);
+  }));
+
+  it('--launch refuses launch-failed and records nothing when spawning Codex throws', async () => withLaunchRig(async (r, _fake, deps) => {
+    const interruptListeners = process.listenerCount('SIGINT');
+    assert.equal(await r.run(['--launch'], { ...deps, spawnPane: () => { throw new Error('spawn EMFILE'); } }), 3);
+    assert.match(stderrOf(r), /--launch refused: launch-failed/);
+    launchedNothing(r);
+    assert.equal(process.listenerCount('SIGINT'), interruptListeners, 'the Ctrl-C guard is removed');
+  }));
+
+  it('--launch ignores Ctrl-C from before it starts Codex until Codex exits, so an interrupt cannot stop it while it holds the locks', async () => withLaunchRig(async (r, _fake, deps) => {
+    const interruptListeners = process.listenerCount('SIGINT');
+    let atSpawn = -1;
+    const launching = r.run(['--launch'], {
+      ...deps,
+      spawnPane: (binary, args, env) => {
+        atSpawn = process.listenerCount('SIGINT');
+        return spawn(binary, [...args], { env, stdio: 'ignore' });
+      },
+    });
+    await waitFor(() => r.launchRow(), 'the launch row');
+    writeFileSync(join(r.codexHome, 'fake-codex-exit'), '');
+    assert.equal(await launching, 0, stderrOf(r));
+    assert.equal(atSpawn, interruptListeners + 1, 'a Ctrl-C guard is in place when Codex starts');
+    assert.equal(process.listenerCount('SIGINT'), interruptListeners, 'and removed once Codex exits');
   }));
 
   it('--launch records nothing when the child was reaped before its start time was read, since its pid may be reused', async () => withLaunchRig(async (r, _fake, deps) => {

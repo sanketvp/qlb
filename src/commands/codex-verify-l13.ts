@@ -331,22 +331,33 @@ async function stopPane(child: ChildProcess, exited: Promise<void>): Promise<voi
   await exited;
 }
 
+function refuseLaunch(ctx: CommandContext, code: string): number {
+  ctx.stderr(`codex verify-l13 --launch refused: ${code}`);
+  return 3;
+}
+
 /**
  * Starts pane 1's Codex under the switch lock once A's grant passes `--begin`'s checks, and records it by the identity
  * its parent saw. Codex then runs in this terminal; when it exits, its launch row closes.
  */
 async function launch(ctx: CommandContext, deps: VerifyL13Deps): Promise<number> {
-  const verb = '--launch';
-  const refuse = (code: string): number => {
-    ctx.stderr(`codex verify-l13 ${verb} refused: ${code}`);
-    return 3;
-  };
   const binary = trustedCodexBinary(deps.codexBinary);
-  if (binary === null) return refuse('codex-untrusted');
+  if (binary === null) return refuseLaunch(ctx, 'codex-untrusted');
   const home = watchedCodexHome(ctx);
   const homeId = home === null ? null : codexHomeIdentity(home);
-  if (home === null || homeId === null) return refuse('codex-home-unresolved');
-  const started = await underLock<LaunchedPane>(ctx, deps, verb, async (dbPath, assertHeld) => {
+  if (home === null || homeId === null) return refuseLaunch(ctx, 'codex-home-unresolved');
+  // Codex owns Ctrl-C in pane 1. Ignoring it from before the spawn also keeps an interrupt from stopping QLB while it holds the locks.
+  const ignoreInterrupt = (): void => {};
+  process.on('SIGINT', ignoreInterrupt);
+  try {
+    return await launchUnderLock(ctx, deps, binary, home, homeId);
+  } finally {
+    process.off('SIGINT', ignoreInterrupt);
+  }
+}
+
+async function launchUnderLock(ctx: CommandContext, deps: VerifyL13Deps, binary: string, home: string, homeId: string): Promise<number> {
+  const started = await underLock<LaunchedPane>(ctx, deps, '--launch', async (dbPath, assertHeld) => {
     const os = await readBeginOsFacts(ctx, deps, dbPath);
     const now = deps.now();
     const answer = withL13Transaction(dbPath, deps.journalDir, assertHeld, (tx) => {
@@ -354,25 +365,27 @@ async function launch(ctx: CommandContext, deps: VerifyL13Deps): Promise<number>
       const refusal = launchRefusal(tx.stored.state, beginSnapshot(os, store, deps, expectation(ctx, deps), now));
       return refusal === null ? null : refusalText(refusal, store.activeLogin);
     });
-    if (answer !== null) return refuse(answer);
+    if (answer !== null) return refuseLaunch(ctx, answer);
     ctx.stdout(`launching pane 1: codex --no-daemon on the Codex home QLB watches. This terminal is pane 1 until Codex exits; run --begin from another terminal`);
-    const child = deps.spawnPane(binary, ['--no-daemon'], { ...ctx.env, CODEX_HOME: home });
-    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    let child: ChildProcess;
+    let exited: Promise<void>;
     try {
+      child = deps.spawnPane(binary, ['--no-daemon'], { ...ctx.env, CODEX_HOME: home });
+      exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
       await new Promise((resolve, reject) => {
         child.once('spawn', resolve);
         child.once('error', reject);
       });
     } catch {
-      return refuse('launch-failed');
+      return refuseLaunch(ctx, 'launch-failed');
     }
     const pid = child.pid!;
     const lstart = await deps.processLstart(pid).catch(() => null);
     // A pid is reused only after its parent reaps it, and Node sets exitCode or signalCode as it reaps.
-    if (child.exitCode !== null || child.signalCode !== null) return refuse('launch-exited');
+    if (child.exitCode !== null || child.signalCode !== null) return refuseLaunch(ctx, 'launch-exited');
     if (lstart === null || startTime(lstart) === null) {
       await stopPane(child, exited);
-      return refuse('launch-unverified');
+      return refuseLaunch(ctx, 'launch-unverified');
     }
     const record: CodexPaneLaunch = { pid, lstart, exe: binary, codexHome: home, homeId, launchedAt: deps.now(), endedAt: null };
     try {
@@ -384,13 +397,7 @@ async function launch(ctx: CommandContext, deps: VerifyL13Deps): Promise<number>
     return { dbPath, launch: record, exited };
   });
   if (typeof started === 'number') return started;
-  const ignore = (): void => {};
-  process.on('SIGINT', ignore);
-  try {
-    await started.exited;
-  } finally {
-    process.off('SIGINT', ignore);
-  }
+  await started.exited;
   const closed = closeL13Launch(started.dbPath, started.launch, deps.now());
   ctx.stdout(`pane 1 (pid ${started.launch.pid}) exited; ${closed ? 'its launch binding is closed' : 'a later --launch replaced its launch binding'}`);
   return 0;
