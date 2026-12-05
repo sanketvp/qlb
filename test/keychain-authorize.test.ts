@@ -403,7 +403,9 @@ ${holdUntil(release)}`);
     const release = join(s.dir, 'release');
     const hold = s4Fake(s.dir, 'death-hold', `echo ran > "${ran}"
 ${holdUntil(release)}
-echo after > "${after}"`);
+echo after > "${after}"
+# The lock is held until this script exits, a moment after its last marker; load stretches that gap (SAN-323).
+sleep 1`);
     const next = s4Fake(s.dir, 'death-next', 'exit 0');
     const caller = join(s.dir, 'caller.cjs');
     writeFileSync(caller, `const { defaultHelperRunner } = require(process.argv[2]);
