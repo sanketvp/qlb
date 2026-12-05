@@ -50,6 +50,10 @@ function validDocument(overrides: Record<string, unknown> = {}): Record<string, 
   };
 }
 
+async function assertOnlyAuthJson(dir: string): Promise<void> {
+  assert.deepEqual(await readdir(dir), ['auth.json']);
+}
+
 function parseValid(overrides: Record<string, unknown> = {}) {
   const result = parseCodexAuth(JSON.stringify(validDocument(overrides)));
   assert.equal(result.ok, true);
@@ -195,6 +199,99 @@ describe('codex auth.json helpers', () => {
       });
       assert.equal(needsRefresh(doc, now), true);
     }
+  });
+
+  it('an impossible calendar last_refresh needs refresh', () => {
+    const now = Date.parse('2026-03-05T00:00:00.000Z');
+    const withLastRefresh = (lastRefresh: string) => parseValid({
+      tokens: {
+        id_token: jwt({}),
+        access_token: jwt({ exp: Math.floor((now + 60 * 60 * 1_000) / 1_000) }),
+        refresh_token: 'test-refresh-token',
+        account_id: 'stored-account',
+      },
+      last_refresh: lastRefresh,
+    });
+    for (const impossible of [
+      '2026-02-29T00:00:00Z',
+      '2026-02-30T00:00:00.000Z',
+      '2026-02-31T12:00:00+01:00',
+      '2026-03-04T24:00:00Z',
+    ]) {
+      assert.equal(needsRefresh(withLastRefresh(impossible), now), true, impossible);
+    }
+    for (const possible of ['2026-02-28T00:00:00Z', '2026-03-04T23:59:59.999Z', '2026-03-03T23:00:00-01:00']) {
+      assert.equal(needsRefresh(withLastRefresh(possible), now), false, possible);
+    }
+    const leapNow = Date.parse('2028-03-02T00:00:00.000Z');
+    assert.equal(needsRefresh(parseValid({
+      tokens: {
+        id_token: jwt({}),
+        access_token: jwt({ exp: Math.floor((leapNow + 60 * 60 * 1_000) / 1_000) }),
+        refresh_token: 'test-refresh-token',
+      },
+      last_refresh: '2028-02-29T00:00:00Z',
+    }), leapNow), false);
+  });
+
+  it('a whitespace account_id falls back to the ID-token claim', () => {
+    for (const accountId of ['', '   ', '\t\n', 123, { id: 'stored-account' }]) {
+      const doc = parseValid({
+        tokens: {
+          id_token: (validDocument().tokens as Record<string, unknown>).id_token,
+          access_token: jwt({ exp: 2_000_000_000 }),
+          refresh_token: 'test-refresh-token',
+          account_id: accountId,
+        },
+      });
+      assert.equal(codexIdentity(doc), 'user-1:claim-account', JSON.stringify(accountId));
+    }
+    const access = jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: 'pi-user', chatgpt_account_id: 'claim-account' } });
+    assert.equal(codexSlotIdFromAccessToken(access, '  '), 'pi-user:claim-account');
+  });
+
+  it('an id part containing whitespace is no identity, so ids differing only by whitespace never match', () => {
+    const withIds = (ids: { accountId?: unknown; userId?: string; claimAccountId?: string }) => parseValid({
+      tokens: {
+        id_token: jwt({
+          'https://api.openai.com/auth': {
+            chatgpt_user_id: ids.userId ?? 'user-1',
+            chatgpt_account_id: ids.claimAccountId ?? 'claim-account',
+          },
+        }),
+        access_token: jwt({ exp: 2_000_000_000 }),
+        refresh_token: 'test-refresh-token',
+        ...(ids.accountId === undefined ? {} : { account_id: ids.accountId }),
+      },
+    });
+    for (const padded of [' stored-account', 'stored-account ', 'stored account', 'stored-account\n']) {
+      assert.equal(codexIdentity(withIds({ accountId: padded })), null, JSON.stringify(padded));
+    }
+    assert.equal(codexIdentity(withIds({ userId: ' user-1' })), null);
+    assert.equal(codexIdentity(withIds({ claimAccountId: 'claim-account ' })), null);
+    assert.equal(codexIdentity(withIds({ accountId: 'stored-account' })), 'user-1:stored-account');
+
+    const access = (userId: string, claimAccountId: string) => jwt({
+      'https://api.openai.com/auth': { chatgpt_user_id: userId, chatgpt_account_id: claimAccountId },
+    });
+    assert.equal(codexSlotIdFromAccessToken(access('pi-user', 'claim-account'), 'grant-account '), null);
+    assert.equal(codexSlotIdFromAccessToken(access('pi-user ', 'claim-account'), 'grant-account'), null);
+    assert.equal(codexSlotIdFromAccessToken(access('pi-user', ' claim-account')), null);
+  });
+
+  it('a fractional exp is accepted', () => {
+    const now = 1_700_000_000_000;
+    const doc = parseValid({
+      tokens: {
+        id_token: jwt({}),
+        access_token: jwt({ exp: 1_700_003_600.75 }),
+        refresh_token: 'test-refresh-token',
+        account_id: 'stored-account',
+      },
+      last_refresh: new Date(now - 60_000).toISOString(),
+    });
+    assert.equal(accessExpiry(doc), 1_700_003_600_750);
+    assert.equal(needsRefresh(doc, now), false);
   });
 
   it('fails closed when the access-token expiry cannot be decoded', () => {
@@ -512,10 +609,19 @@ describe('codex auth.json helpers', () => {
       await Promise.all(docs.map((doc) => writeCodexAuthAtomic(path, doc)));
       const written = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
       assert.ok(docs.some((doc) => isDeepStrictEqual(written, doc)));
-      const temporaryFiles = (await readdir(dir)).filter((name) =>
-        name.startsWith(`${basename(path)}.qlb-tmp-`),
-      );
-      assert.deepEqual(temporaryFiles, []);
+      await assertOnlyAuthJson(dir);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a planted QLB temp fails the concurrent-write check', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'qlb-codex-auth-'));
+    const path = join(dir, 'auth.json');
+    try {
+      await writeCodexAuthAtomic(path, parseValid());
+      await writeFile(join(dir, `.qlb-auth.json.${process.pid}.0123456789abcdef.tmp`), '', 'utf8');
+      await assert.rejects(assertOnlyAuthJson(dir), assert.AssertionError);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
