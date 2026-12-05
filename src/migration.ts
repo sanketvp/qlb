@@ -156,7 +156,7 @@ import { atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
 import type { KeychainBackend } from './keychain';
 import { openRouterMissingKeyMessage, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey } from './keychain';
-import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, removePiAuthBackup, restorePiAuthEntryLocked, writePiAuthBackup, type PiAuthBackup } from './pi-auth-backup';
+import { legacyPiAuthBackupPath, piAuthBackupPath, readPiAuthBackup, restorePiAuthEntryLocked, writePiAuthBackup, type PiAuthBackup } from './pi-auth-backup';
 import { canonicalDigest, fencedGeneration, handbackVerdict, isValidEntry, keychainDigest, NoSingleGrantRestoreSourceError, rankSingleGrantSource, restoreRecordFor } from './pi-handback-source';
 import {
   JournalKeychainInvalidError,
@@ -1319,6 +1319,7 @@ export class Migration {
   private writePoolAnthropicPlaceholder(): void {
     const auth = this.readPoolAuthForPublication();
     auth.anthropic = piPlaceholder();
+    this.beforeDurableWrite();
     atomicWriteText(this.authJsonPath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
   }
 
@@ -1420,6 +1421,7 @@ export class Migration {
       }
       return;
     }
+    this.beforeDurableWrite();
     writePiAuthBackup(this.authJsonPath, 'anthropic', cycle);
     this.afterWrite?.('backup');
   }
@@ -1587,16 +1589,22 @@ export class Migration {
         this.assertPoolLegacyOwnerClaimsOnlyAnthropic();
         this.assertPoolPlaceholderBackupLineage();
         this.assertAnthropicPoolExtensionMovable();
-        const writeOwner = (replaceLegacyDocument: boolean): void => this.withOwnerMapLockUnlessHeld(() => writePiOwnerEntry(
-          this.ownerMapPath,
-          'anthropic',
-          true,
-          {
-            replaceLegacyDocument,
-            legacyDocumentPath: replaceLegacyDocument ? this.ownerFilePath : undefined,
-            beforeLegacyUnlink: this.beforePoolLegacyUnlink,
-          },
-        ));
+        const writeOwner = (replaceLegacyDocument: boolean): void => this.withOwnerMapLockUnlessHeld(() => {
+          this.beforeDurableWrite();
+          writePiOwnerEntry(
+            this.ownerMapPath,
+            'anthropic',
+            true,
+            {
+              replaceLegacyDocument,
+              legacyDocumentPath: replaceLegacyDocument ? this.ownerFilePath : undefined,
+              beforeLegacyUnlink: () => {
+                this.beforePoolLegacyUnlink?.();
+                this.beforeDurableWrite();
+              },
+            },
+          );
+        });
         if (lockedLegacy && lockedV2) {
           writeOwner(true);
           this.afterWrite?.('owner-entry');
@@ -1690,7 +1698,7 @@ export class Migration {
       this.unlinkIfExists(this.ownerFilePath);
     }
     if (this.ownerEntryPresentAt(this.ownerMapPath)) {
-      this.withOwnerMapLockUnlessHeld(() => writePiOwnerEntry(this.ownerMapPath, 'anthropic', false));
+      this.withOwnerMapLockUnlessHeld(() => this.writeOwnerEntryLocked(false));
     }
   }
 
@@ -1750,6 +1758,7 @@ export class Migration {
     if (backup.entryPresent && !isValidEntry(backup.entry)) {
       throw this.poolRollbackRefusal('Anthropic auth backup is invalid');
     }
+    this.beforeDurableWrite();
     restorePiAuthEntryLocked(this.authJsonPath, 'anthropic', backup);
     // The backup helper preserves unrelated keys. When this placeholder was
     // the only key in a file that did not exist at backup time, remove the
@@ -3070,6 +3079,7 @@ export class Migration {
     if (src && dst) throw this.poolAdmissionError('anthropic-pool-dir-ambiguous');
     if (!src && !dst) return 'absent';
     if (src) {
+      this.beforeDurableWrite();
       mkdirSync(dirname(paths.dst), { recursive: true, mode: 0o700 });
       renameSync(paths.src, paths.dst);
     }
@@ -3112,6 +3122,7 @@ export class Migration {
       return;
     }
     if (!src && dst) {
+      this.beforeDurableWrite();
       mkdirSync(dirname(paths.src), { recursive: true, mode: 0o700 });
       renameSync(paths.dst, paths.src);
     }
@@ -3523,6 +3534,7 @@ export class Migration {
 
     // R4 — restore native from .pre-qlb while the owner file is STILL present.
     if (!existsSync(native) && existsSync(retired)) {
+      this.beforeDurableWrite();
       renameSync(retired, native);
     }
     if (existsSync(native)) this.restoreAnthropicPoolExtension();
@@ -3541,7 +3553,8 @@ export class Migration {
         const reconcile = () => {
           this.restorePoolAnthropicAuthIfPlaceholder();
           this.removePoolOwnerEntry();
-          removePiAuthBackup(this.authJsonPath, 'anthropic');
+          this.unlinkIfExists(piAuthBackupPath(this.authJsonPath, 'anthropic'));
+          this.unlinkIfExists(legacyPiAuthBackupPath(this.authJsonPath, 'anthropic'));
         };
         if (this.piAuthLockRefresh) reconcile();
         else this.withPoolRollbackAuthLock(reconcile);
@@ -3755,7 +3768,6 @@ export class Migration {
   }
 
   private holdingLock<T>(refresh: () => void, fn: () => T): T {
-    if (this.kind === 'pool') return fn();
     this.heldLockRefreshes.push(refresh);
     try { return fn(); } finally { this.heldLockRefreshes.pop(); }
   }
@@ -3771,7 +3783,6 @@ export class Migration {
   }
 
   private stopOnLostLock<T>(command: MigrateNextStep, run: () => T): T {
-    if (this.kind === 'pool') return run();
     const writesBefore = this.durableWrites;
     this.lostLock = undefined;
     try {

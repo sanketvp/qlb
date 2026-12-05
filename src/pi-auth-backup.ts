@@ -4,7 +4,6 @@ import { dirname, join, resolve } from 'node:path';
 
 import { atomicWriteBytes, atomicWriteText, fsyncDirSync } from './fsutil';
 import { qlbHomeDir } from './home';
-import { withPiAuthLock } from './pi-migrate';
 
 export interface PiAuthBackup {
   version: 1;
@@ -140,14 +139,4 @@ export function restorePiAuthEntryLocked(authPath: string, key: string, record: 
     }
   } else writeJson(authPath, auth);
   return readAuth(authPath)[key];
-}
-
-/** Restore exactly this key and return its value after the restoration is re-read. */
-export function restorePiAuthEntry(authPath: string, key: string, record: PiAuthBackup): unknown {
-  return withPiAuthLock(authPath, () => restorePiAuthEntryLocked(authPath, key, record));
-}
-
-export function removePiAuthBackup(authPath: string, key: string): void {
-  rmSync(piAuthBackupPath(authPath, key), { force: true });
-  rmSync(legacyPiAuthBackupPath(authPath, key), { force: true });
 }
