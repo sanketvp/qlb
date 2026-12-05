@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { credentialFingerprint, sendClaudeRequest, type HttpRequestDescription } from '../anthropic-oauth';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import {
@@ -26,6 +26,7 @@ import { CREDENTIALS_STALENESS_MS, withClaudeCredentialLocks, withClaudeSwitchLo
 import { cacheProfileVerdict, credentialLineage, liveIdentity, ProbeVerdictMemo, resyncUnderHeldLocks, type ResyncProfileResponse } from '../cc-resync';
 import { productionLaunchctlCswapAgent, productionTryAcquireLock, unavailableCswapAgent, type CswapAgent } from '../cswap-agent';
 import type { CredentialBackend } from '../credential-backends';
+import { atomicWriteText } from '../fsutil';
 import { qlbHomeDir } from '../home';
 import { withUndoCapability } from '../keychain-allowlist';
 import { isSuccessor } from '../lineage-log';
@@ -315,18 +316,12 @@ function sequenceNumbers(sequence: CswapSequence): unknown[] {
   return sequence.sequence;
 }
 
-function writeAtomically(path: string, text: string): void {
-  const temporary = `${path}.tmp.${process.pid}`;
-  writeFileSync(temporary, text, { mode: 0o600 });
-  renameSync(temporary, path);
-}
-
 async function updateSequence(sequencePath: string, update: (current: CswapSequence) => CswapSequence | null): Promise<void> {
   const release = await productionTryAcquireLock(join(dirname(sequencePath), '.lock'));
   if (release === null) throw new Error('C-swap sequence lock is held');
   try {
     const next = update(readSequence(sequencePath));
-    if (next !== null) writeAtomically(sequencePath, `${JSON.stringify(next)}\n`);
+    if (next !== null) atomicWriteText(sequencePath, `${JSON.stringify(next)}\n`);
   } finally { await release(); }
 }
 
@@ -381,7 +376,7 @@ function productionQlbAddArtifacts(backupDir: string, sequencePath: string): Qlb
       const found = configState(path, slot);
       if (found === 'missing') {
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-        writeAtomically(path, `${JSON.stringify({ oauthAccount: slot.oauthAccount })}\n`);
+        atomicWriteText(path, `${JSON.stringify({ oauthAccount: slot.oauthAccount })}\n`);
       }
       return found;
     },

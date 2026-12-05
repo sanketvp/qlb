@@ -348,18 +348,32 @@ async function writeSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPl
   return true;
 }
 
-async function exportSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPlan): Promise<boolean> {
-  const written = await writeSlot(deps, slot);
-  if (slot.source === 'qlb-add') {
-    const refused = [{ accountNumber: slot.accountNumber, email: slot.email }];
-    if (slot.writes.includes('config') && await deps.qlbAddArtifacts.writeMissingConfig(slot) === 'conflict') {
-      throw new CswapUndoRefusalError('qlb-add-config-conflict', undefined, refused);
-    }
-    if (slot.writes.includes('member') && await deps.qlbAddArtifacts.addMissingMember(slot) === 'conflict') {
-      throw new CswapUndoRefusalError('sequence-member-conflict', undefined, refused);
-    }
+function refuseConflict(
+  slot: QlbAddSlotPlan,
+  code: 'qlb-add-config-conflict' | 'sequence-member-conflict',
+  state: CswapArtifactState,
+): CswapArtifactState {
+  if (state === 'conflict') throw new CswapUndoRefusalError(code, undefined, [{ accountNumber: slot.accountNumber, email: slot.email }]);
+  return state;
+}
+
+async function refuseQlbAddConflicts(deps: ExecuteHandBackDependencies, plan: HandBackPlan): Promise<void> {
+  for (const slot of plan.slots) {
+    if (slot.source !== 'qlb-add') continue;
+    refuseConflict(slot, 'qlb-add-config-conflict', await deps.qlbAddArtifacts.configState(slot));
+    refuseConflict(slot, 'sequence-member-conflict', await deps.qlbAddArtifacts.memberState(slot));
   }
-  return written;
+}
+
+async function exportSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPlan): Promise<boolean> {
+  const wroteItem = await writeSlot(deps, slot);
+  if (slot.source !== 'qlb-add') return wroteItem;
+  const artifacts = deps.qlbAddArtifacts;
+  const wroteConfig = slot.writes.includes('config')
+    && refuseConflict(slot, 'qlb-add-config-conflict', await artifacts.writeMissingConfig(slot)) === 'missing';
+  const wroteMember = slot.writes.includes('member')
+    && refuseConflict(slot, 'sequence-member-conflict', await artifacts.addMissingMember(slot)) === 'missing';
+  return wroteItem || wroteConfig || wroteMember;
 }
 
 async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan): Promise<void> {
@@ -400,7 +414,9 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
     const active = deps.activeAccountId();
     if (active !== null) {
       const slot = deps.slots().find((candidate) => candidate.accountId === active);
-      if (slot) await deps.validateActiveSequence?.(requireSlotCoordinate(slot).accountNumber);
+      if (slot) {
+        await deps.validateActiveSequence?.(requireSlotCoordinate(slot).accountNumber, { memberPlanned: slot.source === 'qlb-add' });
+      }
     }
   }
   if (!resume && !await deps.transitionUndoing()) throw new Error('undo lifecycle fence refused');
@@ -416,6 +432,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
   });
   const stash = await deps.pendingStash();
   if (stash !== null) throw new CswapUndoPendingStashError(stash);
+  await refuseQlbAddConflicts(deps, plan);
   let skipped = 0;
   const encFor = (slot: HandBackSlotPlan): string[] => plan.deleteEnc.filter((path) =>
     basename(path).startsWith(`.creds-${slot.accountNumber}-`));

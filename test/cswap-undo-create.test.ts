@@ -324,6 +324,7 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
       writeFileSync(configPath(f), config);
       f.keychain.writes.length = 0;
       assert.equal(await resume(f, { plan: async () => planWith(f, qlbAdd(['member'])) }), 0, f.output.join('\n'));
+      assert.equal((JSON.parse(f.output.at(-1)!) as { skipped: number }).skipped, 2);
       assert.equal(f.keychain.writes.filter(({ service }) => service === 'claude-swap').length, 0);
       assert.equal(readFileSync(configPath(f), 'utf8'), config);
       assert.deepEqual(sequenceOf(f).accounts[String(Q.number)], Q_MEMBER);
@@ -331,7 +332,7 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
     } finally { close(f); }
   });
 
-  it('verification fails when one artifact is missing or differs, for a create and for a noop', async () => {
+  it('verification fails when one artifact is missing or changes after the export, for a create and for a noop', async () => {
     const otherConfig = JSON.stringify({ oauthAccount: { accountUuid: 'account-z', emailAddress: Q.email } });
     const otherMember = { ...Q_MEMBER, uuid: 'account-z' };
     const staleEnc = Buffer.from(credentialWithRefresh(Q.accountId, 'refresh-stale')).toString('base64');
@@ -358,8 +359,10 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
       const f = fixture('imported');
       try {
         await seedExcept(f, testCase.missing);
-        testCase.then?.(f);
-        assert.equal(await resume(f, { plan: async () => planWith(f, qlbAdd(testCase.writes)) }), 1, `${testCase.name}: ${f.output.join('\n')}`);
+        assert.equal(await resume(f, {
+          plan: async () => planWith(f, qlbAdd(testCase.writes)),
+          resyncActive: async () => testCase.then?.(f),
+        }), 1, `${testCase.name}: ${f.output.join('\n')}`);
         assert.equal(f.output.at(-1), 'ERR:qlb undo cswap: verification failed for slot 2', testCase.name);
         assert.equal(lifecycleState(f), 'undoing', testCase.name);
       } finally { close(f); }
@@ -404,6 +407,7 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
           const sequenceBefore = readFileSync(f.sequencePath, 'utf8');
           assert.equal(await resume(f), 0, `${missing.join('+') || 'none'}: ${f.output.join('\n')}`);
           await assertHandedBack(f);
+          assert.equal((JSON.parse(f.output.at(-1)!) as { skipped: number }).skipped, missing.length === 0 ? 3 : 2, `${missing.join('+')} skipped`);
           assert.equal(f.keychain.cswapWrites(Q_ITEM), missing.includes('keychain') ? 1 : 0, `${missing.join('+')} keychain`);
           if (!missing.includes('config')) assert.equal(readFileSync(configPath(f), 'utf8'), configBefore, `${missing.join('+')} config`);
           if (missing.length === 0) assert.equal(readFileSync(f.sequencePath, 'utf8'), sequenceBefore, 'noop sequence');
@@ -462,35 +466,85 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
     } finally { close(f); }
   });
 
-  it('a different member at the slot number refuses sequence-member-conflict and keeps sequence.json', async () => {
-    const f = fixture('imported');
-    try {
-      writeSequence(f, (sequence) => {
-        sequence.accounts['2'] = { ...Q_MEMBER, email: 'z@example.test', uuid: 'account-z' };
-        sequence.sequence = [A.number, Q.number, C.number];
-      });
-      const before = readFileSync(f.sequencePath, 'utf8');
-      assert.equal(await resume(f, { plan: async () => planWith(f, qlbAdd(['keychain', 'config', 'member'])) }), 3, f.output.join('\n'));
-      assert.deepEqual(JSON.parse(f.output.at(-1)!), {
-        dryRun: false, refused: 'sequence-member-conflict', slots: [{ accountNumber: Q.number, email: Q.email }],
-      });
-      assert.equal(readFileSync(f.sequencePath, 'utf8'), before);
-      assert.equal(lifecycleState(f), 'undoing');
-    } finally { close(f); }
+  const Z_CONFIG = JSON.stringify({ oauthAccount: { accountUuid: 'account-z', emailAddress: Q.email } });
+  const Z_MEMBER = { ...Q_MEMBER, uuid: 'account-z', organizationUuid: 'org-z' };
+  const ALL: QlbAddArtifact[] = ['keychain', 'config', 'member'];
+  const staleQ = credentialWithRefresh(Q.accountId, 'refresh-q-stale');
+  const conflicts: Array<{ name: string; refused: string; writes: QlbAddArtifact[]; seed: (f: Fixture) => Promise<void> }> = [
+    { name: 'another account\'s member at the slot number', refused: 'sequence-member-conflict', writes: ALL,
+      seed: async (f) => writeSequence(f, (s) => {
+        s.accounts['2'] = { ...Q_MEMBER, email: 'z@example.test', uuid: 'account-z' };
+        s.sequence = [A.number, Q.number, C.number];
+      }) },
+    { name: 'another account\'s config file', refused: 'qlb-add-config-conflict', writes: ALL,
+      seed: async (f) => writeFileSync(configPath(f), Z_CONFIG) },
+    { name: 'a same-email identity holding the slot', refused: 'qlb-add-config-conflict', writes: ALL,
+      seed: async (f) => {
+        await f.keychain.set('claude-swap', Q_ITEM, credentialWithRefresh('account-z', 'refresh-z'));
+        writeFileSync(configPath(f), Z_CONFIG);
+        writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; s.sequence = [A.number, Q.number, C.number]; });
+      } },
+    { name: 'a noop with a rotated item and another account\'s member', refused: 'sequence-member-conflict', writes: [],
+      seed: async (f) => {
+        await seedExcept(f, []);
+        await f.keychain.set('claude-swap', Q_ITEM, staleQ);
+        writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; });
+      } },
+    { name: 'a noop with a rotated item and another account\'s config', refused: 'qlb-add-config-conflict', writes: [],
+      seed: async (f) => {
+        await seedExcept(f, []);
+        await f.keychain.set('claude-swap', Q_ITEM, staleQ);
+        writeFileSync(configPath(f), Z_CONFIG);
+      } },
+  ];
+  it('a conflicting config or member refuses before any write, whatever the plan says', async () => {
+    for (const conflict of conflicts) {
+      const f = fixture('imported');
+      try {
+        await conflict.seed(f);
+        f.keychain.writes.length = 0;
+        const item = await f.keychain.get('claude-swap', Q_ITEM).catch(() => null);
+        const config = existsSync(configPath(f)) ? readFileSync(configPath(f), 'utf8') : null;
+        const sequence = readFileSync(f.sequencePath, 'utf8');
+        assert.equal(await resume(f, { plan: async () => planWith(f, qlbAdd(conflict.writes)) }), 3, `${conflict.name}: ${f.output.join('\n')}`);
+        assert.deepEqual(JSON.parse(f.output.at(-1)!), {
+          dryRun: false, refused: conflict.refused, slots: [{ accountNumber: Q.number, email: Q.email }],
+        }, conflict.name);
+        assert.deepEqual(f.keychain.writes.filter(({ service }) => service === 'claude-swap'), [], conflict.name);
+        assert.equal(await f.keychain.get('claude-swap', Q_ITEM).catch(() => null), item, conflict.name);
+        assert.equal(existsSync(configPath(f)) ? readFileSync(configPath(f), 'utf8') : null, config, conflict.name);
+        assert.equal(readFileSync(f.sequencePath, 'utf8'), sequence, conflict.name);
+        assert.equal(lifecycleState(f), 'undoing', conflict.name);
+      } finally { close(f); }
+    }
   });
 
-  it('a config file of another account refuses qlb-add-config-conflict before the member write', async () => {
-    const f = fixture('imported');
-    try {
-      const other = JSON.stringify({ oauthAccount: { accountUuid: 'account-z', emailAddress: Q.email } });
-      writeFileSync(configPath(f), other);
-      const before = readFileSync(f.sequencePath, 'utf8');
-      assert.equal(await resume(f, { plan: async () => planWith(f, qlbAdd(['keychain', 'config', 'member'])) }), 3, f.output.join('\n'));
-      assert.deepEqual(JSON.parse(f.output.at(-1)!), {
-        dryRun: false, refused: 'qlb-add-config-conflict', slots: [{ accountNumber: Q.number, email: Q.email }],
-      });
-      assert.equal(readFileSync(configPath(f), 'utf8'), other);
-      assert.equal(readFileSync(f.sequencePath, 'utf8'), before);
-    } finally { close(f); }
-  });
+  const races: Array<{ name: string; refused: string; inject: (f: Fixture) => void; kept: (f: Fixture) => void }> = [
+    { name: 'member', refused: 'sequence-member-conflict',
+      inject: (f) => writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; }),
+      kept: (f) => {
+        assert.deepEqual(sequenceOf(f).accounts['2'], Z_MEMBER);
+        assert.deepEqual(sequenceOf(f).sequence, [A.number, C.number]);
+      } },
+    { name: 'config', refused: 'qlb-add-config-conflict',
+      inject: (f) => writeFileSync(configPath(f), Z_CONFIG),
+      kept: (f) => {
+        assert.equal(readFileSync(configPath(f), 'utf8'), Z_CONFIG);
+        assert.equal(String(Q.number) in sequenceOf(f).accounts, false);
+      } },
+  ];
+  for (const race of races) {
+    it(`a ${race.name} conflict that appears after the check refuses at its write and is kept`, async () => {
+      const f = fixture('qlb-add');
+      try {
+        assert.equal(await resume(f, { resyncActive: async () => race.inject(f) }), 3, f.output.join('\n'));
+        assert.deepEqual(JSON.parse(f.output.at(-1)!), {
+          dryRun: false, refused: race.refused, slots: [{ accountNumber: Q.number, email: Q.email }],
+        });
+        race.kept(f);
+        assert.equal(sequenceOf(f).activeAccountNumber, A.number);
+        assert.equal(lifecycleState(f), 'undoing');
+      } finally { close(f); }
+    });
+  }
 });
