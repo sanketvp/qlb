@@ -10,7 +10,7 @@ import { startTime } from './codex-sessions';
 import { codexStopStoreOn, readCodexLatch } from './codex-stop';
 import { codexRecoveryFenceState } from './codex-switch';
 import { codexSlotLineageChainsFrom } from './commands/codex-pi-sharing';
-import { openStoreConnection, type CodexSlotLineageChainRow, type CodexWatchVerdict } from './store';
+import { hasConfigRow, openStoreConnection, type CodexSlotLineageChainRow, type CodexWatchVerdict } from './store';
 
 const PREFIX = 'codex.l13.';
 const OPEN_PHASES: ReadonlySet<string> = new Set(['begun', 'message-marked', 'sent', 'refreshed']);
@@ -227,8 +227,7 @@ export interface L13Transaction {
 }
 
 function fenced(db: DatabaseSync, journalDir: string): boolean {
-  const read = reader(db);
-  return codexRecoveryFenceState(journalDir, { getConfig: read, hasConfig: (key) => read(key) !== null }).state === 'fenced';
+  return codexRecoveryFenceState(journalDir, { getConfig: reader(db), hasConfig: (key) => hasConfigRow(db, key) }).state === 'fenced';
 }
 
 function activeLoginOf(db: DatabaseSync): string | null {

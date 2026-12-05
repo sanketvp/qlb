@@ -1610,6 +1610,11 @@ export function readConfig(db: DatabaseSync, key: string): string | null {
   return row?.value ?? null;
 }
 
+/** True when a config row exists, even one whose value is NULL. */
+export function hasConfigRow(db: DatabaseSync, key: string): boolean {
+  return db.prepare('SELECT 1 FROM config WHERE key = ?').get(key) !== undefined;
+}
+
 export interface ActiveLoginRow {
   provider: string;
   accountId: string | null;
@@ -2873,9 +2878,8 @@ export class Store {
     return readConfig(this.db, key);
   }
 
-  /** True when a config row exists, even one whose value is NULL. */
   hasConfig(key: string): boolean {
-    return this.db.prepare('SELECT 1 FROM config WHERE key = ?').get(key) !== undefined;
+    return hasConfigRow(this.db, key);
   }
 
   setConfig(key: string, value: string): void {
