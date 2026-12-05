@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import childProcess = require('node:child_process');
@@ -315,10 +315,13 @@ function s4Fake(dir: string, name: string, body: string): string {
   return path;
 }
 
-/** Shell lines that keep a fake helper (and the lock it runs under) alive until the test creates `release`, capped at 60 s (SAN-323). */
+/**
+ * Shell lines that keep a fake helper (and the lock it runs under) alive until the test creates
+ * `release` or removes its directory, capped at 60 s (SAN-323).
+ */
 function holdUntil(release: string): string {
   return `i=0
-while [ ! -e "${release}" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done`;
+while [ ! -e "${release}" ] && [ -d "${dirname(release)}" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done`;
 }
 
 /**

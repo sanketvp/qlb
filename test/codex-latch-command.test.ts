@@ -9,12 +9,12 @@ import { describe, it } from 'node:test';
 
 import { ClaudeCodeLockTimeout, withCodexAuthLock } from '../src/cc-locks';
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
-import { withCodexSwitchLock } from '../src/codex-consume';
+import { codexLockPaths, withCodexSwitchLock } from '../src/codex-consume';
 import type { CodexRecoveryFence } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { admitCodexAction, evaluateStages } from '../src/codex-stage';
 import { readBuildStamp, readCodexLatch, readCodexStageInputFrom, toStageLog } from '../src/codex-stop';
-import { runDueCodexWatches, switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
+import { switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
 import { writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import command, { codexLatchClear, createCodexLatchCommand, type CodexLatchDeps, type CodexLatchRequest } from '../src/commands/codex-latch';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
@@ -371,12 +371,8 @@ describe('qlb codex latch clear', () => {
     try {
       const stop = await latched(h);
       let clock = NOW + 2_000;
-      const result = await underHeldLock((fn) => withCodexSwitchLock(h.store.dbPath, fn),
-        // The due-watch run is the clear's last step before it takes the locks.
-        (reached) => clear(h, 0, { kind: 'clear', throughId: stop, reason: 'ok' }, {
-          switchDeps: h.deps({ now: () => clock }),
-          runDueWatches: async (engine, now) => { await runDueCodexWatches(engine, now); reached(); },
-        }),
+      const result = await underHeldLock(codexLockPaths(h.store.dbPath, '').switch, (fn) => withCodexSwitchLock(h.store.dbPath, fn),
+        () => clear(h, 0, { kind: 'clear', throughId: stop, reason: 'ok' }, { switchDeps: h.deps({ now: () => clock }) }),
         () => { clock = NOW + 9_000; });
       assert.ok(result.ok, JSON.stringify(result));
       assert.equal(kinds(h, 'latch-clear')[0].recordedAt, NOW + 9_000);

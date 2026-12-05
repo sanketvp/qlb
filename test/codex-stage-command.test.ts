@@ -7,8 +7,8 @@ import { describe, it } from 'node:test';
 
 import { AUTO_BINDINGS } from '../src/auto';
 import type { HealthCheck } from '../src/checks/claude-slots';
-import { ClaudeCodeLockTimeout, withCodexAuthLock } from '../src/cc-locks';
-import { withCodexSwitchLock } from '../src/codex-consume';
+import { ClaudeCodeLockTimeout, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
+import { codexLockPaths, withCodexSwitchLock } from '../src/codex-consume';
 import { evaluateStages } from '../src/codex-stage';
 import { readCodexStageInputFrom } from '../src/codex-stop';
 import command, {
@@ -104,12 +104,6 @@ function evaluated(h: Home) {
     assert.ok(input);
     return evaluateStages(input);
   } finally { db.close(); }
-}
-
-/** The stage commands' real locks, signalling `reached` as the command starts to take them. */
-function signallingLock(h: Home, reached: () => void): Pick<CodexStageDeps, 'withLock'> {
-  const locks = codexStageLocks({ home: h.dir });
-  return { withLock: (dbPath, fn) => { reached(); return locks(dbPath, fn); } };
 }
 
 function startRow(store: Store, stage: 1 | 2, at: number, detail: unknown = { allow: [] }): number {
@@ -321,8 +315,8 @@ describe('qlb codex stage start', () => {
     const h = home();
     let clock = T0;
     await withStore(h, async (store) => {
-      const result = await underHeldLock((fn) => withCodexSwitchLock(h.dbPath, fn),
-        (reached) => codexStageStart(store, { stage: 1, allow: [] }, deps(h, { now: () => clock, ...signallingLock(h, reached) })),
+      const result = await underHeldLock(codexLockPaths(h.dbPath, '').switch, (fn) => withCodexSwitchLock(h.dbPath, fn),
+        () => codexStageStart(store, { stage: 1, allow: [] }, deps(h, { now: () => clock })),
         () => {
           // A switch that started before the stage commits while still holding the lock.
           store.recordSwitch({ ts: T0 + 1, provider: PROVIDER, toAccount: 'acct-b', trigger: 'manual', outcome: 'failed', detail: 'wiped' });
@@ -338,8 +332,8 @@ describe('qlb codex stage start', () => {
     const h = home();
     let clock = T0;
     await withStore(h, async (store) => {
-      const result = await underHeldLock((fn) => withCodexAuthLock({ home: h.dir }, fn),
-        (reached) => codexStageStart(store, { stage: 1, allow: [] }, deps(h, { now: () => clock, ...signallingLock(h, reached) })),
+      const result = await underHeldLock(codexAuthLockDir({ home: h.dir }), (fn) => withCodexAuthLock({ home: h.dir }, fn),
+        () => codexStageStart(store, { stage: 1, allow: [] }, deps(h, { now: () => clock })),
         () => {
           store.recordRelogin({ ts: T0 + 1, provider: PROVIDER, accountId: 'acct-a', kind: 'identity-replaced' });
           clock = T0 + 5_000;
@@ -398,8 +392,8 @@ describe('qlb codex stage close', () => {
     let clock = T0;
     await withStore(h, async (store) => {
       startRow(store, 1, T0 - DAY);
-      const result = await underHeldLock((fn) => withCodexSwitchLock(h.dbPath, fn),
-        (reached) => codexStageClose(store, deps(h, { now: () => clock, ...signallingLock(h, reached) })),
+      const result = await underHeldLock(codexLockPaths(h.dbPath, '').switch, (fn) => withCodexSwitchLock(h.dbPath, fn),
+        () => codexStageClose(store, deps(h, { now: () => clock })),
         () => { clock = T0 + 5_000; });
       assert.equal(result.ok, true);
       assert.equal(stageRows(store).at(-1)?.recordedAt, T0 + 5_000);
