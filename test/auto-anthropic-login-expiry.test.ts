@@ -76,6 +76,14 @@ async function fixture(specs: SlotSpec[]) {
   await platformKeychain.set(...liveItem, blobs.get(ACTIVE)!);
   return {
     dbPath, store, slots, posted, warnings,
+    dryRunCli: async () => {
+      const lines: string[] = [];
+      const result = await runAuto({ dryRun: true }, {
+        env, home, config: { ...defaultConfig(home), dbPath }, now: () => NOW,
+        assertAdmitted: () => ({ ok: true }), log: (line: string) => { lines.push(line); },
+      });
+      return { decision: result.decisions[0], lines };
+    },
     tick: (dryRun = true): Promise<AnthropicTickResult> => anthropicTick({ store, slots, now: () => NOW, dryRun }),
     switchTo: (to: string) => switchClaude({ ...resources.deps, afterSwitch: undefined }, { to, trigger: 'manual' }),
     async close() {
@@ -189,6 +197,23 @@ describe('qlb auto and an inactive Claude login whose stored date has passed', (
 
       await slots.writeSlot('expiry-expired', credential('expiry-expired-relogin', { expiresAt: NOW + 2 * HOUR }), { cause: 'fixture-relogin' });
       assert.equal(row()?.error, undefined);
+    });
+  });
+});
+
+describe('qlb auto --dry-run and an expired Claude login', () => {
+  it('reads no credential and applies what the last live tick recorded', async () => {
+    await withFixture([
+      exhaustedActive,
+      { accountId: 'expiry-expired', loginExpiresIn: -6 * HOUR, usedPct: 0 },
+    ], async ({ tick, dryRunCli, slots }) => {
+      assert.equal((await tick(false)).decision.kind, 'stay');
+      const dry = await dryRunCli();
+      assert.equal(dry.decision?.kind, 'stay');
+      assert.match(dry.lines.find((line) => line.startsWith('auto: stay(')) ?? '', /login expired: expiry-expired \(2023-11-14T\d\d:\d\d:\d\dZ\)/);
+
+      await slots.writeSlot('expiry-expired', credential('expiry-expired-relogin', { expiresAt: NOW + 2 * HOUR }), { cause: 'fixture-relogin' });
+      assert.equal((await dryRunCli()).decision?.kind, 'switch');
     });
   });
 });
