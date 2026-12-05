@@ -17,10 +17,10 @@ describe('Codex session-refusal evidence (D33)', () => {
     assert.deepEqual(codexSessionEvidence('9.9.9'), { status: 'unavailable', gaps: ['version-unpinned'] });
   });
 
-  it('Codex 0.174.0 logs the refusal but cannot tie, keep, read or cover it', () => {
+  it('Codex 0.174.0 shows no row for a refusal after a switch to another account, and cannot tie, keep, read or cover one', () => {
     assert.deepEqual(codexSessionEvidence('0.174.0'), {
       status: 'unavailable',
-      gaps: ['rows-untied', 'retention-unproven', 'idle-refusal-unproven', 'log-unreadable', 'coverage-unproven'],
+      gaps: ['refusal-rows-unconfirmed', 'rows-untied', 'retention-unproven', 'idle-refusal-unproven', 'log-unreadable', 'coverage-unproven'],
     });
   });
 
