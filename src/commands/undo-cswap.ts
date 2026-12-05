@@ -3,6 +3,7 @@ import { credentialFingerprint, sendClaudeRequest, type HttpRequestDescription }
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
+import { cswapConfigPath, cswapQlbAddArtifacts, cswapSetActiveAccountNumber, cswapValidateActiveSequence } from '../cswap-artifacts';
 import {
   CswapUndoActiveLoginError,
   CswapUndoDrainError,
@@ -13,12 +14,11 @@ import {
   executeHandBack,
   planHandBack,
   readPlanState,
-  type CswapArtifactState,
+  validatePlannedActiveSequence,
   type ExecuteHandBackDependencies,
   type HandBackPlan,
+  type HandBackSlotPlan,
   type PlanHandBackDependencies,
-  type QlbAddArtifacts,
-  type QlbAddSlotPlan,
 } from '../cswap-undo';
 import { claudePaths } from '../cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../cc-slots';
@@ -26,7 +26,6 @@ import { CREDENTIALS_STALENESS_MS, withClaudeCredentialLocks, withClaudeSwitchLo
 import { cacheProfileVerdict, credentialLineage, liveIdentity, ProbeVerdictMemo, resyncUnderHeldLocks, type ResyncProfileResponse } from '../cc-resync';
 import { productionLaunchctlCswapAgent, productionTryAcquireLock, unavailableCswapAgent, type CswapAgent } from '../cswap-agent';
 import type { CredentialBackend } from '../credential-backends';
-import { atomicWriteText } from '../fsutil';
 import { qlbHomeDir } from '../home';
 import { withUndoCapability } from '../keychain-allowlist';
 import { isSuccessor } from '../lineage-log';
@@ -83,11 +82,19 @@ function parse(args: string[]): Options | null {
   };
 }
 
+function formatSlot(slot: HandBackSlotPlan): string {
+  if (slot.source === 'qlb-add' && slot.action === 'create') {
+    return `slot ${slot.accountNumber}: create ${slot.item} (writes: ${slot.writes.join(', ')}) fingerprint=${slot.fingerprint}`;
+  }
+  return `slot ${slot.accountNumber}: ${slot.action} claude-swap/${slot.item} fingerprint=${slot.fingerprint}`;
+}
+
 function formatHuman(plan: HandBackPlan): string[] {
   const active = plan.activeAccountNumber === null ? 'none' : String(plan.activeAccountNumber);
   return [
     `activeAccountNumber=${active}`,
-    ...plan.slots.map((slot) => `slot ${slot.accountNumber}: ${slot.action} claude-swap/${slot.item} fingerprint=${slot.fingerprint}`),
+    ...plan.slots.map(formatSlot),
+    ...plan.skippedDead.map((slot) => `skip dead slot ${slot.accountNumber ?? 'unnumbered'} (${slot.email ?? 'no email'})`),
     ...plan.deleteEnc.map((path) => `delete .enc ${path}`),
   ];
 }
@@ -178,11 +185,29 @@ async function defaultPendingStash(home: string): Promise<string | null> {
   return service ?? null;
 }
 
-function refusal(ctx: CommandContext, options: Options, error: CswapUndoRefusalError): number {
+function realRunNextStep(ctx: CommandContext): string {
+  const store = openStore(ctx.config.dbPath);
+  try { return phase(store).state === 'undoing' ? 'qlb undo cswap --resume' : 'qlb undo cswap'; } finally { store.close(); }
+}
+
+function conflictRepair(ctx: CommandContext, options: Options, error: CswapUndoRefusalError, backupDir: string): { conflictPath: string; nextStep: string } | null {
+  const slot = error.slots[0];
+  if (!slot || (error.code !== 'qlb-add-config-conflict' && error.code !== 'sequence-member-conflict')) return null;
+  return {
+    conflictPath: error.code === 'qlb-add-config-conflict' ? cswapConfigPath(backupDir, slot) : ctx.config.cswapSequencePath,
+    nextStep: options.dryRun ? 'qlb undo cswap --dry-run' : realRunNextStep(ctx),
+  };
+}
+
+function refusal(ctx: CommandContext, options: Options, error: CswapUndoRefusalError, backupDir: string): number {
   if (error.slots.length > 0) {
-    const label = error.code === 'qlb-add-slot' ? 'qlb-add slots' : `${error.code} slot`;
-    if (options.json) ctx.stdout(JSON.stringify({ dryRun: options.dryRun, refused: error.code, slots: error.slots }));
-    else ctx.stderr(`qlb undo cswap: refused: ${label} ${error.slots.map((slot) => `${slot.accountNumber} (${slot.email || 'no email'})`).join(', ')}`);
+    const repair = conflictRepair(ctx, options, error, backupDir);
+    if (options.json) ctx.stdout(JSON.stringify({ dryRun: options.dryRun, refused: error.code, slots: error.slots, ...repair }));
+    else {
+      const slots = error.slots.map((slot) => `${slot.accountNumber} (${slot.email || 'no email'})`).join(', ');
+      const next = repair ? `; next: resolve the conflicting C-swap entry in ${repair.conflictPath}, then run ${repair.nextStep}` : '';
+      ctx.stderr(`qlb undo cswap: refused: ${error.code} slot ${slots}${next}`);
+    }
     return 3;
   }
   const detail = error.code === 'pi-migrated' ? `migrated Pi provider ${error.provider ?? 'unknown'}` : 'active Claude slot';
@@ -289,112 +314,6 @@ function defaultReadBack(backupDir: string, keychain: ExecuteHandBackDependencie
       } catch { /* corrupt .enc falls through to Keychain */ }
     }
     try { return await keychain.get('claude-swap', slot.item); } catch { return null; }
-  };
-}
-
-type CswapSequence = Record<string, unknown> & { accounts: Record<string, unknown> };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function readSequence(sequencePath: string): CswapSequence {
-  if (!existsSync(sequencePath)) throw new CswapUndoSequenceError('missing');
-  let parsed: unknown;
-  try { parsed = JSON.parse(readFileSync(sequencePath, 'utf8')); } catch { throw new CswapUndoSequenceError('malformed'); }
-  if (!isRecord(parsed) || !isRecord(parsed.accounts)) throw new CswapUndoSequenceError('malformed');
-  return parsed as CswapSequence;
-}
-
-function requireAccount(sequence: CswapSequence, accountNumber: number): void {
-  if (!(String(accountNumber) in sequence.accounts)) throw new CswapUndoSequenceError('malformed');
-}
-
-function sequenceNumbers(sequence: CswapSequence): unknown[] {
-  if (sequence.sequence === undefined) return [];
-  if (!Array.isArray(sequence.sequence)) throw new CswapUndoSequenceError('malformed');
-  return sequence.sequence;
-}
-
-async function updateSequence(sequencePath: string, update: (current: CswapSequence) => CswapSequence | null): Promise<void> {
-  const release = await productionTryAcquireLock(join(dirname(sequencePath), '.lock'));
-  if (release === null) throw new Error('C-swap sequence lock is held');
-  try {
-    const next = update(readSequence(sequencePath));
-    if (next !== null) atomicWriteText(sequencePath, `${JSON.stringify(next)}\n`);
-  } finally { await release(); }
-}
-
-function defaultValidateActiveSequence(sequencePath: string): ExecuteHandBackDependencies['validateActiveSequence'] {
-  return async (accountNumber, options) => {
-    if (accountNumber === null) return;
-    const sequence = readSequence(sequencePath);
-    if (!options?.memberPlanned) requireAccount(sequence, accountNumber);
-  };
-}
-
-function defaultSetActiveAccountNumber(sequencePath: string): ExecuteHandBackDependencies['setActiveAccountNumber'] {
-  return async (accountNumber) => {
-    if (accountNumber === null) return;
-    requireAccount(readSequence(sequencePath), accountNumber);
-    await updateSequence(sequencePath, (current) => {
-      requireAccount(current, accountNumber);
-      return current.activeAccountNumber === accountNumber ? null : { ...current, activeAccountNumber: accountNumber };
-    });
-  };
-}
-
-function memberState(sequence: CswapSequence, slot: QlbAddSlotPlan): CswapArtifactState {
-  const record = sequence.accounts[String(slot.accountNumber)];
-  if (record === undefined) return 'missing';
-  if (!isRecord(record) || record.email !== slot.member.email || record.uuid !== slot.member.uuid
-    || (record.organizationUuid ?? '') !== slot.member.organizationUuid) return 'conflict';
-  return sequenceNumbers(sequence).includes(slot.accountNumber) ? 'match' : 'missing';
-}
-
-function configState(path: string, slot: QlbAddSlotPlan): CswapArtifactState {
-  let text: string;
-  try { text = readFileSync(path, 'utf8'); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
-    throw error;
-  }
-  try {
-    const oauthAccount: unknown = (JSON.parse(text) as { oauthAccount?: unknown } | null)?.oauthAccount;
-    return isRecord(oauthAccount) && oauthAccount.accountUuid === slot.accountId && oauthAccount.emailAddress === slot.email
-      ? 'match'
-      : 'conflict';
-  } catch { return 'conflict'; }
-}
-
-function productionQlbAddArtifacts(backupDir: string, sequencePath: string): QlbAddArtifacts {
-  const configPath = (slot: QlbAddSlotPlan) => join(backupDir, 'configs', `.claude-config-${slot.accountNumber}-${slot.email}.json`);
-  return {
-    configState: async (slot) => configState(configPath(slot), slot),
-    memberState: async (slot) => memberState(readSequence(sequencePath), slot),
-    writeMissingConfig: async (slot) => {
-      const path = configPath(slot);
-      const found = configState(path, slot);
-      if (found === 'missing') {
-        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-        atomicWriteText(path, `${JSON.stringify({ oauthAccount: slot.oauthAccount })}\n`);
-      }
-      return found;
-    },
-    addMissingMember: async (slot) => {
-      let found: CswapArtifactState = 'missing';
-      await updateSequence(sequencePath, (current) => {
-        found = memberState(current, slot);
-        if (found !== 'missing') return null;
-        const key = String(slot.accountNumber);
-        const numbers = sequenceNumbers(current);
-        return {
-          ...current,
-          accounts: { ...current.accounts, [key]: current.accounts[key] ?? slot.member },
-          sequence: numbers.includes(slot.accountNumber) ? numbers : [...numbers, slot.accountNumber].sort((a, b) => Number(a) - Number(b)),
-        };
-      });
-      return found;
-    },
   };
 }
 
@@ -557,15 +476,20 @@ export async function runUndoCswapCommand(
   const home = qlbHomeDir(ctx.env);
   const keychain = dependencies.keychain ?? platformKeychain;
   const state = readPlanState(ctx.config.dbPath, options.dryRun);
+  const backupDir = dependencies.backupDir ?? dirname(ctx.config.cswapSequencePath);
+  const qlbAddArtifacts = cswapQlbAddArtifacts(backupDir, ctx.config.cswapSequencePath);
   const base: PlanHandBackDependencies = {
     ...state,
-    backupDir: dependencies.backupDir ?? dirname(ctx.config.cswapSequencePath),
+    backupDir,
     keychain,
     readSlotCredential: (accountId) => keychain.get(`qlb:anthropic:${accountId}`, 'qlb'),
+    qlbAddArtifacts,
   };
+  const validateActiveSequence = dependencies.validateActiveSequence ?? cswapValidateActiveSequence(ctx.config.cswapSequencePath);
   try {
     if (options.dryRun) {
       const plan = await (dependencies.plan ?? planHandBack)(base);
+      await validatePlannedActiveSequence(validateActiveSequence, plan);
       if (options.recordDrill) {
         const store = openStore(ctx.config.dbPath);
         let admissionRefusal: string | null = null;
@@ -642,15 +566,15 @@ export async function runUndoCswapCommand(
         credential,
       )),
       readBack: dependencies.readBack ?? defaultReadBack(base.backupDir, keychain as ExecuteHandBackDependencies['keychain']),
-      qlbAddArtifacts: productionQlbAddArtifacts(base.backupDir, ctx.config.cswapSequencePath),
-      validateActiveSequence: dependencies.validateActiveSequence ?? defaultValidateActiveSequence(ctx.config.cswapSequencePath),
-      setActiveAccountNumber: dependencies.setActiveAccountNumber ?? defaultSetActiveAccountNumber(ctx.config.cswapSequencePath),
+      qlbAddArtifacts,
+      validateActiveSequence,
+      setActiveAccountNumber: dependencies.setActiveAccountNumber ?? cswapSetActiveAccountNumber(ctx.config.cswapSequencePath),
     }, options.resume);
     const finished = await finishHandBack(ctx, dependencies, now());
     reportComplete(ctx, options, result.plan, result.skipped, finished.state, finished.lifecycleId);
     return 0;
   } catch (error) {
-    if (error instanceof CswapUndoRefusalError) return refusal(ctx, options, error);
+    if (error instanceof CswapUndoRefusalError) return refusal(ctx, options, error, backupDir);
     if (error instanceof CswapUndoDrainError) {
       ctx.stderr(`qlb undo cswap: refused: drain timeout (${drainMessage(error)})`);
       return 3;
