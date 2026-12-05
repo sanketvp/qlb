@@ -1092,18 +1092,16 @@ function switchRefusal(deps: CodexSwitchDeps, input: SwitchCodexInput, reason: s
   return switchResult(from, reason);
 }
 /**
- * CX3: the grant an ok commit leaves live, read under the switch lock. It counts only when auth.json, the
- * target's SQLite head and a fresh read of its Keychain item all hold it; anything else proves nothing.
+ * CX3: the grant an ok commit leaves live, read under the switch lock. An ok verdict already ties the target's
+ * SQLite head to auth.json (resolveRecoveryVerdict); the grant counts only when a fresh Keychain read holds it too.
  */
 function landedTarget(
-  store: Pick<CodexSwitchDeps['store'], 'getCodexSlot'>,
   slots: Pick<CodexSlots, 'readSlot'>,
   journal: Pick<CodexSwitchJournal, 'to' | 'target'>,
   live: CodexAuthDocument | undefined,
 ): { fp: string; adoptedExternal: boolean } | null {
   if (!live) return null;
   const fp = codexFingerprint(live);
-  if (store.getCodexSlot(journal.to)?.fingerprint !== fp) return null;
   let keychainFp: string | null;
   try { keychainFp = codexFingerprint(slots.readSlot(journal.to, { fresh: true }).document); } catch { keychainFp = null; }
   return keychainFp === fp ? { fp, adoptedExternal: fp !== journal.target.fingerprint } : null;
@@ -1254,7 +1252,7 @@ export async function reconcileCodexRecoveryLocked(
     deps.store.commitCodexSwitch({ now: deps.now(), accountId, setBy, fromAccount: journal.from, toAccount: journal.to,
       trigger: journal.trigger, outcome, attempt: journal.attemptId, via: 'journal', openSessionsJson: openSessionsJson(deps, journal.openSessions),
       publishedAt: detail === 'not-published' ? null : journal.publishedAt,
-      published: outcome === 'ok' ? landedTarget(deps.store, slots, journal, live) : null, committedAt: deps.now(), detail,
+      published: outcome === 'ok' ? landedTarget(slots, journal, live) : null, committedAt: deps.now(), detail,
       outgoing: journal.from, target: journal.to,
       observation: live ? { identity: liveIdentity, lineageFp: codexFingerprint(live) } : { identity: null, lineageFp: null },
       decision: { leftHeadroom: journal.decision?.leftHeadroom ?? null, leftRecoveryAt: journal.decision?.leftRecoveryAtMs ?? null,
@@ -1913,7 +1911,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                   trigger: input.trigger, outcome, attempt: deps.attempt, via: 'switch', openSessionsJson: openSessionsJson(deps, sessions),
                   // I11: a not-landed row is the Q1 marker, so it never carries a publish time.
                   publishedAt: detail === 'not-published' ? null : publishedAt,
-                  published: outcome === 'ok' ? landedTarget(deps.store, deps.slots!, journal, liveDocument) : null, committedAt: now, detail,
+                  published: outcome === 'ok' ? landedTarget(deps.slots!, journal, liveDocument) : null, committedAt: now, detail,
                   outgoing: journal.from, target: input.target,
                   // The observation describes the document actually read: a not-landed
                   // row keeps C6-18's outgoing observation, and a wiped read is null/null
