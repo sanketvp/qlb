@@ -1,12 +1,3 @@
-/-
-Executable model of the C9 (L13) receipt rules in src/codex-l13.ts:
-`selectRowAB`, `selectRowBA`, `l13Findings`, `decideL13Receipt`,
-`classifyForcedRefresh`, `c9SendAdmitted` and `l13Step`.
-The generated cases replay through those functions, which is the tie between
-this model and the shipped code. Slots, fingerprints and attempt ids are
-numbers here; the replay maps each to a distinct string.
--/
-
 namespace CodexL13
 
 def maxGapMs : Nat := 10000
@@ -54,7 +45,7 @@ inductive Pi where
 /--
 A trusted, redacted observation of one Codex session's own refresh decision: the
 session by its start time, the grant it concerns, and whether it sent a native
-refresh POST or refused to (Sol review, HIGH 1).
+refresh POST or refused to.
 -/
 structure Observation where
   sessionStart : Nat
@@ -69,7 +60,7 @@ inductive Binding where
   deriving Repr, DecidableEq
 
 structure Evidence where
-  /-- A Codex switch journal or recovery fence exists (D32). -/
+  /-- A Codex switch journal or recovery fence exists. -/
   switchInFlight : Bool
   rows : List Row
   /-- The earliest stop finding since `beginAt`. -/
@@ -125,7 +116,7 @@ inductive NotReady where
   | activeSlot | transient | busy | stopLatched | notMarked | bNotLive | c9Unavailable
   deriving Repr, DecidableEq
 
-/-- A `--begin` refusal computed from the snapshot (`beginRefusal`); the gate ones come first. -/
+/-- A `--begin` refusal computed from the snapshot (`beginRefusal`). -/
 inductive BeginRefusal where
   | flagOff | stopLatched | aWindow | aSessionUnbound | piSharesA
   deriving Repr, DecidableEq
@@ -163,10 +154,6 @@ inductive Outcome where
   | unreachable
   deriving Repr, DecidableEq
 
--- ---------------------------------------------------------------------------
--- Selection of rowAB and rowBA
-
-/-- The row with the smallest key, ties to the smaller id, then to the earlier row. -/
 def pickFirst (key : Row → Option Nat) : List Row → Option (Row × Nat)
   | [] => none
   | r :: rest =>
@@ -183,11 +170,7 @@ def abKey (a : Attempt) (r : Row) : Option Nat :=
     | none => none
   else none
 
-/--
-rowBA's key: a row after rowAB that published at or after rowAB's commit, by its
-publish time (D31, D32). A fence resolution of rowAB's own publish copies rowAB's
-earlier publish time, so it ends nothing.
--/
+/-- rowBA's key: a row after rowAB that published at or after rowAB's commit, by its publish time. -/
 def baKey (ab : Row) (lo : Nat) (r : Row) : Option Nat :=
   if ab.id < r.id then
     match r.publishedAt with
@@ -199,10 +182,7 @@ def selectAB (a : Attempt) (rows : List Row) : Option (Row × Nat) := pickFirst 
 
 def selectBA (ab : Row) (lo : Nat) (rows : List Row) : Option (Row × Nat) := pickFirst (baKey ab lo) rows
 
--- ---------------------------------------------------------------------------
--- The B interval, findings and the receipt
-
-/-- A sample counts only when every byte it read was in `auth.json` inside `[lo, hi)` (D19). -/
+/-- A sample counts only when every byte it read was in `auth.json` inside `[lo, hi)`. -/
 def inside (s : Sample) (lo hi : Nat) : Bool := decide (lo ≤ s.readStart) && decide (s.readEnd < hi)
 
 def coveragePoints (samples : List Sample) (lo hi : Nat) : List Nat :=
@@ -219,13 +199,12 @@ inductive Findings where
   | found (code : Finding)
   deriving Repr, DecidableEq
 
-/-- The interval's end: rowBA's publish, or `now` while rowBA is absent (`I'`, D26). -/
 def intervalEnd (ab : Row) (lo : Nat) (rows : List Row) (now : Nat) : Nat :=
   match selectBA ab lo rows with
   | some (_, hi) => hi
   | none => now
 
-/-- Models `l13Findings`: not evaluated while a switch is in flight (D32). -/
+/-- Models `l13Findings`: not evaluated while a switch is in flight. -/
 def findings (a : Attempt) (ev : Evidence) (now : Nat) : Findings :=
   if ev.switchInFlight then .inFlight
   else match selectAB a ev.rows with
@@ -241,6 +220,8 @@ def findings (a : Attempt) (ev : Evidence) (now : Nat) : Findings :=
           && decide (o.at_ < hi)) then .found .sessionSentRefresh
       else .clear
 
+def watchOpen (r : Row) : Bool := decide (r.outcome = .ok) && r.committedAt.isSome && decide (r.verdict = none)
+
 def quiet : Option Verdict → Bool
   | some .confirmed => true
   | some .late => true
@@ -251,7 +232,6 @@ def sessionFresh (a : Attempt) : Bool :=
   | some start => decide (a.aGrantAt < start)
   | none => false
 
-/-- The A session refused A's expired grant after it expired and before QLB's forced POST. -/
 def sessionRefused (a : Attempt) (obs : List Observation) (sentAt : Nat) : Bool :=
   obs.any fun o => !o.sent && decide (some o.sessionStart = a.aSessionStart) && decide (o.grantFp = a.aLineageFp)
     && decide (a.aJwtExp < o.at_) && decide (o.at_ < sentAt)
@@ -259,7 +239,6 @@ def sessionRefused (a : Attempt) (obs : List Observation) (sentAt : Nat) : Bool 
 def manualOkBackToA (a : Attempt) (ab ba : Row) : Bool :=
   ba.manual && decide (ba.outcome = .ok) && decide (ba.src = some ab.dst) && decide (ba.dst = a.aSlot)
 
-/-- The proof-gap rows of `decideL13Receipt` after the interval is known, in table order. -/
 def receiptGaps (a : Attempt) (ev : Evidence) (ab : Row) (lo : Nat) (ba : Row) (hi : Nat)
     (messageAt sentAt refreshAt : Nat) (successor : Option Nat) : Outcome :=
   if !manualOkBackToA a ab ba then .gap .intervalBroken
@@ -304,13 +283,9 @@ def decideReceipt (attempt : Option Attempt) (ev : Evidence) (now : Nat) : Outco
   match selectBA ab lo ev.rows with
   | none => .notReady .manualRowsMissing
   | some (ba, hi) =>
-  -- Only a committed `ok` row has a watch (a fence resolution has none), so only such a rowBA is waited on.
-  if ab.verdict = none ∨ (ba.outcome = .ok ∧ ba.committedAt.isSome ∧ ba.verdict = none) then .notReady .watchOpen
+  if watchOpen ab || watchOpen ba then .notReady .watchOpen
   else if ev.pi = .unknown then .notReady .piUnreadable
   else receiptGaps a ev ab lo ba hi messageAt sentAt refreshAt successor
-
--- ---------------------------------------------------------------------------
--- The forced refresh and the send check
 
 inductive Consume where
   | refreshed (recorded : Bool) (successor : Option Nat)
@@ -371,7 +346,7 @@ structure SendFacts where
 
 /--
 Models `c9SendAdmitted`; `none` admits the POST. Under the locks: the open,
-marked attempt; no switch journal or fence at all (D32); rowAB exists and no
+marked attempt; no switch journal or fence at all; rowAB exists and no
 QLB publish followed it, so the B interval is still open; the live file and
 `active_login` are both B; and A's slot still holds the expected predecessor.
 -/
@@ -391,9 +366,6 @@ def admit (attempt : Option Attempt) (id : Nat) (f : SendFacts) : Option C9Refus
             else if f.freshFp ≠ f.expectedFp ∨ f.expectedFp ≠ a.aLineageFp then some .lineageChanged
             else none
       | _ => some .notMarked
-
--- ---------------------------------------------------------------------------
--- The attempt state machine
 
 inductive Close where
   | verified (id at_ : Nat)
@@ -453,7 +425,6 @@ def openWith (s : State) (id : Nat) : Option Attempt :=
 
 def closeWith (s : State) (c : Close) : State := { s with attempt := none, closes := s.closes ++ [c] }
 
-/-- A finding closes the attempt and is kept for good (P7). -/
 def closeFinding (s : State) (a : Attempt) (code : Finding) (now : Nat) : Result :=
   let keep := match s.finding with
     | some first => some first
@@ -475,7 +446,6 @@ def Attempt.sendAt (a : Attempt) (now : Nat) : Attempt :=
   | .marked messageAt => { a with phase := .sent messageAt now }
   | _ => a
 
-/-- Runs the findings check (D26) before a close or a not-ready answer, then `next`. -/
 def afterFindings (s : State) (a : Attempt) (ev : Evidence) (now : Nat) (next : Unit → Result) : Result :=
   match findings a ev now with
   | .inFlight => unchanged s (.notReady .switchInFlight)

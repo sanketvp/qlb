@@ -5,19 +5,6 @@ import Proofs
 open CodexL13
 open CodexL13.Scenarios
 
-/-
-Fixed cases for test/codex-l13-model.test.ts: every receipt predicate failing
-alone and at its boundaries, every forced-refresh class, every send-check
-refusal, and traces of the attempt machine (the witnesses, the Sol-review
-false passes, every single-step insertion into and replacement of the happy
-trace, and every pair of steps after a begin). Each case carries the expected
-class, code and POST count. Numbers stand for slots, fingerprints and attempt
-ids; the replay maps each to a string.
--/
-
--- ---------------------------------------------------------------------------
--- JSON
-
 private def q (s : String) : String := "\"" ++ s ++ "\""
 private def num (n : Nat) : String := toString n
 private def jbool (b : Bool) : String := if b then "true" else "false"
@@ -212,9 +199,6 @@ private def stateJson (s : State) : String := obj [
   ("finding", opt (fun (code, at_) => obj [("code", q (findingName code)), ("at", num at_)]) s.finding),
   ("verifiedAt", opt num s.verifiedAt)]
 
--- ---------------------------------------------------------------------------
--- Named evidence shared by the traces
-
 private def named : List (String × Evidence) := [
   ("none", evNone), ("pre", evPre), ("full", evFull),
   ("pre-a-inside", withA evPre 170000),
@@ -262,9 +246,6 @@ private def eventJson : Event → String
       ("result", consumeJson result), ("evidence", evRef ev)]
   | .complete id now ev => obj [("kind", q "complete"), ("attemptId", num id), ("now", num now), ("evidence", evRef ev)]
 
--- ---------------------------------------------------------------------------
--- Receipt decisions: the happy attempt, then each predicate failing alone
-
 private def refreshedAttempt : Attempt :=
   { (seed 1).attempt with phase := .refreshed markAt sendAt refreshAt (some fpSuccessor) }
 
@@ -273,16 +254,13 @@ private def withRefresh (messageAt sentAt refreshAt' : Nat) (successor : Option 
 
 private def withSession (ev : Evidence) (session : List Observation) : Evidence := { ev with session := session }
 
-/-- Samples every 10 s exactly from rowAB's commit to rowBA's publish. -/
 private def tenSecond : List Sample := (List.range 8).map fun k => sample (abCommittedAt + 10000 * k)
 
 private def withBA (ev : Evidence) (ba : Row) : Evidence := { ev with rows := [rowAB, ba] }
 
-/-- A watch-revert row: no publish, no commit, no watch of its own. -/
 private def revertedRow (id ts : Nat) : Row :=
   { rowBA with id := id, ts := ts, publishedAt := none, committedAt := none, outcome := .revertedByCodex, verdict := none }
 
-/-- A later row: `publishedAt`, `committedAt` and `ts`, with no verdict. -/
 private def laterRow (base : Row) (id ts : Nat) (published committed : Option Nat) (outcome : RowOutcome) : Row :=
   { base with id := id, ts := ts, publishedAt := published, committedAt := committed, outcome := outcome, verdict := none }
 
@@ -403,9 +381,6 @@ private def decideCaseJson (c : String × Option Attempt × Evidence × Nat) : S
     ("input", obj [("attempt", opt attemptJson attempt), ("evidence", evidenceJson ev), ("now", num now)]),
     ("expected", outcomeJson (decideReceipt attempt ev now))]
 
--- ---------------------------------------------------------------------------
--- Forced-refresh classes and the send check
-
 private def consumes : List Consume :=
   [true, false].flatMap (fun recorded => [none, some fpA, some fpSuccessor].map (Consume.refreshed recorded)) ++
   [DeadReason.reused, .invalidated, .invalidGrant, .http401, .expired, .noRefreshToken, .unknown].map Consume.dead ++
@@ -450,9 +425,6 @@ private def admitCaseJson (attempt : Option Attempt) (id : Nat) (f : SendFacts) 
 private def admitCases : List String :=
   sendAttempts.flatMap fun attempt => [1, 2].flatMap fun id => sendVariants.map (admitCaseJson attempt id)
 
--- ---------------------------------------------------------------------------
--- Traces
-
 inductive Template where
   | begin | restart | restartFinding | beginGate | beginSnapshot
   | mark | markEarly | markGone | markGoneFinding | markStale
@@ -472,7 +444,6 @@ private def templates : List Template :=
 private def begins (events : List Event) : Nat :=
   events.foldl (fun n e => match e with | .begin .. => n + 1 | _ => n) 0
 
-/-- The open attempt's id, or the newest one begun, so that most steps address a real attempt. -/
 private def current (s : State) (events : List Event) : Nat :=
   match s.attempt with
   | some a => a.id
@@ -547,7 +518,6 @@ private def replaceAt (xs : List Template) (i : Nat) (t : Template) : List Templ
 
 private def templateName (t : Template) : String := (reprStr t).replace "Template." ""
 
-/-- First steps that leave distinct states: begun, restarted, refused, marked, closed in each class. -/
 private def pairStarts : List Template :=
   [.begin, .restart, .beginGate, .mark, .markGone, .preFinding, .send, .persist, .forcedReuse, .completeFinding]
 

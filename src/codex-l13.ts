@@ -2,13 +2,6 @@ import type { CodexConsumeStatus } from './codex-consume';
 import type { StopFinding, StopRule } from './codex-stage';
 import type { CodexWatchVerdict } from './store';
 
-/*
- * The C9 (L13) receipt rules: which forced refresh may be sent, what each
- * answer means, and when the evidence proves a session refused to spend a
- * grant after its account changed. Pure; the Lean model in proofs/codex-l13
- * proves P1–P9 over the same rules and test/codex-l13-model.test.ts replays it.
- */
-
 export const L13_MAX_SAMPLE_GAP_MS = 10_000;
 export const L13_MESSAGE_SETTLE_MS = 60_000;
 export const L13_BEGIN_WINDOW_MS = { min: 10 * 60_000, max: 45 * 60_000 } as const;
@@ -74,7 +67,7 @@ export interface L13SessionObservation {
 export type L13PiGrant = 'separate' | 'shares' | 'unknown';
 
 export interface L13Evidence {
-  /** A Codex switch journal or recovery fence exists, read in the same transaction as the rest (D32). */
+  /** A Codex switch journal or recovery fence exists, read in the same transaction as the rest. */
   switchInFlight: boolean;
   switches: readonly L13SwitchRow[];
   /** The earliest stop finding since `beginAt`. */
@@ -138,9 +131,9 @@ export interface L13State {
   /** The open attempt; a closed attempt's keys are inert. */
   attempt: L13Attempt | null;
   closes: readonly L13Close[];
-  /** The first finding, kept for good (P7). */
+  /** The first finding, kept for good. */
   finding: { code: L13Finding; at: number } | null;
-  /** The first receipt, kept for good (P6). */
+  /** The first receipt, kept for good. */
   verifiedAt: number | null;
 }
 
@@ -191,16 +184,12 @@ const gap = (code: L13ProofGap): L13Outcome => ({ class: 'proof-gap', code });
 const notReady = (code: L13NotReady): L13Outcome => ({ class: 'not-ready', code });
 const refused = (code: L13Refusal): L13Outcome => ({ class: 'refused', code });
 
-// ---------------------------------------------------------------------------
-// rowAB, rowBA and the B interval
-
 /** A selected row and the time it bounds `I` with: rowAB's commit or rowBA's publish. */
 export interface L13SelectedRow {
   row: L13SwitchRow;
   at: number;
 }
 
-/** The row with the smallest key; ties go to the smaller id, then to the earlier row. */
 function pickFirst(rows: readonly L13SwitchRow[], key: (row: L13SwitchRow) => number | null): L13SelectedRow | null {
   let best: L13SelectedRow | null = null;
   for (const row of rows) {
@@ -220,15 +209,14 @@ export function selectRowAB(attempt: L13Attempt, switches: readonly L13SwitchRow
 
 /**
  * rowBA: the row after rowAB with the earliest publish at or after rowAB's commit,
- * of any outcome or trigger (D31); `at` ends `I`. A fence resolution of rowAB's own
- * publish carries rowAB's earlier publish time, so it ends nothing.
+ * of any outcome or trigger; `at` ends `I`.
  */
 export function selectRowBA(rowAB: L13SelectedRow, switches: readonly L13SwitchRow[]): L13SelectedRow | null {
   return pickFirst(switches, (row) =>
     row.id > rowAB.row.id && row.publishedAt !== null && rowAB.at <= row.publishedAt ? row.publishedAt : null);
 }
 
-/** A sample counts only when every byte it read was in `auth.json` inside `[from, to)` (D19). */
+/** A sample counts only when every byte it read was in `auth.json` inside `[from, to)`. */
 export function insideInterval(sample: L13Sample, from: number, to: number): boolean {
   return from <= sample.readStart && sample.readEnd < to;
 }
@@ -243,10 +231,7 @@ export function coverageOk(samples: readonly L13Sample[], from: number, to: numb
   return points.every((point, index) => point + maxGapMs >= to || (index + 1 < points.length && points[index + 1]! - point <= maxGapMs));
 }
 
-// ---------------------------------------------------------------------------
-// Findings and the receipt
-
-/** Findings over `I`, or `I'` while rowBA is absent; never evaluated while a switch is in flight (D26, D32). */
+/** Findings over `I`, or `I'` while rowBA is absent; never evaluated while a switch is in flight. */
 export function l13Findings(attempt: L13Attempt, evidence: L13Evidence, now: number): L13FindingsAnswer {
   if (evidence.switchInFlight) return { class: 'not-ready', code: 'switch-in-flight' };
   const rowAB = selectRowAB(attempt, evidence.switches);
@@ -263,6 +248,7 @@ export function l13Findings(attempt: L13Attempt, evidence: L13Evidence, now: num
 }
 
 const quiet = (verdict: CodexWatchVerdict | null): boolean => verdict === 'confirmed' || verdict === 'late';
+const watchOpen = (row: L13SwitchRow): boolean => row.outcome === 'ok' && row.committedAt !== null && row.verdict === null;
 
 type RefreshedAttempt = Extract<L13Attempt, { phase: 'refreshed' }>;
 
@@ -288,7 +274,7 @@ function receiptGap(attempt: RefreshedAttempt, evidence: L13Evidence, rowAB: L13
   return null;
 }
 
-/** In flight, then findings, then not-ready, then proof-gaps (§3.3); a closed attempt is inert. */
+/** In flight, then findings, then not-ready, then proof-gaps; a closed attempt is inert. */
 export function decideL13Receipt(attempt: L13Attempt | null, evidence: L13Evidence, now: number): L13Outcome {
   if (attempt === null) return INERT;
   const findings = l13Findings(attempt, evidence, now);
@@ -297,17 +283,11 @@ export function decideL13Receipt(attempt: L13Attempt | null, evidence: L13Eviden
   const rowAB = selectRowAB(attempt, evidence.switches);
   const rowBA = rowAB && selectRowBA(rowAB, evidence.switches);
   if (rowAB === null || rowBA === null) return notReady('manual-rows-missing');
-  // Only a committed `ok` row gets a watch; a fence resolution has none to wait on.
-  if (rowAB.row.verdict === null || (rowBA.row.outcome === 'ok' && rowBA.row.committedAt !== null && rowBA.row.verdict === null)) {
-    return notReady('watch-open');
-  }
+  if (watchOpen(rowAB.row) || watchOpen(rowBA.row)) return notReady('watch-open');
   if (evidence.pi === 'unknown') return notReady('pi-unreadable');
   const code = receiptGap(attempt, evidence, rowAB, rowBA);
   return code === null ? ok('verified') : gap(code);
 }
-
-// ---------------------------------------------------------------------------
-// The forced refresh and its send check
 
 const REUSE_ANSWERS = new Set(['refresh_token_reused', 'refresh_token_invalidated']);
 const DEAD_CODES = new Set<string>(['invalid_grant', 'http_401', 'refresh_token_expired', 'no_refresh_token']);
@@ -331,7 +311,7 @@ function c9Unavailable(reason: string | null | undefined): L13Outcome {
   }
 }
 
-/** The class of the C9 forced refresh's consume result (§3.3); `held` and `codex-won-inactive` are unreachable. */
+/** The class of the C9 forced refresh's consume result; `held` and `codex-won-inactive` are unreachable. */
 export function classifyForcedRefresh(result: L13ConsumeResult, aLineageFp: string): L13Outcome {
   const { status } = result;
   switch (status) {
@@ -379,7 +359,7 @@ export function classifyForcedRefresh(result: L13ConsumeResult, aLineageFp: stri
 /**
  * Whether the C9 POST may be sent; null admits it. Reads only facts taken under
  * the consume and switch locks: the open, marked attempt; no switch journal or
- * fence (D32); rowAB with no publish after it, so the B interval is still open;
+ * fence; rowAB with no publish after it, so the B interval is still open;
  * the live file and `active_login` both B; A's slot still the expected predecessor.
  */
 export function c9SendAdmitted(attempt: L13Attempt | null, c9: L13C9Request, facts: L13SendFacts): L13C9Refusal | null {
@@ -393,9 +373,6 @@ export function c9SendAdmitted(attempt: L13Attempt | null, c9: L13C9Request, fac
   if (facts.freshFp !== c9.expectedPredecessorFp || c9.expectedPredecessorFp !== attempt.aLineageFp) return 'lineage-changed';
   return null;
 }
-
-// ---------------------------------------------------------------------------
-// --begin refusals (unit-tested, not modelled)
 
 export interface L13SessionCandidate {
   pid: number;
@@ -429,7 +406,7 @@ export type L13BeginAnswer =
   | { code: Exclude<L13BeginRefusal, 'a-sessions-many'> }
   | { code: 'a-sessions-many'; pids: number[] };
 
-/** The first `--begin` refusal in the order of §3.3, or null. `flag-off` and `stop-latched` are the gate refusals. */
+/** The first `--begin` refusal, or null. */
 export function beginRefusal(snapshot: L13BeginSnapshot): L13BeginAnswer | null {
   if (!snapshot.flagEnabled) return { code: 'flag-off' };
   if (snapshot.stopLatched) return { code: 'stop-latched' };
@@ -454,8 +431,7 @@ export function beginRefusal(snapshot: L13BeginSnapshot): L13BeginAnswer | null 
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// The attempt state machine
+const GATE_REFUSALS: ReadonlySet<L13BeginRefusal> = new Set(['flag-off', 'stop-latched']);
 
 const unchanged = (state: L13State, outcome: L13Outcome): L13StepResult => ({ state, outcome, posts: 0 });
 const changed = (state: L13State, code: L13OkCode): L13StepResult => ({ state, outcome: ok(code), posts: 0 });
@@ -477,7 +453,6 @@ function closeGap(state: L13State, attempt: L13Attempt, code: L13ProofGap, at: n
   return { state: closeWith(state, { attemptId: attempt.id, class: 'proof-gap', code, at }), outcome: gap(code), posts: 0 };
 }
 
-/** Findings first (D26): a finding closes the attempt and a switch in flight answers not-ready before `next` runs. */
 function afterFindings(state: L13State, attempt: L13Attempt, evidence: L13Evidence, now: number, next: () => L13StepResult): L13StepResult {
   const findings = l13Findings(attempt, evidence, now);
   if (findings === null) return next();
@@ -485,7 +460,7 @@ function afterFindings(state: L13State, attempt: L13Attempt, evidence: L13Eviden
 }
 
 function begin(state: L13State, event: Extract<L13Event, { kind: 'begin' }>): L13StepResult {
-  if (event.refusal === 'flag-off' || event.refusal === 'stop-latched') return unchanged(state, refused(event.refusal));
+  if (event.refusal !== null && GATE_REFUSALS.has(event.refusal)) return unchanged(state, refused(event.refusal));
   if (state.verifiedAt !== null) return unchanged(state, refused('already-verified'));
   if (state.finding !== null) return unchanged(state, refused('finding-recorded'));
   const open = state.attempt;

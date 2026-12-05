@@ -14,6 +14,7 @@ import {
   decideL13Receipt,
   l13Step,
   type L13Attempt,
+  type L13AttemptKeys,
   type L13BeginRefusal,
   type L13C9Request,
   type L13Close,
@@ -24,12 +25,6 @@ import {
   type L13SendFacts,
   type L13State,
 } from '../src/codex-l13';
-
-/*
- * Replays the cases the Lean model in proofs/codex-l13 generates
- * (scripts/check-lean-model.sh codex-l13) through src/codex-l13.ts. The model
- * numbers slots, fingerprints and attempt ids; each maps to a distinct string.
- */
 
 type ModelRow = {
   id: number; ts: number; publishedAt: number | null; committedAt: number | null; trigger: string; outcome: string;
@@ -102,7 +97,7 @@ function evidence(ref: EvidenceRef): L13Evidence {
   };
 }
 
-function keys(model: ModelKeys) {
+function keys(model: ModelKeys): L13AttemptKeys {
   return {
     id: attemptId(model.id), beginAt: model.beginAt, aSlot: slot(model.aSlot), aLineageFp: fp(model.aLineageFp),
     aGrantAt: model.aGrantAt, aJwtExp: model.aJwtExp, aSessionStartedAt: model.aSessionStartedAt,
@@ -127,7 +122,6 @@ function attempt(model: ModelAttempt | null): L13Attempt | null {
   }
 }
 
-/** A missing reason is replayed absent, null and as a reason the module has never seen. */
 function consumeVariants(model: ModelConsume): L13ConsumeResult[] {
   const result: L13ConsumeResult = { ...model, successorFp: model.successorFp === undefined ? undefined : orNull(model.successorFp, fp) };
   if (model.reason !== null) return [result];

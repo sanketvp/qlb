@@ -13,6 +13,7 @@ import {
   insideInterval,
   l13Step,
   type L13Attempt,
+  type L13AttemptKeys,
   type L13BeginSnapshot,
   type L13ConsumeResult,
   type L13Event,
@@ -59,9 +60,9 @@ const evidence = (over: Partial<L13Evidence> = {}): L13Evidence => ({
   session: [refusal], ...over,
 });
 
-const keys = {
+const keys: L13AttemptKeys = {
   id: 'attempt-1', beginAt: 100_000, aSlot: A, aLineageFp: FP_A, aGrantAt: 40_000, aJwtExp: 115_000,
-  aSessionStartedAt: 50_000 as number | null, aSessionBinding: 'bound' as L13Attempt['aSessionBinding'],
+  aSessionStartedAt: 50_000, aSessionBinding: 'bound',
 };
 const begun: L13Attempt = { ...keys, phase: 'begun' };
 const marked: L13Attempt = { ...keys, phase: 'message-marked', messageAfterExpAt: 120_000 };
@@ -202,7 +203,7 @@ const underLock = (over: Partial<L13SendFacts> = {}): L13SendFacts => ({
   freshFp: FP_A, activeLogin: B, liveIdentity: B, switchInFlight: false, switches: [rowAB], ...over,
 });
 const c9 = { attemptId: 'attempt-1', expectedPredecessorFp: FP_A };
-const rowBC: L13SwitchRow = { ...rowBA, id: 22, publishedAt: 179_500, committedAt: 179_600, to: C, publishedFp: 'fp-c', verdict: null };
+const rowBC: L13SwitchRow = { ...rowBA, id: 22, ts: 180_200, publishedAt: 180_100, committedAt: 180_200, to: C, publishedFp: 'fp-c', verdict: null };
 
 const sendRows: [string, L13Attempt | null, typeof c9, L13SendFacts, string | null][] = [
   ['admits the open, marked attempt with B live and A\'s predecessor', marked, c9, underLock(), null],
