@@ -19,8 +19,8 @@ import {
   serializeCredentialBlob,
   type HttpRequestDescription,
 } from './anthropic-oauth';
-import { CLAUDE_LOCKED_POST_TIMEOUT_MS, ClaudeSwitchWriteFence, withClaudeConsumeLock, withClaudeSwitchLock, type HeldClaudeSwitchLock } from './cc-locks';
-import { CLAUDE_SLOT_WRITES, ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
+import { CLAUDE_LOCKED_POST_TIMEOUT_MS, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, withClaudeConsumeLock, withClaudeSwitchLock, type HeldClaudeSwitchLock } from './cc-locks';
+import { CLAUDE_SLOT_WRITES, ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ClaudeSpendStart, type ReadClaudeSlot } from './cc-slots';
 import { isCredentialNotFound } from './credential-backends';
 
 export interface RefreshHttpResponse {
@@ -130,7 +130,12 @@ export function defaultStashTimestamp(now: number): string {
  * then locked CAS/persist (or S36 stash). As in N8, only a *changed and
  * non-expired* access token skips the POST.
  */
-async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotInput): Promise<ConsumeGateResult> {
+async function spendClaudeSlot(
+  deps: ConsumeGateDeps,
+  input: ConsumeClaudeSlotInput,
+  /** The stash rescue holds the switch lock across the whole spend and passes its fenced slots for the spend hold. */
+  spendSlots: ClaudeSlots = deps.slots,
+): Promise<ConsumeGateResult> {
   const now = deps.now;
   const consumeLock = deps.withConsumeLock ?? ((fn) => withClaudeConsumeLock(input.accountId, fn));
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
@@ -184,7 +189,11 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
         warn(`Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
         return { kind: 'transient', consumedFp };
       }
-      const spend = await deps.slots.beginSpend(input.accountId, consumedFp, now());
+      let spend: ClaudeSpendStart;
+      try { spend = await spendSlots.beginSpend(input.accountId, consumedFp, now()); } catch (error) {
+        if (error instanceof ClaudeSwitchLockLost) return { kind: 'transient', consumedFp };
+        throw error;
+      }
       if (spend.kind === 'rejected') return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
       if (spend.kind !== 'recorded') {
         warn(spendHoldWarning(input.accountId, spend));
@@ -329,7 +338,8 @@ export async function consumeClaudeSlotOrStash(
   const spendWhile = (loginUnchanged: () => Promise<boolean>, adopt?: (slots: ClaudeSlots) => Promise<void>): Promise<ConsumeGateResult> =>
     consumeLock(() => switchLock((held) => deps.withCredentialLocks(async () => {
       if (!await loginUnchanged()) return { kind: 'busy' };
-      await adopt?.(fencedSlots(deps.slots, held));
+      const slots = fencedSlots(deps.slots, held);
+      await adopt?.(slots);
       return spendClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: (fn) => fn(held) }, {
         ...input,
         postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
@@ -338,7 +348,7 @@ export async function consumeClaudeSlotOrStash(
           if (deps.loginExpired(credential)) return { kind: 'login-expired', consumedFp };
           return await loginUnchanged() ? null : { kind: 'busy', consumedFp };
         },
-      });
+      }, slots);
     })));
   try {
     let result = await spendClaudeSlot(deps, {
