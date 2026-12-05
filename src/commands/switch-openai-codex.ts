@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { readCodexAuthStableWithStat } from '../codex-auth';
+import { isWhitespaceFreeId, readCodexAuthStableWithStat } from '../codex-auth';
 import { sendCodexRefresh } from '../codex-consume';
 import { CodexSlots } from '../codex-slots';
 import { CODEX_SWITCH_COMMAND_ENABLED, codexOldAccountLine, codexRecoveryFenceMessage, listCodexOldAccountSessions, switchCodex, type CodexOldAccountSession, type CodexSwitchDeps, type CodexSwitchLatch, type CodexSwitchResult } from '../codex-switch';
@@ -33,7 +33,7 @@ export interface SwitchOpenAiCodexCommandDeps {
 }
 
 function parse(args: string[]): ParsedArgs | null {
-  if (!args[0] || args[0].startsWith('-')) return null;
+  if (!isWhitespaceFreeId(args[0]) || args[0].startsWith('-')) return null;
   let json = false;
   let triggerSeen = false;
   for (let index = 1; index < args.length; index += 1) {

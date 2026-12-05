@@ -1,4 +1,5 @@
 import { addCodexAccount, productionCodexAddDeps } from '../codex-add';
+import { isWhitespaceFreeId } from '../codex-auth';
 import { resolveCodexAuthPath } from '../config';
 import { rekeyTextSuffix } from './codex-import-active';
 import { platformKeychain } from '../keychain';
@@ -14,7 +15,7 @@ export interface CodexAddCommandDeps {
 
 function parse(args: string[]): { replace?: string } | null {
   if (args.length === 0) return {};
-  if (args.length === 2 && args[0] === '--replace' && args[1]!.length > 0) return { replace: args[1] };
+  if (args.length === 2 && args[0] === '--replace' && isWhitespaceFreeId(args[1])) return { replace: args[1] };
   return null;
 }
 

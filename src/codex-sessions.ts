@@ -527,13 +527,6 @@ function fencedIdentities(rows: readonly CodexSwitchLogRow[]): Set<string> {
   return fenced;
 }
 
-function processStartedAt(process: CodexProcess): number | null {
-  // Match the upstream process-start source and its UTC `lstart` contract;
-  // its parser establishes the five-field format at process_detection.py:128-155.
-  const parsed = Date.parse(`${process.lstart} UTC`);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
 interface MutableHolderEra extends HolderEra {}
 
 function isInInterval(era: HolderEra, time: number): boolean {
@@ -720,7 +713,7 @@ export function renewers(
   const sets = holderSets(switchLogRows, observations);
 
   return processes.filter((process) => {
-    const startedAt = processStartedAt(process);
+    const startedAt = startTime(process.lstart);
     // An unparseable lstart is ambiguous. Count it as a holder for every
     // queried identity rather than risking a refresh-token rotation.
     if (startedAt === null) return true;

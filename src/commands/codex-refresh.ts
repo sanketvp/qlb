@@ -7,7 +7,7 @@ import {
   hasCodexSlotIdentity,
   type CodexConsumeResult,
 } from '../codex-consume';
-import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
+import { codexIdentity, isWhitespaceFreeId, type CodexAuthDocument } from '../codex-auth';
 import { codexRepairHint, readCodexSlotRow } from '../codex-repair';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { list, readCodexSwitchHistory, renewers } from '../codex-sessions';
@@ -45,7 +45,7 @@ export interface CodexRefreshCommandDeps {
 function parse(args: string[]): Parsed | null {
   if (args.length < 2 || args.length > 4) return null;
   const [accountId, ...flags] = args;
-  if (!accountId || !flags.includes('--force') || new Set(flags).size !== flags.length
+  if (!isWhitespaceFreeId(accountId) || !flags.includes('--force') || new Set(flags).size !== flags.length
     || flags.some((flag) => flag !== '--force' && flag !== '--c9' && flag !== '--json')) return null;
   return { accountId, force: true, c9: flags.includes('--c9'), json: flags.includes('--json') };
 }
