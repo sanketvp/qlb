@@ -1028,7 +1028,7 @@ Deletes an unclaimed Claude stash (its Keychain item, its fallback file and its 
 
 | Proof | What QLB has recorded |
 |---|---|
-| sent | A `lineage_log` row leaves this refresh token for a different one with cause `post` or `stash-adopt`: QLB sent it and got a successor. A refresh that kept the same token proves nothing, and neither does a row written while the slot's Keychain item held another login: QLB marks that case with a `keychain-ahead` row, because the token it sent was the Keychain one, not the one the row names. |
+| sent | A `lineage_log` row leaves this refresh token for a different one with cause `post` or `stash-adopt`: QLB sent it and got a successor. A refresh that kept the same token proves nothing, and neither does a row written while the slot's Keychain item held another login: QLB marks that case with a `keychain-ahead` row, because the token it sent was the Keychain one, not the one the row names. Builds before this command never wrote that mark, so only rows from `lineage.keychainAheadMarksSince` on count: the first `lineage_log` id after the store was first opened by a build that marks. Without that `config` row, no row counts. |
 | rejected | Anthropic rejected this refresh token for the slot: its `dead` re-login event, or its rejected refresh spend record. |
 | held | The slot row and its Keychain item hold the same refresh token. |
 

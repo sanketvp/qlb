@@ -12,7 +12,7 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, open, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openStoreConnection, persistUsageObservation } from './store';
+import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, persistUsageObservation } from './store';
 import { assertAdmittedInConnection } from './lifecycle';
 import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
 import { withClaudeSwitchLock } from './cc-locks';
@@ -611,10 +611,13 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
   }
 
+  /** Rows older than the marker came from builds that never marked an unsent head, so they prove nothing. */
   lineageExchanged(fingerprint: string): boolean {
-    return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND from_fp = ? AND to_fp <> from_fp AND cause IN ('post', 'stash-adopt')
+    const marked = this.db.prepare('SELECT value FROM config WHERE key = ?').get(LINEAGE_MARKS_SINCE_KEY) as { value: unknown } | undefined;
+    if (typeof marked?.value !== 'string' || !/^[1-9][0-9]{0,14}$/.test(marked.value)) return false;
+    return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND from_fp = ? AND to_fp <> from_fp AND cause IN ('post', 'stash-adopt') AND id >= ?
       AND NOT EXISTS (SELECT 1 FROM lineage_log WHERE provider = ? AND from_fp = ? AND cause = 'keychain-ahead') LIMIT 1`)
-      .get(ANTHROPIC_PROVIDER, fingerprint, ANTHROPIC_PROVIDER, fingerprint) !== undefined;
+      .get(ANTHROPIC_PROVIDER, fingerprint, Number(marked.value), ANTHROPIC_PROVIDER, fingerprint) !== undefined;
   }
 
   lineageRejected(accountId: string, fingerprint: string): boolean {
