@@ -71,11 +71,10 @@ function recoveryJournal(overrides: Partial<CodexSwitchJournal> = {}): CodexSwit
 
 const ownerToken = /^\.qlb-owner-\d+-[0-9a-f]+$/;
 
-function managedFixture() {
+function managedFixture(initial: CodexAuthDocument = document('refresh-a', 'access-a')) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-codex-consume-'));
   const store = openStore(join(home, 'qlb.db'));
   const keychain = new MockKeychain();
-  const initial = document('refresh-a', 'access-a');
   const plan = importActiveCodexSlot(initial, { store, keychain, now: () => 1 });
   return {
     home, store, keychain, plan, initial,
@@ -420,8 +419,10 @@ describe('Codex consume gate — AC34', () => {
     }
   });
 
-  it('never adopts a stash twice when the refresh kept its refresh token and the stash cannot be removed', { todo: 'stash lineage matches by refresh-token fingerprint, so a same-token refresh cannot tell a spent stash from a successor' }, async () => {
+  it('a same-fingerprint successor stash is adopted once, then a POST is sent', async () => {
     const h = managedFixture();
+    // Real clocks: the stashed successor's last_refresh (its issue time) is after the slot's.
+    const at = (minute: number) => Date.parse('2026-10-25T00:00:00.000Z') + minute * 60_000;
     const warnings: string[] = [];
     const warn = console.warn;
     try {
@@ -429,7 +430,7 @@ describe('Codex consume gate — AC34', () => {
       const store = { get dbPath(): string { return dbPath; } };
       const stashed = await consumeCodexSlot({
         accountId: h.plan.slotId, snapshot: h.initial, trigger: 'force', force: true, slots: h.slots, store,
-        holders: async () => [], now: () => 2,
+        holders: async () => [], now: () => at(2),
         transport: async () => {
           dbPath = join(h.home, 'missing', 'qlb.db');
           return { status: 200, body: JSON.stringify({ access_token: document('refresh-a', 'access-2').tokens.access_token }) };
@@ -442,7 +443,7 @@ describe('Codex consume gate — AC34', () => {
 
       let posts = 0;
       const statuses: string[] = [];
-      for (const now of [3, 4]) {
+      for (const now of [at(3), at(4)]) {
         const result = await consumeCodexSlot({
           accountId: h.plan.slotId, snapshot: h.slots.readSlot(h.plan.slotId, { fresh: true }).document, trigger: 'force', force: true,
           slots: h.slots, store: h.store, holders: async () => [], now: () => now,
@@ -1232,6 +1233,101 @@ describe('helper preflight before a Codex refresh POST (SAN-252)', () => {
       assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Codex stash ordering (Q32) and spend-row retention — CX16a', () => {
+  const issued = (minute: number) => Date.parse('2026-10-25T00:00:00.000Z') + minute * 60_000;
+  const rotated = () => ({ status: 200, body: JSON.stringify({ refresh_token: 'refresh-c', access_token: document('refresh-c', 'access-c').tokens.access_token }) });
+  const withLastRefresh = (doc: CodexAuthDocument, lastRefresh: string | undefined): CodexAuthDocument => {
+    const { last_refresh: _dropped, ...rest } = doc;
+    return lastRefresh === undefined ? rest : { ...rest, last_refresh: lastRefresh };
+  };
+
+  async function consumeBesideStash(stash: CodexAuthDocument, initial = document('refresh-a', 'access-a')) {
+    const h = managedFixture(initial);
+    let posts = 0;
+    try {
+      await h.slots.stashUnclaimedDurably('ordering-stash', stash, codexFingerprint(initial), h.plan.slotId);
+      const result = await consumeCodexSlot({
+        accountId: h.plan.slotId, snapshot: initial, trigger: 'force', force: true, slots: h.slots, store: h.store,
+        holders: async () => [], now: () => issued(1),
+        transport: async () => { posts += 1; return rotated(); },
+      });
+      return { status: result.status, posts, slotRefresh: h.slots.readSlot(h.plan.slotId, { fresh: true }).document.tokens.refresh_token };
+    } finally {
+      h.store.close();
+      rmSync(h.home, { recursive: true, force: true });
+    }
+  }
+
+  const slotLastRefresh = document().last_refresh!;
+  const sameTokenCases: Array<[string, string | undefined, boolean]> = [
+    ['a strictly newer', '2026-10-24T12:00:00.001Z', true],
+    ['an equal', slotLastRefresh, false],
+    ['an older', '2026-10-24T11:59:59.999Z', false],
+    ['an unparseable', 'not-a-timestamp', false],
+    ['a missing', undefined, false],
+  ];
+  for (const [label, lastRefresh, adopted] of sameTokenCases) {
+    it(`a same-fingerprint stash with ${label} last_refresh is ${adopted ? 'adopted without a POST' : 'not adopted, and the unspent token is POSTed'}`, async () => {
+      const outcome = await consumeBesideStash(withLastRefresh(document('refresh-a', 'access-stash'), lastRefresh));
+      assert.deepEqual(outcome, adopted
+        ? { status: 'fresh', posts: 0, slotRefresh: 'refresh-a' }
+        : { status: 'refreshed', posts: 1, slotRefresh: 'refresh-c' });
+    });
+  }
+
+  it('a same-fingerprint stash is not adopted when the slot last_refresh is unparseable', async () => {
+    const outcome = await consumeBesideStash(
+      withLastRefresh(document('refresh-a', 'access-stash'), '2026-10-24T12:00:00.001Z'),
+      withLastRefresh(document('refresh-a', 'access-a'), 'not-a-timestamp'),
+    );
+    assert.deepEqual(outcome, { status: 'refreshed', posts: 1, slotRefresh: 'refresh-c' });
+  });
+
+  for (const [label, lastRefresh] of [['an older', '2026-10-01T00:00:00.000Z'], ['an unparseable', 'not-a-timestamp']] as const) {
+    it(`a rotated successor stash with ${label} last_refresh is still adopted, so its spent predecessor is never POSTed`, async () => {
+      const outcome = await consumeBesideStash(withLastRefresh(document('refresh-b', 'access-b'), lastRefresh));
+      assert.deepEqual(outcome, { status: 'fresh', posts: 0, slotRefresh: 'refresh-b' });
+    });
+  }
+
+  it('prunes a spend row only once its token rotated and committed, keeping the predecessor and every unresolved spend', async () => {
+    const h = managedFixture();
+    const db = new DatabaseSync(h.store.dbPath);
+    const account = h.plan.slotId;
+    const spendKeys = () => (db.prepare("SELECT key FROM config WHERE key LIKE 'codex.spend.%' ORDER BY key").all() as Array<{ key: string }>)
+      .map(({ key }) => key);
+    const key = (accountId: string, fp: string) => `codex.spend.${accountId}.${fp}`;
+    const lineage = db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
+      VALUES (1, 'openai-codex', ?, ?, ?, ?, 'qlb-cli', 'post')`);
+    try {
+      const fpA = codexFingerprint(h.initial);
+      // fp-old rotated into A and committed; fp-unknown was sent with no known outcome (only stashed).
+      lineage.run(account, 'fp-old', fpA, 'post');
+      lineage.run(account, 'fp-unknown', 'fp-unknown-successor', 'stash');
+      for (const spent of [key(account, 'fp-old'), key(account, 'fp-unknown'), key('user-z:account-z', 'fp-old')]) {
+        db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(spent, '1');
+      }
+
+      const refreshTo = async (refresh: string, minute: number) => consumeCodexSlot({
+        accountId: account, snapshot: h.slots.readSlot(account, { fresh: true }).document, trigger: 'force', force: true,
+        slots: h.slots, store: h.store, holders: async () => [], now: () => issued(minute),
+        transport: async () => ({ status: 200, body: JSON.stringify({ refresh_token: refresh, access_token: document(refresh, `access-${refresh}`).tokens.access_token }) }),
+      });
+
+      assert.equal((await refreshTo('refresh-b', 1)).status, 'refreshed');
+      assert.deepEqual(spendKeys(), [key(account, fpA), key(account, 'fp-unknown'), key('user-z:account-z', 'fp-old')].sort());
+
+      assert.equal((await refreshTo('refresh-c', 2)).status, 'refreshed');
+      const fpB = codexFingerprint(document('refresh-b'));
+      assert.deepEqual(spendKeys(), [key(account, fpB), key(account, 'fp-unknown'), key('user-z:account-z', 'fp-old')].sort());
+    } finally {
+      db.close();
       h.store.close();
       rmSync(h.home, { recursive: true, force: true });
     }
