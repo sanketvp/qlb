@@ -23,6 +23,7 @@ import { defaultConfig } from '../src/config';
 import { discoverCommands, type CommandContext } from '../src/registry';
 import { assertAdmitted, beginCutover, type LifecycleOperation } from '../src/lifecycle';
 import { openStore, type Store } from '../src/store';
+import { withL13Transaction } from '../src/codex-l13-store';
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'qlb-codex-switch-'));
@@ -5132,5 +5133,95 @@ describe('a waiting stash and a held spend at switch time — CX16a (SAN-309)', 
       assert.equal(posts(), 0);
       assert.equal(codexIdentity(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument), 'a:account');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+});
+
+describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
+  const close = (h: SwitchHarness) => { h.store.close(); rmSync(h.root, { recursive: true, force: true }); };
+  /** What the C9 receipt reads: every Codex switch row through the verify-l13 evidence reader. */
+  const published = (h: SwitchHarness) => withL13Transaction(h.store.dbPath, join(h.root, 'journal'), () => undefined,
+    (tx) => tx.evidence(0).switches.map((row) => ({ outcome: row.outcome, publishedFp: row.publishedFp })));
+  const steps = (h: SwitchHarness) => (h.db.prepare('SELECT steps_json FROM switch_log ORDER BY id').all() as Array<{ steps_json: string | null }>)
+    .map((row) => row.steps_json === null ? null : JSON.parse(row.steps_json) as Record<string, unknown>);
+  const liveFp = (h: SwitchHarness) => codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument);
+
+  it('a committed switch records the published fingerprint, the one in the Keychain slot and auth.json', async () => {
+    const h = switchHarness();
+    try {
+      assert.equal((await h.run()).outcome, 'ok');
+      const fp = codexFingerprint(h.b);
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp }]);
+      assert.equal(liveFp(h), fp);
+      assert.equal(h.slots.readSlot('b:account').fingerprint, fp);
+      // The row holds the fingerprint and nothing else new: no token.
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp }]);
+    } finally { close(h); }
+  });
+
+  it('a recovered commit records the journaled published fingerprint', async () => {
+    const h = switchHarness();
+    try {
+      const j = recoveryJournal(h);
+      writeFileSync(h.authPath, JSON.stringify(h.b));
+      writeCodexSwitchJournal(j, { journalDir: join(h.root, 'journal') });
+      assert.deepEqual(await h.recover(), { state: 'clear' });
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: j.target.fingerprint }]);
+    } finally { close(h); }
+  });
+
+  it('the published fingerprint differs from a later post-publish observation when Codex rewrites the file', async () => {
+    const h = switchHarness();
+    try {
+      const bPrime = observedDocument('b', 'b-rotated-after-publish');
+      const result = await h.runWith({ hooks: { afterRename: () => { codexWrites(h, bPrime); } } });
+      assert.equal(result.outcome, 'ok');
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b) }]);
+      assert.equal(liveFp(h), codexFingerprint(bPrime));
+      assert.equal(h.store.getCodexSlot('b:account')?.fingerprint, codexFingerprint(bPrime));
+    } finally { close(h); }
+  });
+
+  it('a not-published row records null', async () => {
+    const h = switchHarness(); const mutableFs = require('node:fs') as { renameSync: typeof renameSync }; const original = mutableFs.renameSync;
+    try {
+      mutableFs.renameSync = ((from: Parameters<typeof original>[0], to: Parameters<typeof original>[1]) => {
+        if (String(to) === h.authPath) throw new Error('fixture rename');
+        return original(from, to);
+      }) as typeof original;
+      assert.equal((await h.run()).outcome, 'failed');
+      assert.deepEqual(published(h), [{ outcome: 'failed', publishedFp: null }]);
+    } finally { mutableFs.renameSync = original; close(h); }
+  });
+
+  it('a noop row and a refusal row record null', async () => {
+    const h = switchHarness();
+    try {
+      assert.equal((await h.runWith({}, { target: 'a:account', trigger: 'manual' })).outcome, 'noop');
+      assert.equal((await h.runWith({ attempt: 'refused-attempt' }, { target: 'c:account', trigger: 'manual' })).outcome, 'refused');
+      assert.deepEqual(published(h), [{ outcome: 'noop', publishedFp: null }, { outcome: 'refused', publishedFp: null }]);
+    } finally { close(h); }
+  });
+
+  it('a fence-resolution row records null though it carries the fence\'s published_at (D8)', async () => {
+    const h = switchHarness();
+    try {
+      assert.equal((await h.run()).outcome, 'ok');
+      const switchId = (h.db.prepare('SELECT MAX(id) AS id FROM switch_log').get() as { id: number }).id;
+      const fence: CodexRecoveryFence = { v: 1, switchId, attempt: 'fence-attempt', from: 'a:account', to: 'b:account', publishedAt: 1,
+        reason: 'slot-split', involvedAccounts: ['a:account', 'b:account'], since: 2 };
+      h.store.setRecoveryFence(fence);
+      h.store.commitFenceResolution({ fence, effect: { outcome: 'ok' }, attempt: fence.attempt, now: 3 });
+      assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: codexFingerprint(h.b) }, { outcome: 'ok', publishedFp: null }]);
+    } finally { close(h); }
+  });
+
+  it('an old row, a NULL, malformed or non-text steps_json reads null', () => {
+    const h = switchHarness();
+    try {
+      const insert = h.db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, steps_json, published_at, committed_at)
+        VALUES (1, 'openai-codex', 'a:account', 'b:account', 'manual', 'ok', ?, 1, 1)`);
+      for (const stepsJson of ['{"attempt":"before-cx3","via":"switch"}', null, '{not json', '{"attempt":"x","via":"switch","publishedFp":7}']) insert.run(stepsJson);
+      assert.deepEqual(published(h).map((row) => row.publishedFp), [null, null, null, null]);
+    } finally { close(h); }
   });
 });
