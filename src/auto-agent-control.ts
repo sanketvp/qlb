@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 
 import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import { openStoreConnection, readConfig } from './store';
@@ -114,11 +114,25 @@ export async function waitForAgentReady(
   }
 }
 
-/** Null only when the store or the row is proven missing; any other failure throws. */
-export function readAgentTick(dbPath: string): string | null {
-  try { statSync(dbPath); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+const SQLITE_SIDECARS = ['-wal', '-shm', '-journal'];
+
+function pathExists(path: string): boolean {
+  try { lstatSync(path); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
+  }
+}
+
+/**
+ * Null only when the row is missing, or when the store path (not following a link) and every SQLite
+ * sidecar are proven missing: a dangling link or a leftover sidecar means a store can come back.
+ * Any other failure throws.
+ */
+export function readAgentTick(dbPath: string): string | null {
+  if (!pathExists(dbPath)) {
+    const sidecar = SQLITE_SIDECARS.map((suffix) => `${dbPath}${suffix}`).find(pathExists);
+    if (sidecar === undefined) return null;
+    throw new Error(`${sidecar} exists without its store`);
   }
   const db = openStoreConnection(dbPath, true);
   try { return readConfig(db, AGENT_TICK_KEY); } finally { db.close(); }
