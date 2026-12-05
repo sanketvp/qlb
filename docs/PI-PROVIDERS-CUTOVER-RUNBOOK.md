@@ -60,6 +60,7 @@ Approve these effects before each sitting:
 - **The smoke turn** writes the gate evidence keys `pi.<provider>.lastServedAt` and `pi.<provider>.lastServedFingerprint`. For `xai` and `kimi-coding` the gate may refresh the grant and record a lineage row.
 - **`qlb migrate status`** can set a committed owner file to mode 0600 when the journal says `VALIDATED`.
 - **Each `qlb doctor`** reads Keychain items, which can prompt, and appends a `health_log` row.
+- **`qlb pi signals`** writes nothing to QLB's database. It opens the database QLB is configured with read-only and prints the gate evidence times and the `health_log` count. It never prints a fingerprint or a credential. Like other `qlb` commands, it first loads the plugins in `~/.qlb/plugins`, whose own code is outside that guarantee.
 - **Pi** is down for that provider while you drain sessions and run the sitting.
 
 ## Sitting procedure
@@ -167,12 +168,12 @@ Run one Pi turn as the only Pi process, and check that the QLB gate served it:
 ```sh
 T1=$(node -p 'Date.now()')
 pi -p --no-session --model "$p/$m" "reply with just the word ok"
-sqlite3 -readonly ~/.qlb/qlb.db "select cast(value as integer) > $T1 from config where key = 'pi.$p.lastServedAt'"
+qlb pi signals --provider "$p" --since "$T1" --json | jq -e '.providers[0].servedAfterSince == true'
 ```
 
-Expect `ok`, then `1`. The query reads the default database `~/.qlb/qlb.db`. If QLB uses another database, set by `QLB_DB_PATH`, `--db-path` or `dbPath` in `~/.qlb/config.json`, use that path in this line and in the L4 `health_log` line. For `xai` and `kimi-coding`, Pi's `auth.json` holds only the placeholder. For `openrouter`, the QLB stream drops the key Pi reads from its own Keychain item. So an answer plus the advance shows that `qlb gate` supplied the credential.
+Expect `ok`, then `true`. `true` means the gate recorded `pi.<provider>.lastServedAt` later than `T1`. `qlb pi signals` reads the database every `qlb` command uses: the one set by `QLB_DB_PATH`, `--db-path` or `dbPath` in `~/.qlb/config.json`, otherwise `~/.qlb/qlb.db`. For `xai` and `kimi-coding`, Pi's `auth.json` holds only the placeholder. For `openrouter`, the QLB stream drops the key Pi reads from its own Keychain item. So an answer plus the advance shows that `qlb gate` supplied the credential.
 
-If the query prints `0` or nothing, check whether the gate served but could not write its evidence:
+If the check prints `false` or nothing, check whether the gate served but could not write its evidence:
 
 ```sh
 awk -v t="$T1" -v s="pi:evidence-gap provider=$p at=" 'index($0, s) == 1 && substr($0, length(s) + 1) + 0 > t' ~/.qlb/auto.log | wc -l
@@ -206,7 +207,7 @@ Expect `exit 3`, then `refused-ok`. With no terminal on stdin, stdout or stderr,
 
    Expect `true`. For `xai` and `kimi-coding`, the row `pi:placeholder:<provider>` must be PASS. For `openrouter`, a broken OpenRouter block in Pi's `models.json` shows as the FAIL row `pi:models-json-openrouter`.
 2. Reopen Pi sessions. Until L4 ends, open at most 3 interactive sessions.
-3. Record the sitting result in the T-B plan: the time, each `true`, and the smoke `1`.
+3. Record the sitting result in the T-B plan: the time and each `true`, the smoke check included.
 
 ### Stop rule
 
@@ -358,10 +359,12 @@ After L3, use Pi for one working day with 3 interactive sessions and the footer 
 
    ```sh
    pgrep -x securityd
-   sqlite3 -readonly ~/.qlb/qlb.db "select count(*) from health_log where ts > $T0"
+   qlb pi signals --since "$T0" --json | jq '.healthLog.count'
    log show --start "$S0" --predicate 'process == "securityd"' | grep -c -i -E 'thread|abort|crash'
    find /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports -name 'securityd*.ips' -newermt "$S0"
    ```
+
+   The `qlb pi signals` line prints the number of `health_log` rows written after `T0`, from the database QLB is configured with. Without `--json | jq …` it also shows how many of those rows were PASS, WARN and FAIL. The other lines read macOS, not QLB. `pgrep` and the `securityd` process id show whether `securityd` restarted. `log show` counts the unified-log entries from `securityd` since `S0` that mention a thread, an abort or a crash, and `find` lists any `securityd` crash report written since `S0`. QLB keeps none of these in its own state, so `qlb pi signals` does not report them.
 
 L4 passes when all of these hold:
 

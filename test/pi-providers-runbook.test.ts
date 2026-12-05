@@ -4,16 +4,17 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { parseArgs, prepareCommandArgv } from '../src/app';
+import { runPiSignalsCommand } from '../src/commands/pi-signals';
 import { runUsageProbe } from '../src/commands/usage-probe';
 import { listCheckNames } from '../src/diagnostics';
+import { appendHealthLog } from '../src/health-log';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { createSingleGrantMigration } from '../src/migration';
-import { discoverCommands, resolveCommand } from '../src/registry';
+import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
 import {
   DRILL_PROVIDERS,
@@ -187,6 +188,15 @@ function doctorFilters(source: string, vars: Vars): string[][] {
     .map((words) => words.slice(1, -1));
 }
 
+function piSignals(dbPath: string, words: string[]): unknown {
+  assert.deepEqual(words.slice(0, 3), ['qlb', 'pi', 'signals']);
+  const out: string[] = [];
+  const err: string[] = [];
+  const ctx = { stdout: (line: string) => out.push(line), stderr: (line: string) => err.push(line), config: { dbPath } } as unknown as CommandContext;
+  assert.equal(runPiSignalsCommand(words.slice(3), ctx), 0, err.join('\n'));
+  return JSON.parse(out.join('\n'));
+}
+
 function jq(args: string[], input: unknown): { status: number | null; stdout: string } {
   const result = spawnSync('jq', args, { input: JSON.stringify(input), encoding: 'utf8' });
   assert.equal(result.error, undefined, 'jq must be installed to check the runbook filters');
@@ -257,6 +267,8 @@ const INVENTORY = [
   'qlb migrate status --provider $p --json',
   'qlb pi repair kimi-coding',
   'qlb pi repair xai',
+  'qlb pi signals --provider $p --since $T1 --json',
+  'qlb pi signals --since $T0 --json',
   'qlb usage probe kimi-coding --json --source pi-auth',
 ];
 
@@ -436,7 +448,7 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
   it('the pi repair lines are accepted by the command (not a usage error)', () => {
     const home = cliHome();
     try {
-      for (const words of qlbCommands(text).filter((w) => w[1] === 'pi')) {
+      for (const words of qlbCommands(text).filter((w) => w[1] === 'pi' && w[2] === 'repair')) {
         const result = qlb(home, words.slice(1));
         assert.notEqual(result.status, 2, `${words.join(' ')}: ${result.stderr}`);
         assert.doesNotMatch(result.stderr, /usage:/);
@@ -688,29 +700,37 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
       }
     });
 
-    it('the smoke query sees the gate\'s lastServedAt advance past T1', async () => {
-      const lines = shLines(section('Step 6: Smoke')).filter((line) => line.startsWith('sqlite3 '));
+    it('the smoke check sees the gate\'s lastServedAt advance past T1', async () => {
+      const lines = shLines(section('Step 6: Smoke')).filter((line) => line.startsWith('qlb pi signals '));
       assert.equal(lines.length, 1);
       for (const provider of DRILL_PROVIDERS) {
         fx.close();
         fx = createDrillFixture();
         await cutOver(fx, provider);
         const t1 = String(Date.now() - 1_000);
-        const [words] = shellSegments(lines[0]!, { p: provider, T1: t1 }).map(command);
-        assert.deepEqual(words!.slice(0, 2), ['sqlite3', '-readonly']);
-        const query = (): unknown[] => {
-          const db = new DatabaseSync(fx.dbPath, { readOnly: true });
-          try {
-            return db.prepare(words![3]!).all().map((row) => Object.values(row)[0]);
-          } finally {
-            db.close();
-          }
-        };
-        assert.deepEqual(query(), [], `${provider}: before the turn there is no row`);
+        const [words, check] = shellSegments(lines[0]!, { p: provider, T1: t1 }).map(command);
+        assert.equal(check![0], 'jq');
+        const smoke = () => jq(check!.slice(1), piSignals(fx.dbPath, words!));
+        assert.deepEqual(smoke(), { status: 1, stdout: 'false\n' }, `${provider}: before the turn there is no serve`);
         const served = await gate(fx, provider);
         assert.equal(served.code, 0, served.stderr.join('\n'));
-        assert.deepEqual(query(), [1], provider);
+        assert.deepEqual(smoke(), { status: 0, stdout: 'true\n' }, provider);
+        for (const unknown of [{ providers: [{ servedAfterSince: null }] }, { providers: [] }, {}]) {
+          assert.notEqual(jq(check!.slice(1), unknown).status, 0, `an unknown result fails: ${JSON.stringify(unknown)}`);
+        }
       }
+    });
+
+    it('the L4 count reads only the health_log rows written after T0', () => {
+      const lines = shLines(section('L4: observation day')).filter((line) => line.startsWith('qlb pi signals '));
+      assert.equal(lines.length, 1);
+      const t0 = Date.now() + 60_000;
+      for (const [ts, overall] of [[t0 - 1, 'PASS'], [t0, 'PASS'], [t0 + 1, 'WARN'], [t0 + 2, 'FAIL']] as const) {
+        appendHealthLog(fx.dbPath, { ts, phase: 'cutover', overall, failing: [], deadSlots: [] });
+      }
+      const [words, check] = shellSegments(lines[0]!, { T0: String(t0) }).map(command);
+      assert.equal(check![0], 'jq');
+      assert.equal(jq(check!.slice(1), piSignals(fx.dbPath, words!)).stdout, '2\n');
     });
   });
 
@@ -770,7 +790,7 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
       assert.doesNotMatch(line, /(^|[;&|(]\s*)ps\s/, `no ps listing: ${line}`);
       assert.doesNotMatch(line, /\bpgrep\s+-\w*[al]/, `pgrep prints PIDs only: ${line}`);
       assert.doesNotMatch(line, /\bqlb token\b/, line);
-      if (/\bsqlite3\b/.test(line)) assert.match(line, /\bsqlite3 -readonly /, line);
+      assert.doesNotMatch(line, /\bsqlite3\b/, `QLB state is read through qlb pi signals, which resolves the configured database: ${line}`);
       if (/\bsecurity\b/.test(line)) assert.doesNotMatch(line, /\s-[wg]\b/, `never print a Keychain secret: ${line}`);
       if (/^T\d=/.test(line)) assert.match(line, /^T\d=\$\(node -p 'Date\.now\(\)'\)$/, line);
     }
