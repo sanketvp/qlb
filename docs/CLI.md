@@ -130,6 +130,38 @@ Exit `0` only when every row is `PASS`, `DEFERRED` or `INFO`; exit `1` for `FAIL
 
 Every reader measures the current window: the report, `qlb status --switches|--relogins --window`, `qlb lifecycle status --json`, the drill commands, `qlb retire cswap`'s drill check and the doctor's `lifecycle:*` rows. Generation 0 runs from `cutover_at` to `window_end`. After a remeasure replaces it, generation 1 starts at the replacement time recorded in the config list `cutover.remeasures` and ends at `window_end`. A row or drill fact counts in a window when `start <= ts <= end`, both ends included. A replacement is always recorded after the end of the window it replaces, so no timestamp is in two generations and rows and drill facts of the replaced window never count. The list is unreadable, whichever lifecycle the bad entry belongs to, when any entry is not an object with integer `lifecycleId`, `generation`, `start`, `end` and `replacedAt` and a list of `windowFailing` names, or when any entry's `end` is not 7 or 14 days after its `start`, or its `replacedAt` is not after its `end`. Entries of other lifecycles that pass these checks are then ignored. The window is also invalid when this lifecycle has more than one replacement, a generation out of order, a replaced window that does not start where the one before it was replaced (at `cutover_at` for generation 0), or a current window that is not 7 days long, or 14 days once extended. On an invalid window the report refuses with `window-state-invalid` and exits `3`, before `window-not-ended`; `qlb status --switches|--relogins --window` prints `qlb status: window-state-invalid` and exits `3`; `qlb lifecycle status --json` shows `"window": "unknown"`; the doctor's `lifecycle:*` rows WARN `cutover window is unknown: window-state-invalid`; `qlb auto drill-begin` (with or without `--check`, before any `launchctl` call), `qlb lifecycle drill-done` and the window extension refuse with `window-state-invalid`; `qlb retire cswap` finds no recorded drill (`drill-rows-missing`). `qlb auto drill-abort` still ends an active drill, so the owner can recover, and records that attempt with `generation` null. Each replaced window adds an `INFO` row `history:window-<g>` (group `history`) naming its bounds and failing rows; `INFO` rows never change the outcome. The JSON `lifecycle` object and the text header name the `generation` and its `start`.
 
+### `qlb cutover remeasure --note "<why>" [--json]`
+
+Replaces a cutover window that failed with a new seven-day window, once per lifecycle. The lifecycle stays in `cutover`; `cutover_at`, `release_sha` and the Pi deferral are unchanged. Run it right after `qlb report cutover` fails the ended window (the owner steps are in [R1B-CUTOVER-RUNBOOK.md](R1B-CUTOVER-RUNBOOK.md#re-run-a-failed-window)).
+
+`--note` is required and must not be empty. Without it, or with any other argument, the command prints `usage: qlb cutover remeasure --note "<why>" [--json]` and exits `2` before it opens the store. With `QLB_TEST_MODE=1` and no injected `launchctl`, it exits `3` with `exec-seam-required` and does not open or create the store.
+
+The command takes the retirement mutation lock, then `~/.qlb/locks/drill.lock`, and holds both until its transaction ends. Neither lock waits. While it holds `drill.lock`, a drill command refuses `drill-busy`, so no `drill-begin` can stop the agent between the readiness this command observes and its commit. It refuses with exit `3`, writes nothing and calls no `launchctl` before the readiness wait. The first refusal that applies wins:
+
+| Code | Cause |
+|---|---|
+| `retirement-locked` | Another command holds the retirement mutation lock, or its state cannot be read. |
+| `drill-busy` | A drill command holds `drill.lock`. |
+| `phase=<state>`, `undo-in-progress`, `cutover-begin-in-progress`, `retirement-in-progress` | The lifecycle is not in `cutover`, or the retirement fence is up. |
+| `window-state-invalid` | The [cutover window](#cutover-window) history is invalid. |
+| `drill-active` | A drill has begun and has not ended. |
+| `retirement-journal-present` | `~/.qlb/journal/retire-cswap.json` exists, even as a broken link. |
+| `window-not-ended` | The clock is at or before `window_end`. A replacement must be recorded after the window it replaces. |
+| `replacement-used` | The current window is already generation 1. |
+| `last-outcome-missing` | `report.lastOutcome` does not name this lifecycle, the current generation and its `window_end`. Run `qlb report cutover` after the window ends. |
+| `last-outcome-not-fail` | The last report of this window did not end `FAIL`. |
+| `last-outcome-receipt-only` | That report failed only receipt rows, such as the doctor row. A new window would not change them. |
+| `agent-not-ready` | See below. JSON adds `"state"`. |
+
+After those checks the command waits up to 180 seconds for the running agent to tick, as [`qlb auto ready`](#qlb-auto-ready) does, but it does not bootstrap the agent. A state other than `ready` refuses `agent-not-ready` with that state. It then runs `launchctl print` once more: `unloaded` or `probe-failed` refuses with that state, and a pid other than the ready one refuses with state `pid-changed`. Last, one transaction re-reads every check above. It also reads `auto.agentTick` again and requires the pid that made the agent ready and a `seq` no lower than the one it confirmed; otherwise it refuses `agent-not-ready` with state `tick-changed`. A tick's date is not compared, so a clock step cannot fail or pass this check. The same transaction:
+
+- appends the replaced window to `cutover.remeasures` as `{"lifecycleId","generation","start","end","extendedAt","drillBeganAt","drillDoneAt","outcome":"FAIL","windowFailing","replacedAt","note"}`, with the note redacted;
+- sets `window_end` to the replacement time plus 7 days and clears `extended_at`, `drill_began_at` and `drill_done_at`;
+- clears the receipt (`report.receiptAt`, `report.receiptHealthLogId`, `report.receiptDeferred`);
+- raises `cutover.rowFloor` to the replacement time, so no row a writer dated earlier lands in the new window.
+
+If any write fails, the transaction rolls back and the command prints the error and exits `1`. On success it prints `{"ok":true,"generation":1,"window":{"generation","start","end","extendedAt"},"replaced":{…},"agent":{…}}` (`--json`) or `cutover remeasured: generation 1 from <ISO time> to <ISO time>; window 0 replaced`, and exits `0`. There is no command that undoes a remeasure. Until the new window ends, `qlb report cutover` refuses `window-not-ended`.
+
 ## `qlb auto`
 
 Run QLB's Anthropic autoswitch loop. `--once` performs one live tick; `--dry-run` makes a decision without mutating state or switching credentials. The normal loop refuses to run while an active lifecycle drill is in progress.
@@ -191,7 +223,7 @@ When the 180 seconds run out, the command reports the last state it observed. Wi
 
 ## Fire drill commands
 
-`qlb auto drill-begin`, `qlb auto drill-abort` and `qlb lifecycle drill-done` start and end the cutover fire drill. Each holds `~/.qlb/locks/drill.lock` while it runs. When another drill command holds that lock, the command exits `3` with `drill-busy` at once, without calling `launchctl` or writing anything. Under the retirement fence each exits `3` with `retirement-in-progress`, also without calling `launchctl`. With `QLB_TEST_MODE=1` and no injected `launchctl`, each exits `3` with `exec-seam-required` and writes nothing.
+`qlb auto drill-begin`, `qlb auto drill-abort` and `qlb lifecycle drill-done` start and end the cutover fire drill. Each holds `~/.qlb/locks/drill.lock` while it runs. When another drill command or a [`qlb cutover remeasure`](#qlb-cutover-remeasure---note-why---json) holds that lock, the command exits `3` with `drill-busy` at once, without calling `launchctl` or writing anything. Under the retirement fence each exits `3` with `retirement-in-progress`, also without calling `launchctl`. With `QLB_TEST_MODE=1` and no injected `launchctl`, each exits `3` with `exec-seam-required` and writes nothing.
 
 Each command ends by reporting the automatic agent's state, with the states and readiness rule of [`qlb auto ready`](#qlb-auto-ready). The command reads the start record just before its own `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.modus.qlb-auto.plist`, so a tick the old agent wrote earlier never counts. The exit status of `launchctl bootstrap` is ignored; only the agent's state decides. `agent-not-ready` means the agent did not become `ready` within 180 seconds; the JSON `agent` object names the state it reached: `loaded-unconfirmed`, `unloaded` or `probe-failed`.
 
