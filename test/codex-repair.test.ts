@@ -405,7 +405,7 @@ describe('qlb codex repair never reinstalls a login QLB already moved past (SAN-
     });
   }
 
-  it('admits a new login no lineage or spend row knows, then still refuses a spent token a restore cut off from the head', async () => {
+  it('admits a new login no lineage or spend row knows, then still refuses the logins a restore cut off from the head', async () => {
     const h = harness();
     try {
       await rotateTwice(h);
@@ -415,10 +415,12 @@ describe('qlb codex repair never reinstalls a login QLB already moved past (SAN-
       damage(h, undefined);
       // F's spend row is pruned and F is no ancestor of the new head; only its edge F→G proves it spent.
       await assertRefusedUnchanged(h, 'head', 'F after a restore to a new login');
+      // H, the head the restore replaced, has no outgoing edge and no spend row; the lineage still records it.
+      await assertRefusedUnchanged(h, 'h', 'the replaced head H after a restore to a new login');
     } finally { h.close(); }
   });
 
-  it('refuses a token whose send is held even with no lineage edge, and restores the head while its own send is held', async () => {
+  it('refuses a held token with no outgoing edge, and restores the head while its own send is held', async () => {
     const h = harness();
     try {
       await rotateTwice(h);
