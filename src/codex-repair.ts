@@ -61,17 +61,17 @@ export function readCodexSlotRow(db: DatabaseSync, slotId: string): CodexSlotRow
 }
 
 /**
- * SAN-322. The store proves QLB moved past `fingerprint`: a recorded lineage
- * edge or the row's `:prev` leaves it (so every ancestor of the head, and a
- * token an earlier restore cut off from it), or its send is still held. An
- * unknown fingerprint, such as a fresh `codex login`, is not superseded.
+ * SAN-322. The store proves QLB moved past `fingerprint`, which is not the
+ * head: this slot's lineage records it (every ancestor of the head, a spent
+ * token or replaced head an earlier restore cut off from it), the row's
+ * `:prev` names it, or its send is still held. A fresh `codex login` is never
+ * recorded, so it is not superseded.
  */
 export function codexLoginSuperseded(db: DatabaseSync, slotId: string, fingerprint: string): boolean {
-  const edge = db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND from_fp = ?
-      AND to_fp IS NOT NULL AND to_fp <> from_fp
+  const recorded = db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND ? IN (from_fp, to_fp)
     UNION ALL SELECT 1 FROM codex_slots WHERE account_id = ? AND prev_fingerprint = ? AND archived_at IS NULL
     LIMIT 1`).get(PROVIDER, slotId, fingerprint, slotId, fingerprint);
-  if (edge !== undefined) return true;
+  if (recorded !== undefined) return true;
   const spend = db.prepare('SELECT 1 FROM config WHERE key = ?');
   return codexSpendHeld((key) => spend.get(key), slotId, fingerprint);
 }

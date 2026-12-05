@@ -46,7 +46,8 @@ structure State where
   prevItem : Nat
   /-- `slot-restore` rows in `lineage_log` for S. -/
   audit : Nat
-  /-- Fingerprints a recorded lineage edge leaves or whose send is held; repair writes neither. -/
+  /-- Fingerprints the slot's lineage records or whose send is held. Repair's own `slot-restore` row
+    records the login it installs, which is then the head; the model leaves this list unchanged. -/
   spent : List Nat
   deriving Repr, DecidableEq
 
