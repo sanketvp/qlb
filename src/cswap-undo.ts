@@ -271,17 +271,22 @@ async function optionalCswapCredential(
 }
 
 /**
- * C-swap names a fallback by number and email. An imported slot's number is its
- * own C-swap number, so every fallback there is its own; a qlb-add slot's number
- * may still hold another account's fallback, so only `exactEmail`'s file is its own.
+ * C-swap opens a fallback by number and email. An imported slot's number is its
+ * own C-swap number, so every fallback there is its own. A qlb-add slot owns only
+ * the path C-swap opens for it, which a case-insensitive volume resolves to a case
+ * variant too; another account's fallback at that number stays.
  */
 function encryptedCredentials(
   listCredentials: (path: string) => string[],
   backupDir: string,
   accountNumber: number,
-  exactEmail: string | null,
+  qlbAddEmail: string | null,
 ): string[] {
   const directory = join(backupDir, 'credentials');
+  if (qlbAddEmail !== null) {
+    const path = join(directory, `.creds-${accountNumber}-${qlbAddEmail}.enc`);
+    return existsSync(path) ? [path] : [];
+  }
   let names: string[];
   try {
     names = listCredentials(directory);
@@ -295,7 +300,7 @@ function encryptedCredentials(
       // Names from a directory are untrusted input. Do not turn a terminal
       // escape/control character into either output or a deletion path.
       if (/[\x00-\x1f\x7f]/.test(name)) throw new Error('C-swap encrypted credential name is invalid');
-      return exactEmail === null ? name.startsWith(prefix) && name.endsWith('.enc') : name === `${prefix}${exactEmail}.enc`;
+      return name.startsWith(prefix) && name.endsWith('.enc');
     })
     .sort()
     .map((name) => join(directory, name));
@@ -460,6 +465,9 @@ export interface HandBackResult {
 async function writeSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPlan): Promise<boolean> {
   const current = await sourceCredential(deps, slot.accountId);
   const destination = await optionalCswapCredential(deps.keychain, slot.item);
+  // C-swap's own add takes no lock, and an account it adds at this number with
+  // this email takes every name below. Check again after the reads, before any write.
+  if (slot.source === 'qlb-add') await refuseQlbAddConflict(deps, slot);
   let sameLineage = false;
   if (destination !== null) {
     try { sameLineage = credentialLineage(destination, slot.accountNumber) === credentialLineage(current, slot.accountNumber); } catch { /* replace malformed destination */ }
@@ -479,12 +487,18 @@ export function refuseConflict(
   return state;
 }
 
+async function refuseQlbAddConflict(
+  deps: ExecuteHandBackDependencies,
+  slot: QlbAddSlotPlan,
+): Promise<{ config: CswapArtifactState; member: CswapArtifactState }> {
+  return {
+    config: refuseConflict(slot, 'qlb-add-config-conflict', await deps.qlbAddArtifacts.configState(slot)),
+    member: refuseConflict(slot, 'sequence-member-conflict', await deps.qlbAddArtifacts.memberState(slot)),
+  };
+}
+
 async function refuseQlbAddConflicts(deps: ExecuteHandBackDependencies, plan: HandBackPlan): Promise<void> {
-  for (const slot of plan.slots) {
-    if (slot.source !== 'qlb-add') continue;
-    refuseConflict(slot, 'qlb-add-config-conflict', await deps.qlbAddArtifacts.configState(slot));
-    refuseConflict(slot, 'sequence-member-conflict', await deps.qlbAddArtifacts.memberState(slot));
-  }
+  for (const slot of plan.slots) if (slot.source === 'qlb-add') await refuseQlbAddConflict(deps, slot);
 }
 
 async function exportSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPlan): Promise<boolean> {
@@ -500,15 +514,15 @@ async function exportSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotP
 
 async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan): Promise<void> {
   for (const slot of plan.slots) {
+    if (slot.source === 'qlb-add') {
+      const { config, member } = await refuseQlbAddConflict(deps, slot);
+      if (config !== 'match' || member !== 'match') throw new CswapUndoVerificationError(slot.accountNumber);
+    }
     const expected = await sourceCredential(deps, slot.accountId);
     const actual = deps.readBack
       ? await deps.readBack(slot)
       : await optionalCswapCredential(deps.keychain, slot.item);
     if (actual === null || credentialLineage(actual, slot.accountNumber) !== credentialLineage(expected, slot.accountNumber)) {
-      throw new CswapUndoVerificationError(slot.accountNumber);
-    }
-    if (slot.source === 'qlb-add' && (await deps.qlbAddArtifacts.configState(slot) !== 'match'
-      || await deps.qlbAddArtifacts.memberState(slot) !== 'match')) {
       throw new CswapUndoVerificationError(slot.accountNumber);
     }
   }

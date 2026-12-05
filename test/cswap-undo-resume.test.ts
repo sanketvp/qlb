@@ -340,7 +340,7 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
     } finally { close(f); }
   });
 
-  it('a member conflict that lands after the check leaves a partial that resume names and a repair completes', async () => {
+  it('a member conflict that lands after the check refuses before the slot\'s first write, and resume names it until a repair completes', async () => {
     const f = fixture({ active: 'qlb-add' });
     try {
       const refusal = {
@@ -350,9 +350,9 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
       assert.equal(await undo(f, { resyncActive: async () => writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; }) }), 3, f.output.join('\n'));
       assert.deepEqual(lastJson(f), refusal);
       assert.equal(lifecycleState(f), 'undoing');
-      assert.equal(await f.keychain.get('claude-swap', Q_ITEM), current(Q));
+      assert.equal(f.keychain.cswapWrites(), 0);
+      assert.equal(fileOrNull(configPath(f)), null);
 
-      f.keychain.writes.length = 0;
       assert.equal(await resume(f), 3, f.output.join('\n'));
       assert.deepEqual(lastJson(f), refusal);
       assert.equal(await run(f, ['--resume']), 3);
@@ -363,7 +363,7 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
 
       writeSequence(f, (s) => { delete s.accounts['2']; });
       assert.equal(await resume(f), 0, f.output.join('\n'));
-      assert.deepEqual(qEntry(lastJson(f)).writes, ['member']);
+      assert.deepEqual(qEntry(lastJson(f)).writes, ['keychain', 'config', 'member']);
       await assertHandedBack(f);
     } finally { close(f); }
   });
@@ -668,10 +668,10 @@ describe('undo cswap: a qlb-add hand-back touches only its own C-swap data (T5b,
     writeFileSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`), Buffer.from(credentialWithRefresh(Q.accountId, 'refresh-q-stale')).toString('base64'));
   }
 
-  const lateConflict = (f: Fixture) => ({
-    dryRun: false, refused: 'sequence-member-conflict', slots: [{ accountNumber: Q.number, email: Q.email }],
-    conflictPath: f.sequencePath, nextStep: 'qlb undo cswap --resume',
+  const lateConflict = (f: Fixture, refused = 'sequence-member-conflict', conflictPath = f.sequencePath) => ({
+    dryRun: false, refused, slots: [{ accountNumber: Q.number, email: Q.email }], conflictPath, nextStep: 'qlb undo cswap --resume',
   });
+  const lateConfigConflict = (f: Fixture) => lateConflict(f, 'qlb-add-config-conflict', configPath(f));
 
   it('an account with the same email taking the active qlb-add slot during the active resync keeps its C-swap item, fallback and config', async () => {
     const f = fixture({ active: 'qlb-add' });
@@ -679,7 +679,7 @@ describe('undo cswap: a qlb-add hand-back touches only its own C-swap data (T5b,
       seedHandedBackQ(f);
       let takeover: Awaited<ReturnType<typeof cswapAddsSameEmailAccountAtTwo>> | undefined;
       assert.equal(await undo(f, { resyncActive: async () => { takeover = await cswapAddsSameEmailAccountAtTwo(f); } }), 3, f.output.join('\n'));
-      assert.deepEqual(lastJson(f), lateConflict(f));
+      assert.deepEqual(lastJson(f), lateConfigConflict(f));
       await takeover!.assertUntouched();
       assert.equal(sequenceOf(f).activeAccountNumber, A.number);
     } finally { close(f); }
@@ -698,8 +698,22 @@ describe('undo cswap: a qlb-add hand-back touches only its own C-swap data (T5b,
         return get(service, account);
       };
       assert.equal(await undo(f), 3, f.output.join('\n'));
-      assert.deepEqual(lastJson(f), lateConflict(f));
+      assert.deepEqual(lastJson(f), lateConfigConflict(f));
       await takeover!.assertUntouched();
+    } finally { close(f); }
+  });
+
+  it('the active qlb-add member replaced after its export, before C-swap\'s active number moves, refuses without moving it', async () => {
+    const f = fixture({ active: 'qlb-add' });
+    try {
+      seedHandedBackQ(f);
+      const deleteEnc = (path: string) => {
+        rmSync(path, { force: true });
+        writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; });
+      };
+      assert.equal(await undo(f, { deleteEnc }), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), lateConflict(f));
+      assert.equal(sequenceOf(f).activeAccountNumber, A.number);
     } finally { close(f); }
   });
 

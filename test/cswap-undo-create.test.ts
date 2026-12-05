@@ -332,26 +332,28 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
     } finally { close(f); }
   });
 
-  it('verification fails when one artifact is missing or changes after the export, for a create and for a noop', async () => {
+  it('verification fails when an artifact goes missing after the export, and a changed one refuses with its repair step, for a create and for a noop', async () => {
     const otherConfig = JSON.stringify({ oauthAccount: { accountUuid: 'account-z', emailAddress: Q.email } });
     const otherMember = { ...Q_MEMBER, uuid: 'account-z' };
     const staleEnc = Buffer.from(credentialWithRefresh(Q.accountId, 'refresh-stale')).toString('base64');
-    const cases: Array<{ name: string; writes: QlbAddArtifact[]; missing: Artifact[]; then?: (f: Fixture) => void }> = [
+    const config = { refused: 'qlb-add-config-conflict', path: (f: Fixture) => configPath(f) };
+    const member = { refused: 'sequence-member-conflict', path: (f: Fixture) => f.sequencePath };
+    const cases: Array<{ name: string; writes: QlbAddArtifact[]; missing: Artifact[]; then?: (f: Fixture) => void; conflict?: typeof config }> = [
       { name: 'create, config missing', writes: ['member'], missing: ['config', 'member'] },
       { name: 'create, member missing', writes: ['config'], missing: ['config', 'member'] },
-      { name: 'create, config differs', writes: ['member'], missing: ['member'], then: (f) => writeFileSync(configPath(f), otherConfig) },
-      { name: 'create, member differs', writes: ['config'], missing: ['config'], then: (f) => writeSequence(f, (s) => { s.accounts['2'] = otherMember; }) },
+      { name: 'create, config differs', writes: ['member'], missing: ['member'], then: (f) => writeFileSync(configPath(f), otherConfig), conflict: config },
+      { name: 'create, member differs', writes: ['config'], missing: ['config'], then: (f) => writeSequence(f, (s) => { s.accounts['2'] = otherMember; }), conflict: member },
       { name: 'create, stale encrypted credential', writes: ['config', 'member'], missing: ['config', 'member'],
         then: (f) => writeFileSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`), staleEnc) },
       { name: 'noop, config missing', writes: [], missing: ['config'] },
       { name: 'noop, member missing', writes: [], missing: ['member'] },
       { name: 'noop, member not in sequence', writes: [], missing: [], then: (f) => writeSequence(f, (s) => { s.sequence = [A.number, C.number]; }) },
-      { name: 'noop, config differs', writes: [], missing: [], then: (f) => writeFileSync(configPath(f), otherConfig) },
-      { name: 'noop, member differs', writes: [], missing: [], then: (f) => writeSequence(f, (s) => { s.accounts['2'] = otherMember; }) },
+      { name: 'noop, config differs', writes: [], missing: [], then: (f) => writeFileSync(configPath(f), otherConfig), conflict: config },
+      { name: 'noop, member differs', writes: [], missing: [], then: (f) => writeSequence(f, (s) => { s.accounts['2'] = otherMember; }), conflict: member },
       { name: 'noop, config email differs', writes: [], missing: [],
-        then: (f) => writeFileSync(configPath(f), JSON.stringify({ oauthAccount: { ...Q_OAUTH, emailAddress: 'z@example.test' } })) },
+        then: (f) => writeFileSync(configPath(f), JSON.stringify({ oauthAccount: { ...Q_OAUTH, emailAddress: 'z@example.test' } })), conflict: config },
       { name: 'noop, member organization differs', writes: [], missing: [],
-        then: (f) => writeSequence(f, (s) => { s.accounts['2'] = { ...Q_MEMBER, organizationUuid: 'org-z' }; }) },
+        then: (f) => writeSequence(f, (s) => { s.accounts['2'] = { ...Q_MEMBER, organizationUuid: 'org-z' }; }), conflict: member },
       { name: 'noop, stale encrypted credential', writes: [], missing: [],
         then: (f) => writeFileSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`), staleEnc) },
     ];
@@ -362,8 +364,15 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
         assert.equal(await resume(f, {
           plan: async () => planWith(f, qlbAdd(testCase.writes)),
           resyncActive: async () => testCase.then?.(f),
-        }), 1, `${testCase.name}: ${f.output.join('\n')}`);
-        assert.equal(f.output.at(-1), 'ERR:qlb undo cswap: verification failed for slot 2', testCase.name);
+        }), testCase.conflict ? 3 : 1, `${testCase.name}: ${f.output.join('\n')}`);
+        if (testCase.conflict) {
+          assert.deepEqual(JSON.parse(f.output.at(-1)!), {
+            dryRun: false, refused: testCase.conflict.refused, slots: [{ accountNumber: Q.number, email: Q.email }],
+            conflictPath: testCase.conflict.path(f), nextStep: 'qlb undo cswap --resume',
+          }, testCase.name);
+        } else {
+          assert.equal(f.output.at(-1), 'ERR:qlb undo cswap: verification failed for slot 2', testCase.name);
+        }
         assert.equal(lifecycleState(f), 'undoing', testCase.name);
       } finally { close(f); }
     }
