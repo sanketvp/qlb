@@ -268,16 +268,6 @@ const owned: Build = async (fx, provider) => {
   await cutOver(fx, provider);
   return statusJson(fx.migration(provider));
 };
-const scenarios = (branch: RollbackScenario['branch']): Build[] => ROLLBACK_SCENARIOS
-  .filter((scenario) => scenario.branch === branch)
-  .map((scenario): Build => async (fx, provider) => {
-    assert.equal(provider, scenario.provider);
-    return scenario.run(fx);
-  });
-const forScenarios = (branch: RollbackScenario['branch']): DrillProvider[] => ROLLBACK_SCENARIOS
-  .filter((scenario) => scenario.branch === branch)
-  .map((scenario) => scenario.provider);
-
 interface StatusCheck {
   heading: string;
   cases: Array<{ provider: DrillProvider; build: Build; pass: boolean; name: string }>;
@@ -285,8 +275,9 @@ interface StatusCheck {
 
 const each = (build: Build, pass: boolean, name: string, providers: readonly DrillProvider[] = DRILL_PROVIDERS) =>
   providers.map((provider) => ({ provider, build, pass, name }));
-const branch = (name: RollbackScenario['branch'], pass: boolean) =>
-  scenarios(name).map((build, index) => ({ provider: forScenarios(name)[index]!, build, pass, name }));
+const branch = (name: RollbackScenario['branch'], pass: boolean) => ROLLBACK_SCENARIOS
+  .filter((scenario) => scenario.branch === name)
+  .map((scenario) => ({ provider: scenario.provider, build: (fx: DrillFixture) => scenario.run(fx), pass, name }));
 
 const STATUS_CHECKS: StatusCheck[] = [
   {
