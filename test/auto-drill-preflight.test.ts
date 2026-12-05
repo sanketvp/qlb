@@ -1,8 +1,8 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
@@ -13,6 +13,7 @@ import { readClaudeSlots, SqliteClaudeSlotRepository, type ClaudeSlot, type Clau
 import { targetOauthAccount, type ClaudeSwitchResult } from '../src/cc-switch';
 import { CLAUDE_LOGIN_EXPIRED_KEY } from '../src/claude-login-expiry';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
+import { productionTryAcquireLock } from '../src/cswap-agent';
 import { defaultConfig } from '../src/config';
 import { beginCutover, phase, transition } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
@@ -463,6 +464,141 @@ describe('qlb auto drill-begin failover preflight (T2c)', () => {
     try {
       assert.equal(await runAutoCommand(['drill-begin', '--check', '--bogus'], f.ctx, f.deps()), 2);
       assert.deepEqual(f.stderr, ['usage: qlb auto drill-begin [--check] [--json]']);
+    } finally { f.cleanup(); }
+  });
+});
+
+/** The store file as the OS sees it: permission bits, journal mode, schema version and every byte. */
+function storeState(dbPath: string): { mode: number; journal: string; version: number; bytes: string; wal: boolean } {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  let journal: string;
+  let version: number;
+  try {
+    journal = (db.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode;
+    version = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  } finally { db.close(); }
+  return { mode: statSync(dbPath).mode & 0o777, journal, version, bytes: readFileSync(dbPath).toString('base64'), wal: existsSync(`${dbPath}-wal`) };
+}
+
+/** Leave the fixture store in rollback-journal mode with group-readable bits, as an older release could. */
+function asOlderStore(f: Fixture): void {
+  const db = new DatabaseSync(f.dbPath);
+  try { db.exec('PRAGMA journal_mode = DELETE'); } finally { db.close(); }
+  chmodSync(f.dbPath, 0o644);
+}
+
+/** One injected tick whose real poll of a due peer gets `peerStatus` from Anthropic. */
+async function injectedTickWithPeerStatus(f: Fixture, store: Store, nowMs: number, peerStatus: number): Promise<{ kind: string; reason: string }> {
+  const slots = { ...f.slots(store), readSlot: async () => ({ credential: JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-token', expiresAt: nowMs + DAY } }) }) } as unknown as ClaudeSlots;
+  await pollAnthropic({
+    store, slots, now: () => Math.floor(nowMs / 1000), models: ['all'], injectUsage5xx: true,
+    fetchActiveDeps: { live: {} }, resyncDeps: {}, consumeDeps: {}, getUsage: async () => ({ status: peerStatus, body: '' }),
+  } as unknown as AnthropicPollDeps);
+  const tick = await anthropicTick({
+    store, slots, now: () => nowMs, models: ['all'], activeUsageUnknown: true, injected: true,
+    makeSwitchDeps: async () => ({}) as never,
+    switchClaude: async (_deps, input) => ({ outcome: 'ok', to: input.to }) as ClaudeSwitchResult,
+  });
+  const decision = tick.decision;
+  return { kind: decision.kind, reason: decision.kind === 'parked' ? 'parked' : decision.reason };
+}
+
+describe('qlb auto drill-begin --check and forecast hardening (SAN-320)', () => {
+  it('--check on a rollback-journal, 0644 store leaves its mode, journal mode, schema version and bytes unchanged', async () => {
+    const f = fixture();
+    try {
+      asOlderStore(f);
+      const before = storeState(f.dbPath);
+      assert.deepEqual({ mode: before.mode, journal: before.journal }, { mode: 0o644, journal: 'delete' });
+      const checked = await check(f, false);
+      assert.equal(checked.code, 0, JSON.stringify(checked.json));
+      assert.deepEqual(storeState(f.dbPath), before);
+    } finally { f.cleanup(); }
+  });
+
+  it('--check on a store that needs a migration refuses schema-migration-required and leaves it unchanged', async () => {
+    const f = fixture();
+    try {
+      const db = new DatabaseSync(f.dbPath);
+      try { db.exec(`PRAGMA user_version = ${storeState(f.dbPath).version - 1}`); } finally { db.close(); }
+      asOlderStore(f);
+      const before = storeState(f.dbPath);
+      const checked = await check(f, false);
+      assert.deepEqual({ code: checked.code, json: checked.json }, { code: 3, json: { ok: false, code: 'schema-migration-required' } });
+      assert.deepEqual(storeState(f.dbPath), before);
+    } finally { f.cleanup(); }
+  });
+
+  it('a drill-begin refused by its precheck removes the drill.lock it created', async () => {
+    const f = fixture([{ id: 'c1' }]);
+    try {
+      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock: productionTryAcquireLock });
+      assert.equal(code, 3);
+      assert.equal(JSON.parse(f.stdout.at(-1)!).reason, 'no-comparison');
+      assert.equal(existsSync(drillLockPath(f.ctx.home)), false);
+    } finally { f.cleanup(); }
+  });
+
+  it('a drill-begin refused after the bootout removes the drill.lock it created', async () => {
+    const f = fixture();
+    try {
+      f.launchd.onBootout = () => sql(f.dbPath, "UPDATE claude_slots SET dead = 1 WHERE account_id = 'c1'");
+      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock: productionTryAcquireLock });
+      assert.equal(code, 3, f.stderr.join('\n'));
+      assert.equal(JSON.parse(f.stdout.at(-1)!).reason, 'no-candidates');
+      assert.equal(existsSync(drillLockPath(f.ctx.home)), false);
+    } finally { f.cleanup(); }
+  });
+
+  it('a refused drill-begin keeps a drill.lock that existed before it ran', async () => {
+    const f = fixture([{ id: 'c1' }]);
+    try {
+      mkdirSync(dirname(drillLockPath(f.ctx.home)), { recursive: true });
+      writeFileSync(drillLockPath(f.ctx.home), '');
+      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock: productionTryAcquireLock });
+      assert.equal(code, 3);
+      assert.equal(existsSync(drillLockPath(f.ctx.home)), true);
+    } finally { f.cleanup(); }
+  });
+
+  it('a target that holds at both ends of the window but changes inside it refuses target-changes', async () => {
+    const f = fixture([{ id: 'c1' }, { id: 'c2', pct: 30 }]);
+    try {
+      withStore(f, (store) => {
+        for (const [label, usedPct, resetIn] of [['5h', 60, 30 * SECOND], ['7d', 10, 90 * SECOND]] as const) {
+          store.upsertSnapshot('c1', label, { usedPct, fetchedAt: WALL0 - MINUTE, source: 'provider-poll', confidence: 'authoritative', resetAt: WALL0 + resetIn });
+        }
+      });
+      await assertRefused(f, 'a', 'target-changes');
+    } finally { f.cleanup(); }
+  });
+
+  it('the only fresh peer is due, so a real injected tick polls it: a 500 there leaves no-comparison, and the forecast refuses', async () => {
+    const onlyPeerDue = (): Fixture => {
+      const f = fixture([{ id: 'c1', pct: 10 }]);
+      withStore(f, (store) => store.writeUsagePollPlans('anthropic', { c1: { nextDueAt: Math.floor(WALL0 / 1000) - 1, pollIntervalS: 600 } }));
+      return f;
+    };
+    const ticked = onlyPeerDue();
+    try {
+      await withStoreAsync(ticked, async (store) => {
+        const results = [];
+        for (let i = 0; i < 3; i += 1) results.push(await injectedTickWithPeerStatus(ticked, store, WALL0 + i * SECOND, 500));
+        assert.deepEqual(results[2], { kind: 'stay', reason: 'no-comparison' });
+      });
+    } finally { ticked.cleanup(); }
+    const f = onlyPeerDue();
+    try { await assertRefused(f, 'a', 'no-comparison'); } finally { f.cleanup(); }
+  });
+
+  it('a due peer that is not the target does not change the forecast', async () => {
+    const f = fixture([{ id: 'c1', pct: 10 }, { id: 'c2', pct: 40 }]);
+    try {
+      const nowS = Math.floor(WALL0 / 1000);
+      withStore(f, (store) => store.writeUsagePollPlans('anthropic', { c2: { nextDueAt: nowS - 1, pollIntervalS: 600 } }));
+      const checked = await check(f);
+      assert.equal(checked.code, 0, JSON.stringify(checked.json));
+      assert.deepEqual(checked.json.failover, { from: 'a0', to: 'c1', injectionsMax: 3 });
     } finally { f.cleanup(); }
   });
 });
