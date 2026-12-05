@@ -136,11 +136,21 @@ function legacyDocumentChangedDuringConversion(): Error {
   return Object.assign(refusal('owner-file-orphan', 'legacy owner document changed during conversion; roll back'), { next: 'rollback' });
 }
 
+/**
+ * The caller validated this v1 document under its lock before converting it, so one
+ * that is no longer a well-formed v1 document changed during conversion. Rollback,
+ * which leaves a document it cannot read alone, is the step that works.
+ */
 function assertLegacyDocumentClaimsOnly(path: string, provider: string): void {
-  const owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
+  let owner: JsonObject;
+  try {
+    owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
+  } catch {
+    throw legacyDocumentChangedDuringConversion();
+  }
   if (Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
   const providers = legacyOwnerAccountProviders(owner);
-  if (providers === null) throw new PiOwnerLegacyError();
+  if (providers === null) throw legacyDocumentChangedDuringConversion();
   const others = [...new Set(providers.filter((name) => name !== provider))];
   if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
 }

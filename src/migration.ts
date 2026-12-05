@@ -547,6 +547,8 @@ function stageRefusal(message: string, cause?: unknown): Error {
 export const MIGRATE_NEXT_STEPS = ['stage', 'commit', 'rollback', 'resume'] as const;
 export type MigrateNextStep = (typeof MIGRATE_NEXT_STEPS)[number];
 
+const POOL_CUSTOM_OWNER_RACE = 'owner-file-orphan: custom owner document changed during conversion; roll back';
+
 function refusalWithNext(message: string, next: MigrateNextStep, fields: { exitCode?: 3; code?: string } = {}): Error {
   return Object.assign(new Error(message), fields, { next });
 }
@@ -1253,14 +1255,36 @@ export class Migration {
     // Pool migration continues to read its pre-P7b v1 document until P7b8.
     // A shared v2 map is not an Anthropic claim unless it names Anthropic.
     if (this.kind === 'pool') {
-      return hasLegacyPiOwnerEntry(this.ownerFilePath, 'anthropic')
-        || this.ownerEntryPresentAt(this.ownerMapPath);
+      return this.poolLegacyOwnerPresent() || this.ownerEntryPresentAt(this.ownerMapPath);
     }
     return this.ownerEntryPresentAt(this.ownerMapPath) || this.legacySidecarOwned();
   }
 
   private poolLegacyOwnerPresent(): boolean {
-    return this.kind === 'pool' && hasLegacyPiOwnerEntry(this.ownerFilePath, 'anthropic');
+    if (this.kind !== 'pool' || this.poolCustomOwnerDocumentChangedDuringConversion()) return false;
+    try {
+      return hasLegacyPiOwnerEntry(this.ownerFilePath, 'anthropic');
+    } catch (cause) {
+      throw Object.assign(
+        new Error(`${this.poolOwnerUnreadableAdvice()}, then run the same command again`, { cause }),
+        { code: 'owner-file-unreadable', exitCode: 3 },
+      );
+    }
+  }
+
+  private poolOwnerUnreadableAdvice(): string {
+    return `owner-file-unreadable: QLB cannot read ${this.ownerFilePath} as an owner document; fix or remove it`;
+  }
+
+  /** Status reports an owner document the pool commands refuse to read, instead of failing. */
+  private poolOwnerDocumentUnreadable(): boolean {
+    try {
+      this.poolLegacyOwnerPresent();
+      return false;
+    } catch (error) {
+      if (isObjectRecord(error) && error.code === 'owner-file-unreadable') return true;
+      throw error;
+    }
   }
 
   private readPoolAuthForPublication(): Record<string, unknown> {
@@ -1334,7 +1358,7 @@ export class Migration {
   }
 
   private poolLegacyOwnerProviders(): string[] | null {
-    if (!existsSync(this.ownerFilePath)) return null;
+    if (!existsSync(this.ownerFilePath) || this.poolCustomOwnerDocumentChangedDuringConversion()) return null;
     const parsed: unknown = JSON.parse(readFileSync(this.ownerFilePath, 'utf8'));
     if (!isObjectRecord(parsed) || Object.prototype.hasOwnProperty.call(parsed, 'providers')) return null;
     const providers = legacyOwnerAccountProviders(parsed);
@@ -1365,14 +1389,27 @@ export class Migration {
     return others.length > 0 ? `mixed v1 owner document: remove the other providers' entries from ${this.ownerFilePath}, then re-run` : null;
   }
 
+  /**
+   * Beside a published v2 Anthropic claim, a custom owner document that is no longer a
+   * well-formed v1 document changed during conversion. It is not QLB's to read or remove:
+   * the legacy readers skip it, and rollback removes only the v2 claim.
+   */
   private poolCustomOwnerDocumentChangedDuringConversion(): boolean {
-    if (this.ownerFilePath === this.ownerMapPath || !existsSync(this.ownerFilePath)) return false;
+    if (this.kind !== 'pool' || this.ownerFilePath === this.ownerMapPath || !existsSync(this.ownerFilePath)) return false;
+    if (!this.ownerEntryPresentAt(this.ownerMapPath)) return false;
+    let document: unknown;
     try {
-      readPiOwnerProviders(this.ownerFilePath);
-      return true;
+      document = JSON.parse(readFileSync(this.ownerFilePath, 'utf8'));
     } catch {
-      return false;
+      return true;
     }
+    return !isObjectRecord(document)
+      || Object.prototype.hasOwnProperty.call(document, 'providers')
+      || legacyOwnerAccountProviders(document) === null;
+  }
+
+  private poolCustomOwnerDocumentRaceError(): Error {
+    return refusalWithNext(POOL_CUSTOM_OWNER_RACE, 'rollback', { exitCode: 3, code: 'owner-file-orphan' });
   }
 
   /** A placeholder may only be resumed from the current cycle's valid backup. */
@@ -1568,6 +1605,9 @@ export class Migration {
         this.beforeFinalPublicationAdmission?.();
         if (!this.poolPlaceholderPresent() && this.poolNativeEntryChangedSinceStage()) {
           throw this.poolNativeEntryChangedSinceStageError();
+        }
+        if (!this.poolPlaceholderPresent() && this.poolCustomOwnerDocumentChangedDuringConversion()) {
+          throw this.poolCustomOwnerDocumentRaceError();
         }
         const lockedLegacy = this.poolLegacyOwnerPresent();
         const lockedV2 = this.ownerEntryPresentAt(this.ownerMapPath);
@@ -1865,7 +1905,8 @@ export class Migration {
     const row = this.store.getMigration(this.storeName);
     const state = asState(row?.state);
     const detail = parseDetail(row?.detail_json);
-    const ownerPresent = this.ownerEntryPresent();
+    const poolOwnerUnreadable = this.poolOwnerDocumentUnreadable();
+    const ownerPresent = poolOwnerUnreadable ? this.ownerEntryPresentAt(this.ownerMapPath) : this.ownerEntryPresent();
     const ownerStaging = this.claimPathPresent(this.stagingPath());
     const nativePresent =
       this.kind === 'static-key' ? true : existsSync(this.poolFilePath);
@@ -1890,7 +1931,7 @@ export class Migration {
     const staticCredential = this.staticKeychainCoords();
     const singleGrantV2Owner = this.kind === 'single-grant' && this.ownerEntryPresentAt(this.ownerMapPath);
     const poolV2Owner = this.kind === 'pool' && this.ownerEntryPresentAt(this.ownerMapPath);
-    const poolLegacyOwner = this.poolLegacyOwnerPresent();
+    const poolLegacyOwner = !poolOwnerUnreadable && this.poolLegacyOwnerPresent();
     let singleGrantPlaceholder = false;
     let poolPlaceholder = false;
     let poolAuthMalformed = false;
@@ -1931,6 +1972,11 @@ export class Migration {
         : retains
           ? 'continue rollback to NATIVE (owner unlinked; auth.json was never moved)'
           : 'continue rollback to VALIDATED (native restored, owner unlinked)';
+    } else if (poolOwnerUnreadable) {
+      resumeAction = `${this.poolOwnerUnreadableAdvice()}, then re-run`;
+    } else if (poolLegacyRepair !== null) {
+      // Every pool command, rollback included, refuses this document until the owner repairs it.
+      resumeAction = poolLegacyRepair;
     } else if (
       ownerPresent
       && this.kind !== 'static-key'
@@ -1943,10 +1989,8 @@ export class Migration {
       resumeAction = 'owner-file-orphan: v2 Anthropic ownership has no staging file or pool publication journal; remove its Anthropic claim before retrying';
     } else if (poolV2Owner && poolAuthMalformed) {
       resumeAction = 'Pi auth.json is malformed; repair it before resuming';
-    } else if (poolLegacyRepair !== null) {
-      resumeAction = poolLegacyRepair;
-    } else if (poolV2Owner && !poolPlaceholder && this.poolCustomOwnerDocumentChangedDuringConversion()) {
-      resumeAction = 'owner-file-orphan: custom owner document changed during conversion; roll back';
+    } else if (!poolPlaceholder && this.poolCustomOwnerDocumentChangedDuringConversion()) {
+      resumeAction = POOL_CUSTOM_OWNER_RACE;
       next = 'rollback';
     } else if (this.kind === 'pool' && state !== 'NATIVE' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
       // A pre-commit rollback keeps the backup; at NATIVE, Pi's newer login is simply Pi's own.
