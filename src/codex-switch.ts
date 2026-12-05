@@ -93,7 +93,6 @@ export interface CodexSwitchDeps {
   observationBeforeSave?: AttributeLiveDocumentInput['beforeSave'];
   observationBeforeSaveCommit?: AttributeLiveDocumentInput['beforeSaveCommit'];
   list?: () => Promise<CodexProcess[]>;
-  /** C6-23 test seam; production verifies the pid/lstart pair with `ps`. */
   sameProcess?: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<boolean>;
   transport?: CodexConsumeOptions['transport'];
   journalDir?: string;
@@ -922,7 +921,8 @@ function ownerLockRetryAt(options: CodexSwitchJournalOptions): number {
   catch { return (options.now ?? Date.now)() + (options.ownerLockStalenessMs ?? CODEX_SWITCH_JOURNAL_STALENESS_MS); }
 }
 
-async function journalInProgress(journal: CodexSwitchJournal, options: CodexSwitchJournalOptions): Promise<boolean> {
+type CodexSwitchJournalProbeOptions = CodexSwitchJournalOptions & Pick<CodexSwitchDeps, 'sameProcess'>;
+async function journalInProgress(journal: CodexSwitchJournal, options: CodexSwitchJournalProbeOptions): Promise<boolean> {
   return journal.owner.state === 'active'
     && await (options.sameProcess ?? stillTheSameProcess)(journal.owner)
     && !(journal.owner.pid === process.pid && !executingCodexAttempts.has(journal.attemptId));
@@ -934,7 +934,7 @@ export type OrphanedCodexSwitchJournal = { journal: CodexSwitchJournal; held: He
  * Probe under the caller's switch→auth locks; a live active owner wins at any lock age.
  * An orphaned journal is handed to `onOrphaned` while the owner lock is still held.
  */
-export async function probeCodexSwitchJournal<T = undefined>(options: CodexSwitchJournalOptions = {},
+export async function probeCodexSwitchJournal<T = undefined>(options: CodexSwitchJournalProbeOptions = {},
   onOrphaned?: (orphan: OrphanedCodexSwitchJournal) => Promise<T> | T): Promise<CodexSwitchJournalProbe<T>> {
   const initial = readCodexSwitchJournal(options);
   if (initial.state !== 'ok') return initial;
@@ -1091,13 +1091,7 @@ function openSessionsJson(deps: CodexSwitchDeps, sessions: CodexProcess[]): stri
   if (!deps.dbPath) return JSON.stringify(sessions);
   const history = readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir });
   const sets = holderSets(history.rows, history.observations);
-  return JSON.stringify(sessions.map((session) => {
-    const at = Date.parse(`${session.lstart} UTC`);
-    const holderSet = Number.isFinite(at) ? [...new Set(sets.filter((set) =>
-      (set.startsAt === null || at >= set.startsAt) && (set.endsAt === null || at < set.endsAt))
-      .flatMap((set) => set.identities))].sort() : [];
-    return { ...session, holderSet };
-  }));
+  return JSON.stringify(sessions.map((session) => ({ ...session, holderSet: identitiesHeldAt(session, sets) })));
 }
 
 /** C6-20: roll a durable journal forward, but never guess through a fence. */
@@ -1109,7 +1103,7 @@ export async function reconcileCodexRecoveryLocked(
   const slots = deps.slots;
   const keychain = deps.keychain;
   const list = deps.list;
-  const options: CodexSwitchJournalOptions = { ...deps.journalOptions, journalDir: deps.journalDir, now: deps.now };
+  const options: CodexSwitchJournalProbeOptions = { ...deps.journalOptions, journalDir: deps.journalDir, now: deps.now, sameProcess: deps.sameProcess };
   const fenced = (reason: string, accounts: Set<string> | '*', retryAt?: number, message = codexRecoveryFenceMessage(reason)) => ({
     state: 'fenced' as const, reason, accounts, message,
     ...(retryAt === undefined ? {} : { retryAt }),
@@ -1663,9 +1657,6 @@ export interface CodexOldAccountSession {
 
 function identitiesHeldAt(process: CodexProcess, sets: ReturnType<typeof holderSets>): string[] {
   const startedAt = Date.parse(`${process.lstart} UTC`);
-  // An unparseable start time is conservatively ambiguous, just as renewers()
-  // treats it: do not suppress an old-account warning merely because the clock
-  // evidence cannot locate the process in a single holder interval.
   const applicable = Number.isFinite(startedAt)
     ? sets.filter((set) => (set.startsAt === null || startedAt >= set.startsAt)
       && (set.endsAt === null || startedAt < set.endsAt))
