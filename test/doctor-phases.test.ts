@@ -16,6 +16,7 @@ import { defaultConfig } from '../src/config';
 import { doctorQlb, s64DoctorVerdict } from '../src/diagnostics';
 import { sweepStrayTemps } from '../src/fsutil';
 import { LIFECYCLE_STATES } from '../src/checks/lifecycle-phase';
+import { credentialWithRefresh } from '../test-support/claude-fixtures';
 import { LinuxEncryptedFileBackend, MacosKeychainBackend, markFakeExecutor } from '../src/credential-backends';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { openStore } from '../src/store';
@@ -1003,5 +1004,37 @@ describe('doctor lifecycle phase fixtures (HP-H3-11)', () => {
     assert.equal(level(retired, 'cswap:agent'), 'PASS');
     assert.equal(level(retired, 'cswap:processes'), 'PASS');
     assert.equal(retired.s64.overall, 'PASS');
+  });
+
+  it('undo:lineage-match reads the configured C-swap sequence path and its folder', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-doctor-undo-sequence-'));
+    const backup = join(home, 'cswap-backup');
+    const config = { ...defaultConfig(home), cswapSequencePath: join(backup, 'custom-sequence.json') };
+    openStore(config.dbPath).close();
+    const db = new DatabaseSync(config.dbPath);
+    try {
+      db.prepare("INSERT INTO lifecycle (state, began_at, undo_began_at) VALUES ('rolled-back', ?, ?)").run(NOW, NOW);
+      db.prepare(`INSERT INTO claude_slots (account_id, slot_num, email, config_json, added_at, source)
+        VALUES ('account-a', 1, 'a@example.test', '{}', ?, 'cswap-import')`).run(NOW);
+      db.prepare("INSERT INTO active_login (provider, account_id, since, set_by) VALUES ('anthropic', 'account-a', 1, 'test')").run();
+    } finally {
+      db.close();
+    }
+    mkdirSync(join(backup, 'credentials'), { recursive: true });
+    writeFileSync(join(backup, 'credentials', '.creds-1-a@example.test.enc'), 'stale');
+    const report = await withTestQlbHome(home, () => doctorQlb(config, {
+      command: () => '',
+      hostCommand: () => '',
+      hostPlatform: 'linux',
+      hostShell: undefined,
+      hostShellExists: () => false,
+      keychain: keychain(['account-a', credentialWithRefresh('account-a', 'refresh-a')]),
+      now: () => NOW,
+      piProcessList: () => '',
+      cswapProcesses: () => [],
+      cswapAgentStatus: () => 'not-loaded',
+    }));
+    const row = report.checks.find((check) => check.name === 'undo:lineage-match');
+    assert.deepEqual({ level: row?.level, message: row?.message }, { level: 'FAIL', message: 'slot 1: encrypted credential remains' });
   });
 });
