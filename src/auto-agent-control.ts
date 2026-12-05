@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 
 import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import type { CswapLockRelease } from './cswap-agent';
@@ -28,7 +29,7 @@ export type AgentState =
   | { state: 'unloaded' }
   | { state: 'probe-failed'; reason?: StartRecordProblem };
 
-interface AgentTick { pid: number; seq: number; at: number }
+export interface AgentTick { pid: number; seq: number; at: number }
 
 type StartRecordProblem = 'start-record-unreadable' | 'start-record-malformed';
 
@@ -113,6 +114,25 @@ export async function waitForAgentReady(
     if (observed.state === 'ready' || remaining <= 0) return observed;
     await deps.sleep(Math.min(READY_POLL_MS, remaining));
   }
+}
+
+/** `waitForAgentReady`, plus the tick record that made it `ready`. */
+export async function waitForAgentTick(
+  start: StartRecord,
+  deps: ObserveDeps & { monotonicNow(): number; sleep(ms: number): Promise<void> },
+): Promise<{ agent: AgentState; tick: AgentTick | null }> {
+  let lastRead: string | null = null;
+  const agent = await waitForAgentReady(start, { ...deps, readTick: () => (lastRead = deps.readTick()) });
+  return { agent, tick: agent.state === 'ready' ? parseAgentTick(lastRead) : null };
+}
+
+/**
+ * Whether `auto.agentTick` on `db` still comes from the process that confirmed readiness: the same pid at the confirmed
+ * seq or later. A new process starts again at seq 1, so a reused pid fails until it has ticked as often.
+ */
+export function stillConfirmedAgent(db: DatabaseSync, confirmed: AgentTick): boolean {
+  const tick = parseAgentTick(readConfig(db, AGENT_TICK_KEY));
+  return tick !== null && tick.pid === confirmed.pid && tick.seq >= confirmed.seq;
 }
 
 const SQLITE_SIDECARS = ['-wal', '-shm', '-journal'];
