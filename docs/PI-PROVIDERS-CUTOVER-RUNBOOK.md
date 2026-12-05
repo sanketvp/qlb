@@ -60,7 +60,7 @@ Approve these effects before each sitting:
 - **The smoke turn** writes the gate evidence keys `pi.<provider>.lastServedAt` and `pi.<provider>.lastServedFingerprint`. For `xai` and `kimi-coding` the gate may refresh the grant and record a lineage row.
 - **`qlb migrate status`** can set a committed owner file to mode 0600 when the journal says `VALIDATED`.
 - **Each `qlb doctor`** reads Keychain items, which can prompt, and appends a `health_log` row.
-- **`qlb pi signals`** changes nothing. It opens the database QLB is configured with read-only and prints the gate evidence times and the `health_log` count. It never prints a fingerprint or a credential.
+- **`qlb pi signals`** writes nothing to QLB's database. It opens the database QLB is configured with read-only and prints the gate evidence times and the `health_log` count. It never prints a fingerprint or a credential. Like other `qlb` commands, it first loads the plugins in `~/.qlb/plugins`, whose own code is outside that guarantee.
 - **Pi** is down for that provider while you drain sessions and run the sitting.
 
 ## Sitting procedure
