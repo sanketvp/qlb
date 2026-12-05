@@ -1436,6 +1436,30 @@ For `migration-unfinished`:
 
 Step 3 comes first because a rollback that finds a login in the entry keeps that login instead of handing back the migrated one.
 
+## `qlb pi signals`
+
+Prints the Pi cutover signals QLB keeps in its own store: when `qlb gate` last served each Pi provider, and how many `health_log` rows `qlb doctor` wrote. [PI-PROVIDERS-CUTOVER-RUNBOOK.md](PI-PROVIDERS-CUTOVER-RUNBOOK.md) uses it for the smoke check and the L4 observation day.
+
+```text
+qlb pi signals [--provider anthropic|openai-codex|xai|kimi-coding|openrouter] [--since <epoch-ms|ISO time with zone>] [--json]
+```
+
+```console
+$ qlb pi signals --provider xai --since 1764899999999
+database: /home/you/.qlb/qlb.db
+since: 2025-12-05T01:59:59.999Z (1764899999999)
+xai: served 2025-12-05T02:00:00.000Z (1764900000000), after --since: yes, fingerprint: present
+health_log after --since: 3 (PASS 1, WARN 1, FAIL 1, other 0)
+```
+
+The command reads the database every `qlb` command resolves: `--db-path`, then `QLB_DB_PATH`, then `dbPath` in the config file, then `~/.qlb/qlb.db`. It opens that file read-only, so it never creates, migrates or chmods it and never changes its journal mode. It is not lifecycle-admitted, because admission opens a writable store.
+
+For each provider it reads `pi.<provider>.lastServedAt`, which `qlb gate` records with every credential it serves. `servedAfterSince` is `true` only when that time is strictly later than `--since`, as the runbook's earlier `> T1` query was. It is `false` when the provider was never served or was served at or before `--since`. It is `null` when `--since` is missing or the stored value is not a millisecond timestamp, so a `jq -e '… == true'` check fails on it. `fingerprint` is only `present` or `absent`; the command never reads or prints the fingerprint, and it prints no stored value it did not parse as a timestamp. `healthLog` counts the rows with `ts` later than `--since`, or every row without it, split by `overall`.
+
+`--since` takes milliseconds since the epoch, as `node -p 'Date.now()'` prints, or an ISO time that names its zone, such as `2026-12-05T10:00:00Z`. `--json` prints `{ "dbPath", "since", "providers": [{ "provider", "lastServedAt", "lastServedAtValid", "servedAfterSince", "fingerprint" }], "healthLog": { "count", "PASS", "WARN", "FAIL", "other" } }`.
+
+Exit `0` printed, `2` usage, `3` refused with nothing read: `no-store`, `store-unreadable`, `schema-newer` or `schema-migration-required`.
+
 ## `/qlb` (Pi in-session command)
 
 When `qlb-pi` is active (see [README · qlb-pi footer](../README.md#qlb-pi-footer)), Pi registers an in-session `/qlb` command (`extensions/qlb-pi/index.ts`, `pi.registerCommand('qlb', ...)`):
