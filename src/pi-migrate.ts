@@ -136,25 +136,32 @@ export interface WritePiOwnerEntryOptions {
   beforeLegacyUnlink?: () => void;
 }
 
+export function ownerFileUnreadableAdvice(path: string): string {
+  return `owner-file-unreadable: QLB cannot read ${path} as an owner document; fix or remove it`;
+}
+
+export function ownerFileUnreadableError(path: string, cause?: unknown): Error {
+  return Object.assign(new Error(`${ownerFileUnreadableAdvice(path)}, then run the same command again`, { cause }), { code: 'owner-file-unreadable', exitCode: 3 });
+}
+
 function legacyDocumentChangedDuringConversion(): Error {
   return Object.assign(refusal('owner-file-orphan', 'legacy owner document changed during conversion; roll back'), { next: 'rollback' });
 }
 
-/**
- * The caller validated this v1 document under its lock before converting it, so one
- * that is no longer a well-formed v1 document changed during conversion. Rollback,
- * which leaves a document it cannot read alone, is the step that works.
- */
-function assertLegacyDocumentClaimsOnly(path: string, provider: string): void {
-  let owner: JsonObject;
+function assertLegacyDocumentClaimsOnly(path: string, provider: string, v2: 'unwritten' | 'written'): void {
+  let parsed: unknown;
   try {
-    owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
-  } catch {
-    throw legacyDocumentChangedDuringConversion();
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (cause) {
+    if (v2 === 'written' && cause instanceof SyntaxError) throw legacyDocumentChangedDuringConversion();
+    throw ownerFileUnreadableError(path, cause);
   }
-  if (Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
-  const accounts = legacyOwnerAccounts(owner);
-  if (accounts.kind !== 'v1') throw legacyDocumentChangedDuringConversion();
+  const owner = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as JsonObject : null;
+  if (owner && Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
+  const accounts: LegacyOwnerAccounts = owner ? legacyOwnerAccounts(owner) : { kind: 'not-v1' };
+  if (accounts.kind !== 'v1' && v2 === 'written') throw legacyDocumentChangedDuringConversion();
+  if (accounts.kind === 'names-no-provider') throw PiOwnerLegacyError.namingNoProvider(path);
+  if (accounts.kind === 'not-v1') throw ownerFileUnreadableError(path);
   const others = [...new Set(accounts.providers.filter((name) => name !== provider))];
   if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
 }
@@ -168,14 +175,14 @@ export function writePiOwnerEntry(
 ): void {
   const legacyPath = options.legacyDocumentPath ?? path;
   if (options.replaceLegacyDocument && lstatPresent(legacyPath)) {
-    assertLegacyDocumentClaimsOnly(legacyPath, provider);
+    assertLegacyDocumentClaimsOnly(legacyPath, provider, 'unwritten');
   }
   let current: JsonObject;
   try {
     current = readPiOwnerProviders(path);
   } catch (error) {
     if (!(error instanceof PiOwnerLegacyError) || !options.replaceLegacyDocument) throw error;
-    assertLegacyDocumentClaimsOnly(path, provider);
+    assertLegacyDocumentClaimsOnly(path, provider, 'unwritten');
     current = {};
   }
   const providers = { ...current };
@@ -188,7 +195,7 @@ export function writePiOwnerEntry(
     // The custom document may be outside the canonical-map lock. Re-read it
     // under the caller's auth lock so a concurrently published shared v2 map
     // is never mistaken for the v1 document selected before locking.
-    assertLegacyDocumentClaimsOnly(legacyPath, provider);
+    assertLegacyDocumentClaimsOnly(legacyPath, provider, 'written');
     // Accepted stable-namespace limit: Node has no descriptor-relative unlinkat.
     unlinkSync(legacyPath);
   }

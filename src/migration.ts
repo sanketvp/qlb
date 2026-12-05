@@ -170,7 +170,7 @@ import {
   type SingleGrantKeychainProvider,
 } from './single-grant-ownership';
 import { parseGrant } from './refresh-lease';
-import { hasLegacyPiOwnerEntry, legacyOwnerAccounts, PiOwnerLegacyError, readPiOwnerProviders, withPiAuthLock, writePiOwnerEntry, type AuthLockTiming, type LegacyOwnerAccounts } from './pi-migrate';
+import { hasLegacyPiOwnerEntry, legacyOwnerAccounts, ownerFileUnreadableAdvice, ownerFileUnreadableError, PiOwnerLegacyError, readPiOwnerProviders, withPiAuthLock, writePiOwnerEntry, type AuthLockTiming, type LegacyOwnerAccounts } from './pi-migrate';
 import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
 import { validatePiOwnerDocument } from './pi-owner-document';
 import { OPENROUTER_GATE_KEYCHAIN_SERVICE } from './token/openrouter';
@@ -1265,19 +1265,8 @@ export class Migration {
     try {
       return hasLegacyPiOwnerEntry(this.ownerFilePath, 'anthropic');
     } catch (cause) {
-      throw this.poolOwnerUnreadableError(cause);
+      throw ownerFileUnreadableError(this.ownerFilePath, cause);
     }
-  }
-
-  private poolOwnerUnreadableError(cause?: unknown): Error {
-    return Object.assign(
-      new Error(`${this.poolOwnerUnreadableAdvice()}, then run the same command again`, { cause }),
-      { code: 'owner-file-unreadable', exitCode: 3 },
-    );
-  }
-
-  private poolOwnerUnreadableAdvice(): string {
-    return `owner-file-unreadable: QLB cannot read ${this.ownerFilePath} as an owner document; fix or remove it`;
   }
 
   /** Status reports an owner document the pool commands refuse to read, instead of failing. */
@@ -1363,7 +1352,12 @@ export class Migration {
 
   private poolLegacyOwnerAccounts(): LegacyOwnerAccounts | null {
     if (!existsSync(this.ownerFilePath) || this.poolCustomOwnerDocumentChangedDuringConversion()) return null;
-    const parsed: unknown = JSON.parse(readFileSync(this.ownerFilePath, 'utf8'));
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(this.ownerFilePath, 'utf8'));
+    } catch (cause) {
+      throw ownerFileUnreadableError(this.ownerFilePath, cause);
+    }
     if (!isObjectRecord(parsed) || Object.prototype.hasOwnProperty.call(parsed, 'providers')) return null;
     return legacyOwnerAccounts(parsed);
   }
@@ -1371,7 +1365,7 @@ export class Migration {
   private poolLegacyOwnerProviders(): readonly string[] | null {
     const accounts = this.poolLegacyOwnerAccounts();
     if (accounts === null) return null;
-    if (accounts.kind === 'not-v1') throw this.poolOwnerUnreadableError();
+    if (accounts.kind === 'not-v1') throw ownerFileUnreadableError(this.ownerFilePath);
     if (accounts.kind === 'names-no-provider') throw PiOwnerLegacyError.namingNoProvider(this.ownerFilePath);
     return accounts.providers;
   }
@@ -1406,16 +1400,22 @@ export class Migration {
    */
   private poolCustomOwnerDocumentChangedDuringConversion(): boolean {
     if (this.kind !== 'pool' || this.ownerFilePath === this.ownerMapPath || !existsSync(this.ownerFilePath)) return false;
-    if (!this.ownerEntryPresentAt(this.ownerMapPath)) return false;
+    if (!this.ownerEntryPresentAt(this.ownerMapPath) && !this.rollbackLeftCustomOwnerDocument()) return false;
     let document: unknown;
     try {
       document = JSON.parse(readFileSync(this.ownerFilePath, 'utf8'));
-    } catch {
-      return true;
+    } catch (cause) {
+      if (cause instanceof SyntaxError) return true;
+      throw ownerFileUnreadableError(this.ownerFilePath, cause);
     }
     return !isObjectRecord(document)
       || Object.prototype.hasOwnProperty.call(document, 'providers')
       || legacyOwnerAccounts(document).kind !== 'v1';
+  }
+
+  private rollbackLeftCustomOwnerDocument(): boolean {
+    const detail = parseDetail(this.store.getMigration(this.storeName)?.detail_json);
+    return detail.intent === 'rollback' && detail.customOwnerDocumentLeft === true;
   }
 
   private poolCustomOwnerDocumentRaceError(): Error {
@@ -1741,6 +1741,7 @@ export class Migration {
       this.unlinkIfExists(this.ownerFilePath);
     }
     if (this.ownerEntryPresentAt(this.ownerMapPath)) {
+      if (this.poolCustomOwnerDocumentChangedDuringConversion()) this.journal(this.journalState(), { customOwnerDocumentLeft: true });
       this.withOwnerMapLockUnlessHeld(() => this.writeOwnerEntryLocked(false));
     }
   }
@@ -1990,7 +1991,7 @@ export class Migration {
           ? 'continue rollback to NATIVE (owner unlinked; auth.json was never moved)'
           : 'continue rollback to VALIDATED (native restored, owner unlinked)';
     } else if (poolOwnerUnreadable) {
-      resumeAction = `${this.poolOwnerUnreadableAdvice()}, then re-run`;
+      resumeAction = `${ownerFileUnreadableAdvice(this.ownerFilePath)}, then re-run`;
     } else if (poolLegacyRepair !== null) {
       // Every pool command, rollback included, refuses this document until the owner repairs it.
       resumeAction = poolLegacyRepair;
@@ -4084,6 +4085,7 @@ export class Migration {
       adoption: undefined,
       identityProof: undefined,
       adoptionBinding: undefined,
+      customOwnerDocumentLeft: undefined,
       rolledBackAt: Date.now(),
       rolledBackFrom: 'post-commit',
     });
