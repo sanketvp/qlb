@@ -2440,7 +2440,7 @@ export class Migration {
     // file but can intentionally retain K_m; deleting it here would destroy
     // the retained copy on a repeated rollback.
     if (
-      this.kind === 'single-grant'
+      this.kind !== 'pool'
       && this.journalState() !== 'MIRRORED'
       && !this.claimPathPresent(this.stagingPath())
     ) {
@@ -2553,7 +2553,7 @@ export class Migration {
     const { service, account } = keychainCoords(this.provider, id, label);
     const serialized = JSON.stringify(payload);
     const stagedFingerprint = this.stagedBeforeCommit(current) ? this.readJournalOwnerPayload()?.accounts[0]?.fingerprint : undefined;
-    this.assertStageDestinationFree({ service, account }, serialized, stagedFingerprint);
+    this.clearStageDestination({ service, account }, serialized, stagedFingerprint);
 
     const owner: OwnerFile = {
       owner: 'qlb',
@@ -2639,7 +2639,7 @@ export class Migration {
 
     const payload = JSON.stringify(grant);
     if (this.provider === 'xai' || this.provider === 'kimi-coding') {
-      this.assertStageDestinationFree(keychain, payload, staged !== null && sameCoords(staged.coords, keychain) ? staged.fingerprint : undefined);
+      this.clearStageDestination(keychain, payload, staged !== null && sameCoords(staged.coords, keychain) ? staged.fingerprint : undefined);
     }
     // OQ-2(a): an old pre-commit xai/kimi journal names the legacy per-account
     // item. Do this only after the incoming auth.json grant has parsed, so an
@@ -3096,14 +3096,16 @@ export class Migration {
     fingerprint: unknown,
   ): void {
     const failed = `migration ${operation} failed to delete staged Keychain credential for provider=${provider} account=${label}`;
-    let existing: string;
-    try {
-      existing = this.keychain.getSync(coords.service, coords.account);
-    } catch (error) {
-      if (isCredentialNotFound(error)) return;
-      throw new Error(failed, { cause: error });
+    if (this.kind !== 'pool') {
+      let existing: string;
+      try {
+        existing = this.keychain.getSync(coords.service, coords.account);
+      } catch (error) {
+        if (isCredentialNotFound(error)) return;
+        throw new Error(failed, { cause: error });
+      }
+      if (!holdsStagedCopy(existing, fingerprint, this.kind)) return;
     }
-    if (this.kind !== 'pool' && !holdsStagedCopy(existing, fingerprint, this.kind)) return;
     try {
       this.keychain.deleteSync(coords.service, coords.account);
     } catch (error) {
@@ -3166,18 +3168,23 @@ export class Migration {
     }
   }
 
-  private assertStageDestinationFree(coords: SingleGrantKeychainCoords, payload: string, stagedFingerprint: unknown): void {
+  private clearStageDestination(coords: SingleGrantKeychainCoords, payload: string, stagedFingerprint: unknown): void {
     const existing = this.readStageItem(coords.service, coords.account);
     if (existing === undefined || existing === payload) return;
-    if (holdsStagedCopy(existing, stagedFingerprint, this.kind)) return;
-    const stash = this.keptCopyStash();
-    if (stash !== null) {
+    if (!holdsStagedCopy(existing, stagedFingerprint, this.kind)) {
+      const stash = this.keptCopyStash();
+      if (stash === null) {
+        throw stageRefusal(
+          `destination-occupied: the Keychain item ${coords.service} (account ${coords.account}) holds a credential this migration did not stage, and stage would overwrite it. Nothing was changed. Find out what wrote it; if it is not needed, delete it (macOS: \`security delete-generic-password -s ${coords.service} -a ${coords.account}\`), then run stage again.`,
+        );
+      }
       this.stashKeptCopy(stash, existing, coords.service);
-      return;
     }
-    throw stageRefusal(
-      `destination-occupied: the Keychain item ${coords.service} (account ${coords.account}) holds a credential this migration did not stage, and stage would overwrite it. Nothing was changed. Find out what wrote it; if it is not needed, delete it (macOS: \`security delete-generic-password -s ${coords.service} -a ${coords.account}\`), then run stage again.`,
-    );
+    try {
+      this.keychain.deleteSync(coords.service, coords.account);
+    } catch (error) {
+      if (!isCredentialNotFound(error)) throw stageRefusal(`keychain-unavailable: cannot delete ${coords.service} (account ${coords.account})`, error);
+    }
   }
 
   private keptCopyStash(): string | null {

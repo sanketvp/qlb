@@ -1700,8 +1700,8 @@ function shellWord(word: string): string {
 }
 
 function migrateResumeCommand(opts: MigrateOpts): string {
-  const words = ['qlb', ...configArgs(process.argv), 'migrate', 'resume', '--provider', opts.provider, '--auth-json', opts.authJson, '--owner-file', opts.ownerFile];
-  if (opts.db !== undefined) words.push('--db', opts.db);
+  const words = ['qlb', ...configArgs(process.argv), 'migrate', 'resume', '--provider', opts.provider, '--auth-json', resolve(opts.authJson), '--owner-file', resolve(opts.ownerFile)];
+  if (opts.db !== undefined) words.push('--db', resolve(opts.db));
   if (opts.confirmRealCutover) words.push('--confirm-real-cutover');
   return words.map(shellWord).join(' ');
 }

@@ -2,7 +2,7 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, relative } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
 import { parseArgs, prepareCommandArgv, runMigrate } from '../src/app';
@@ -272,7 +272,7 @@ describe('a refreshed grant that a hand-back kept is never destroyed by a later 
     assert.equal(readItem(keptStash('xai', cleanedAt)), refreshed);
   });
 
-  it('a crash after the MIRRORED journal leaves the refreshed grant in place through rollback', async () => {
+  it('a crash after the MIRRORED journal leaves the refreshed grant stashed, and stage runs again', async () => {
     const f = fixture();
     const { refreshed, cleanedAt } = await refreshedKeptGrant(f);
     const crashing = f.migration('xai', {
@@ -281,14 +281,31 @@ describe('a refreshed grant that a hand-back kept is never destroyed by a later 
 
     assert.throws(() => crashing.stage(), /crash/);
     assert.equal(statusJson(f.migration('xai')).state, 'MIRRORED');
-    assert.equal(readItem(destination('xai')), refreshed);
+    assert.equal(readItem(keptStash('xai', cleanedAt)), refreshed);
 
-    const restage = refusal(() => f.migration('xai').stage());
-    assert.match(restage.message, /^destination-occupied: /);
+    assert.equal(f.migration('xai').stage().state, 'MIRRORED');
     assert.equal(f.migration('xai').rollback().state, 'NATIVE');
 
-    assert.equal(readItem(destination('xai')), refreshed, 'pre-commit rollback did not delete an item it did not stage');
+    assert.equal(readItem(destination('xai')), undefined);
     assert.equal(readItem(keptStash('xai', cleanedAt)), refreshed);
+  });
+});
+
+describe('an interrupted re-stage recovers by running stage again', () => {
+  it('kimi-coding: a crash after the MIRRORED journal of a second stage does not block the next one', () => {
+    const f = fixture();
+    f.migration('kimi-coding').stage();
+    writeAuthEntry(f, 'kimi-coding', nativeGrant('kimi-coding', 'rotated'));
+    const crashing = f.migration('kimi-coding', {
+      afterStep: (point) => { if (point === 'S1-stage') throw new Error('crash'); },
+    });
+
+    assert.throws(() => crashing.stage(), /crash/);
+
+    assert.equal(f.migration('kimi-coding').stage().state, 'MIRRORED');
+    assert.match(readItem(destination('kimi-coding')) ?? '', /kimi-coding-rotated-refresh/);
+    assert.equal(f.migration('kimi-coding').rollback().state, 'NATIVE');
+    assert.equal(readItem(destination('kimi-coding')), undefined);
   });
 });
 
@@ -304,18 +321,20 @@ describe('pre-commit rollback deletes only the copy this migration staged', () =
     assert.equal(readItem(destination('xai')), other);
   });
 
-  it('openrouter: a rollback at rest leaves an item it did not stage', () => {
-    const f = fixture();
-    f.migration('openrouter').stage();
-    assert.equal(f.migration('openrouter').rollback().state, 'NATIVE');
-    assert.equal(readItem(destination('openrouter')), undefined, 'the staged copy was deleted');
-    const foreign = JSON.stringify({ type: 'api-key', access: 'someone-elses-key', writtenBy: 'pi-migrate' });
-    plant(destination('openrouter'), foreign);
+  for (const access of ['someone-elses-key', 'openrouter-native-key']) {
+    it(`openrouter: a rollback at rest leaves an item it did not stage (${access})`, () => {
+      const f = fixture();
+      f.migration('openrouter').stage();
+      assert.equal(f.migration('openrouter').rollback().state, 'NATIVE');
+      assert.equal(readItem(destination('openrouter')), undefined, 'the staged copy was deleted');
+      const foreign = JSON.stringify({ type: 'api-key', access, writtenBy: 'pi-migrate' });
+      plant(destination('openrouter'), foreign);
 
-    f.migration('openrouter').rollback();
+      f.migration('openrouter').rollback();
 
-    assert.equal(readItem(destination('openrouter')), foreign);
-  });
+      assert.equal(readItem(destination('openrouter')), foreign);
+    });
+  }
 });
 
 describe('stage guard edge cases', () => {
@@ -369,12 +388,13 @@ describe('no-restore-source names a resume command that works from that state', 
       const f = fixture("qlb tb drill it's-");
       await cutOver(f, 'xai');
       dropQlbRestoreSources(f, 'xai');
-      const argv = ['migrate', 'rollback', '--provider', 'xai', '--auth-json', f.authJsonPath, '--owner-file', f.ownerPath, '--db', f.dbPath];
+      const db = relative(process.cwd(), f.dbPath);
+      const argv = ['migrate', 'rollback', '--provider', 'xai', '--auth-json', f.authJsonPath, '--owner-file', f.ownerPath, '--db', db];
       if (confirm) argv.push('--confirm-real-cutover');
       const rollbackOpts = parseArgs(prepareCommandArgv(['node', 'qlb', ...argv]));
 
       const processArgv = process.argv;
-      process.argv = ['node', 'qlb', '--db-path', f.dbPath, ...argv];
+      process.argv = ['node', 'qlb', '--db-path', db, ...argv];
       const error = await runMigrate(rollbackOpts as Parameters<typeof runMigrate>[0]).then(
         () => assert.fail('expected no-restore-source'),
         (err: unknown) => err as Error & { exitCode?: unknown },
@@ -385,9 +405,9 @@ describe('no-restore-source names a resume command that works from that state', 
       assert.ok(command, error.message);
 
       const words = splitLikeShell(command);
-      assert.deepEqual(words.slice(0, 5), ['qlb', '--db-path', f.dbPath, 'migrate', 'resume'], 'global config flags are echoed');
+      assert.deepEqual(words.slice(0, 5), ['qlb', '--db-path', f.dbPath, 'migrate', 'resume'], 'global config flags are echoed as absolute paths');
       const resumeOpts = parseArgs(prepareCommandArgv(['node', ...words]));
-      assert.deepEqual(resumeOpts, { ...rollbackOpts, sub: 'resume' });
+      assert.deepEqual(resumeOpts, { ...rollbackOpts, sub: 'resume', db: f.dbPath } as typeof rollbackOpts);
 
       const relogin = nativeGrant('xai', 'relogin');
       writeAuthEntry(f, 'xai', relogin);

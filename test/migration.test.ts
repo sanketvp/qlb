@@ -272,6 +272,27 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
     }
   });
 
+  it('pre-commit rollback deletes the staged pool items without reading them first', () => {
+    const h = setup();
+    try {
+      h.mig.stage();
+      const getSync = h.kc.getSync.bind(h.kc);
+      h.kc.getSync = (service, account) => {
+        if (service.startsWith('qlb:anthropic:')) throw new Error('keychain locked');
+        return getSync(service, account);
+      };
+
+      h.mig.rollback();
+
+      h.kc.getSync = getSync;
+      for (const acct of FIXTURE_ACCOUNTS) {
+        assert.throws(() => h.kc.getSync(qlbKeychainService('anthropic', acct.id), acct.name), 'rollback deleted the staged item');
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('refuses pool commit when the source changes after both publication locks', async () => {
     const h = setup();
     try {
