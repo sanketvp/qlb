@@ -103,6 +103,19 @@ describe('doctor names a struck-dead Claude slot in every lifecycle phase (Q4)',
     assert.deepEqual(claudeSlotsCheck(clean, 'cutvoer'), { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' });
   });
 
+  it('keeps the phase-gated row when an older store cannot answer the dead-slot query', () => {
+    const dbPath = defaultConfig(store(null, [{ id: 'zq-live', dead: 0 }])).dbPath;
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('ALTER TABLE claude_slots DROP COLUMN archived_at');
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(claudeSlotsCheck(dbPath, 'undoing'), { name: 'claude:slots', level: 'N/A', message: 'not applicable in phase=undoing' });
+    assert.deepEqual(claudeSlotsCheck(dbPath, 'cutvoer'), { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' });
+    assert.equal(claudeSlotsCheck(dbPath, 'cutover').code, 'check-threw');
+  });
+
   it('keeps the WARN when the lifecycle phase could not be read', () => {
     const dbPath = defaultConfig(store(null, [{ id: DEAD, dead: 1 }])).dbPath;
     assert.deepEqual(claudeSlotsCheck(dbPath, 'unknown'), {
