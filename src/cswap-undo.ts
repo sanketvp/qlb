@@ -512,12 +512,14 @@ async function exportSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotP
   return wroteItem || wroteConfig || wroteMember;
 }
 
+async function requireQlbAddMatch(deps: ExecuteHandBackDependencies, slot: QlbAddSlotPlan): Promise<void> {
+  const { config, member } = await refuseQlbAddConflict(deps, slot);
+  if (config !== 'match' || member !== 'match') throw new CswapUndoVerificationError(slot.accountNumber);
+}
+
 async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan): Promise<void> {
   for (const slot of plan.slots) {
-    if (slot.source === 'qlb-add') {
-      const { config, member } = await refuseQlbAddConflict(deps, slot);
-      if (config !== 'match' || member !== 'match') throw new CswapUndoVerificationError(slot.accountNumber);
-    }
+    if (slot.source === 'qlb-add') await requireQlbAddMatch(deps, slot);
     const expected = await sourceCredential(deps, slot.accountId);
     const actual = deps.readBack
       ? await deps.readBack(slot)
@@ -525,6 +527,8 @@ async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan)
     if (actual === null || credentialLineage(actual, slot.accountNumber) !== credentialLineage(expected, slot.accountNumber)) {
       throw new CswapUndoVerificationError(slot.accountNumber);
     }
+    // C-swap's add takes no lock, so it can replace the slot during the read-back.
+    if (slot.source === 'qlb-add') await requireQlbAddMatch(deps, slot);
   }
 }
 
