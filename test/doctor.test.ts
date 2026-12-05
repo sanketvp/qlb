@@ -836,7 +836,7 @@ describe('qlb doctor', () => {
     const db = new DatabaseSync(config.dbPath);
     try {
       db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end)
-        VALUES ('cutover', ?, ?, ?)`).run(now - 2, now - 1, now + 1);
+        VALUES ('cutover', ?, ?, ?)`).run(now - 2, now + 1 - 7 * 24 * 60 * 60 * 1000, now + 1);
     } finally { db.close(); }
 
     const report = await doctorQlb(config, {
@@ -857,13 +857,14 @@ describe('qlb doctor', () => {
     const db = new DatabaseSync(config.dbPath);
     try {
       db.prepare(`INSERT INTO lifecycle (state, began_at, cutover_at, window_end, drill_done_at)
-        VALUES ('cutover', ?, ?, ?, ?)`).run(now - 3, now - 2, now - 1, now - 1);
+        VALUES ('cutover', ?, ?, ?, ?)`).run(now - 3, now - 1 - 7 * 24 * 60 * 60 * 1000, now - 1, now - 1);
     } finally { db.close(); }
 
     const report = await doctorQlb(config, {
       appendHealthLog: true, now: () => now, command: () => 'ok', hostCommand: () => '', hostPlatform: 'linux', piProcessList: () => '',
     });
-    assert.equal(report.checks.find((check) => check.name === 'lifecycle:window')?.level, 'WARN');
+    assert.deepEqual(report.checks.find((check) => check.name === 'lifecycle:window'),
+      { name: 'lifecycle:window', level: 'WARN', message: 'cutover window has ended; run report cutover' });
     assert.equal(listHealthLog(config.dbPath)[0]?.overall, 'PASS');
   });
 

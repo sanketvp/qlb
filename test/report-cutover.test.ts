@@ -121,7 +121,7 @@ test('refuses before the window ends and when a rollback is recorded', async () 
   try {
     seed(subject, { drill: true });
     const db = new DatabaseSync(subject.dbPath);
-    db.prepare('UPDATE lifecycle SET window_end = ?').run(NOW + 1);
+    db.prepare('UPDATE lifecycle SET cutover_at = ?, window_end = ?').run(NOW + 1 - 7 * DAY, NOW + 1);
     db.close();
     assert.equal(await run(subject), 3);
     assert.match(subject.output[0]!, /window-not-ended/);
@@ -1157,7 +1157,7 @@ test('T4a-7: the finalize raises cutover.rowFloor to max(now, end + 1) and never
     try {
       seed(subject, { piDeferred: true, drill: true });
       const db = new DatabaseSync(subject.dbPath);
-      db.prepare('UPDATE lifecycle SET window_end = ?').run(windowEnd);
+      db.prepare('UPDATE lifecycle SET cutover_at = ?, window_end = ?').run(windowEnd - 7 * DAY, windowEnd);
       if (priorFloor !== null) db.prepare("INSERT INTO config (key, value) VALUES ('cutover.rowFloor', ?)").run(priorFloor);
       db.close();
       assert.notEqual(await run(subject), 3, name);

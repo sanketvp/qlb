@@ -54,7 +54,7 @@ function fixture(): {
   const db = new DatabaseSync(store.dbPath);
   try {
     db.prepare("UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?, drill_done_at = ? WHERE id = ?")
-      .run(1, NOW - 1, NOW - 2, row.id);
+      .run(NOW - 1 - 7 * DAY_MS, NOW - 1, NOW - 2, row.id);
     const receipt = db.prepare("INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'report', 'PASS', '[]', '[]')").run(NOW - 1);
     store.setConfig('report.receiptHealthLogId', String(receipt.lastInsertRowid));
   } finally { db.close(); }
