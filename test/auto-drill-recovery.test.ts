@@ -1074,6 +1074,30 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     }
   });
 
+  it('P2b: a suspension genuine failovers tripped during the drill survives abort', async () => {
+    const f = fresh();
+    const store = openStore(f.dbPath);
+    try {
+      const slots = seedAccounts(f, store, WALL0);
+      await begun(f);
+      await f.machine.sleep(MINUTE);
+      for (const offset of [3, 2, 1]) realFailover(store, f.machine.wall - offset);
+      freshReadings(store, f.machine.wall);
+      store.setConfig('auto.anthropic.unhealthyTicks', '2');
+      store.setConfig('auto.anthropic.healthAccount', 'active');
+      store.setConfig('auto.anthropic.healthTickAt', String(f.machine.wall));
+      const tripped = await anthropicTick({ store, slots, now: () => f.machine.wall, activeUsageUnknown: true });
+      assert.equal((tripped.decision as { reason: string }).reason, 'breaker');
+      const genuine = suspension(store);
+      assert.equal(genuine, String(f.machine.wall + 60 * MINUTE));
+      assert.equal(await abort(f), 0, f.stderr.join('\n'));
+      assert.equal(suspension(store), genuine);
+    } finally {
+      store.close();
+      f.cleanup();
+    }
+  });
+
   it('P3: a breaker injection held at its write while abort restores writes nothing and refuses, so no synthetic suspension survives', async () => {
     const f = fresh();
     const store = openStore(f.dbPath);
