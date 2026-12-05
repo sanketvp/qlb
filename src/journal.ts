@@ -187,7 +187,7 @@ export async function resolveClaudeSwitchJournal(
     return resolved;
     }));
     } catch (error) {
-      if (!fence.lostBy(error)) throw error;
+      if (!fence.lost) throw error;
       deps.warn?.('another QLB process took over the Claude switch lock, so journal resolve stopped before its next write; run it again');
       if (fence.writes === 0) return { outcome: 'refused', reason: 'lock-timeout' };
       throw fence.lost;
@@ -269,7 +269,7 @@ export async function reconcileClaudeSwitch(deps: ClaudeSwitchDeps): Promise<voi
       });
     });
     } catch (error) {
-      if (!fence.lostBy(error)) throw error;
+      if (!fence.lost) throw error;
       // The journal stays; with nothing written the caller carries on and its own switch-lock wait decides.
       deps.warn?.('another QLB process took over the Claude switch lock, so crash recovery stopped before its next write; the next qlb switch anthropic or agent tick runs it again');
       if (fence.writes > 0) throw fence.lost;

@@ -816,7 +816,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
       }
         });
       } catch (error) {
-        if (!fence.lostBy(error)) throw error;
+        if (!fence.lost) throw error;
       }
       // An ok outcome committed before the loss; its cleanup names lock-lost.
       if (!fence.lost || outcome?.outcome === 'ok') return outcome!;

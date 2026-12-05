@@ -199,12 +199,6 @@ export class ClaudeSwitchWriteFence {
     this.writes += 1;
   };
 
-  /** Whether this holding lost its lock, counting a loss a wrapped method found inside itself. */
-  lostBy(error: unknown): boolean {
-    if (!this.lost && this.held && error instanceof ClaudeSwitchLockLost) this.lost = error;
-    return this.lost !== undefined;
-  }
-
   wrap<T extends object>(target: T, writes: readonly (keyof T & string)[]): T {
     return this.held ? checkedWrites(target, writes, this.beforeWrite) : target;
   }

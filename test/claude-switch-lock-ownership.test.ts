@@ -249,6 +249,12 @@ describe('Claude switch lock ownership (L1)', () => {
       if (writing && successor === undefined) successor = await takeOverSwitchLock(home);
       return get(service, account);
     };
+    const writesAfterTakeover: string[] = [];
+    const set = backend.set.bind(backend);
+    backend.set = async (service, account, value) => {
+      if (successor !== undefined && !service.includes(':unclaimed:')) writesAfterTakeover.push(service);
+      return set(service, account, value);
+    };
 
     const result = await consumeClaudeSlot({
       slots,
@@ -260,6 +266,7 @@ describe('Claude switch lock ownership (L1)', () => {
     }, { accountId: 'account-a', snapshot: spent });
 
     assert.equal(successor !== undefined, true, 'the takeover ran inside the slot write');
+    assert.deepEqual(writesAfterTakeover, [], 'no slot Keychain write after the takeover');
     assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, spent, 'no slot write after the takeover');
     assert.equal(result.stashed, true);
     assert.match(result.credential ?? '', /refresh-issued/);
