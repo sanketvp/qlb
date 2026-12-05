@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
+import type { PiSignals, ProviderSignal } from '../src/commands/pi-signals';
 import { openStore } from '../src/store';
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
@@ -45,10 +46,10 @@ function qlb(args: string[], extra: NodeJS.ProcessEnv = {}): { status: number | 
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-function json(args: string[], extra: NodeJS.ProcessEnv = {}): Record<string, any> {
+function json(args: string[], extra: NodeJS.ProcessEnv = {}): PiSignals {
   const result = qlb([...args, '--json'], extra);
   assert.equal(result.status, 0, result.stderr);
-  return JSON.parse(result.stdout) as Record<string, any>;
+  return JSON.parse(result.stdout) as PiSignals;
 }
 
 function seed(dbPath: string, config: Record<string, string>, health: Array<[number, string]> = []): void {
@@ -65,8 +66,8 @@ function seed(dbPath: string, config: Record<string, string>, health: Array<[num
   }
 }
 
-function provider(report: Record<string, any>, name: string): Record<string, any> {
-  const row = (report.providers as Array<Record<string, any>>).find((entry) => entry.provider === name);
+function provider(report: PiSignals, name: string): ProviderSignal {
+  const row = report.providers.find((entry) => entry.provider === name);
   assert.ok(row, `no ${name} row`);
   return row;
 }
@@ -198,7 +199,7 @@ describe('qlb pi signals (SAN-324)', () => {
 
     it('--provider limits the rows to one provider', () => {
       const report = json(['pi', 'signals', '--provider', 'xai', '--since', String(SERVED - 1)]);
-      assert.deepEqual(report.providers.map((row: { provider: string }) => row.provider), ['xai']);
+      assert.deepEqual(report.providers.map((row) => row.provider), ['xai']);
     });
 
     it('prints a text view', () => {
