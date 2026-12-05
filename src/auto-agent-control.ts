@@ -1,4 +1,5 @@
 import { lstatSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import { openStoreConnection, readConfig } from './store';
@@ -136,4 +137,8 @@ export function readAgentTick(dbPath: string): string | null {
   }
   const db = openStoreConnection(dbPath, true);
   try { return readConfig(db, AGENT_TICK_KEY); } finally { db.close(); }
+}
+
+export function drillLockPath(home: string): string {
+  return join(home, '.qlb', 'locks', 'drill.lock');
 }

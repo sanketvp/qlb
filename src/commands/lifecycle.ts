@@ -79,5 +79,8 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
   return 2;
 }
 
-const command: CommandDefinition = { name: 'lifecycle', execute };
-export default command;
+export function createLifecycleCommand(_deps: unknown = {}): CommandDefinition {
+  return { name: 'lifecycle', execute };
+}
+
+export default createLifecycleCommand();

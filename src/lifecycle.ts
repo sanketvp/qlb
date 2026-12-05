@@ -11,7 +11,7 @@ import type { CodexProcess } from './codex-sessions';
 
 export type LifecycleState = 'pre-cutover' | 'cutting-over' | 'cutover' | 'undoing' | 'rolled-back' | 'retired' | 'aborted';
 export type LifecycleOperation =
-  | 'gate' | 'switch:manual' | 'switch:auto' | 'auto' | 'auto:dry-run' | 'auto:resume' | 'auto:drill-begin'
+  | 'gate' | 'switch:manual' | 'switch:auto' | 'auto' | 'auto:dry-run' | 'auto:resume' | 'auto:drill-begin' | 'auto:drill-abort'
   | 'import-cswap' | 'import-cswap:reconcile' | 'import-cswap:reconcile-preview'
   | 'undo-cswap' | 'undo-cswap:resume' | 'undo-cswap:dry-run-record' | 'retire-cswap' | 'retire-cswap:resume'
   | 'pi-migrate' | 'pi-inventory-record' | 'pi-rollback' | 'pi-repair' | 'codex-import-active' | 'codex-add' | 'codex-repair' | 'claude-add' | 'claude-threshold'
@@ -606,6 +606,10 @@ export function markDrillDone(store: Store, now: number = Date.now()): Lifecycle
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
     return { ok: true, row: phaseForConnection(db) };
   });
+}
+
+export function abortDrill(_store: Store, _note: string, _now: number = Date.now()): LifecycleResult & { aborted: boolean } {
+  return { ok: false, code: 'not-implemented', aborted: false };
 }
 
 export function closeLifecycle(store: Store, id: number, note: string, now: number = Date.now()): LifecycleResult {
