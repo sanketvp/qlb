@@ -695,31 +695,29 @@ export function renewers(
   });
 }
 
-/** What QLB can read about a Codex process without reading its environment; null is unreadable. */
 export interface CodexProcessFacts {
-  /** The executable, resolved to a real path. */
   exe: string | null;
-  /** The arguments after the executable. */
   args: readonly string[] | null;
-  /** The Codex home whose `log/codex-tui.log` the process holds open. */
   codexHome: string | null;
 }
 
 export interface CodexSessionExpectation {
-  /** The installed Codex executable, resolved to a real path; null when none is found. */
   codexBinary: string | null;
-  /** The Codex home QLB watches, resolved to a real path. */
   codexHome: string;
 }
 
-/**
- * `bound` only when the process runs the installed Codex binary, holds its own auth manager (`--no-daemon`) and
- * uses the Codex home QLB watches; `foreign` when one of these is read and differs; otherwise `unknown`.
- */
+/** `ps` joins argv with spaces, so `--no-daemon` is proven only as the whole argument list. */
+function startedNoDaemon(args: readonly string[] | null): boolean | null {
+  if (args === null) return null;
+  if (!args.includes('--no-daemon')) return false;
+  return args.length === 1 ? true : null;
+}
+
+/** Only `codex --no-daemon` runs its own auth manager instead of attaching to the shared background server. */
 export function readCodexSessionBinding(facts: CodexProcessFacts, expected: CodexSessionExpectation): L13SessionBinding {
   const checks = [
     facts.exe === null || expected.codexBinary === null ? null : facts.exe === expected.codexBinary,
-    facts.args === null ? null : facts.args.includes('--no-daemon'),
+    startedNoDaemon(facts.args),
     facts.codexHome === null ? null : facts.codexHome === expected.codexHome,
   ];
   if (checks.includes(false)) return 'foreign';
@@ -735,47 +733,45 @@ function realPath(path: string): string | null {
   }
 }
 
-async function psField(runPs: PsRunner, pid: number, field: 'comm' | 'args'): Promise<string | null> {
+async function psArgs(runPs: PsRunner, pid: number): Promise<string[] | null> {
   try {
-    const output = (await runPs('ps', ['-p', String(pid), '-o', `${field}=`], { env: PS_ENV })).trim();
-    return output.length > 0 ? output : null;
+    const output = (await runPs('ps', ['-p', String(pid), '-o', 'args='], { env: PS_ENV })).trim();
+    return output.length > 0 ? output.split(/\s+/).slice(1) : null;
   } catch {
     return null;
   }
 }
 
-const TUI_LOG = /^n(.+)\/log\/codex-tui\.log$/;
-
-async function codexHomeOf(runLsof: PsRunner, pid: number): Promise<string | null> {
+/**
+ * argv[0], which `ps` shows, can name any path, so the program file is the `txt` entry `lsof` maps. Codex 0.174.0
+ * names its home to another process only through its environment, which QLB never reads, so the home stays unread.
+ */
+async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | null> {
   let output: string;
   try {
-    output = await runLsof('lsof', ['-a', '-p', String(pid), '-w', '-Fn'], { env: PS_ENV });
+    output = await runLsof('lsof', ['-a', '-p', String(pid), '-w', '-n', '-P', '-Fn'], { env: PS_ENV });
   } catch {
     return null;
   }
-  const homes = new Set(output.split('\n').flatMap((line) => {
-    const home = TUI_LOG.exec(line)?.[1];
-    const resolved = home === undefined ? null : realPath(home);
-    return resolved === null ? [] : [resolved];
-  }));
-  return homes.size === 1 ? [...homes][0]! : null;
+  const programs = new Set<string | null>();
+  let fd = '';
+  for (const line of output.split('\n')) {
+    if (line.startsWith('f')) fd = line.slice(1);
+    if (!line.startsWith('n') || fd !== 'txt') continue;
+    const name = line.slice(1);
+    if (basename(name) === 'codex') programs.add(realPath(name));
+  }
+  return programs.size === 1 ? [...programs][0]! : null;
 }
 
-/** Reads a Codex process's executable, arguments and Codex home through `ps` and `lsof`, never its environment. */
 export async function inspectCodexProcess(
   pid: number,
   options: { runPs?: PsRunner; runLsof?: PsRunner } = {},
 ): Promise<CodexProcessFacts> {
-  const runPs = options.runPs ?? runPsDefault;
-  const [comm, args] = await Promise.all([psField(runPs, pid, 'comm'), psField(runPs, pid, 'args')]);
-  return {
-    exe: comm === null ? null : realPath(comm),
-    args: args === null ? null : args.split(/\s+/).slice(1),
-    codexHome: await codexHomeOf(options.runLsof ?? runPsDefault, pid),
-  };
+  const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFileOf(options.runLsof ?? runPsDefault, pid)]);
+  return { exe, args, codexHome: null };
 }
 
-/** The `codex` executable on PATH, resolved to a real path, found without running it. */
 export function installedCodexBinary(path = process.env.PATH ?? ''): string | null {
   for (const directory of path.split(delimiter)) {
     if (!isAbsolute(directory)) continue;

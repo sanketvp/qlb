@@ -14,12 +14,10 @@ import { openStoreConnection, type CodexSlotLineageChainRow, type CodexWatchVerd
 
 const PREFIX = 'codex.l13.';
 const OPEN_PHASES: ReadonlySet<string> = new Set(['begun', 'message-marked', 'sent', 'refreshed']);
-/** Attempt-history keys a new attempt keeps; every other `codex.l13.` key belongs to one attempt. */
 const KEPT = ['closes', 'lastClose', 'findingAt', 'findingCode'];
 const CLOSE_CLASSES: ReadonlySet<string> = new Set(['verified', 'finding', 'proof-gap', 'restarted']);
 const BINDINGS: ReadonlySet<string> = new Set(['bound', 'foreign', 'unknown']);
 
-/** Pane 1, the process `--begin` bound as the A session. */
 export interface L13PaneSession {
   pid: number;
   lstart: string;
@@ -30,7 +28,6 @@ export interface L13PaneSession {
 export interface L13Stored {
   state: L13State;
   aSession: L13PaneSession | null;
-  /** The open or last attempt's A. */
   aSlot: string | null;
 }
 
@@ -49,7 +46,6 @@ function reader(db: DatabaseSync): Read {
 
 const attemptKey: (read: Read) => Read = (read) => (name) => read(`${PREFIX}${name}`);
 
-/** A stored time or id; anything but a decimal integer is NaN, which every decision refuses as `time-invalid`. */
 function num(value: string | null): number {
   return value !== null && /^\d+$/.test(value) ? Number(value) : Number.NaN;
 }
@@ -129,13 +125,14 @@ function readStored(db: DatabaseSync): L13Stored {
   const findingCode = read('findingCode');
   const findingAt = read('findingAt');
   const receipt = config('codex.l13VerifiedAt');
+  const verifiedAt = receipt === null ? null : codexL13ReceiptAt(receipt);
+  if (receipt !== null && verifiedAt === null) throw new L13StateUnreadable('codex.l13VerifiedAt');
   return {
     state: {
       attempt: readAttempt(read, aSession),
       closes: parseCloses(read('closes')),
       finding: findingCode === null && findingAt === null ? null : { code: (findingCode ?? 'unknown') as L13Finding, at: num(findingAt) },
-      // Any receipt row, even one that does not parse, refuses a new attempt.
-      verifiedAt: receipt === null ? null : codexL13ReceiptAt(receipt) ?? 0,
+      verifiedAt,
     },
     aSession,
     aSlot: read('aSlot'),
@@ -162,11 +159,6 @@ const samePhase = (left: L13Attempt | null, right: L13Attempt | null): boolean =
 
 export type L13Apply = 'applied' | 'stale' | 'id-reused';
 
-/**
- * Writes the step from `before` to `after`, inside the caller's `BEGIN IMMEDIATE`. A compare-and-set on the open
- * attempt's id and state and on the close count: a `before` that is no longer the stored state writes nothing. A new
- * attempt whose id was ever used writes nothing.
- */
 export function applyL13Step(db: DatabaseSync, before: L13State, after: L13State, aSession: L13PaneSession | null): L13Apply {
   const stored = readStored(db);
   if (!samePhase(stored.state.attempt, before.attempt) || stored.state.closes.length !== before.closes.length) return 'stale';
@@ -216,13 +208,11 @@ function switchRowsSince(db: DatabaseSync, since: number): L13SwitchRow[] {
   }));
 }
 
-/** The facts `--begin` reads from the store, inside its transaction. */
 export interface L13BeginStoreFacts {
   activeLogin: string | null;
   aSlotFp: string | null;
   watchOpen: boolean;
   fenceSet: boolean;
-  /** The `ts` of A's newest lineage row; NaN when it has none. */
   aGrantAt: number;
   aSpendHeld: boolean;
   stopLatched: boolean;
@@ -231,7 +221,6 @@ export interface L13BeginStoreFacts {
 
 export interface L13Transaction {
   readonly stored: L13Stored;
-  /** The evidence the findings read: the recovery fence, read inside this transaction, and the switch rows since `since`. */
   evidence(since: number): L13Evidence;
   beginFacts(): L13BeginStoreFacts;
   apply(after: L13State, aSession: L13PaneSession | null): L13Apply;
@@ -274,10 +263,6 @@ function beginFacts(db: DatabaseSync, dbPath: string, journalDir: string): L13Be
   };
 }
 
-/**
- * Runs `fn` in one `BEGIN IMMEDIATE` on its own connection and commits after `assertHeld`. The journal and recovery
- * fence are read only through the transaction, after it began (D32).
- */
 export function withL13Transaction<T>(
   dbPath: string,
   journalDir: string,
@@ -308,7 +293,7 @@ export function withL13Transaction<T>(
       db.exec('COMMIT');
       return result;
     } catch (error) {
-      try { db.exec('ROLLBACK'); } catch { /* keep the original failure */ }
+      try { db.exec('ROLLBACK'); } catch {}
       throw error;
     }
   } finally {
@@ -316,17 +301,15 @@ export function withL13Transaction<T>(
   }
 }
 
-/** What `--status` reads. */
 export interface L13StatusStoreFacts {
   stored: L13Stored;
-  /** The A `--status` speaks for: the open or last attempt's, else the live login. */
   a: string | null;
   aSpendHeld: boolean;
-  aGrantAt: number;
+  liveIdentity: string | null;
+  liveGrantAt: number;
   slotFps: Map<string, string | null>;
 }
 
-/** Reads `--status`'s facts in one read transaction on the caller's read-only connection. */
 export function readL13StatusFacts(db: DatabaseSync, liveIdentity: string | null = null): L13StatusStoreFacts {
   db.exec('BEGIN');
   try {
@@ -337,7 +320,8 @@ export function readL13StatusFacts(db: DatabaseSync, liveIdentity: string | null
       stored,
       a,
       aSpendHeld: a !== null && aFp !== null && codexSpendHeld(reader(db), a, aFp),
-      aGrantAt: newestLineageTs(db, a),
+      liveIdentity,
+      liveGrantAt: newestLineageTs(db, liveIdentity),
       slotFps: new Map((db.prepare('SELECT account_id AS accountId, fingerprint FROM codex_slots').all() as Array<{ accountId: string; fingerprint: string | null }>)
         .map(({ accountId, fingerprint }) => [accountId, fingerprint])),
     };

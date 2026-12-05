@@ -177,7 +177,6 @@ export function accessExpiry(doc: CodexAuthDocument): number | null {
   return Number.isSafeInteger(expiry) ? expiry : null;
 }
 
-/** Returns the access-token JWT issue time in milliseconds, or null when it is absent or invalid. */
 export function accessIssuedAt(doc: CodexAuthDocument): number | null {
   const iat = decodeJwtPayload(doc.tokens.access_token)?.iat;
   if (typeof iat !== 'number') return null;
@@ -185,15 +184,10 @@ export function accessIssuedAt(doc: CodexAuthDocument): number | null {
   return Number.isSafeInteger(issued) ? issued : null;
 }
 
-/** Returns `last_refresh` in milliseconds, or null when it is missing or not a real ISO timestamp. */
 export function lastRefreshAt(doc: CodexAuthDocument): number | null {
   return typeof doc.last_refresh === 'string' ? parseIsoTimestamp(doc.last_refresh) : null;
 }
 
-/**
- * When Codex refreshes this login on its next use: five minutes before expiry or eight days after the last refresh,
- * whichever is earlier, and now when the expiry or `last_refresh` is unusable.
- */
 export function codexNextRefreshAt(doc: CodexAuthDocument, now: number): number {
   const expiry = accessExpiry(doc);
   const lastRefresh = lastRefreshAt(doc);

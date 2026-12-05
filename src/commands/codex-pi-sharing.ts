@@ -103,7 +103,6 @@ export function fingerprintPiCredential(credential: PiCredential): string {
   return codexFingerprint({ tokens: { refresh_token: credential.refresh } } as CodexAuthDocument);
 }
 
-/** Whether Pi's Codex grant is in the C9 attempt's A or B lineage chain. */
 export function piSharesAttemptGrant(piFp: string, chainA: readonly string[], chainB: readonly string[]): boolean {
   return chainA.includes(piFp) || chainB.includes(piFp);
 }
@@ -124,7 +123,6 @@ function listCodexSlotLineageChains(dbPath: string): CodexSlotLineageChainRow[] 
   }
 }
 
-/** Every Codex slot's lineage chain, read on the caller's connection. */
 export function codexSlotLineageChainsFrom(db: DatabaseSync): CodexSlotLineageChainRow[] {
   const slots = db.prepare(`SELECT account_id AS accountId, source, fingerprint, prev_fingerprint AS prevFingerprint
     FROM codex_slots ORDER BY account_id`).all() as Array<{

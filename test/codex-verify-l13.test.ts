@@ -14,6 +14,7 @@ import { LIFECYCLE_STATES, type LifecycleState } from '../src/checks/lifecycle-p
 import { codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { applyL13Step, readL13StatusFacts } from '../src/codex-l13-store';
+import * as codexSessions from '../src/codex-sessions';
 import type { CodexProcess, CodexProcessFacts } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { withCodexSwitchLocks } from '../src/codex-switch';
@@ -415,7 +416,6 @@ function journal(from: string, to: string): CodexSwitchJournal {
   };
 }
 
-/** Begins an attempt and switches A→B at T + 1 min, as the rehearsal's step 5 does. */
 async function begunAndSwitched(r: Rig): Promise<void> {
   assert.equal(await r.run(['--begin']), 0, r.err.join('\n'));
   switchRow(r, { ts: T + MIN, from: A, to: B, outcome: 'ok', publishedAt: T + MIN, committedAt: T + MIN + 500 });
@@ -437,10 +437,11 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     assert.equal(existsSync(r.dbPath), false);
   }));
 
-  it('--begin writes nothing when the switch lock is lost before commit', async () => withRig(async (r) => {
+  it('--begin writes and prints nothing when the switch lock is lost before commit', async () => withRig(async (r) => {
     const lost = new Error('codex switch lock lost');
     await assert.rejects(r.run(['--begin'], { withLock: (_dbPath, fn) => fn(() => { throw lost; }) }), lost);
     assert.deepEqual(r.l13Keys(), {});
+    assert.deepEqual([...r.out, ...r.err], []);
   }));
 
   it('--begin with the shipped flag refuses flag-off and writes nothing', async () => withRig(async (r) => {
@@ -548,6 +549,7 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     ['when pane 1 runs another codex executable', { exe: '/opt/other/bin/codex' }],
     ['when pane 1 was started without --no-daemon', { args: [] }],
     ['when the Codex home cannot be read', { codexHome: null }],
+    ['when pane 1 has arguments besides --no-daemon', { args: ['explain', '--no-daemon'] }],
   ] as const) {
     it(`--begin refuses a-session-unbound ${name}`, async () => withRig(async (r) => {
       r.facts.set(PANE, { ...r.facts.get(PANE)!, ...facts });
@@ -639,7 +641,6 @@ describe('CX7 qlb codex verify-l13 --begin', () => {
     r.clock.now = T + 4 * MIN;
     let holding!: () => void;
     const held = new Promise<void>((resolve) => { holding = resolve; });
-    // A switch holds the lock across its journal, rename and row: --begin must read its row, never its journal alone.
     const switching = withCodexSwitchLocks({ dbPath: r.dbPath, authLockOptions: { env: r.ctx.env } }, async () => {
       writeCodexSwitchJournal(journal(B, A), { journalDir: r.journalDir });
       holding();
@@ -678,6 +679,18 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
     assert.equal(r.config('codex.l13.messageAfterExpAt'), String(T + 31 * MIN));
     assert.equal(await r.run(['--mark-message']), 3);
     assert.match(stderrOf(r), /refused: already-marked/);
+  }));
+
+  it('--mark-message writes and prints nothing when the switch lock is lost before commit', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    r.clock.now = T + 31 * MIN;
+    const before = r.l13Keys();
+    r.out.length = 0;
+    r.err.length = 0;
+    const lost = new Error('codex switch lock lost');
+    await assert.rejects(r.run(['--mark-message'], { withLock: (_dbPath, fn) => fn(() => { throw lost; }) }), lost);
+    assert.deepEqual(r.l13Keys(), before);
+    assert.deepEqual([...r.out, ...r.err], []);
   }));
 
   it('--mark-message with a changed lstart closes a-session-gone', async () => withRig(async (r) => {
@@ -758,6 +771,15 @@ describe('CX7 qlb codex verify-l13 --status', () => {
     assert.deepEqual(r.l13Keys(), before);
   }));
 
+  it('a malformed receipt row refuses --status and --begin with attempt-unreadable, not as a receipt from 1970', async () => withRig(async (r) => {
+    r.sql("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', 'yesterday')");
+    assert.equal(await r.run(['--status']), 3);
+    assert.match(stderrOf(r), /--status refused: attempt-unreadable/);
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /--begin refused: attempt-unreadable/);
+    assert.deepEqual(r.l13Keys(), { 'codex.l13VerifiedAt': 'yesterday' });
+  }));
+
   it('--status prints the live token, the window and the short procedure', async () => withRig(async (r) => {
     const report = await statusJson(r);
     assert.equal(report.live.identity, A);
@@ -810,6 +832,13 @@ describe('CX7 qlb codex verify-l13 --status', () => {
     });
   });
 
+  it('--status reads the fresh session for the live login, not the last attempt\'s A', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0, stderrOf(r));
+    const lastRefresh = T - 9 * DAY_MS;
+    writeFileSync(r.authPath, JSON.stringify(codexDoc('user-b', 'account-b', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(lastRefresh).toISOString() })));
+    assert.equal((await statusJson(r)).procedure.name, 'next-cycle');
+  }));
+
   it('--status says unreachable when the lifetime is under 20 minutes', async () => withRig(async (r) => {
     writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { exp: T + 15 * MIN, iat: T - 4 * MIN })));
     assert.equal((await statusJson(r)).procedure.name, 'unreachable');
@@ -825,8 +854,6 @@ describe('CX7 qlb codex verify-l13 --status', () => {
   }));
 
   it('the spend-held recovery --status prints runs through the production parser', async (t) => withRig(async (r) => {
-    // After the C9 forced refresh B is live, so A is inactive and its refresh reaches consume's spend check. B, observed
-    // first, owns the holder prehistory, so no process really running here counts as A's holder.
     r.sql("UPDATE active_login SET account_id = ? WHERE provider = 'openai-codex'", B);
     r.sql("INSERT INTO codex_live_observations (ts, identity, lineage_fp, by) VALUES (?, ?, NULL, 'qlb-switch')", T - 180 * MIN, B);
     r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN));
@@ -837,11 +864,11 @@ describe('CX7 qlb codex verify-l13 --status', () => {
     const refuse = (): never => { posts += 1; throw new Error('the spend-held recovery must not send a refresh'); };
     t.mock.method(https, 'request', refuse);
     t.mock.method(http, 'request', refuse);
+    const listed = t.mock.method(codexSessions, 'list', async (): Promise<CodexProcess[]> => []);
     const replaced: Array<string | undefined> = [];
     for (const line of printed) {
       const resolved = resolveCommand(line.split(' '));
       assert.ok(resolved, line);
-      // `codex add` would start `codex login`; its production parser runs with the login stubbed.
       const exit = resolved.command.name === 'codex add'
         ? await runCodexAddCommand(resolved.args, r.ctx, {
           openStore,
@@ -852,6 +879,7 @@ describe('CX7 qlb codex verify-l13 --status', () => {
       assert.notEqual(exit, 2, `${line}: ${stderrOf(r)}`);
     }
     assert.equal(posts, 0);
+    assert.equal(listed.mock.callCount(), 1, 'the refresh read the stand-in process list, not the machine\'s');
     assert.ok(r.out.includes(`${A}: spend-held`), r.out.join('\n'));
     assert.deepEqual(replaced, [A]);
     assert.equal(r.config(`codex.spend.${A}.${codexFingerprint(r.aDoc)}`), String(T - MIN));
@@ -919,5 +947,13 @@ describe('CX7 D28 procedure', () => {
 
   it('a lifetime of exactly 20 minutes is reachable', () => {
     assert.deepEqual(l13Procedure({ ...base, exp: T + 15 * MIN, iat: T - 5 * MIN }), { name: 'short' });
+  });
+
+  it('long ends at the pane deadline itself, where Codex already refreshes on use', () => {
+    const paneDeadline = T;
+    const long = { ...base, exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: paneDeadline - 8 * DAY_MS };
+    assert.deepEqual(l13Procedure({ ...long, now: paneDeadline - 1 }), { name: 'long', paneDeadline });
+    assert.deepEqual(l13Procedure({ ...long, now: paneDeadline }), { name: 'next-cycle' });
+    assert.deepEqual(l13Procedure({ ...long, now: paneDeadline, freshASession: true }), { name: 'blackout', paneDeadline });
   });
 });

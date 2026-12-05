@@ -1,9 +1,3 @@
-/**
- * `qlb codex verify-l13`: the owner's attended C9 rehearsal (plan v2 §3.3, slice CX7). `--status` reads; `--begin`
- * and `--mark-message` write the attempt under the Codex switch lock. Every decision is `l13Step` from
- * `src/codex-l13.ts`; this file gathers its inputs and reports its answer. It sends no refresh and switches nothing.
- */
-
 import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -47,9 +41,7 @@ export interface VerifyL13Deps {
   listProcesses: () => Promise<CodexProcess[]>;
   processLstart: (pid: number) => Promise<string | null>;
   inspectProcess: (pid: number) => Promise<CodexProcessFacts>;
-  /** The installed Codex executable, resolved to a real path. */
   codexBinary: string | null;
-  /** Holds the Codex switch and auth locks; `assertHeld` throws if either was lost. */
   withLock: <T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T>) => Promise<T>;
 }
 
@@ -83,7 +75,6 @@ const USAGE = 'usage: qlb codex verify-l13 --status [--json] | --begin [--restar
 
 const iso = (ms: number): string => (Number.isFinite(ms) ? new Date(ms).toISOString() : 'unknown');
 
-/** D28: which procedure the live token allows, read from its lifetime, `last_refresh` and A's spend hold. */
 export type L13Procedure =
   | { name: 'spend-held'; recovery: string[] }
   | { name: 'unreachable' }
@@ -96,12 +87,10 @@ export interface L13ProcedureInput {
   exp: number;
   iat: number | null;
   lastRefresh: number | null;
-  /** A, when its current grant is spend-held. */
   spendHeldA: string | null;
   freshASession: boolean;
 }
 
-/** D28 rev 5.1: adopt a stashed successor with 0 POSTs, else log A in again; QLB never resends the held token. */
 const spendHeldRecovery = (a: string): string[] => [`qlb codex refresh ${a} --force`, `qlb codex add --replace ${a}`];
 
 export function l13Procedure(input: L13ProcedureInput): L13Procedure {
@@ -111,13 +100,13 @@ export function l13Procedure(input: L13ProcedureInput): L13Procedure {
   if (lastRefresh === null || lastRefresh > now || now > exp - L13_BEGIN_WINDOW_MS.min) return { name: 'next-cycle' };
   const paneDeadline = lastRefresh + PANE_DEADLINE_MS;
   if (paneDeadline > exp - L13_BEGIN_WINDOW_MS.max) return { name: 'short' };
-  if (now <= paneDeadline) return { name: 'long', paneDeadline };
+  if (now < paneDeadline) return { name: 'long', paneDeadline };
   return input.freshASession ? { name: 'blackout', paneDeadline } : { name: 'next-cycle' };
 }
 
 const PROCEDURE_STEPS: Record<L13Procedure['name'], string> = {
-  short: 'make A live, start one fresh codex --no-daemon session on A in pane 1, then run --begin in the window',
-  long: 'start pane 1 (codex --no-daemon) on A before the pane deadline, use Codex only on B until the window, then --begin',
+  short: 'make A live, start pane 1 on A as exactly codex --no-daemon, then run --begin in the window',
+  long: 'start pane 1 on A as exactly codex --no-daemon before the pane deadline, use Codex only on B until the window, then --begin',
   blackout: 'send nothing in pane 1 and do not start a Codex session on A until the window; then --begin',
   'next-cycle': 'this token cannot be used: let A refresh once, run qlb codex import-active, then check --status again',
   unreachable: 'the access-token lifetime is under 20 minutes; stop and record it',
@@ -179,7 +168,6 @@ interface BeginOsFacts {
   live: CodexAuthDocument | null;
   pi: PiRead;
   processes: CodexProcess[];
-  /** The identities each listed process may hold, from QLB's switch history. */
   holders: Map<number, string[]>;
   facts: Map<number, CodexProcessFacts>;
 }
@@ -234,7 +222,6 @@ function beginSnapshot(os: BeginOsFacts, tx: L13Transaction, deps: VerifyL13Deps
   };
 }
 
-/** The open attempt's evidence, or an empty record when there is none to restart. */
 function restartEvidence(tx: L13Transaction, now: number): L13Evidence {
   return tx.evidence(tx.stored.state.attempt?.beginAt ?? now);
 }
@@ -256,7 +243,6 @@ async function underLock(
       return run(store.dbPath, assertHeld);
     });
   } catch (error) {
-    // Nothing was written: the lock was never held, or the attempt keys could not be read.
     if (error instanceof ClaudeCodeLockTimeout) {
       ctx.stderr(`codex verify-l13 ${verb} refused: codex-lock-busy`);
       return 3;
@@ -271,13 +257,26 @@ async function underLock(
   }
 }
 
-/** Writes a step that changed state; `stale` and `id-reused` write nothing. */
-function commitStep(tx: L13Transaction, step: L13StepResult, aSession: L13PaneSession | null, verb: string, ctx: CommandContext): number | null {
+function commitStep(tx: L13Transaction, step: L13StepResult, aSession: L13PaneSession | null, verb: string, report: Reporter): number | null {
   if (step.state === tx.stored.state) return null;
   const applied = tx.apply(step.state, aSession);
   if (applied === 'applied') return null;
-  ctx.stderr(`codex verify-l13 ${verb} refused: ${applied === 'id-reused' ? 'attempt-id-reused' : 'attempt-changed'}`);
+  report.err(`codex verify-l13 ${verb} refused: ${applied === 'id-reused' ? 'attempt-id-reused' : 'attempt-changed'}`);
   return 3;
+}
+
+function inAttemptTransaction(
+  ctx: CommandContext,
+  deps: VerifyL13Deps,
+  dbPath: string,
+  assertHeld: () => void,
+  fn: (tx: L13Transaction, report: Reporter) => number,
+): number {
+  const lines: Array<{ stderr: boolean; line: string }> = [];
+  const report: Reporter = { out: (line) => lines.push({ stderr: false, line }), err: (line) => lines.push({ stderr: true, line }) };
+  const exit = withL13Transaction(dbPath, deps.journalDir, assertHeld, (tx) => fn(tx, report));
+  for (const { stderr, line } of lines) (stderr ? ctx.stderr : ctx.stdout)(line);
+  return exit;
 }
 
 function expectation(ctx: CommandContext, deps: VerifyL13Deps): CodexSessionExpectation {
@@ -289,29 +288,28 @@ async function begin(restart: boolean, ctx: CommandContext, deps: VerifyL13Deps)
   return underLock(ctx, deps, verb, async (dbPath, assertHeld) => {
     const os = await readBeginOsFacts(ctx, deps, dbPath);
     const now = deps.now();
-    return withL13Transaction(dbPath, deps.journalDir, assertHeld, (tx) => {
+    return inAttemptTransaction(ctx, deps, dbPath, assertHeld, (tx, report) => {
       const snapshot = beginSnapshot(os, tx, deps, expectation(ctx, deps), now);
       const attemptId = deps.newAttemptId();
       const step = l13Step(tx.stored.state, { kind: 'begin', attemptId, restart, snapshot, evidence: restartEvidence(tx, now) });
-      // An admitted begin leaves exactly one listed process that may hold A: pane 1.
       const a = step.state.attempt?.id === attemptId ? step.state.attempt.aSlot : null;
       const pane = a === null ? undefined : os.processes.find((process) => os.holders.get(process.pid)?.includes(a));
       const facts = pane === undefined ? undefined : os.facts.get(pane.pid);
       const aSession = pane === undefined ? null : { pid: pane.pid, lstart: pane.lstart, exe: facts?.exe ?? null, codexHome: facts?.codexHome ?? null };
-      const refusal = commitStep(tx, step, aSession, verb, ctx);
+      const refusal = commitStep(tx, step, aSession, verb, report);
       if (refusal !== null) return refusal;
       const { outcome } = step;
       if (outcome.class === 'refused' && outcome.code === 'a-sessions-many') {
         const answer = beginRefusal(snapshot);
-        ctx.stderr(`codex verify-l13 ${verb} refused: a-sessions-many (pids ${answer !== null && 'pids' in answer ? answer.pids.join(', ') : 'unknown'})`);
+        report.err(`codex verify-l13 ${verb} refused: a-sessions-many (pids ${answer !== null && 'pids' in answer ? answer.pids.join(', ') : 'unknown'})`);
         return 3;
       }
       if (outcome.class === 'refused' && outcome.code === 'a-spend-held' && snapshot.activeLogin !== null) {
-        ctx.stderr(`codex verify-l13 ${verb} refused: a-spend-held; recover with: ${spendHeldRecovery(snapshot.activeLogin).join(', then ')}`);
+        report.err(`codex verify-l13 ${verb} refused: a-spend-held; recover with: ${spendHeldRecovery(snapshot.activeLogin).join(', then ')}`);
         return 3;
       }
-      if (aSession !== null) ctx.stdout(`C9 attempt ${attemptId} begun: A ${a}, pane 1 pid ${aSession.pid}`);
-      return exitFor(outcome, verb, { out: ctx.stdout, err: ctx.stderr });
+      if (aSession !== null) report.out(`C9 attempt ${attemptId} begun: A ${a}, pane 1 pid ${aSession.pid}`);
+      return exitFor(outcome, verb, report);
     });
   });
 }
@@ -331,12 +329,12 @@ async function markMessage(ctx: CommandContext, deps: VerifyL13Deps): Promise<nu
     const lstart = seen.aSession === null ? null : await deps.processLstart(seen.aSession.pid);
     const sessionGone = seen.aSession === null || lstart !== seen.aSession.lstart;
     const now = deps.now();
-    return withL13Transaction(dbPath, deps.journalDir, assertHeld, (tx) => {
+    return inAttemptTransaction(ctx, deps, dbPath, assertHeld, (tx, report) => {
       const step = l13Step(tx.stored.state, { kind: 'mark', attemptId: attempt.id, now, sessionGone, evidence: tx.evidence(attempt.beginAt) });
-      const refusal = commitStep(tx, step, null, verb, ctx);
+      const refusal = commitStep(tx, step, null, verb, report);
       if (refusal !== null) return refusal;
-      if (step.outcome.class === 'ok') ctx.stdout(`C9 attempt ${attempt.id}: message marked after A's expiry at ${iso(now)}`);
-      return exitFor(step.outcome, verb, { out: ctx.stdout, err: ctx.stderr });
+      if (step.outcome.class === 'ok') report.out(`C9 attempt ${attempt.id}: message marked after A's expiry at ${iso(now)}`);
+      return exitFor(step.outcome, verb, report);
     });
   });
 }
@@ -374,10 +372,10 @@ function nextStep(stored: L13Stored, procedure: L13Procedure | null): string {
   }
 }
 
-async function freshSessionFor(a: string | null, grantAt: number, deps: VerifyL13Deps, dbPath: string): Promise<boolean> {
-  if (a === null) return false;
+async function freshSessionFor(identity: string | null, grantAt: number, deps: VerifyL13Deps, dbPath: string): Promise<boolean> {
+  if (identity === null) return false;
   const history = readCodexSwitchHistory(dbPath, { journalDir: deps.journalDir });
-  return renewers(a, await deps.listProcesses(), history.rows, history.observations)
+  return renewers(identity, await deps.listProcesses(), history.rows, history.observations)
     .some((process) => { const started = startTime(process.lstart); return started !== null && started > grantAt; });
 }
 
@@ -409,7 +407,7 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
   const procedure = live === null || exp === null ? null : l13Procedure({
     now, exp, iat, lastRefresh,
     spendHeldA: facts.aSpendHeld ? facts.a : null,
-    freshASession: await freshSessionFor(facts.a, facts.aGrantAt, deps, dbPath),
+    freshASession: await freshSessionFor(facts.liveIdentity, facts.liveGrantAt, deps, dbPath),
   });
   const attempt = stored.state.attempt;
   const report: StatusReport = {
@@ -445,7 +443,7 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
     `receipt: ${report.receipt ?? 'none'}`,
     report.live === null
       ? `live login: unreadable (${read.status})`
-      : `live login: ${report.live.identity ?? 'unknown'}${report.live.adopted ? '' : ' (a-not-adopted: run qlb codex import-active)'}; access token expires ${report.live.exp}, issued ${report.live.iat}, lifetime ${report.live.lifetimeMinutes ?? 'unknown'} min; last_refresh ${report.live.lastRefresh}; Codex refreshes it on use from ${report.live.nextRefreshAt}`,
+      : `live login: ${report.live.identity ?? 'unknown'}${report.live.adopted ? '' : ' (a-not-adopted: run qlb codex import-active)'}; access token expires ${report.live.exp}, issued ${report.live.iat}, lifetime ${report.live.lifetimeMinutes ?? 'unknown'} min; last_refresh ${report.live.lastRefresh}; Codex may refresh it on use from ${report.live.nextRefreshAt}`,
     ...(report.live === null ? [] : [`--begin window: ${report.live.window.opens} to ${report.live.window.closes}`]),
     report.procedure === null ? 'procedure: unavailable' : `procedure: ${report.procedure.name}${'paneDeadline' in report.procedure ? ` (pane deadline ${iso(report.procedure.paneDeadline)})` : ''}`,
     ...(report.procedure?.name === 'spend-held' ? report.procedure.recovery.map((command, index) => `  ${index + 1}. ${command}`) : []),
@@ -481,7 +479,6 @@ export function createCodexVerifyL13Command(overrides: Partial<VerifyL13Deps> = 
         case 'status':
           return status(parsed.json, ctx, deps);
         case 'begin':
-          // As for the switch command, a dark build refuses before opening the store.
           if (!deps.flagEnabled) {
             ctx.stderr('codex verify-l13 --begin refused: flag-off');
             return 3;
