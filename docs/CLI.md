@@ -162,7 +162,7 @@ The credential-free breaker drill is `qlb auto --once --inject breaker-rows anth
 
 An active fire drill can finish with `qlb lifecycle drill-done` only after all four facts were recorded after the drill began: an injected `usage-5xx` failover, a rolled-back `qlb switch anthropic <account_id> --inject fail-step 8`, the injected `breaker-rows` refusal, and an undo hand-back plan. Record the last fact without changing credentials with `QLB_FAULT_INJECTION=1 qlb undo cswap --dry-run --record-drill`; `--record-drill` is accepted only with `--dry-run`. If any fact is missing, `drill-done` exits 3 and names the missing facts. `qlb retire cswap` rechecks this same evidence predicate before retirement. [Fire drill commands](#fire-drill-commands) covers how the drill starts and ends.
 
-Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]`.
+Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--check] [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]`.
 
 ## `qlb auto ready`
 
@@ -185,24 +185,37 @@ When the 180 seconds run out, the command reports the last state it observed. Wi
 
 Each command ends by reporting the automatic agent's state, with the states and readiness rule of [`qlb auto ready`](#qlb-auto-ready). The command reads the start record just before its own `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.modus.qlb-auto.plist`, so a tick the old agent wrote earlier never counts. The exit status of `launchctl bootstrap` is ignored; only the agent's state decides. `agent-not-ready` means the agent did not become `ready` within 180 seconds; the JSON `agent` object names the state it reached: `loaded-unconfirmed`, `unloaded` or `probe-failed`.
 
-### `qlb auto drill-begin [--json]`
+### `qlb auto drill-begin [--check] [--json]`
 
 Stops the agent and records the drill.
 
-1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when a drill is active (`drill-already-begun`), or when this cutover's drill is already done (`drill-already-done`).
+1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when a drill is active (`drill-already-begun`), when this cutover's drill is already done (`drill-already-done`), or when the [failover forecast](#failover-forecast) refuses (`drill-failover-not-ready`).
 2. It runs `launchctl bootout gui/<uid>/com.modus.qlb-auto` and waits up to 60 seconds for `~/.qlb/locks/auto.lock` to be free.
 3. It checks that `launchctl print` reports the service unloaded (exit 113). A loaded service, or a probe that fails, refuses `agent-still-loaded`.
-4. In one transaction it records `drill_began_at` and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. It prints the lifecycle row (`--json`) or `auto drill began` and exits `0`. The agent stays stopped. If releasing `auto.lock` fails after that, the drill stays recorded: the error is printed to stderr as `qlb auto drill-begin: warning: <redacted>` and the exit is still `0`.
+4. It runs the failover forecast again on the state the stopped agent left, because the agent can switch accounts before it stops. A refusal here goes through the recovery below.
+5. In one transaction it records `drill_began_at` and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. It prints the lifecycle row with `"failover":{"from":"<A0>","to":"<C>","injectionsMax":<N>}` from step 4 (`--json`) or `auto drill began`, and exits `0`. The agent stays stopped. If releasing `auto.lock` fails after that, the drill stays recorded: the error is printed to stderr as `qlb auto drill-begin: warning: <redacted>` and the exit is still `0`.
 
 When any step after the bootout refuses or throws, the command recovers. It releases `auto.lock`, waits until that lock is free or 75 seconds have passed since the bootout, bootstraps the agent, and waits for it. A release or wait that fails does not stop the recovery: the error is added to `cleanupErrors` in the output (`; cleanup failed: …` without `--json`), and the exit is `1` even when the agent is ready. Right before the bootstrap, the command reads the lifecycle again. A drill that is active then belongs to another drill command, which took `drill.lock` after this one lost it, so the command does not bootstrap: it looks at the agent once and exits `1` with `drill-changed`. If that read fails, it does the same with `drill-state-unknown`.
 
 | After the bootout | Agent | `--json` output | Exit |
 |---|---|---|---|
-| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}` | `3` |
+| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, `drill-failover-not-ready`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}`, with `"step"` and `"reason"` for `drill-failover-not-ready` | `3` |
 | refused | not ready | `{"ok":false,"code":"agent-not-ready","refusal":"<refusal>","agent":{…}}` | `1` |
 | threw an error | ready | `{"ok":false,"code":"drill-begin-failed","error":"<redacted>","agent":{…}}` | `1` |
 | threw an error | not ready | `{"ok":false,"code":"agent-not-ready","error":"<redacted>","agent":{…}}` | `1` |
 | refused or threw, and a drill is active at the bootstrap | not bootstrapped | `{"ok":false,"code":"drill-changed","refusal":"<refusal>","agent":{…}}`, with `"error"` in place of `"refusal"` after a throw | `1` |
+
+#### Failover forecast
+
+The forecast asks whether the drill's three switch steps can happen on the stored state. It uses the automatic agent's own decision code and writes nothing. Each check must pass now and again 120 seconds later, because a peer's reading counts for only 300 seconds.
+
+- **Step `a`, the injected failover.** After `N` injected usage failures in a row, where `N` is `autoswitch.unhealthyTicks` (default 3), the agent must decide a `failover` switch to another account C. It applies the injected tick's `http-500` status first, honours `qlb auto scope`, and excludes the peers the agent excludes: dead or archived slots, slots held by an unresolved refresh, and logins the last live tick recorded as expired. It reads no credential, so a login whose stored date passes after that tick is excluded only once an injected tick reads it. C's slot config must hold an `oauthAccount` whose `accountUuid` is C's account id, as the switch requires; otherwise the reason is `target-invalid`. When the two decisions pick different accounts, for example because a peer's window resets in between, the reason is `target-changes`.
+- **Step `b`, the switch back.** The active account A0 must have a slot that is neither dead nor archived and whose config passes the same check; otherwise the reason is `rollback-target-unusable`.
+- **Step `c`, the breaker drill.** `qlb auto --once --inject breaker-rows anthropic` must reach `breaker` on its own input: the stored active status, plus its three seed failovers.
+
+A refusal prints `{"ok":false,"code":"drill-failover-not-ready","step":"<a|b|c>","reason":"<reason>"}` (`--json`) or `qlb auto drill-begin: refused: drill-failover-not-ready (step <step>: <reason>)` to stderr, and exits `3`. The reason is the agent's decision reason, such as `no-candidates`, `no-comparison`, `no-qualifying-candidate`, `breaker` or `active-idle`, or one of `target-invalid`, `target-changes` and `rollback-target-unusable`. `no-candidates`, `target-invalid` and `rollback-target-unusable` need a slot change. The others depend on usage readings, so a later run can pass. A suspension still in force refuses step `a` with `breaker`.
+
+With `--check`, the command runs only the precheck of step 1 and prints the forecast. It takes no `drill.lock`, calls no `launchctl`, writes nothing and needs no injected `launchctl` in test mode. It exits `0` with `{"ok":true,"failover":{"from":"<A0>","to":"<C>","injectionsMax":<N>}}`, or `drill failover ready: <A0> -> <C>; inject up to <N>` without `--json`. When this window's drill is already done, it still forecasts and adds `"drillAlreadyDone":true`. Its refusals are those of step 1 except `drill-already-done`, plus `no-store` when the store does not exist, which it does not create.
 
 ### `qlb auto drill-abort --note "<why>" [--json]`
 
