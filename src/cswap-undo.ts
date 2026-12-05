@@ -38,7 +38,6 @@ export interface ImportedSlotPlan extends HandBackSlotFields {
 
 export type QlbAddArtifact = 'keychain' | 'config' | 'member';
 
-/** C-swap's `sequence.json` record for one account. */
 export interface CswapSequenceMember {
   email: string;
   uuid: string;
@@ -48,11 +47,6 @@ export interface CswapSequenceMember {
   alias?: string;
 }
 
-/**
- * S48: a QLB-added account that C-swap receives as three artifacts. `writes`
- * governs the config file and the member; the Keychain item is decided by
- * lineage at write time, like every imported entry.
- */
 export interface QlbAddSlotPlan extends HandBackSlotFields {
   source: 'qlb-add';
   action: 'create' | 'noop';
@@ -301,6 +295,15 @@ export interface HandBackDrainState {
   locks: string[];
 }
 
+export type CswapArtifactState = 'missing' | 'match' | 'conflict';
+
+export interface QlbAddArtifacts {
+  configState: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
+  memberState: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
+  writeMissingConfig: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
+  addMissingMember: (slot: QlbAddSlotPlan) => Promise<CswapArtifactState>;
+}
+
 export interface ExecuteHandBackDependencies extends PlanHandBackDependencies {
   /** Test/composition seam; production leaves this unset and always plans fresh. */
   plan?: () => Promise<HandBackPlan>;
@@ -320,8 +323,9 @@ export interface ExecuteHandBackDependencies extends PlanHandBackDependencies {
   resyncActive?: (accountId: string, credential: string) => Promise<void>;
   /** C-swap 0.26.0 precedence reader (valid .enc first, then Keychain). */
   readBack?: (slot: HandBackSlotPlan) => Promise<string | null>;
+  qlbAddArtifacts: QlbAddArtifacts;
   /** Refuses a missing or malformed C-swap sequence before any hand-back write. */
-  validateActiveSequence?: (accountNumber: number | null) => Promise<void>;
+  validateActiveSequence?: (accountNumber: number | null, options?: { memberPlanned: boolean }) => Promise<void>;
   /** Validates and atomically advances C-swap's activeAccountNumber. */
   setActiveAccountNumber?: (accountNumber: number | null) => Promise<void>;
 }
@@ -344,6 +348,20 @@ async function writeSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPl
   return true;
 }
 
+async function exportSlot(deps: ExecuteHandBackDependencies, slot: HandBackSlotPlan): Promise<boolean> {
+  const written = await writeSlot(deps, slot);
+  if (slot.source === 'qlb-add') {
+    const refused = [{ accountNumber: slot.accountNumber, email: slot.email }];
+    if (slot.writes.includes('config') && await deps.qlbAddArtifacts.writeMissingConfig(slot) === 'conflict') {
+      throw new CswapUndoRefusalError('qlb-add-config-conflict', undefined, refused);
+    }
+    if (slot.writes.includes('member') && await deps.qlbAddArtifacts.addMissingMember(slot) === 'conflict') {
+      throw new CswapUndoRefusalError('sequence-member-conflict', undefined, refused);
+    }
+  }
+  return written;
+}
+
 async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan): Promise<void> {
   for (const slot of plan.slots) {
     const expected = await sourceCredential(deps, slot.accountId);
@@ -351,6 +369,10 @@ async function verifyPlan(deps: ExecuteHandBackDependencies, plan: HandBackPlan)
       ? await deps.readBack(slot)
       : await optionalCswapCredential(deps.keychain, slot.item);
     if (actual === null || credentialLineage(actual, slot.accountNumber) !== credentialLineage(expected, slot.accountNumber)) {
+      throw new CswapUndoVerificationError(slot.accountNumber);
+    }
+    if (slot.source === 'qlb-add' && (await deps.qlbAddArtifacts.configState(slot) !== 'match'
+      || await deps.qlbAddArtifacts.memberState(slot) !== 'match')) {
       throw new CswapUndoVerificationError(slot.accountNumber);
     }
   }
@@ -388,7 +410,10 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
   // Resume repeats these checks only after the agent is stopped and the drain
   // has cleared; the plan always obtains fresh readonly state.
   const plan = await (deps.plan ?? (() => planHandBack(deps)))();
-  await deps.validateActiveSequence?.(plan.activeAccountNumber);
+  await deps.validateActiveSequence?.(plan.activeAccountNumber, {
+    memberPlanned: plan.slots.some((slot) => slot.source === 'qlb-add'
+      && slot.accountNumber === plan.activeAccountNumber && slot.writes.includes('member')),
+  });
   const stash = await deps.pendingStash();
   if (stash !== null) throw new CswapUndoPendingStashError(stash);
   let skipped = 0;
@@ -397,7 +422,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
   const inactive = plan.slots.filter((slot) => slot.accountNumber !== plan.activeAccountNumber);
   await deps.withUndoCapability(async () => {
     for (const slot of inactive) {
-      if (!await writeSlot(deps, slot)) skipped += 1;
+      if (!await exportSlot(deps, slot)) skipped += 1;
       for (const path of encFor(slot)) await deps.deleteEnc(path);
     }
   });
@@ -410,7 +435,7 @@ export async function executeHandBack(deps: ExecuteHandBackDependencies, resume 
       // Attribute any locked live rotation before exporting. If it cannot be
       // attributed, resyncActive fails closed rather than handing back a spent slot.
       if (live) await deps.resyncActive?.(active.accountId, live.credential);
-      if (!await writeSlot(deps, active)) skipped += 1;
+      if (!await exportSlot(deps, active)) skipped += 1;
       for (const path of encFor(active)) await deps.deleteEnc(path);
       await deps.setActiveAccountNumber?.(plan.activeAccountNumber);
     }));

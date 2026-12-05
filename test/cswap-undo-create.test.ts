@@ -177,7 +177,6 @@ function planWith(f: Fixture, entry: QlbAddSlotPlan): HandBackPlan {
   return { slots: [imported(A), entry, imported(C)], deleteEnc: [], activeAccountNumber: f.active.number };
 }
 
-/** The writes T5b's classifier names for the fixture's observed artifacts. */
 async function observedPlan(f: Fixture): Promise<HandBackPlan> {
   const current = await f.keychain.get(`qlb:anthropic:${Q.accountId}`, 'qlb');
   const destination = await f.keychain.get('claude-swap', Q_ITEM).catch(() => null);
@@ -238,7 +237,6 @@ async function assertHandedBack(f: Fixture, credential = currentCredential(Q)): 
 
 type Artifact = 'keychain' | 'config' | 'member';
 
-/** Lays down the artifacts not named in `missing`, each matching the slot. */
 async function seedExcept(f: Fixture, missing: readonly Artifact[]): Promise<void> {
   if (!missing.includes('keychain')) await f.keychain.set('claude-swap', Q_ITEM, currentCredential(Q));
   if (!missing.includes('config')) writeFileSync(configPath(f), JSON.stringify({ oauthAccount: Q_OAUTH }));
@@ -349,6 +347,10 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
       { name: 'noop, member not in sequence', writes: [], missing: [], then: (f) => writeSequence(f, (s) => { s.sequence = [A.number, C.number]; }) },
       { name: 'noop, config differs', writes: [], missing: [], then: (f) => writeFileSync(configPath(f), otherConfig) },
       { name: 'noop, member differs', writes: [], missing: [], then: (f) => writeSequence(f, (s) => { s.accounts['2'] = otherMember; }) },
+      { name: 'noop, config email differs', writes: [], missing: [],
+        then: (f) => writeFileSync(configPath(f), JSON.stringify({ oauthAccount: { ...Q_OAUTH, emailAddress: 'z@example.test' } })) },
+      { name: 'noop, member organization differs', writes: [], missing: [],
+        then: (f) => writeSequence(f, (s) => { s.accounts['2'] = { ...Q_MEMBER, organizationUuid: 'org-z' }; }) },
       { name: 'noop, stale encrypted credential', writes: [], missing: [],
         then: (f) => writeFileSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`), staleEnc) },
     ];
@@ -409,6 +411,21 @@ describe('undo cswap: the engine creates a qlb-add entry (S48, T5a)', () => {
       }
     });
   }
+
+  it('a matching member outside sequence[] keeps its C-swap record and gains its number', async () => {
+    const f = fixture('imported');
+    try {
+      await seedExcept(f, []);
+      const record = { ...Q_MEMBER, added: '2025-06-01T00:00:00Z', alias: 'work', threshold: 80 };
+      writeSequence(f, (sequence) => {
+        sequence.accounts['2'] = record;
+        sequence.sequence = [C.number, A.number];
+      });
+      assert.equal(await resume(f), 0, f.output.join('\n'));
+      assert.deepEqual(sequenceOf(f).accounts['2'], record);
+      assert.deepEqual(sequenceOf(f).sequence, [A.number, Q.number, C.number]);
+    } finally { close(f); }
+  });
 
   it('a rotated item is replaced and kept as prev while the config and member are written', async () => {
     const f = fixture('qlb-add');
