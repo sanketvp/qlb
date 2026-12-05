@@ -1165,11 +1165,11 @@ Deletes old copies of `qlb.db` from `~/.qlb/backups`. Only two kinds are ever pr
 | `db-release` | `db-<ms>.sqlite` | `qlb release install`, before it installs |
 | `db-migrate` | `db-<ms>-<pid>.sqlite` | a store schema migration and a Codex account rekey |
 
-For each kind it keeps the newest 10, anything modified in the last 30 days, any snapshot whose name appears in any value in `qlb.db` (such as `codex.rekey.backupPath`), and, while a cutover lifecycle row is open, the newest snapshot taken before that row began. It deletes the rest.
+For each kind it keeps the newest 10, anything modified in the last 30 days, any snapshot whose name appears in any value in `qlb.db` (such as `codex.rekey.backupPath`), and, while a cutover lifecycle row is open, the newest snapshot taken before that row began. It also keeps every snapshot older than the current `qlb.db` file itself: if `qlb.db` was lost and created again, the older snapshots may hold data it never had. It deletes the rest. Leftover `-wal` or `-shm` files whose snapshot is gone never count toward the newest 10 or stand in for the lifecycle baseline; they are deleted once they are 30 days old.
 
 Everything else in the directory is left alone, because it can be the only copy of a login or something an undo needs: `pi-auth/`, `pi-replaced/`, `cswap-plist/`, `qlb-plist/`, `cswap-import-*` journals and their lock, `cswap-retired-*.tar.gz`, and any name it does not recognise. It never follows a symlink and deletes only regular files. Just before it deletes a snapshot it checks that every file is still the one it planned to delete; a file that changed is skipped and reported.
 
-`--dry-run` deletes nothing and prints `would delete …` for exactly the files a real run would delete. `--json` prints `{ ok, dryRun, dir, pruned, kept, excluded, failed }`. Exit `0` when done, `1` when a file could not be deleted, `2` for a usage error (`usage: qlb backups prune [--dry-run] [--json]`), and `3` when it refuses and deletes nothing: `backups-dir-not-directory` (the path is a symlink or a file) or `references-unknown` (`qlb.db` is missing or cannot be read, so a snapshot might be its only copy).
+`--dry-run` deletes nothing and prints `would delete …` for exactly the files a real run would delete. `--json` prints `{ ok, dryRun, dir, pruned, kept, excluded, failed }`. Exit `0` when done, `1` when a file could not be deleted, `2` for a usage error (`usage: qlb backups prune [--dry-run] [--json]`), and `3` when it refuses and deletes nothing: `backups-dir-not-directory` (the path is a symlink or a file) or `references-unknown` (`qlb.db` is missing, cannot be read, holds no QLB store, or its file system records no creation time, so a snapshot might be its only copy).
 
 ## `qlb pi deploy`
 

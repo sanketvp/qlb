@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -10,7 +10,7 @@ const PRUNABLE_SNAPSHOT_FILE = /^(db-\d+(-\d+)?\.sqlite)(-wal|-shm|-journal)?$/;
 const SNAPSHOT_REFERENCE = /db-\d+(?:-\d+)?\.sqlite/g;
 
 export type BackupKind = 'db-release' | 'db-migrate';
-export type KeepReason = 'newest' | 'recent' | 'referenced' | 'lifecycle-baseline';
+export type KeepReason = 'newest' | 'recent' | 'referenced' | 'lifecycle-baseline' | 'predates-db';
 
 interface BackupFile {
   name: string;
@@ -27,6 +27,7 @@ export interface BackupGroup {
   files: BackupFile[];
   mtimeMs: number;
   bytes: number;
+  complete: boolean;
 }
 
 export type BackupPrunePlan =
@@ -45,7 +46,7 @@ export interface BackupPruneResult {
 }
 
 type References =
-  | { state: 'known'; names: Set<string>; openLifecycleSince: number[] }
+  | { state: 'known'; names: Set<string>; openLifecycleSince: number[]; dbBornAt: number }
   | { state: 'unknown'; reason: string };
 
 export function backupsDirFor(dbPath: string): string {
@@ -71,11 +72,12 @@ function inventory(dir: string): { groups: BackupGroup[]; excluded: string[] } {
       continue;
     }
     const group = groups.get(match[1]) ?? {
-      name: match[1], kind: match[2] ? 'db-migrate' : 'db-release', files: [], mtimeMs: 0, bytes: 0,
+      name: match[1], kind: match[2] ? 'db-migrate' : 'db-release', files: [], mtimeMs: 0, bytes: 0, complete: false,
     };
     group.files.push({ name, path, dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs, size: stats.size });
     group.mtimeMs = Math.max(group.mtimeMs, stats.mtimeMs);
     group.bytes += stats.size;
+    group.complete ||= name === match[1];
     groups.set(match[1], group);
   }
   const prunable: BackupGroup[] = [];
@@ -95,11 +97,15 @@ function quoted(identifier: string): string {
 }
 
 function probeSnapshotReferences(dbPath: string): References {
-  if (!existsSync(dbPath)) return { state: 'unknown', reason: `${dbPath} is missing, so the backups may be its only copy` };
+  const dbStats = statSync(dbPath, { throwIfNoEntry: false });
+  if (!dbStats) return { state: 'unknown', reason: `${dbPath} is missing, so the backups may be its only copy` };
+  if (!(dbStats.birthtimeMs > 0)) return { state: 'unknown', reason: `${dbPath} has no creation time on this file system` };
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec('PRAGMA busy_timeout = 5000');
+    const { user_version: userVersion } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+    if (userVersion < 1) return { state: 'unknown', reason: `${dbPath} holds no QLB store, so the backups may be its only copy` };
     const names = new Set<string>();
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>;
     for (const { name: table } of tables) {
@@ -113,7 +119,7 @@ function probeSnapshotReferences(dbPath: string): References {
     const openLifecycleSince = tables.some(({ name }) => name === 'lifecycle')
       ? (db.prepare('SELECT began_at FROM lifecycle WHERE closed_at IS NULL').all() as Array<{ began_at: number }>).map((row) => Number(row.began_at))
       : [];
-    return { state: 'known', names, openLifecycleSince };
+    return { state: 'known', names, openLifecycleSince, dbBornAt: dbStats.birthtimeMs };
   } catch (error) {
     return { state: 'unknown', reason: `${dbPath} could not be read: ${redactError(error, [])}` };
   } finally {
@@ -128,13 +134,16 @@ function decide(groups: BackupGroup[], references: Extract<References, { state: 
     const newestFirst = groups
       .filter((group) => group.kind === kind)
       .sort((left, right) => right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name));
-    const baselines = new Set(references.openLifecycleSince.map((since) => newestFirst.find((group) => group.mtimeMs <= since)));
-    newestFirst.forEach((group, index) => {
-      const reason: KeepReason | null = index < KEEP_NEWEST ? 'newest'
+    const complete = newestFirst.filter((group) => group.complete);
+    const newestComplete = complete.slice(0, KEEP_NEWEST);
+    const baselines = new Set(references.openLifecycleSince.map((since) => complete.find((group) => group.mtimeMs <= since)));
+    newestFirst.forEach((group) => {
+      const reason: KeepReason | null = newestComplete.includes(group) ? 'newest'
         : now - group.mtimeMs < KEEP_RECENT_MS ? 'recent'
           : references.names.has(group.name) ? 'referenced'
             : baselines.has(group) ? 'lifecycle-baseline'
-              : null;
+              : group.mtimeMs < references.dbBornAt ? 'predates-db'
+                : null;
       if (reason) kept.push({ group, reason });
       else prune.push(group);
     });
