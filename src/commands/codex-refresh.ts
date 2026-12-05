@@ -10,7 +10,7 @@ import {
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import { codexRepairHint, readCodexSlotRow } from '../codex-repair';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
-import { codexIdentityParts, list, readCodexSwitchHistory, renewers } from '../codex-sessions';
+import { list, readCodexSwitchHistory, renewers } from '../codex-sessions';
 import { CodexSlots } from '../codex-slots';
 import { codexRecoveryFenceState } from '../codex-switch';
 import { codexSwitchJournalDir } from '../codex-switch-journal';
@@ -199,10 +199,7 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
               const prior = readCodexSwitchHistory(store.dbPath, {
                 journalDir: codexSwitchJournalDir({ env: ctx.env }),
               });
-              return renewers(
-                codexIdentityParts(identity),
-                await list(), prior.rows, prior.observations,
-              );
+              return renewers(identity, await list(), prior.rows, prior.observations);
             },
           });
           return result.status === 'switch-in-flight' && recoveryFence.state === 'fenced'
