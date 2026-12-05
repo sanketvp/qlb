@@ -1,30 +1,32 @@
-import { execFileSync } from 'node:child_process';
 import { chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 
-import { probeAutoService, readAgentTick, readStartRecord, waitForAgentReady, type AgentState, type LaunchctlExec } from '../auto-agent-control';
+import {
+  acquireDrillLock, agentClock, agentObserver, autoAgentPlistPath, autoLockPath, bootoutAutoAgent, bootstrapAndObserve, describeAgent,
+  launchctlExec, probeAutoService, readStartRecord, waitForAgentReady,
+  type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
+} from '../auto-agent-control';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
-import { assertAdmitted, assertAdmittedInConnection, drillActive, markDrillBegan, phase } from '../lifecycle';
-import { dataProperty, isInstanceOf } from '../redact';
+import { abortDrill, assertAdmitted, assertAdmittedInConnection, drillActive, markDrillBegan, phase, type LifecycleResult } from '../lifecycle';
+import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
-import { openStore } from '../store';
+import { openStore, type Store } from '../store';
 
 type AutoCommandOptions = RunAutoOptions & { json: boolean };
 
-export interface AutoCommandDeps {
+export interface AutoCommandDeps extends AgentControlDeps {
   runAuto: (options: RunAutoOptions, dependencies: AutoDependencies) => Promise<AutoRunResult>;
   /** Test seam for synchronous resume transaction assertions. */
   openStore?: typeof openStore;
-  acquireFlock(lockPath: string): Promise<CswapLockRelease | null>;
-  exec?: LaunchctlExec;
-  now?: () => number;
-  monotonicNow?: () => number;
-  sleep?: (ms: number) => Promise<void>;
+  acquireFlock: AcquireFlock;
 }
+
+const AUTO_LOCK_WAIT_MS = 60_000;
+const AUTO_LOCK_SETTLE_MS = 75_000;
 
 const defaultDeps: AutoCommandDeps = { runAuto, acquireFlock: productionTryAcquireLock };
 
@@ -191,13 +193,8 @@ export function renderAutoLaunchAgent(nodePath: string, home: string, cliPath: s
 `;
 }
 
-function launchAgentPath(ctx: CommandContext): string {
-  const home = ctx.env.QLB_TEST_MODE === '1' && ctx.env.QLB_HOME ? ctx.env.QLB_HOME : ctx.home;
-  return join(home, 'Library', 'LaunchAgents', 'com.modus.qlb-auto.plist');
-}
-
 function installAutoLaunchAgent(ctx: CommandContext): string {
-  const target = launchAgentPath(ctx);
+  const target = autoAgentPlistPath(ctx.env, ctx.home);
   const home = ctx.env.QLB_TEST_MODE === '1' ? ctx.env.QLB_HOME! : ctx.home;
   const qlbDir = join(home, '.qlb');
   const cliPath = ctx.env.QLB_TEST_MODE === '1'
@@ -241,46 +238,17 @@ function receipt(result: AutoRunResult, json: boolean): string {
     : `ticks=${result.ticks} decisions=${JSON.stringify(result.decisions)} executed=${JSON.stringify(result.executed)}`;
 }
 
-type BootoutResult = { ok: true } | { ok: false; code: string };
-
-function launchctlExec(ctx: CommandContext, deps: AutoCommandDeps): LaunchctlExec | undefined {
-  return deps.exec ?? (ctx.env.QLB_TEST_MODE === '1' ? undefined : execFileSync);
-}
-
-function bootoutAutoAgent(ctx: CommandContext, deps: AutoCommandDeps): BootoutResult {
-  const exec = launchctlExec(ctx, deps);
-  if (!exec) return { ok: false, code: 'exec-seam-required' };
-  try {
-    const uid = process.getuid?.() ?? 0;
-    exec('/bin/launchctl', ['bootout', `gui/${uid}/com.modus.qlb-auto`], {
-      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000,
-    });
-    return { ok: true };
-  } catch (error) {
-    const record = error as { code?: unknown; status?: unknown } | undefined;
-    const code = typeof record?.code === 'string' ? record.code : 'bootout-failed';
-    // execFileSync reports launchctl's status separately from its OS error
-    // code. A missing job is therefore status 3, not an ENOENT spawn failure.
-    if (code === 'ESRCH' || record?.status === 3) return { ok: true };
-    if (code === 'ETIMEDOUT') return { ok: false, code: 'bootout-timeout' };
-    return { ok: false, code };
-  }
-}
-
-async function autoLockIsFree(lockPath: string, deps: AutoCommandDeps): Promise<CswapLockRelease | null> {
-  const now = deps.now ?? Date.now;
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const deadline = now() + 60_000;
+async function waitForAutoLock(lockPath: string, deadline: number, acquireFlock: AcquireFlock, clock: AgentClock): Promise<CswapLockRelease | null> {
   for (;;) {
     try {
-      const lease = await deps.acquireFlock(lockPath);
+      const lease = await acquireFlock(lockPath);
       if (lease !== null) return lease;
     } catch {
       // A failed probe is indeterminate, so fail closed as if the lock were held.
     }
-    const remaining = deadline - now();
+    const remaining = deadline - clock.monotonicNow();
     if (remaining <= 0) return null;
-    await sleep(Math.min(1_000, remaining));
+    await clock.sleep(Math.min(1_000, remaining));
   }
 }
 
@@ -289,30 +257,39 @@ async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommand
     ctx.stderr('usage: qlb auto ready [--json]');
     return 2;
   }
-  const exec = launchctlExec(ctx, deps);
+  const exec = launchctlExec(ctx.env, deps.exec);
   if (!exec) {
     ctx.stderr('qlb auto ready: refused: exec-seam-required');
     return 3;
   }
-  const readTick = (): string | null => readAgentTick(ctx.config.dbPath);
-  const start = readStartRecord(readTick);
+  const observer = agentObserver(exec, ctx.config.dbPath, agentClock(deps));
+  const start = readStartRecord(observer.readTick);
   if (start.kind === 'unknown') ctx.stderr(`qlb auto ready: ${start.reason}: ${start.detail}`);
-  const agent = await waitForAgentReady(start, {
-    probe: () => probeAutoService(exec, process.getuid?.()),
-    readTick,
-    now: deps.now ?? Date.now,
-    monotonicNow: deps.monotonicNow ?? (() => performance.now()),
-    sleep: deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
-  });
-  ctx.stdout(args[0] === '--json' ? JSON.stringify(agent) : agentText(agent));
+  const agent = await waitForAgentReady(start, observer);
+  ctx.stdout(args[0] === '--json' ? JSON.stringify(agent) : describeAgent(agent));
   return agent.state === 'ready' ? 0 : 1;
 }
 
-function agentText(agent: AgentState): string {
-  if (agent.state === 'ready') return `agent ready: pid ${agent.pid}, ticked at ${new Date(agent.tickAt).toISOString()}`;
-  if (agent.state === 'loaded-unconfirmed' && agent.pid !== null) return `agent not ready: loaded-unconfirmed (pid ${agent.pid})`;
-  if (agent.state === 'probe-failed' && agent.reason !== undefined) return `agent not ready: probe-failed (${agent.reason})`;
-  return `agent not ready: ${agent.state}`;
+function refuse(ctx: CommandContext, name: string, json: boolean, code: string): number {
+  if (json) ctx.stdout(JSON.stringify({ ok: false, code }));
+  else ctx.stderr(`qlb auto ${name}: refused: ${code}`);
+  return 3;
+}
+
+/** Bootout through mark; the auto-lock lease is released on every exit, before any recovery. */
+async function stopAgentAndMark(ctx: CommandContext, store: Store, exec: LaunchctlExec, deps: AutoCommandDeps, clock: AgentClock): Promise<LifecycleResult> {
+  const bootout = bootoutAutoAgent(exec);
+  if (!bootout.ok) return { ok: false, code: bootout.code };
+  const lockPath = autoLockPath(ctx.home);
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const lease = await waitForAutoLock(lockPath, clock.monotonicNow() + AUTO_LOCK_WAIT_MS, deps.acquireFlock, clock);
+  if (lease === null) return { ok: false, code: 'auto-lock-still-held' };
+  try {
+    if (probeAutoService(exec, process.getuid?.()).state !== 'unloaded') return { ok: false, code: 'agent-still-loaded' };
+    return markDrillBegan(store, clock.now());
+  } finally {
+    await lease();
+  }
 }
 
 async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommandDeps): Promise<number> {
@@ -320,54 +297,115 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
     ctx.stderr('usage: qlb auto drill-begin [--json]');
     return 2;
   }
-  // This must precede even opening the store: test-mode command paths must
-  // never accidentally reach a real platform process.
-  if (ctx.env.QLB_TEST_MODE === '1' && !deps.exec) {
-    ctx.stderr('qlb auto drill-begin: refused: exec-seam-required');
-    return 3;
-  }
-
-  const store = openStore(ctx.config.dbPath);
+  const json = args[0] === '--json';
+  const exec = launchctlExec(ctx.env, deps.exec);
+  if (!exec) return refuse(ctx, 'drill-begin', json, 'exec-seam-required');
+  const drillLock = await acquireDrillLock(ctx.home, deps.acquireFlock);
+  if (drillLock === null) return refuse(ctx, 'drill-begin', json, 'drill-busy');
   try {
-    const admission = assertAdmitted(store, 'auto:drill-begin');
-    if (!admission.ok) {
-      ctx.stderr(`qlb auto drill-begin: refused: ${admission.code}`);
-      return 3;
-    }
-    if (admission.row!.drillBeganAt != null && admission.row!.drillDoneAt == null) {
-      ctx.stderr('qlb auto drill-begin: refused: drill-already-begun');
-      return 3;
-    }
-
-    const bootout = bootoutAutoAgent(ctx, deps);
-    if (!bootout.ok) {
-      ctx.stderr(`qlb auto drill-begin: refused: ${bootout.code}`);
-      return 3;
-    }
-
-    const lockPath = join(ctx.home, '.qlb', 'locks', 'auto.lock');
-    mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-    const lease = await autoLockIsFree(lockPath, deps);
-    if (lease === null) {
-      ctx.stderr('qlb auto drill-begin: refused: auto-lock-still-held');
-      return 3;
-    }
-
+    const store = openStore(ctx.config.dbPath);
     try {
-      const result = markDrillBegan(store, (deps.now ?? Date.now)());
-      if (!result.ok) {
-        ctx.stderr(`qlb auto drill-begin: refused: ${result.code}`);
-        return 3;
+      const admission = assertAdmitted(store, 'auto:drill-begin');
+      if (!admission.ok) return refuse(ctx, 'drill-begin', json, admission.code ?? 'not-admitted');
+      if (drillActive(admission.row!)) return refuse(ctx, 'drill-begin', json, 'drill-already-begun');
+      if (admission.row!.drillDoneAt != null) return refuse(ctx, 'drill-begin', json, 'drill-already-done');
+
+      const clock = agentClock(deps);
+      const bootoutAt = clock.monotonicNow();
+      let failure: { code: string } | { error: unknown };
+      try {
+        const marked = await stopAgentAndMark(ctx, store, exec, deps, clock);
+        if (marked.ok) {
+          ctx.stdout(json ? JSON.stringify(marked.row) : 'auto drill began');
+          return 0;
+        }
+        failure = { code: marked.code ?? 'not-admitted' };
+      } catch (error) {
+        failure = { error };
       }
-      if (args[0] === '--json') ctx.stdout(JSON.stringify(result.row));
-      else ctx.stdout('auto drill began');
-      return 0;
+      const settled = await waitForAutoLock(autoLockPath(ctx.home), bootoutAt + AUTO_LOCK_SETTLE_MS, deps.acquireFlock, clock);
+      await settled?.();
+      const agent = await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
+      return reportDrillBeginRecovery(ctx, json, failure, agent);
     } finally {
-      await lease();
+      store.close();
     }
   } finally {
-    store.close();
+    await drillLock();
   }
+}
+
+function reportDrillBeginRecovery(ctx: CommandContext, json: boolean, failure: { code: string } | { error: unknown }, agent: AgentState): number {
+  const ready = agent.state === 'ready';
+  if ('code' in failure) {
+    if (json) ctx.stdout(JSON.stringify(ready ? { ok: false, code: failure.code, agent } : { ok: false, code: 'agent-not-ready', refusal: failure.code, agent }));
+    else ctx.stderr(`qlb auto drill-begin: refused: ${failure.code}; ${describeAgent(agent)}`);
+    return ready ? 3 : 1;
+  }
+  const error = redactError(failure.error, ctx.knownSecrets());
+  const code = ready ? 'drill-begin-failed' : 'agent-not-ready';
+  if (json) ctx.stdout(JSON.stringify({ ok: false, code, error, agent }));
+  else ctx.stderr(`qlb auto drill-begin: ${code}: ${error}; ${describeAgent(agent)}`);
+  return 1;
+}
+
+const DRILL_ABORT_USAGE = 'usage: qlb auto drill-abort --note "<why>" [--json]';
+
+function parseDrillAbort(args: string[]): { note: string; json: boolean } | null {
+  const rest = args.filter((arg) => arg !== '--json');
+  const jsonFlags = args.length - rest.length;
+  if (jsonFlags > 1 || rest.length !== 2 || rest[0] !== '--note' || rest[1] === '') return null;
+  return { note: rest[1]!, json: jsonFlags === 1 };
+}
+
+async function drillAbort(ctx: CommandContext, args: string[], deps: AutoCommandDeps): Promise<number> {
+  const options = parseDrillAbort(args);
+  if (!options) {
+    ctx.stderr(DRILL_ABORT_USAGE);
+    return 2;
+  }
+  const { json } = options;
+  const exec = launchctlExec(ctx.env, deps.exec);
+  if (!exec) return refuse(ctx, 'drill-abort', json, 'exec-seam-required');
+  const drillLock = await acquireDrillLock(ctx.home, deps.acquireFlock);
+  if (drillLock === null) return refuse(ctx, 'drill-abort', json, 'drill-busy');
+  try {
+    const clock = agentClock(deps);
+    const store = openStore(ctx.config.dbPath);
+    let outcome: { aborted: boolean } | { error: unknown };
+    try {
+      const result = abortDrill(store, options.note, clock.now());
+      if (!result.ok) return refuse(ctx, 'drill-abort', json, result.code ?? 'not-admitted');
+      outcome = { aborted: result.aborted };
+    } catch (error) {
+      outcome = { error };
+    } finally {
+      store.close();
+    }
+    const agent = await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
+    return reportDrillAbort(ctx, json, outcome, agent);
+  } finally {
+    await drillLock();
+  }
+}
+
+function reportDrillAbort(ctx: CommandContext, json: boolean, outcome: { aborted: boolean } | { error: unknown }, agent: AgentState): number {
+  const ready = agent.state === 'ready';
+  if ('error' in outcome) {
+    const error = redactError(outcome.error, ctx.knownSecrets());
+    const code = ready ? 'drill-abort-failed' : 'agent-not-ready';
+    if (json) ctx.stdout(JSON.stringify({ ok: false, code, aborted: false, error, agent }));
+    else ctx.stderr(`qlb auto drill-abort: ${code}: ${error}; ${describeAgent(agent)}`);
+    return 1;
+  }
+  const done = outcome.aborted ? 'drill aborted' : 'no active drill';
+  if (ready) {
+    ctx.stdout(json ? JSON.stringify({ ok: true, aborted: outcome.aborted, agent }) : `${done}; ${describeAgent(agent)}`);
+    return 0;
+  }
+  if (json) ctx.stdout(JSON.stringify({ ok: false, code: 'agent-not-ready', aborted: outcome.aborted, agent }));
+  else ctx.stderr(`qlb auto drill-abort: agent-not-ready: ${done}; ${describeAgent(agent)}`);
+  return 1;
 }
 
 export async function runAutoCommand(
@@ -396,6 +434,10 @@ export async function runAutoCommand(
     if (inject !== null) { ctx.stderr('usage: qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic'); return 2; }
     return drillBegin(ctx, args.slice(1), deps);
   }
+  if (args[0] === 'drill-abort') {
+    if (inject !== null) { ctx.stderr(DRILL_ABORT_USAGE); return 2; }
+    return drillAbort(ctx, args.slice(1), deps);
+  }
   if (args[0] === 'ready') {
     if (inject !== null) { ctx.stderr('usage: qlb auto ready [--json]'); return 2; }
     return agentReady(ctx, args.slice(1), deps);
@@ -423,7 +465,7 @@ export async function runAutoCommand(
 
   const options = parse(args);
   if (!options || (inject !== null && ((inject.kind !== 'usage-5xx' && inject.kind !== 'breaker-rows') || !options.once || options.dryRun))) {
-    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto ready [--json]');
+    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]');
     return 2;
   }
 
@@ -439,7 +481,7 @@ export async function runAutoCommand(
     }
   }
 
-  const lockPath = join(ctx.home, '.qlb', 'locks', 'auto.lock');
+  const lockPath = autoLockPath(ctx.home);
   if (!options.dryRun) mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const lease = options.dryRun ? null : await deps.acquireFlock(lockPath);
   if (!options.dryRun && lease === null) {

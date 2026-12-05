@@ -805,7 +805,7 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
 
   function freshReadings(store: Store, at: number): void {
     for (const [accountId, pct] of [['active', 20], ['next', 10]] as const) {
-      store.upsertSnapshot(accountId, '5h', { usedPct: pct, fetchedAt: at, source: 'provider-poll', confidence: 'authoritative' });
+      store.upsertSnapshot(accountId, '5h', { usedPct: pct, fetchedAt: at - SECOND, source: 'provider-poll', confidence: 'authoritative' });
     }
   }
 

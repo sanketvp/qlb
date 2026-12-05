@@ -1,8 +1,14 @@
+import { acquireDrillLock, agentClock, autoAgentPlistPath, bootstrapAndObserve, describeAgent, launchctlExec, type AcquireFlock, type AgentControlDeps } from '../auto-agent-control';
 import { readClaudeVersion } from '../claude-version';
-import { CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, closeLifecycle, markDrillDone, phase } from '../lifecycle';
+import { productionTryAcquireLock } from '../cswap-agent';
+import { CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, closeLifecycle, markDrillDone, phase, type LifecycleResult } from '../lifecycle';
 import { redactError } from '../redact';
 import { openStore } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
+
+export interface LifecycleCommandDeps extends AgentControlDeps {
+  acquireFlock?: AcquireFlock;
+}
 
 function emit(ctx: CommandContext, json: boolean, value: unknown, message: string): void {
   if (json) ctx.stdout(JSON.stringify(value));
@@ -19,7 +25,47 @@ function versionFailure(error: unknown, ctx: CommandContext): { code: string; de
   return { code: 'claude-version-unavailable', detail: redactError(error, ctx.knownSecrets()) };
 }
 
-async function execute(args: string[], ctx: CommandContext): Promise<number> {
+function drillRefusal(result: LifecycleResult): string {
+  return result.code === 'drill-rows-missing'
+    ? `lifecycle drill refused: ${result.code}: ${result.missing?.join(',') ?? ''}`
+    : `lifecycle drill refused: ${result.code}`;
+}
+
+async function drillDone(ctx: CommandContext, json: boolean, deps: LifecycleCommandDeps): Promise<number> {
+  const exec = launchctlExec(ctx.env, deps.exec);
+  if (!exec) {
+    emit(ctx, json, { ok: false, code: 'exec-seam-required' }, 'lifecycle drill refused: exec-seam-required');
+    return 3;
+  }
+  const drillLock = await acquireDrillLock(ctx.home, deps.acquireFlock ?? productionTryAcquireLock);
+  if (drillLock === null) {
+    emit(ctx, json, { ok: false, code: 'drill-busy' }, 'lifecycle drill refused: drill-busy');
+    return 3;
+  }
+  try {
+    const clock = agentClock(deps);
+    const store = openStore(ctx.config.dbPath);
+    let result: LifecycleResult;
+    try {
+      result = markDrillDone(store, clock.now());
+    } finally { store.close(); }
+    if (!result.ok) {
+      emit(ctx, json, result, drillRefusal(result));
+      return 3;
+    }
+    const agent = await bootstrapAndObserve(exec, autoAgentPlistPath(ctx.env, ctx.home), ctx.config.dbPath, clock);
+    if (agent.state === 'ready') {
+      ctx.stdout(json ? JSON.stringify({ ok: true, row: result.row, agent }) : `lifecycle drill recorded; ${describeAgent(agent)}`);
+      return 0;
+    }
+    emit(ctx, json, { ok: false, code: 'agent-not-ready', row: result.row, agent }, `lifecycle drill recorded; agent-not-ready: ${describeAgent(agent)}`);
+    return 1;
+  } finally {
+    await drillLock();
+  }
+}
+
+async function execute(args: string[], ctx: CommandContext, deps: LifecycleCommandDeps): Promise<number> {
   const parsed = parseJson(args);
   const [subcommand, ...rest] = parsed.args;
   if (subcommand === 'sentinels' && rest[0] === 'record' && rest.length === 1) {
@@ -44,16 +90,9 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
     emit(ctx, parsed.json, result, `lifecycle sentinel recorded: ${result.claudeCodeVersion}`);
     return 0;
   }
+  if (subcommand === 'drill-done' && rest.length === 0) return drillDone(ctx, parsed.json, deps);
   const store = openStore(ctx.config.dbPath);
   try {
-    if (subcommand === 'drill-done' && rest.length === 0) {
-      const result = markDrillDone(store);
-      const refusal = result.code === 'drill-rows-missing'
-        ? `lifecycle drill refused: ${result.code}: ${result.missing?.join(',') ?? ''}`
-        : `lifecycle drill refused: ${result.code}`;
-      emit(ctx, parsed.json, result, result.ok ? 'lifecycle drill recorded' : refusal);
-      return result.ok ? 0 : 3;
-    }
     if (subcommand === 'close' && rest.length >= 3 && rest[1] === '--note') {
       const id = Number(rest[0]);
       const note = rest.slice(2).join(' ');
@@ -79,8 +118,8 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
   return 2;
 }
 
-export function createLifecycleCommand(_deps: unknown = {}): CommandDefinition {
-  return { name: 'lifecycle', execute };
+export function createLifecycleCommand(deps: LifecycleCommandDeps = {}): CommandDefinition {
+  return { name: 'lifecycle', execute: (args, ctx) => execute(args, ctx, deps) };
 }
 
 export default createLifecycleCommand();
