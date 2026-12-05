@@ -1,9 +1,9 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
@@ -363,6 +363,48 @@ describe('qlb auto ready (T2a)', () => {
       assert.equal(run.code, 1);
       assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'probe-failed' }]);
     } finally { store.close(); h.close(); }
+  });
+
+  it('a store it cannot reach at start never makes it ready, even after traversal returns and shows a pre-start tick', async () => {
+    const h = harness();
+    const store = openStore(h.config.dbPath);
+    const storeDir = dirname(h.config.dbPath);
+    try {
+      store.setConfig('auto.agentTick', JSON.stringify({ pid: P, seq: 7, at: START - 30_000 }));
+      chmodSync(storeDir, 0o000);
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async () => { chmodSync(storeDir, 0o700); });
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'probe-failed', reason: 'start-record-unreadable' }]);
+      assert.match(run.stderr.join('\n'), /EACCES/);
+    } finally { chmodSync(storeDir, 0o700); store.close(); h.close(); }
+  });
+
+  it('a malformed record at start never makes it ready, even after a valid pre-start record replaces it', async () => {
+    const h = harness();
+    const store = openStore(h.config.dbPath);
+    try {
+      store.setConfig('auto.agentTick', 'not json');
+      const run = await h.ready([], () => ({ kind: 'loaded', pid: P }), async () => {
+        store.setConfig('auto.agentTick', JSON.stringify({ pid: P, seq: 7, at: START - 30_000 }));
+      });
+      assert.equal(run.code, 1);
+      assert.deepEqual(run.stdout, ['agent not ready: probe-failed (start-record-malformed)']);
+    } finally { store.close(); h.close(); }
+  });
+
+  it('a store that does not exist at start is ready on the agent\'s first tick', async () => {
+    const h = harness();
+    let store: Store | undefined;
+    try {
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (now) => {
+        if (now === START + 4_000) {
+          store = openStore(h.config.dbPath);
+          await agentLoopTick(store, P, now);
+        }
+      });
+      assert.equal(run.code, 0, run.stderr.join('\n'));
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 4_000 }]);
+    } finally { store?.close(); h.close(); }
   });
 
   it('becomes ready once the service is bootstrapped and its own process ticks', async () => {
