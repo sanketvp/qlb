@@ -867,7 +867,7 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
       const newer = JSON.stringify({ anthropic: { type: 'oauth', access: 'newer-status', refresh: 'newer-refresh-status', expires: 2 } }, null, 2) + '\n';
       installHistory(nativeChanged, ANTHROPIC_POOL_HISTORY.ownerEntryCrash);
       writeFileSync(nativeChanged.authPath, newer, { mode: 0o600 });
-      assert.equal(nativeChanged.mig.status().resumeAction, 'stale native writer: auth.json[anthropic] is not the placeholder; run `qlb migrate rollback --provider anthropic`');
+      assert.equal(nativeChanged.mig.status().resumeAction, 'stale native writer: auth.json[anthropic] is not the placeholder; roll back');
       assert.doesNotThrow(() => nativeChanged.mig.rollback());
     } finally { nativeChanged.cleanup(); }
 
@@ -1494,4 +1494,158 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
     }
   });
 
+});
+
+describe('TB-C7: each pool refusal names one step that works, and status names the same one', () => {
+  const NATIVE = { type: 'oauth', access: 'native-advice-access', refresh: 'native-advice-refresh', expires: Date.now() + 3_600_000 };
+  const NEWER = { type: 'oauth', access: 'newer-advice-access', refresh: 'newer-advice-refresh', expires: Date.now() + 7_200_000 };
+
+  function migrationAt(h: Harness, ownerPath: string, extra: Partial<MigrationConfig> = {}): Migration {
+    return new Migration(h.store, h.kc, h.poolPath, ownerPath, undefined, { authJsonPath: h.authPath, ...extra } as MigrationConfig);
+  }
+
+  function writeAuth(h: Harness, anthropic: unknown): void {
+    writeFileSync(h.authPath, JSON.stringify({ anthropic }, null, 2) + '\n', { mode: 0o600 });
+  }
+
+  function v1(providers: string[]): string {
+    return JSON.stringify({ owner: 'qlb', accounts: providers.map((provider) => ({ provider })) }) + '\n';
+  }
+
+  /** A real stage → rehearse → commit that crashed right after publishing the v2 entry: a dual claim once a custom v1 document is added. */
+  async function crashedAfterOwnerEntry(h: Harness): Promise<void> {
+    writeAuth(h, NATIVE);
+    h.mig.stage();
+    await h.mig.rehearse(mockRehearse([]));
+    const crash = migrationAt(h, h.ownerPath, { afterWrite: (point) => { if (point === 'owner-entry') throw new Error('fixture crash'); } });
+    assert.throws(() => crash.commit(), /fixture crash/);
+  }
+
+  function refusal(run: () => unknown): Error & { next?: unknown; exitCode?: unknown; code?: unknown } {
+    try {
+      run();
+    } catch (error) {
+      return error as Error & { next?: unknown; exitCode?: unknown };
+    }
+    assert.fail('expected a refusal');
+  }
+
+  it('a newer native login after a commit crash: commit and resume refuse naming rollback, and rollback keeps the newer login', async () => {
+    for (const [artifact, end] of [[ANTHROPIC_POOL_HISTORY.backupCrash, 'NATIVE'], [ANTHROPIC_POOL_HISTORY.ownerEntryCrash, 'VALIDATED']] as const) {
+      const h = setup();
+      try {
+        installHistory(h, artifact);
+        writeAuth(h, NEWER);
+        for (const command of [() => h.mig.commit(), () => h.mig.resume()]) {
+          const error = refusal(command);
+          assert.equal(error.message, 'native entry changed since stage; roll back');
+          assert.equal(error.next, 'rollback');
+          assert.equal(error.exitCode, 3);
+        }
+        const status = h.mig.status();
+        assert.equal(status.resumeAction, 'stale native writer: auth.json[anthropic] is not the placeholder; roll back');
+        assert.equal(status.next, 'rollback');
+
+        const rolled = h.mig.rollback();
+        assert.equal(rolled.state, end);
+        assert.equal(rolled.ownerFile, 'absent');
+        assert.deepEqual((JSON.parse(readFileSync(h.authPath, 'utf8')) as { anthropic: unknown }).anthropic, NEWER);
+        assert.equal(existsSync(h.ownerPath), false, 'the Anthropic claim is gone');
+        assert.equal(qlbWorks(h.kc), end === 'VALIDATED', 'a pre-commit rollback deletes the staged copies; a post-commit one keeps them');
+      } finally {
+        h.cleanup();
+      }
+    }
+  });
+
+  it('a custom v1 document replaced by a v2 map during conversion refuses naming rollback, and rollback leaves that map untouched', async () => {
+    const h = setup();
+    try {
+      await crashedAfterOwnerEntry(h);
+      const custom = join(h.dir, 'custom-owner.json');
+      const foreignMap = JSON.stringify({ providers: { xai: { mode: 'qlb', since: 1 } } }) + '\n';
+      writeFileSync(custom, v1(['anthropic']), { mode: 0o600 });
+      const raced = migrationAt(h, custom, { beforePoolLegacyUnlink: () => writeFileSync(custom, foreignMap, { mode: 0o600 }) });
+      const error = refusal(() => raced.resume());
+      assert.equal(error.message, 'owner-file-orphan: legacy owner document changed during conversion; roll back');
+      assert.equal(error.next, 'rollback');
+      assert.equal(error.exitCode, 3);
+
+      const plain = migrationAt(h, custom);
+      const status = plain.status();
+      assert.equal(status.resumeAction, 'owner-file-orphan: custom owner document changed during conversion; roll back');
+      assert.equal(status.next, 'rollback');
+
+      assert.equal(plain.rollback().state, 'VALIDATED');
+      assert.equal(readFileSync(custom, 'utf8'), foreignMap, 'the other writer\'s map is untouched');
+      assert.equal(existsSync(h.ownerPath), false, 'QLB\'s Anthropic claim is gone');
+      assert.deepEqual((JSON.parse(readFileSync(h.authPath, 'utf8')) as { anthropic: unknown }).anthropic, NATIVE);
+      assert.equal(plain.status().resumeAction, 'noop');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('a custom v1 document that gains another provider during conversion names the manual repair, and resume then finishes', async () => {
+    const h = setup();
+    try {
+      await crashedAfterOwnerEntry(h);
+      const custom = join(h.dir, 'custom-owner.json');
+      writeFileSync(custom, v1(['anthropic']), { mode: 0o600 });
+      const raced = migrationAt(h, custom, { beforePoolLegacyUnlink: () => writeFileSync(custom, v1(['anthropic', 'xai']), { mode: 0o600 }) });
+      const error = refusal(() => raced.resume());
+      assert.ok(error instanceof PiOwnerLegacyError);
+      assert.equal(error.message, 'owner-file-legacy-v1: legacy owner document also claims xai; remove the other providers\' entries before retrying');
+      assert.equal(error.exitCode, 3);
+
+      const plain = migrationAt(h, custom);
+      assert.equal(plain.status().resumeAction, `mixed v1 owner document: remove the other providers' entries from ${custom}, then re-run`);
+      writeFileSync(custom, v1(['anthropic']), { mode: 0o600 });
+      assert.equal(plain.resume().state, 'QLB_OWNED');
+      assert.equal(existsSync(custom), false, 'the converted v1 document is retired');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('a v1 document with an entry that names no provider: rollback and resume name the manual repair, then rollback finishes', () => {
+    const h = setup();
+    try {
+      installHistory(h, ANTHROPIC_POOL_HISTORY.legacyRollback, h.ownerPath);
+      const malformed = JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'anthropic' }, { bogus: 1 }] }) + '\n';
+      writeFileSync(h.ownerPath, malformed, { mode: 0o600 });
+      const before = { owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath) };
+      for (const command of [() => h.mig.rollback(), () => h.mig.resume()]) {
+        const error = refusal(command);
+        assert.equal(error.message, `owner-file-legacy-v1: ${h.ownerPath} has an entry that names no provider; fix or remove that entry, then run the same command again`);
+        assert.equal(error.exitCode, 3);
+        assert.equal(error.next, undefined, 'the same command is the next step, after the repair');
+      }
+      assert.deepEqual({ owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath) }, before);
+      assert.equal(h.mig.status().resumeAction, `malformed v1 owner document: fix or remove the entries that name no provider in ${h.ownerPath}, then re-run`);
+
+      writeFileSync(h.ownerPath, v1(['anthropic']), { mode: 0o600 });
+      assert.equal(h.mig.rollback().state, 'VALIDATED');
+      assert.equal(existsSync(h.ownerPath), false);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('a v1 document where a v2 map is expected names the Anthropic rollback, which clears the way', () => {
+    const h = setup();
+    try {
+      installHistory(h, ANTHROPIC_POOL_HISTORY.legacyRollback, h.ownerPath);
+      const openrouter = createStaticKeyMigration(h.store, h.kc, 'openrouter', h.ownerPath, () => 'openrouter-advice-key');
+      const error = refusal(() => openrouter.stage());
+      assert.ok(error instanceof PiOwnerLegacyError);
+      assert.equal(error.message, 'owner-file-legacy-v1: the Pi owner file is a pre-v2 QLB owner document; roll back the Anthropic pool migration that wrote it, then retry');
+      assert.equal(error.exitCode, 3);
+
+      assert.equal(h.mig.rollback().state, 'VALIDATED');
+      assert.equal(openrouter.stage().state, 'MIRRORED');
+    } finally {
+      h.cleanup();
+    }
+  });
 });
