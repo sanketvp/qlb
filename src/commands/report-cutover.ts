@@ -51,19 +51,19 @@ function iso(ms: number): string {
 }
 
 function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredWindow, now: number): CutoverReportRow[] {
-  const { start, end } = window;
-  const inWindow = [start, end];
+  const { start, end, rowsAfter } = window;
+  const switchesInWindow = [start, end, rowsAfter.switchLog];
   const rows: CutoverReportRow[] = [];
 
   const badSwitches = db.prepare(`SELECT id, outcome FROM switch_log WHERE provider = 'anthropic' AND injected = 0
     AND outcome IN ('rolled-back', 'failed') AND (detail IS NULL OR detail NOT LIKE 'republish%')
-    AND ts >= ? AND ts <= ? ORDER BY ts, id`).all(...inWindow) as Array<{ id: number; outcome: string }>;
+    AND ts >= ? AND ts <= ? AND id > ? ORDER BY ts, id`).all(...switchesInWindow) as Array<{ id: number; outcome: string }>;
   rows.push(badSwitches.length === 0
     ? row('correctness', 'AC19:anthropic-switches', 'PASS', 'no non-injected failed or rolled-back Anthropic switches')
     : row('correctness', 'AC19:anthropic-switches', 'FAIL', `non-injected failed or rolled-back Anthropic switches: ${badSwitches.map((value) => `${value.outcome}#${value.id}`).join(', ')}`, 'anthropic-switch-failed'));
 
-  const health = db.prepare('SELECT id, ts, overall, dead_slots_json FROM health_log WHERE ts >= ? AND ts <= ? ORDER BY ts, id')
-    .all(...inWindow) as Array<{ id: number; ts: number; overall: string; dead_slots_json: string }>;
+  const health = db.prepare('SELECT id, ts, overall, dead_slots_json FROM health_log WHERE ts >= ? AND ts <= ? AND id > ? ORDER BY ts, id')
+    .all(start, end, rowsAfter.healthLog) as Array<{ id: number; ts: number; overall: string; dead_slots_json: string }>;
   if (health.length === 0) rows.push(row('correctness', 'AC21:health-log', 'FAIL', 'no health log row in cutover window', 'no-health-log'));
   else rows.push(row('correctness', 'AC21:health-log', 'PASS', `${health.length} health log row(s) in cutover window`));
   const dead = health.flatMap((value) => {
@@ -76,7 +76,7 @@ function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredW
     ? row('correctness', 'AC21:dead-slots', 'PASS', 'no health log row records a dead slot')
     : row('correctness', 'AC21:dead-slots', 'FAIL', `dead slot in window: ${dead.map((value) => `${value.slot}@${value.ts}`).join(', ')}`, 'dead-slot-in-window'));
 
-  const reloginEvents = reloginsInWindow(db, { start, end })
+  const reloginEvents = reloginsInWindow(db, { start, end, afterId: rowsAfter.reloginEvents })
     .filter((value) => value.provider === 'anthropic' || value.provider === 'openai-codex');
   const relogins = reloginEvents.filter(countsAsRelogin);
   const excusedRelogins = reloginEvents.filter((value) => !countsAsRelogin(value));
@@ -86,7 +86,7 @@ function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredW
 
   const automatic = db.prepare(`SELECT count(*) AS count FROM switch_log WHERE provider = 'anthropic' AND outcome = 'ok'
     AND injected = 0 AND trigger <> 'manual' AND (detail IS NULL OR detail NOT LIKE 'republish%')
-    AND ts >= ? AND ts <= ?`).get(...inWindow) as { count: number };
+    AND ts >= ? AND ts <= ? AND id > ?`).get(...switchesInWindow) as { count: number };
   const correctnessPass = rows.every((value) => value.group !== 'correctness' || value.status === 'PASS');
   if (automatic.count >= 10) rows.push(row('coverage', 'anthropic:automatic-switches', 'PASS', `${automatic.count} non-injected automatic Anthropic switches`));
   else if (lifecycle.extendedAt == null && correctnessPass) rows.push(row('coverage', 'anthropic:automatic-switches', 'EXTEND', `${automatic.count}/10 non-injected automatic Anthropic switches; cutover window extended once`, 'insufficient-anthropic-coverage'));
@@ -96,7 +96,8 @@ function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredW
   const piDeferred = configValue(db, 'cutover.piDeferredAt') === String(lifecycle.cutoverAt);
   const codexVerified = codexL13ReceiptAt(configValue(db, 'codex.l13VerifiedAt')) != null;
   const codexSwitches = db.prepare(`SELECT count(*) AS count FROM switch_log WHERE provider = 'openai-codex' AND outcome = 'ok'
-    AND injected = 0 AND from_account IS NOT NULL AND from_account <> to_account AND ts >= ? AND ts <= ?`).get(start, piDeferred ? now : end) as { count: number };
+    AND injected = 0 AND from_account IS NOT NULL AND from_account <> to_account AND ts >= ? AND ts <= ? AND id > ?`)
+    .get(start, piDeferred ? now : end, rowsAfter.switchLog) as { count: number };
   const codexPass = codexVerified && codexSwitches.count >= 1;
   rows.push(codexPass
     ? row('coverage', 'codex:L13-switch', 'PASS', 'L13 verification and a non-injected Codex switch are recorded')
@@ -110,7 +111,7 @@ function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredW
     : row('coverage', 'drill:four-facts', 'FAIL', DRILL_FAILURE[drill.code](drill.missing), drill.code));
 
   const injected = db.prepare(`SELECT id, outcome, detail FROM switch_log
-    WHERE injected = 1 AND ts >= ? AND ts <= ? ORDER BY ts, id`).all(start, now) as Array<{ id: number; outcome: string; detail: string | null }>;
+    WHERE injected = 1 AND ts >= ? AND ts <= ? AND id > ? ORDER BY ts, id`).all(start, now, rowsAfter.switchLog) as Array<{ id: number; outcome: string; detail: string | null }>;
   rows.push(row('coverage', 'injected:switches', 'PASS', injected.length === 0
     ? 'no injected switch rows'
     : `injected switch rows: ${injected.map((value) => `${value.outcome}#${value.id}${value.detail ? `:${value.detail}` : ''}`).join(', ')}`));
@@ -245,7 +246,7 @@ async function execute(args: string[], ctx: CommandContext, deps: ReportCutoverC
     if (!window.ok) { ctx.stderr(`report cutover refused: ${window.code}`); return 3; }
     const now = (deps.now ?? Date.now)();
     if (now < window.end) { ctx.stderr(`report cutover refused: window-not-ended; windowEnd=${iso(window.end)}`); return 3; }
-    const historyPasses = receiptHealthHistory(db, now).passes;
+    const historyPasses = receiptHealthHistory(db, now, window.rowsAfter.healthLog).passes;
     const piLastServedAt = new Map(PI_PROVIDERS.map((provider) => [provider, configValue(db, `pi.${provider}.lastServedAt`)]));
     const doctor = await (deps.doctor ?? doctorQlb)(ctx.config, { appendHealthLog: true, now: () => now });
     const receiptRows: CutoverReportRow[] = [];

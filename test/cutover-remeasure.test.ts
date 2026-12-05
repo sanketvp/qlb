@@ -336,6 +336,7 @@ describe('T4d: qlb cutover remeasure', () => {
         lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: s.end, extendedAt: null,
         drillBeganAt: CUTOVER_AT + 2 * DAY, drillDoneAt: CUTOVER_AT + 3 * DAY,
         outcome: 'FAIL', windowFailing: outcome.windowFailing, replacedAt, note: NOTE,
+        lastRowIds: { switchLog: 0, healthLog: 1, reloginEvents: 1 },
       };
       assert.deepEqual(history(s), [entry]);
       const result = lastJson(s);
@@ -367,6 +368,7 @@ describe('T4d: qlb cutover remeasure', () => {
       const other = {
         lifecycleId: lifecycleRow(s).id + 1, generation: 0, start: CUTOVER_AT - 30 * DAY, end: CUTOVER_AT - 23 * DAY,
         replacedAt: CUTOVER_AT - 20 * DAY, windowFailing: ['AC18:relogins'], note: 'another lifecycle', extra: { kept: true },
+        lastRowIds: { switchLog: 0, healthLog: 0, reloginEvents: 0 },
       };
       upsertConfig(s.dbPath, 'cutover.remeasures', JSON.stringify([other]));
       await failedReport(s);
@@ -667,6 +669,7 @@ describe('T4d: remeasure output round-trips through the T4b history validator', 
         assert.deepEqual(window, {
           ok: true, generation: 1, start: s.end + 1, end: s.end + 1 + 7 * DAY, extendedAt: null,
           replaced: [{ generation: 0, start: CUTOVER_AT, end: CUTOVER_AT + width * DAY, replacedAt: s.end + 1, windowFailing: ['AC18:relogins'] }],
+          rowsAfter: { switchLog: 0, healthLog: 0, reloginEvents: 0 },
         });
       } finally { store.close(); s.cleanup(); }
     });
@@ -683,6 +686,90 @@ describe('T4d: remeasure output round-trips through the T4b history validator', 
       const rows = (lastJson(s).rows as Json[]).filter((row) => row.group === 'history');
       assert.deepEqual(rows.map((row) => [row.name, row.status]), [['history:window-0', 'INFO']]);
       assert.equal(lastJson(s).lifecycle.generation, 1);
+    } finally { s.cleanup(); }
+  });
+});
+
+function insertHealth(s: Subject, ts: number): void {
+  sql(s.dbPath, `INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`, ts);
+}
+
+function insertAutomaticSwitches(s: Subject, from: number, count: number): void {
+  for (let index = 0; index < count; index++) {
+    sql(s.dbPath, `INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`,
+      from + index, `account-${index}`);
+  }
+}
+
+/** A done drill of generation 1, bound as drill-begin binds it: after every switch row committed so far. */
+function seedDoneDrill(s: Subject, at: number): void {
+  const { id } = lifecycleRow(s);
+  const db = new DatabaseSync(s.dbPath);
+  try {
+    const { afterSwitchId } = db.prepare('SELECT COALESCE(MAX(id), 0) AS afterSwitchId FROM switch_log').get() as { afterSwitchId: number };
+    db.prepare('UPDATE lifecycle SET drill_began_at = ?, drill_done_at = ? WHERE id = ?').run(at, at + 2 * SECOND, id);
+    db.prepare(`INSERT INTO config (key, value) VALUES ('drill.attempt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(JSON.stringify({ token: 'gen1', afterSwitchId }));
+    const fact = db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected, detail, error, steps_json)
+      VALUES (?, 'anthropic', 'drill', ?, ?, 1, ?, ?, ?)`);
+    fact.run(at + SECOND, 'failover', 'ok', 'fault-injection:usage-5xx', null, null);
+    fact.run(at + SECOND, 'manual', 'rolled-back', 'fault-injection:fail-step-8', 'injected', JSON.stringify({ reversed: ['config', 7], restoreFailures: [] }));
+    fact.run(at + SECOND, 'failover', 'refused', 'fault-injection:breaker-rows', 'breaker', null);
+    db.prepare(`INSERT INTO config (key, value) VALUES ('drill.undoDryRunAt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+      .run(`${id}:1:gen1:${at + SECOND}`);
+  } finally { db.close(); }
+}
+
+function reportRow(s: Subject, name: string): Json {
+  const found = (lastJson(s).rows as Json[]).find((row) => row.name === name);
+  assert.ok(found, name);
+  return found;
+}
+
+describe('Sol P1: rows committed before the remeasure never count for generation 1', () => {
+  /** Commits a PASS health row and an automatic switch `offset` after the time the remeasure reads, while its pre-commit probe answers. */
+  async function remeasureAfterRows(s: Subject, offset: number): Promise<number> {
+    await failedReport(s);
+    let readAt = 0;
+    s.launchd.beforeCommitProbe = () => {
+      readAt = s.launchd.wall;
+      insertHealth(s, readAt + offset);
+      insertAutomaticSwitches(s, readAt + offset, 1);
+    };
+    assert.equal(await remeasure(s), 0, s.err.join('\n'));
+    assert.equal(cutoverWindowOf(s).start, readAt);
+    upsertConfig(s.dbPath, 'cutover.piDeferredAt', String(CUTOVER_AT));
+    return readAt;
+  }
+
+  const cases: Array<[string, number]> = [['at the time the remeasure reads', 0], ['60 s after it, as after a clock stepped back', MINUTE]];
+  for (const [name, offset] of cases) {
+    it(`a health row and a switch committed ${name} leave generation 1 failing AC21 with 9/10 switches`, async () => {
+      const s = subject();
+      try {
+        const start = await remeasureAfterRows(s, offset);
+        insertAutomaticSwitches(s, start + HOUR, 9);
+        seedDoneDrill(s, start + 2 * HOUR);
+        reset(s);
+        assert.equal(await report(s, cutoverWindowOf(s).end + 1), 1, s.err.join('\n'));
+        assert.deepEqual([reportRow(s, 'AC21:health-log').status, reportRow(s, 'AC21:health-log').code], ['FAIL', 'no-health-log']);
+        assert.match(reportRow(s, 'anthropic:automatic-switches').message, /^9\/10 /);
+        assert.equal(reportRow(s, 'drill:four-facts').status, 'PASS');
+      } finally { s.cleanup(); }
+    });
+  }
+
+  it('rows committed after the remeasure count, from the first millisecond of generation 1', async () => {
+    const s = subject();
+    try {
+      const start = await remeasureAfterRows(s, 0);
+      insertHealth(s, start);
+      insertAutomaticSwitches(s, start, 10);
+      seedDoneDrill(s, start + 2 * HOUR);
+      reset(s);
+      assert.equal(await report(s, cutoverWindowOf(s).end + 1), 0, s.err.join('\n'));
+      assert.equal(reportRow(s, 'AC21:health-log').message, '1 health log row(s) in cutover window');
+      assert.equal(reportRow(s, 'anthropic:automatic-switches').message, '10 non-injected automatic Anthropic switches');
     } finally { s.cleanup(); }
   });
 });

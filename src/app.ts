@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { adapters } from './adapters';
 import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
-import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, cutoverWindow, phase, phaseForConnection, type CutoverWindow, type LifecycleOperation } from './lifecycle';
+import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, cutoverWindow, phase, phaseForConnection, type CutoverWindow, type LifecycleOperation, type MeasuredWindow } from './lifecycle';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
 import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
@@ -1324,12 +1324,12 @@ function statusWindow(db: ReturnType<typeof openStoreConnection>): CutoverWindow
 
 function listStatusSwitches(
   db: ReturnType<typeof openStoreConnection>,
-  window: { start: number; end: number } | undefined,
+  window: MeasuredWindow | undefined,
 ): StatusSwitch[] {
-  const range = window ? 'WHERE ts >= ? AND ts <= ?' : '';
+  const range = window ? 'WHERE ts >= ? AND ts <= ? AND id > ?' : '';
   const rows = db.prepare(`SELECT ts, provider, from_account AS fromAccount, to_account AS toAccount,
     trigger, outcome, detail, injected FROM switch_log ${range} ORDER BY ts DESC, id DESC`)
-    .all(...(window ? [window.start, window.end] : [])) as Array<{
+    .all(...(window ? [window.start, window.end, window.rowsAfter.switchLog] : [])) as Array<{
       ts: number; provider: string; fromAccount: string | null; toAccount: string; trigger: string;
       outcome: string; detail: string | null; injected: number;
     }>;
@@ -1377,7 +1377,7 @@ async function runStatus(opts: StatusOpts): Promise<number> {
       if (!opts.window) console.error('qlb status: warning: history is not restricted to the cutover window');
       const rows = opts.history === 'switches'
         ? listStatusSwitches(db, window)
-        : reloginsInWindow(db, window).map(formatStatusRelogin);
+        : reloginsInWindow(db, window && { start: window.start, end: window.end, afterId: window.rowsAfter.reloginEvents }).map(formatStatusRelogin);
       if (opts.json) {
         console.log(JSON.stringify({ [opts.history]: rows }));
       } else {

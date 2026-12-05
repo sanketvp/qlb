@@ -577,18 +577,33 @@ const MAX_REPLACEMENTS = 1;
 const WINDOW_WIDTHS = [WINDOW_MS, EXTENDED_WINDOW_MS];
 
 export interface ReplacedWindow { generation: number; start: number; end: number; replacedAt: number; windowFailing: string[] }
+/** The highest id in each table the window readers count. */
+export interface RowIds { switchLog: number; healthLog: number; reloginEvents: number }
+/** `rowsAfter`: a reader counts a row only when its id is above these, so a row committed before this generation began never counts, whatever its ts. */
 export type CutoverWindow =
-  | { ok: true; generation: number; start: number; end: number; extendedAt: number | null; replaced: ReplacedWindow[] }
+  | { ok: true; generation: number; start: number; end: number; extendedAt: number | null; replaced: ReplacedWindow[]; rowsAfter: RowIds }
   | { ok: false; code: 'window-state-invalid' };
 export type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
 
 const INVALID_WINDOW: CutoverWindow = { ok: false, code: 'window-state-invalid' };
+const NO_ROWS: RowIds = { switchLog: 0, healthLog: 0, reloginEvents: 0 };
 
 function pastWindowEnd(at: number, end: number): boolean {
   return at > end;
 }
 
-type HistoryEntry = ReplacedWindow & { lifecycleId: number };
+type HistoryEntry = ReplacedWindow & { lifecycleId: number; lastRowIds: RowIds };
+
+function isRowIds(value: unknown): value is RowIds {
+  if (typeof value !== 'object' || value === null) return false;
+  const { switchLog, healthLog, reloginEvents } = value as Record<string, unknown>;
+  return [switchLog, healthLog, reloginEvents].every((id) => Number.isSafeInteger(id) && (id as number) >= 0);
+}
+
+function lastRowIdsInConnection(db: DatabaseSync): RowIds {
+  const last = (table: string) => (db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM ${table}`).get() as { id: number }).id;
+  return { switchLog: last('switch_log'), healthLog: last('health_log'), reloginEvents: last('relogin_events') };
+}
 
 /** Every lifecycle's entries, each kept whole so an append writes them back unchanged; null when any entry is invalid. */
 function readRemeasureHistory(raw: string | null): HistoryEntry[] | null {
@@ -598,9 +613,10 @@ function readRemeasureHistory(raw: string | null): HistoryEntry[] | null {
   if (!Array.isArray(history)) return null;
   for (const entry of history) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
-    const { lifecycleId, generation, start, end, replacedAt, windowFailing } = entry as Record<string, unknown>;
+    const { lifecycleId, generation, start, end, replacedAt, windowFailing, lastRowIds } = entry as Record<string, unknown>;
     if (![lifecycleId, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
     if (!Array.isArray(windowFailing) || !windowFailing.every((name) => typeof name === 'string')) return null;
+    if (!isRowIds(lastRowIds)) return null;
     const replacement = entry as HistoryEntry;
     if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || !pastWindowEnd(replacement.replacedAt, replacement.end)) return null;
   }
@@ -614,8 +630,8 @@ export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindo
 
 function measureWindow(row: LifecycleRow, history: HistoryEntry[]): CutoverWindow {
   if (row.cutoverAt == null || row.windowEnd == null) return INVALID_WINDOW;
-  const replaced = history.filter((entry) => entry.lifecycleId === row.id)
-    .map(({ generation, start, end, replacedAt, windowFailing }): ReplacedWindow => ({ generation, start, end, replacedAt, windowFailing }));
+  const own = history.filter((entry) => entry.lifecycleId === row.id);
+  const replaced = own.map(({ generation, start, end, replacedAt, windowFailing }): ReplacedWindow => ({ generation, start, end, replacedAt, windowFailing }));
   if (replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
   let start = row.cutoverAt;
   for (const [index, replacement] of replaced.entries()) {
@@ -623,7 +639,7 @@ function measureWindow(row: LifecycleRow, history: HistoryEntry[]): CutoverWindo
     start = replacement.replacedAt;
   }
   if (row.windowEnd - start !== (row.extendedAt == null ? WINDOW_MS : EXTENDED_WINDOW_MS)) return INVALID_WINDOW;
-  return { ok: true, generation: replaced.length, start, end: row.windowEnd, extendedAt: row.extendedAt, replaced };
+  return { ok: true, generation: replaced.length, start, end: row.windowEnd, extendedAt: row.extendedAt, replaced, rowsAfter: own.at(-1)?.lastRowIds ?? NO_ROWS };
 }
 
 const LAST_OUTCOME_KEY = 'report.lastOutcome';
@@ -641,6 +657,7 @@ export interface ReplacementRecord {
   windowFailing: string[];
   replacedAt: number;
   note: string;
+  lastRowIds: RowIds;
 }
 
 export interface RemeasureInput {
@@ -713,6 +730,7 @@ export function remeasureWindow(store: Store, input: RemeasureInput): RemeasureR
     const replaced: ReplacementRecord = {
       lifecycleId: row.id, generation: window.generation, start: window.start, end: window.end, extendedAt: window.extendedAt,
       drillBeganAt: row.drillBeganAt, drillDoneAt: row.drillDoneAt, outcome: 'FAIL', windowFailing, replacedAt: now, note: input.note,
+      lastRowIds: lastRowIdsInConnection(db),
     };
     setConfigValue(db, REMEASURES_KEY, JSON.stringify([...history, replaced]));
     db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = NULL, drill_began_at = NULL, drill_done_at = NULL WHERE id = ?')
@@ -909,7 +927,7 @@ function drillRowsPresent(db: DatabaseSync, row: LifecycleRow, window: MeasuredW
   const binding = readAttemptBinding(db);
   const last = Math.min(until, window.end);
   const facts = binding === null ? [] : db.prepare(`SELECT trigger, outcome, injected, detail, error, steps_json FROM switch_log
-    WHERE id > ? AND ts >= ? AND ts <= ?`).all(binding.afterSwitchId, window.start, last) as Array<{
+    WHERE id > ? AND ts >= ? AND ts <= ?`).all(Math.max(binding.afterSwitchId, window.rowsAfter.switchLog), window.start, last) as Array<{
       trigger: string; outcome: string; injected: number; detail: string | null; error: string | null; steps_json: string | null;
     }>;
   const has = (predicate: (fact: typeof facts[number]) => boolean) => facts.some(predicate);

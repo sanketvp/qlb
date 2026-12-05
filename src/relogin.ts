@@ -31,6 +31,8 @@ export interface ReloginEvent {
 export interface ReloginWindow {
   start: number;
   end: number;
+  /** Rows at or below this id are not counted (the cutover window's `rowsAfter.reloginEvents`). */
+  afterId?: number;
 }
 
 /** Records only durable detail codes/fingerprints and S65 evidence classes. */
@@ -71,7 +73,8 @@ export function countsAsRelogin(event: Pick<ReloginEvent, 'evidence' | 'userDeni
 export function reloginsInWindow(dbPath: string, window: ReloginWindow): ReloginEvent[];
 export function reloginsInWindow(db: DatabaseSync, window?: ReloginWindow): ReloginEvent[];
 export function reloginsInWindow(dbOrPath: string | DatabaseSync, window?: ReloginWindow): ReloginEvent[] {
-  if (window !== undefined && (!Number.isFinite(window.start) || !Number.isFinite(window.end) || window.end < window.start)) {
+  if (window !== undefined && (!Number.isFinite(window.start) || !Number.isFinite(window.end) || window.end < window.start
+    || (window.afterId !== undefined && !(Number.isSafeInteger(window.afterId) && window.afterId >= 0)))) {
     throw new Error('invalid relogin window');
   }
   if (typeof dbOrPath === 'string' && window === undefined) {
@@ -79,11 +82,11 @@ export function reloginsInWindow(dbOrPath: string | DatabaseSync, window?: Relog
   }
   const db = typeof dbOrPath === 'string' ? openStoreConnection(dbOrPath, true) : dbOrPath;
   try {
-    const range = window ? 'WHERE ts >= ? AND ts <= ?' : '';
+    const range = window ? 'WHERE ts >= ? AND ts <= ? AND id > ?' : '';
     const rows = db.prepare(`
       SELECT id, ts, provider, account_id AS accountId, kind, detail, evidence, user_denied_at AS userDeniedAt
       FROM relogin_events ${range} ORDER BY ts ASC, id ASC
-    `).all(...(window ? [window.start, window.end] : [])) as unknown as ReloginEvent[];
+    `).all(...(window ? [window.start, window.end, window.afterId ?? 0] : [])) as unknown as ReloginEvent[];
     return rows.map((row) => ({ ...row, ...sanitizeReloginFieldsForRead(row) }));
   } finally {
     if (typeof dbOrPath === 'string') db.close();
