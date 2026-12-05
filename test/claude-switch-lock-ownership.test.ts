@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { consumeClaudeSlot } from '../src/cc-consume';
+import { consumeClaudeSlot, consumeClaudeSlotOrStash } from '../src/cc-consume';
 import { InMemoryCredentialBackend } from '../src/cc-credentials';
-import { withClaudeSwitchLock } from '../src/cc-locks';
+import { withClaudeSwitchLock, type HeldClaudeSwitchLock } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ProbeVerdictMemo, credentialLineage, refreshActiveLogin, resyncRotatedBackup } from '../src/cc-resync';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
@@ -86,6 +86,33 @@ async function switchFixture() {
   const live = async () => backend.get(paths.keychainService, 'fixture-user');
   const configAccount = () => (JSON.parse(readFileSync(paths.globalConfigPath, 'utf8')) as { oauthAccount: { accountUuid: string } }).oauthAccount.accountUuid;
   return { home, paths, backend, slots, deps, outgoing, rows, warnings, journalPath, live, configAccount, get active() { return active; }, get committed() { return committed; } };
+}
+
+/** Consume deps whose switch lock another QLB process reclaims as the next callback starts, once armed. */
+function consumeFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-consume-lock-'));
+  const home = join(root, 'home');
+  const stashDir = join(root, 'unclaimed');
+  const slots = new ClaudeSlots({ backend: new MockKeychain(), repository: new InMemoryClaudeSlotRepository(), stashDir, now: () => NOW });
+  const warnings: string[] = [];
+  let armed = false;
+  let successor: { release: () => Promise<void> } | undefined;
+  return {
+    slots, stashDir, warnings,
+    arm: () => { armed = true; },
+    tookOver: () => successor !== undefined,
+    release: async () => { await successor?.release(); },
+    stashIds: async () => (await listStashes(stashDir, 'anthropic')).map((entry) => entry.stashId),
+    deps: {
+      slots, now: () => NOW, warn: (line: string) => { warnings.push(line); },
+      withConsumeLock: async <T>(fn: () => Promise<T>) => fn(),
+      withSwitchLock: <T>(fn: (held?: HeldClaudeSwitchLock) => Promise<T>) => withClaudeSwitchLock(async (held) => {
+        if (armed && successor === undefined) successor = await takeOverSwitchLock(home);
+        return fn(held);
+      }, { home }),
+      stashTimestamp: () => 'fixture-stash-issued',
+    },
+  };
 }
 
 describe('Claude switch lock ownership (L1)', () => {
@@ -365,6 +392,67 @@ describe('Claude switch lock ownership (L1)', () => {
     } finally {
       await successor?.release();
       store.close();
+    }
+  });
+
+  it('a consume that loses the switch lock before adopting a stashed successor sends nothing and leaves the slot and the stash', async () => {
+    const f = consumeFixture();
+    const spent = credential('spent', NOW - 1);
+    await f.slots.createSlot({ accountId: 'account-a', credential: spent, source: 'cswap-import' });
+    await f.slots.stashUnclaimed('fixture-stash', credential('next'), credentialLineage(spent)!, 'account-a');
+    let posts = 0;
+    f.arm();
+    try {
+      const result = await consumeClaudeSlot({ ...f.deps, postRefresh: async () => { posts += 1; return { status: 500, body: '' }; } }, { accountId: 'account-a', snapshot: spent });
+      assert.equal(f.tookOver(), true);
+      assert.equal(result.kind, 'transient');
+      assert.equal(posts, 0);
+      assert.equal((await f.slots.readSlot('account-a', { fresh: true })).credential, spent, 'the stash was not adopted');
+      assert.deepEqual(await f.stashIds(), ['fixture-stash']);
+    } finally {
+      await f.release();
+    }
+  });
+
+  it('a consume answered invalid_grant that loses the switch lock before its strike leaves the slot alive and says so', async () => {
+    const f = consumeFixture();
+    const spent = credential('spent', NOW - 1);
+    await f.slots.createSlot({ accountId: 'account-a', credential: spent, source: 'cswap-import' });
+    try {
+      const result = await consumeClaudeSlot({
+        ...f.deps,
+        postRefresh: async () => { f.arm(); return { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }; },
+      }, { accountId: 'account-a', snapshot: spent });
+      assert.equal(f.tookOver(), true);
+      assert.equal(result.kind, 'dead');
+      assert.equal(f.slots.getSlot('account-a')!.dead, false, 'no strike after the takeover');
+      assert.match(f.warnings.join('\n'), /could not be marked dead/);
+    } finally {
+      await f.release();
+    }
+  });
+
+  it('a stash rescue that loses the switch lock before adopting the identity stash leaves the slot and the stash', async () => {
+    const f = consumeFixture();
+    const spent = credential('spent', NOW - 1);
+    await f.slots.createSlot({ accountId: 'account-a', credential: spent, source: 'cswap-import' });
+    await f.slots.stashUnclaimed('fixture-stash', credential('identity'), undefined, 'account-a');
+    let posts = 0;
+    try {
+      const result = await consumeClaudeSlotOrStash({
+        ...f.deps,
+        postRefresh: async () => { posts += 1; f.arm(); return { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }; },
+        loginExpired: () => false,
+        stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
+        withCredentialLocks: (fn) => fn(),
+      }, { accountId: 'account-a', snapshot: spent });
+      assert.equal(f.tookOver(), true);
+      assert.equal(result.kind, 'transient');
+      assert.equal(posts, 1);
+      assert.equal((await f.slots.readSlot('account-a', { fresh: true })).credential, spent, 'the identity stash was not adopted');
+      assert.deepEqual(await f.stashIds(), ['fixture-stash']);
+    } finally {
+      await f.release();
     }
   });
 });
