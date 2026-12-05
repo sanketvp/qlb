@@ -31,6 +31,10 @@ import {
   ReleaseIntegrityError,
 } from '../src/release';
 import { runReleaseCommand } from '../src/commands/release';
+import { autoAgentCheck } from '../src/checks/auto-agent';
+import { defaultConfig } from '../src/config';
+import { beginCutover, transition } from '../src/lifecycle';
+import { currentReleaseSha } from '../src/release';
 import { inspectHelperSigning, verifyHelperIdentity } from '../src/helper-signing';
 import { releaseCurrentCheck } from '../src/checks/release-current';
 import type { CommandContext } from '../src/registry';
@@ -1032,6 +1036,70 @@ describe('release install (AC45)', () => {
     assert.equal(existsSync(join(root, 'other-home', '.qlb', 'app', 'command-sha')), false);
     assert.equal(existsSync(join(root, 'other-home', 'backups')), false);
     assert.match(output[0], /command-sha/);
+  });
+
+  it('reminds the operator to restart the automatic agent so it runs the installed release (CX20)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-kickstart-'));
+    const sourceDir = sourceBuild(root, 'kick-sha');
+    const output: string[] = [];
+    const ctx: CommandContext = {
+      stdout: (line) => output.push(line), stderr: (line) => output.push(`ERR:${line}`),
+      env: { QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home') },
+      config: { dbPath: join(root, 'qlb-home', 'qlb.db') } as CommandContext['config'],
+      loadConfig: () => { throw new Error('not used'); }, home: join(root, 'home'), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+    };
+    assert.equal(await runReleaseCommand(['install', '--sha', 'kick-sha'], ctx, { sourceDir, install: installRelease, shaForSource: () => 'unused' }), 0);
+    assert.ok(output.some((line) => line.includes('launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto')), output.join('\n'));
+  });
+
+  it('on a real release install layout the agent tick build equals currentReleaseSha, and a newer install makes it stale-build (CX20)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-agent-build-'));
+    const qlbHome = join(root, 'qlb-home');
+    const appDir = join(qlbHome, 'app');
+    const dbPath = defaultConfig(qlbHome).dbPath;
+    mkdirSync(join(root, 'a'));
+    await installRelease({ sourceDir: compiledSource(join(root, 'a'), 'agent-sha-a'), appDir, sha: 'agent-sha-a', dbPath });
+    const store = openStore(dbPath);
+    beginCutover(store, 1);
+    assert.equal(transition(store, 'cutover', 2).ok, true);
+    store.close();
+
+    const child = spawn(process.execPath, [join(appDir, 'current', 'dist', 'cli.js'), 'auto'], {
+      env: { ...process.env, HOME: qlbHome, QLB_TEST_MODE: '1', QLB_HOME: qlbHome }, stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    const exited = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
+    const readTick = (): string | null => {
+      if (!existsSync(dbPath)) return null;
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const row = db.prepare("SELECT value FROM config WHERE key = 'auto.agentTick'").get() as { value?: string } | undefined;
+        return row?.value ?? null;
+      } catch { return null; } finally { db.close(); }
+    };
+    let raw: string | null = null;
+    try {
+      for (let attempt = 0; attempt < 600 && raw === null && child.exitCode === null; attempt += 1) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        raw = readTick();
+      }
+    } finally {
+      child.kill('SIGTERM');
+    }
+    assert.equal(await exited, 0, stderr);
+    assert.ok(raw, `the agent wrote no tick: ${stderr}`);
+    const tick = JSON.parse(raw) as { pid: number; build: { sha: string; dist: string } };
+    assert.equal(tick.pid, child.pid);
+    assert.equal(tick.build.sha, currentReleaseSha(appDir));
+    const cutover = { available: true, phase: 'cutover' } as const;
+    assert.equal(autoAgentCheck(dbPath, cutover, Date.now(), appDir).level, 'PASS');
+
+    mkdirSync(join(root, 'b'));
+    await installRelease({ sourceDir: compiledSource(join(root, 'b'), 'agent-sha-b'), appDir, sha: 'agent-sha-b', dbPath });
+    const stale = autoAgentCheck(dbPath, cutover, Date.now(), appDir);
+    assert.equal(stale.code, 'stale-build', stale.message);
+    assert.match(stale.message, new RegExp(`pid ${child.pid}`));
   });
 
   it('records whether the build tree was dirty when it was stamped', () => {
