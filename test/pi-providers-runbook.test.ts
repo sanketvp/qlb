@@ -485,11 +485,11 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
       const body = section('Destination Keychain item');
       assert.deepEqual(shLines(body), ['security find-generic-password -s "qlb:$p:default" -a qlb >/dev/null 2>&1; echo "exit $?"']);
       assert.deepEqual(statusFilters(body, {}), [], 'no journal check may turn an existing item into a go-on');
-      const outcomes = body.split('\n').filter((line) => line.startsWith('- '));
-      assert.equal(outcomes.filter((line) => /\bGo on\./.test(line)).length, 1, 'exactly one outcome goes on');
+      const goOnOutcomes = body.split('\n').filter((line) => line.startsWith('- ') && /\bGo on\./.test(line));
+      assert.equal(goOnOutcomes.length, 1, 'exactly one outcome goes on');
       const goesOn = (provider: DrillProvider): boolean => {
         const exit = qlbItem(provider) === null ? 44 : 0;
-        return outcomes.some((line) => line.startsWith(`- \`exit ${exit}\``) && /\bGo on\./.test(line));
+        return goOnOutcomes.some((line) => line.startsWith(`- \`exit ${exit}\``));
       };
       for (const provider of ['xai', 'kimi-coding'] as const) {
         fx.close();
