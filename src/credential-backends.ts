@@ -559,7 +559,6 @@ export class InMemoryCredentialBackend extends SyncCredentialBackend {
 //     password is read from stdin
 //   secret-tool lookup attribute value ...
 //   secret-tool clear attribute value ...
-//   secret-tool search attribute value ...
 
 /** Bound every Linux libsecret spawn so a hung keyring daemon cannot hang the CLI. */
 export const LINUX_SECRET_TOOL_TIMEOUT_MS = 5_000;
@@ -591,7 +590,7 @@ function linuxSecretToolSearchArgs(service: string, account: string): string[] {
   return ['search', 'service', service, 'account', account];
 }
 
-/** `lookup` and `clear` exit 1 with no message both for no match and for a dismissed unlock prompt. */
+/** `lookup` exits 1 with no message for no match and for a dismissed unlock prompt; `clear` does the same for no match and for a locked match, which it skips without prompting. */
 function isSilentExitOne(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const { status, stderr } = err as { status?: unknown; stderr?: unknown };
@@ -658,7 +657,7 @@ export class LinuxLibsecretBackend extends SyncCredentialBackend {
     return wrapCredentialError(op, service, account, err);
   }
 
-  /** KeePassXC leaves a locked collection's items out of a search, so an empty search proves absence only between two identical all-unlocked readings. */
+  /** KeePassXC leaves a locked collection's items out of a search. */
   private provesAbsent(service: string, account: string): boolean {
     if (process.env.SECRET_SERVICE_BUS_NAME) return false;
     try {
@@ -690,9 +689,10 @@ export class LinuxLibsecretBackend extends SyncCredentialBackend {
   }
 }
 
-/** Parses gdbus's `(<[objectpath '/a', '/b']>,)`; anything else yields no paths. */
+const GDBUS_OBJECT_PATH_ARRAY_REPLY = /^\(<\[objectpath ('[^']+'(?:, '[^']+')*)\]>,\)$/;
+
 function parseObjectPaths(reply: string): string[] {
-  const list = /^\(<\[objectpath ('[^']+'(?:, '[^']+')*)\]>,\)$/.exec(reply.trim());
+  const list = GDBUS_OBJECT_PATH_ARRAY_REPLY.exec(reply.trim());
   return list ? [...list[1]!.matchAll(/'([^']+)'/g)].map((match) => match[1]!) : [];
 }
 

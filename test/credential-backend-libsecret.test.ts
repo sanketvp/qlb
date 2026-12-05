@@ -132,7 +132,7 @@ describe('Linux libsecret absent-item classification', { skip: process.platform 
       assert.deepEqual(commands, [operation.command]);
     });
 
-    it(`${operation.name}: a locked item whose unlock was dismissed stays a read error`, () => {
+    it(`${operation.name}: a present item a lookup or clear could not reach stays a read error`, () => {
       const { backend, commands } = fakeSecretTool('locked');
       const error = thrownBy(() => operation.run(backend));
       assert.equal(isCredentialNotFound(error), false);
@@ -188,7 +188,7 @@ describe('Linux libsecret absent-item classification', { skip: process.platform 
     assert.deepEqual(commands, ['lookup', 'clear']);
   });
 
-  it('a Codex slot read reports removed for an absent item and transient for a dismissed unlock', () => {
+  it('a Codex slot read reports removed for an absent item and transient for an unreachable one', () => {
     const absent = thrownBy(() => fakeSecretTool('absent').backend.getSync(SERVICE, ACCOUNT));
     const locked = thrownBy(() => fakeSecretTool('locked').backend.getSync(SERVICE, ACCOUNT));
     assert.equal(codexSlotReadFailure(absent), 'slot-removed');
