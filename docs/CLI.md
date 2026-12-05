@@ -499,15 +499,16 @@ finding: none
 receipt: none
 live login: user-a:account-a; access token expires 2031-03-05T12:30:00.000Z, issued 2031-03-05T11:30:00.000Z, lifetime 60 min; last_refresh 2031-03-05T11:30:00.000Z; Codex may refresh it on use from 2031-03-05T12:25:00.000Z
 --begin window: 2031-03-05T11:45:00.000Z to 2031-03-05T12:20:00.000Z
+pane binding: unavailable-in-this-build; --begin refuses a-session-unbound
 procedure: short
-session observation: unobserved; Codex session evidence unavailable (rows-untied, retention-unproven, idle-refusal-unproven, log-unreadable, coverage-unproven)
-next: make A live, start pane 1 on A as exactly codex --no-daemon, then run --begin in the window
+session observation: unobserved; Codex session evidence unavailable (refusal-rows-unconfirmed, rows-untied, retention-unproven, idle-refusal-unproven, log-unreadable, coverage-unproven)
+next: pane binding is unavailable in this build: Codex 0.174.0 shows its session home only in its environment, which QLB never reads, so --begin refuses a-session-unbound and the C9 rehearsal cannot start
 $ qlb codex verify-l13 --begin
-C9 attempt 5f0c...e1 begun: A user-a:account-a, pane 1 pid 4242
+codex verify-l13 --begin refused: a-session-unbound
 ```
 
 - `--status [--json]` reads the store read-only and the live Codex `auth.json`, and writes nothing. It prints the open attempt and its phase, the last closed attempt, any recorded finding or receipt, the live access token's expiry, issue time, lifetime and `last_refresh`, the `--begin` window (45 to 10 minutes before the token expires), and the procedure the token allows:
-  - `short`, `long` (with a pane deadline of `last_refresh` plus 8 days) or `blackout`: when and how to start pane 1;
+  - `short`, `long` (with a pane deadline of `last_refresh` plus 8 days) or `blackout`: the token's timing. Pane binding is unavailable in this build (`binding: "unavailable-in-this-build"` in `--json`), so for these three `next` says that `--begin` refuses `a-session-unbound` and the rehearsal cannot start;
   - `next-cycle`: this token cannot be used; let A refresh once, run `qlb codex import-active`, then check again;
   - `unreachable`: the token lives under 20 minutes;
   - `spend-held`: A's current refresh token is held after a refresh whose outcome is unknown. It prints the recovery commands in order, `qlb codex refresh <A> --force` (adopts a stashed successor, if one was already issued, without sending a request) and then `qlb codex add --replace <A>`. QLB never resends the held token.

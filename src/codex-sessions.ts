@@ -764,6 +764,9 @@ async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | n
   return programs.size === 1 ? [...programs][0]! : null;
 }
 
+/** {@link inspectCodexProcess} never reads a session home, so no session can reach `bound` in this build. */
+export const CODEX_PANE_BINDING = 'unavailable-in-this-build';
+
 export async function inspectCodexProcess(
   pid: number,
   options: { runPs?: PsRunner; runLsof?: PsRunner } = {},

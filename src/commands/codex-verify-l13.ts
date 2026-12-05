@@ -17,7 +17,7 @@ import {
 } from '../codex-l13-store';
 import { codexSessionEvidence, installedCodexVersion, type CodexSessionEvidence } from '../codex-session-refusal';
 import {
-  holderSets, inspectCodexProcess, installedCodexBinary, list, processLstart, readCodexSessionBinding, readCodexSwitchHistory,
+  CODEX_PANE_BINDING, holderSets, inspectCodexProcess, installedCodexBinary, list, processLstart, readCodexSessionBinding, readCodexSwitchHistory,
   renewers, startTime, type CodexProcess, type CodexProcessFacts, type CodexSessionExpectation,
 } from '../codex-sessions';
 import { CODEX_SWITCH_COMMAND_ENABLED, withCodexSwitchLocks } from '../codex-switch';
@@ -104,10 +104,13 @@ export function l13Procedure(input: L13ProcedureInput): L13Procedure {
   return input.freshASession ? { name: 'blackout', paneDeadline } : { name: 'next-cycle' };
 }
 
+const BINDING_UNAVAILABLE = 'pane binding is unavailable in this build: Codex 0.174.0 shows its session home only in its environment, '
+  + 'which QLB never reads, so --begin refuses a-session-unbound and the C9 rehearsal cannot start';
+
 const PROCEDURE_STEPS: Record<L13Procedure['name'], string> = {
-  short: 'make A live, start pane 1 on A as exactly codex --no-daemon, then run --begin in the window',
-  long: 'start pane 1 on A as exactly codex --no-daemon before the pane deadline, use Codex only on B until the window, then --begin',
-  blackout: 'send nothing in pane 1 and do not start a Codex session on A until the window; then --begin',
+  short: BINDING_UNAVAILABLE,
+  long: BINDING_UNAVAILABLE,
+  blackout: BINDING_UNAVAILABLE,
   'next-cycle': 'this token cannot be used: let A refresh once, run qlb codex import-active, then check --status again',
   unreachable: 'the access-token lifetime is under 20 minutes; stop and record it',
   'spend-held': 'run the recovery commands in order until one admits A, then check --status again',
@@ -351,6 +354,7 @@ interface StatusReport {
     nextRefreshAt: string; window: { opens: string; closes: string };
   };
   procedure: (L13Procedure & { steps: string }) | null;
+  binding: typeof CODEX_PANE_BINDING;
   session: { observation: 'unobserved'; evidence: CodexSessionEvidence };
   next: string;
 }
@@ -429,6 +433,7 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
       window: { opens: iso((exp ?? Number.NaN) - L13_BEGIN_WINDOW_MS.max), closes: iso((exp ?? Number.NaN) - L13_BEGIN_WINDOW_MS.min) },
     },
     procedure: procedure === null ? null : { ...procedure, steps: PROCEDURE_STEPS[procedure.name] },
+    binding: CODEX_PANE_BINDING,
     session: { observation: 'unobserved', evidence: codexSessionEvidence(installedCodexVersion(deps.codexBinary)) },
     next: nextStep(stored, procedure),
   };
@@ -445,6 +450,7 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
       ? `live login: unreadable (${read.status})`
       : `live login: ${report.live.identity ?? 'unknown'}${report.live.adopted ? '' : ' (a-not-adopted: run qlb codex import-active)'}; access token expires ${report.live.exp}, issued ${report.live.iat}, lifetime ${report.live.lifetimeMinutes ?? 'unknown'} min; last_refresh ${report.live.lastRefresh}; Codex may refresh it on use from ${report.live.nextRefreshAt}`,
     ...(report.live === null ? [] : [`--begin window: ${report.live.window.opens} to ${report.live.window.closes}`]),
+    `pane binding: ${report.binding}; --begin refuses a-session-unbound`,
     report.procedure === null ? 'procedure: unavailable' : `procedure: ${report.procedure.name}${'paneDeadline' in report.procedure ? ` (pane deadline ${iso(report.procedure.paneDeadline)})` : ''}`,
     ...(report.procedure?.name === 'spend-held' ? report.procedure.recovery.map((command, index) => `  ${index + 1}. ${command}`) : []),
     `session observation: unobserved; Codex session evidence ${report.session.evidence.status} (${report.session.evidence.gaps.join(', ')})`,
