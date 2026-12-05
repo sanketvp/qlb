@@ -205,6 +205,8 @@ interface Flow {
   provider: Provider;
   command: Command;
   ownerMapLock?: 'separate';
+  /** A custom --owner-file beside the owner map, where a v1 document can sit next to the v2 entry. */
+  customOwnerFile?: true;
   prepare(run: Run): Promise<void>;
 }
 
@@ -368,6 +370,7 @@ function projectPool(run: Run): unknown {
     extension: detail.anthropicPoolExtension ?? null,
     rolledBackFrom: detail.rolledBackFrom ?? null,
     claims: map && Object.fromEntries(Object.entries(map).map(([provider, entry]) => [provider, entry.mode])),
+    v1Owner: run.ownerPath !== ownerMapPath(run) && existsSync(run.ownerPath),
     staging: existsSync(stagingOwnerPath(ownerMapPath(run))),
     pool: existsSync(poolPath(run)),
     retired: existsSync(preQlbPath(poolPath(run))),
@@ -405,7 +408,7 @@ async function prepare(flow: Flow): Promise<Run> {
   const root = dirname(f.dbPath);
   const ownerDir = flow.ownerMapLock ? join(root, 'owner-dir') : f.agentDir;
   mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
-  const ownerPath = join(ownerDir, 'qlb-owner.json');
+  const ownerPath = join(ownerDir, flow.customOwnerFile ? 'custom-owner.json' : 'qlb-owner.json');
   const kc = new TracedKeychain();
   const run: Run = {
     f,
@@ -485,6 +488,10 @@ async function legacyStaged(run: Run): Promise<void> {
   const staged = run.kc.getSync(shared.service, shared.account);
   run.kc.deleteSync(shared.service, shared.account);
   run.kc.setSync(qlbKeychainService('xai', ADAPTER_ACCOUNT_IDS.xai), ADAPTER_ACCOUNT_LABELS.xai, staged);
+}
+
+function writeV1PoolOwner(run: Run): void {
+  writeFileSync(run.ownerPath, JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'anthropic' }] }) + '\n', { mode: 0o600 });
 }
 
 const FLOWS: Flow[] = [
@@ -579,7 +586,37 @@ const FLOWS: Flow[] = [
       crashAt(run, 'placeholder', (migration) => migration.commit(), 'afterWrite');
     },
   },
+  {
+    name: 'TB-C4 pool resume publishes over a dual claim (v1 owner file and v2 entry)',
+    provider: 'anthropic',
+    command: 'resume',
+    customOwnerFile: true,
+    prepare: async (run) => {
+      await rehearsed(run);
+      crashAt(run, 'owner-entry', (migration) => migration.commit(), 'afterWrite');
+      writeV1PoolOwner(run);
+    },
+  },
   { name: 'TB-C4 pool post-commit rollback', provider: 'anthropic', command: 'rollback', prepare: cutOver },
+  {
+    name: 'TB-C4 pool post-commit rollback of a dual claim (v1 owner file and v2 entry)',
+    provider: 'anthropic',
+    command: 'rollback',
+    customOwnerFile: true,
+    prepare: async (run) => {
+      await cutOver(run);
+      writeV1PoolOwner(run);
+    },
+  },
+  {
+    name: 'TB-C4 pool post-commit rollback whose backup recorded no auth.json',
+    provider: 'anthropic',
+    command: 'rollback',
+    prepare: async (run) => {
+      rmSync(run.f.authJsonPath);
+      await cutOver(run);
+    },
+  },
   { name: 'TB-C4 pool post-commit rollback, owner map in its own directory', provider: 'anthropic', command: 'rollback', ownerMapLock: 'separate', prepare: cutOver },
   {
     name: 'TB-C4 pool rollback continues after a crash at S1',
@@ -721,6 +758,49 @@ describe('P7a-rb: the CLI names the command that finishes after a lost lock', ()
       rmSync(dirname(f.dbPath), { recursive: true, force: true });
     }
   });
+
+  for (const explicit of [false, true]) {
+    it(`pool stage advises a rerun that names --provider only when the user did (${explicit ? 'named' : 'default'}), so legacy conversion stays as chosen`, async () => {
+      mkdirSync(dirname(config.piAuthJsonPath), { recursive: true, mode: 0o700 });
+      const f = createDrillFixture('qlb-lock-recheck-pool-cli-');
+      try {
+        preparePool({ f } as Run);
+        const lock = `${f.authJsonPath}${LOCK_SUFFIX}`;
+        const utimes = fs.utimesSync;
+        let touches = 0;
+        const touched = mock.method(fs, 'utimesSync', ((path: string, atime: Date, mtime: Date) => {
+          if (String(path) === lock && (touches += 1) === 2) takeOver(lock, 'identity-loss');
+          return utimes(path, atime, mtime);
+        }) as never);
+        const db = relative(process.cwd(), f.dbPath);
+        const argv = ['migrate', 'stage', ...(explicit ? ['--provider', 'anthropic'] : []), '--pool-file', join(f.agentDir, 'anthropic-pool.json'), '--auth-json', f.authJsonPath, '--owner-file', f.ownerPath, '--db', db];
+        const processArgv = process.argv;
+        process.argv = ['node', 'qlb', ...argv];
+        const error = await runMigrate(parseArgs(prepareCommandArgv(['node', 'qlb', ...argv])) as Parameters<typeof runMigrate>[0]).then(
+          () => assert.fail('expected pi-auth-lock-lost'),
+          (caught: unknown) => caught as Error,
+        ).finally(() => {
+          process.argv = processArgv;
+          touched.mock.restore();
+        });
+
+        assert.match(error.message, /^pi-auth-lock-lost: .*nothing was changed/);
+        assert.equal(exitCodeForError(error), 3);
+        const command = /`([^`]+)`$/.exec(error.message)?.[1];
+        assert.ok(command, error.message);
+        const words = splitLikeShell(command);
+        assert.deepEqual(words.slice(0, 3), ['qlb', 'migrate', 'stage']);
+        assert.equal(words.includes('--provider'), explicit, command);
+
+        rmSync(lock, { recursive: true, force: true });
+        assert.equal(await runMigrate(parseArgs(prepareCommandArgv(['node', ...words])) as Parameters<typeof runMigrate>[0]), 0);
+        assert.equal(f.store.getMigration(PI_POOL_STORE)?.state, 'MIRRORED');
+      } finally {
+        f.close();
+        rmSync(dirname(f.dbPath), { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 describe('P7a-rb: other lock failures keep their own shape', () => {

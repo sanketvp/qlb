@@ -4,7 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 
 import { MacosKeychainBackend, markFakeExecutor, MockKeychain, NativeOpenRouterKeyNotFoundError, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, readNativeOpenRouterKey, type ExecFileSyncFn } from '../src/keychain';
 import { openStore } from '../src/store';
@@ -1473,10 +1473,16 @@ describe('Pi migration S58 credential-first barrier', () => {
         mkdirSync(lock);
         writeFileSync(join(lock, 'qlb-lock-owner.999999.dead'), '');
         utimesSync(lock, new Date(abandonedAt), new Date(abandonedAt));
+        const kill = process.kill.bind(process);
+        const dead = mock.method(process, 'kill', (pid: number, signal?: string | number) => {
+          if (pid === 999_999) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+          return kill(pid, signal);
+        });
         let entered = false;
         try {
           withPiAuthLock(h.paths.authJsonPath, () => { entered = true; }, { retries: 0, retryMs: 1, now: () => abandonedAt + ageMs });
         } catch (error) { if ((error as { code?: unknown }).code !== 'pi-auth-locked') throw error; }
+        finally { dead.mock.restore(); }
         assert.equal(entered, enters, `${ageMs} ms old`);
       } finally { h.cleanup(); }
     }
