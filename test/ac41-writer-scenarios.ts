@@ -559,6 +559,8 @@ export async function runUndoRecordDrill(): Promise<ScenarioArtifacts> {
     const store = openStore(dbPath);
     try { store.setActiveLogin('anthropic', 'ac41-slot', 'fixture', 123); } finally { store.close(); }
     const { ctx, take } = commandContext(home, dbPath);
+    mkdirSync(join(home, 'cswap'), { recursive: true });
+    writeFileSync(ctx.config.cswapSequencePath, JSON.stringify({ activeAccountNumber: 1, sequence: [1], accounts: { 1: { email: AC41_BODY, uuid: 'ac41-slot' } } }));
     const recordCtx = { ...ctx, env: { ...ctx.env, QLB_FAULT_INJECTION: '1' } };
     const keychain = new MockKeychain();
     await keychain.set(qlbKeychainService('anthropic', 'ac41-slot'), QLB_KEYCHAIN_ACCOUNT, credentialWithFixtureAccess('ac41-slot', 'fixture-refresh-ac41-slot', 3_600_000));
