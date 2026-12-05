@@ -17,7 +17,8 @@ import type { CommandContext, CommandDefinition } from '../registry';
 import { openReadOnlyStore } from '../store';
 
 const USAGE = 'usage: qlb pi signals [--provider <provider>] [--since <epoch-ms|ISO time with zone>] [--json]';
-const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_WITH_ZONE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const LAST_DATE_MS = 8_640_000_000_000_000;
 const LEVELS = ['PASS', 'WARN', 'FAIL'] as const;
 
 interface Options { providers: readonly PiGateProvider[]; since: number | null; json: boolean }
@@ -39,11 +40,21 @@ export interface PiSignals {
   healthLog: { count: number; PASS: number; WARN: number; FAIL: number; other: number };
 }
 
+function timestamp(value: string | null): number | null {
+  const ms = safeNonNegativeInt(value);
+  return ms !== null && ms <= LAST_DATE_MS ? ms : null;
+}
+
 function parseSince(value: string): number | null {
-  if (/^\d+$/.test(value)) return safeNonNegativeInt(value);
-  if (!ISO_WITH_ZONE.test(value)) return null;
+  if (/^\d+$/.test(value)) return timestamp(value);
+  const fields = ISO_WITH_ZONE.exec(value)?.slice(1, 7).map((field) => Number(field ?? 0));
+  if (fields === undefined) return null;
+  const [year, month, day, hour, minute, second] = fields as [number, number, number, number, number, number];
+  const wall = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const rolledOver = wall.getUTCFullYear() !== year || wall.getUTCMonth() !== month - 1 || wall.getUTCDate() !== day
+    || wall.getUTCHours() !== hour || wall.getUTCMinutes() !== minute || wall.getUTCSeconds() !== second;
   const ms = Date.parse(value);
-  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+  return !rolledOver && ms >= 0 && ms <= LAST_DATE_MS ? ms : null;
 }
 
 function parse(args: string[]): Options | null {
@@ -74,7 +85,7 @@ function providerSignal(db: DatabaseSync, provider: PiGateProvider, since: numbe
   const fingerprint = db.prepare("SELECT 1 FROM config WHERE key = ? AND value IS NOT NULL AND value <> ''")
     .get(`pi.${provider}.lastServedFingerprint`);
   const recorded = served?.value != null;
-  const lastServedAt = recorded ? safeNonNegativeInt(served.value) : null;
+  const lastServedAt = recorded ? timestamp(served.value) : null;
   const lastServedAtValid = !recorded || lastServedAt !== null;
   let servedAfterSince: boolean | null = null;
   if (since !== null && lastServedAtValid) servedAfterSince = lastServedAt !== null && lastServedAt > since;
