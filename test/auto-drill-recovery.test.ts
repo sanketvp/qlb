@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 
 import { runExecutingCommand } from '../src/app';
 import { runAuto } from '../src/auto';
@@ -243,6 +243,15 @@ const begin = (f: Fixture): Promise<number> => {
   return runAutoCommand(['drill-begin', '--json'], f.ctx, f.deps());
 };
 const abort = (f: Fixture, note = 'rehearsal'): Promise<number> => runAutoCommand(['drill-abort', '--note', note, '--json'], f.ctx, f.deps());
+/**
+ * `qlb auto resume anthropic` at the machine's wall clock. Resume stamps `lastResumeAt` from `Date.now()`, not the
+ * injected clock, and the breaker counts only failovers after it; on the real clock a slow run moves it past failovers
+ * the fixture records at `machine.wall`.
+ */
+const resume = async (f: Fixture): Promise<number> => {
+  const wall = mock.method(Date, 'now', () => f.machine.wall);
+  try { return await runAutoCommand(['resume', 'anthropic', '--json'], f.ctx, f.deps()); } finally { wall.mock.restore(); }
+};
 const done = (f: Fixture): Promise<number> => runExecutingCommand({
   command: createLifecycleCommand({
     exec: f.machine.exec, acquireFlock: f.machine.acquireFlock,
@@ -1000,7 +1009,7 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
           assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
           assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), String(f.machine.wall + 60 * MINUTE));
 
-          assert.equal(await runAutoCommand(['resume', 'anthropic', '--json'], f.ctx, f.deps()), 0);
+          assert.equal(await resume(f), 0);
           assert.equal(JSON.parse(f.stdout.at(-1)!).resumed, true);
           assert.notEqual(store.getConfig('auto.anthropic.lastResumeAt'), priorResume === null ? null : String(priorResume));
 
@@ -1178,7 +1187,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       await begun(f);
       suspendedAtBegin(store, preDrill);
       await f.machine.sleep(MINUTE);
-      assert.equal(await runAutoCommand(['resume', 'anthropic', '--json'], f.ctx, f.deps()), 0);
+      assert.equal(await resume(f), 0);
       await f.machine.sleep(MINUTE);
       const genuine = await tripGenuineSuspension(store, slots, f.machine.wall);
       assert.ok(Number(genuine) > Number(preDrill));
