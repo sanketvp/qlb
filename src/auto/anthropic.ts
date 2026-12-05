@@ -189,6 +189,7 @@ export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots'
       || spendHeld(store, slot)
       ? {}
       : Object.fromEntries(Object.entries(snapshot).flatMap(([label, reading]) => {
+        if (include(label) && reading.usedPct == null) return [[label, { usedPct: null }]];
         if (include(label)
           && isAutoAuthoritativeReading(reading, nowS * 1000)) {
           return [[label, {

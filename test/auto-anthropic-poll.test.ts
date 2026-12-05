@@ -1618,7 +1618,7 @@ describe('the five_hour window of a Claude usage response', () => {
     await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: null } }) });
     const { fiveHour, auto } = current(f);
     assert.equal(fiveHour?.used, 'unknown');
-    assert.deepEqual(auto?.buckets, {});
+    assert.deepEqual(auto?.buckets, { '5h': { usedPct: null } });
   });
 
   it('does not show no limit once a later poll of the account fails', async () => {
