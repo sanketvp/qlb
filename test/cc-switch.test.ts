@@ -389,6 +389,7 @@ async function transactionFixture(options: { live?: string; target?: string; tar
       commitClaudeSwitch: (row) => { committed = row; active = row.toAccount; return 42; },
       listLineageTransitions: () => [],
       getSlotLineage: () => null,
+      latestClaudeRefreshAt: () => null,
     },
     slots, live: { backend, paths, account: 'fixture-user' },
     readConfig: (path) => JSON.parse(readFileSync(path, 'utf8')),
