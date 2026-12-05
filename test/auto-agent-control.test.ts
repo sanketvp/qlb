@@ -153,7 +153,11 @@ function harness() {
   });
   return {
     root, home, config,
-    async ready(args: string[], service: () => FakeService, whileWaiting: (now: number) => Promise<void> = async () => {}): Promise<ReadyRun> {
+    async ready(
+      args: string[],
+      service: () => FakeService,
+      whileWaiting: (now: number, stepWall: (ms: number) => number) => Promise<void> = async () => {},
+    ): Promise<ReadyRun> {
       const stdout: string[] = [];
       const stderr: string[] = [];
       let wall = START;
@@ -167,7 +171,7 @@ function harness() {
         sleep: async (ms) => {
           wall += ms;
           monotonic += ms;
-          await whileWaiting(wall);
+          await whileWaiting(wall, (step) => (wall += step));
         },
       };
       const code = await runAutoCommand(['ready', ...args], ctx(stdout, stderr), deps);
@@ -267,6 +271,37 @@ describe('qlb auto ready (T2a)', () => {
       });
       assert.equal(healthy.code, 0);
       assert.deepEqual(healthy.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 2_000 }]);
+    } finally { store.close(); h.close(); }
+  });
+
+  for (const ahead of [30_000, 90_000]) {
+    it(`6: a tick the registered pid wrote before the command started, dated ${ahead / 1_000} s ahead, never makes it ready`, async () => {
+      const h = harness();
+      const store = openStore(h.config.dbPath);
+      try {
+        await agentLoopTick(store, P, START + ahead);
+        const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }));
+        assert.equal(run.code, 1);
+        assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'loaded-unconfirmed', pid: P }]);
+        assert.equal(run.elapsedMs, 180_000);
+      } finally { store.close(); h.close(); }
+    });
+  }
+
+  it('6: a new tick from the registered pid is ready after the clock steps forward and then back past the start', async () => {
+    const h = harness();
+    const store = openStore(h.config.dbPath);
+    try {
+      await agentLoopTick(store, P, START - 60_000);
+      let steps = 0;
+      const run = await h.ready(['--json'], () => ({ kind: 'loaded', pid: P }), async (_now, stepWall) => {
+        steps += 1;
+        if (steps === 1) stepWall(600_000);
+        if (steps === 2) await agentLoopTick(store, P, stepWall(-700_000));
+      });
+      assert.equal(run.code, 0, run.stdout.join('\n'));
+      assert.deepEqual(run.stdout.map((line) => JSON.parse(line)), [{ state: 'ready', pid: P, tickAt: START + 4_000 - 100_000 }]);
+      assert.equal(run.elapsedMs, 4_000);
     } finally { store.close(); h.close(); }
   });
 
