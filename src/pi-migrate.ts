@@ -96,16 +96,20 @@ export class PiOwnerLegacyError extends Error {
     return new PiOwnerLegacyError(`${path} has an entry that names no provider; fix or remove that entry, then run the same command again`);
   }
 }
-/** The provider each account of a v1 owner document names, or null when the document is not a QLB v1 document or an entry names none. */
-export function legacyOwnerAccountProviders(owner: JsonObject): string[] | null {
-  if (owner.owner !== 'qlb' || !Array.isArray(owner.accounts)) return null;
+export type LegacyOwnerAccounts =
+  | { readonly kind: 'v1'; readonly providers: readonly string[] }
+  | { readonly kind: 'not-v1' }
+  | { readonly kind: 'names-no-provider' };
+
+export function legacyOwnerAccounts(owner: JsonObject): LegacyOwnerAccounts {
+  if (owner.owner !== 'qlb' || !Array.isArray(owner.accounts)) return { kind: 'not-v1' };
   const providers: string[] = [];
   for (const account of owner.accounts) {
     const provider: unknown = account && typeof account === 'object' && !Array.isArray(account) ? (account as JsonObject).provider : undefined;
-    if (typeof provider !== 'string') return null;
+    if (typeof provider !== 'string') return { kind: 'names-no-provider' };
     providers.push(provider);
   }
-  return providers;
+  return { kind: 'v1', providers };
 }
 /** Read only the canonical v2 provider map; v1 documents must be converted by the Anthropic path. */
 export function readPiOwnerProviders(path: string): JsonObject {
@@ -149,9 +153,9 @@ function assertLegacyDocumentClaimsOnly(path: string, provider: string): void {
     throw legacyDocumentChangedDuringConversion();
   }
   if (Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
-  const providers = legacyOwnerAccountProviders(owner);
-  if (providers === null) throw legacyDocumentChangedDuringConversion();
-  const others = [...new Set(providers.filter((name) => name !== provider))];
+  const accounts = legacyOwnerAccounts(owner);
+  if (accounts.kind !== 'v1') throw legacyDocumentChangedDuringConversion();
+  const others = [...new Set(accounts.providers.filter((name) => name !== provider))];
   if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
 }
 
