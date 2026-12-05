@@ -10,8 +10,9 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { parseArgs, prepareCommandArgv } from '../src/app';
 import { runUsageProbe } from '../src/commands/usage-probe';
 import { listCheckNames } from '../src/diagnostics';
-import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
+import { createSingleGrantMigration } from '../src/migration';
 import { discoverCommands, resolveCommand } from '../src/registry';
 import { openStore } from '../src/store';
 import {
@@ -259,6 +260,29 @@ const INVENTORY = [
   'qlb usage probe kimi-coding --json --source pi-auth',
 ];
 
+type Route = 'stop' | 'log in, then retry' | 'retry';
+
+/** The route each stage-guard refusal must take. Any other route is unsafe or misleading. */
+const STAGE_GUARD_ROUTES: Record<string, Route> = {
+  'destination-occupied': 'stop',
+  'kept-copy-stash-occupied': 'stop',
+  'pi-login-missing': 'log in, then retry',
+  'kept-copy-stash-unverified': 'retry',
+  'keychain-unavailable': 'retry',
+};
+
+function refusalRoute(cause: string): Route | 'other' {
+  const routing = text.slice(text.indexOf('What to do after a refusal'), text.indexOf('## Before the first sitting'));
+  const bullets = routing.split('\n').filter((line) => line.startsWith('- **') && line.includes(`\`${cause}\``));
+  assert.equal(bullets.length, 1, `exactly one refusal bullet names ${cause}`);
+  const bullet = bullets[0]!;
+  const retryAt = bullet.indexOf('run the same command once more');
+  if (retryAt < 0) return /\bStop the sitting\b/.test(bullet) && /\bDo not delete\b/.test(bullet) ? 'stop' : 'other';
+  const loginAt = bullet.indexOf('/login');
+  if (/\bDo not log in\b/.test(bullet) || loginAt < 0) return 'retry';
+  return loginAt < retryAt ? 'log in, then retry' : 'other';
+}
+
 type Build = (fx: DrillFixture, provider: DrillProvider) => Promise<Record<string, unknown>>;
 
 const native: Build = async (fx, provider) => statusJson(fx.migration(provider));
@@ -483,57 +507,31 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
       assert.equal(noSource.rollbackDecision, null);
     });
 
-    it('the destination check goes on only when the item is absent, because stage overwrites a kept item unread', async () => {
-      const body = section('Destination Keychain item');
-      assert.deepEqual(shLines(body), ['security find-generic-password -s "qlb:$p:default" -a qlb >/dev/null 2>&1; echo "exit $?"']);
-      assert.deepEqual(statusFilters(body, {}), [], 'no journal check may turn an existing item into a go-on');
-      const goOnOutcomes = body.split('\n').filter((line) => line.startsWith('- ') && /\bGo on\./.test(line));
-      assert.equal(goOnOutcomes.length, 1, 'exactly one outcome goes on');
-      const goesOn = (provider: DrillProvider): boolean => {
-        const exit = qlbItem(provider) === null ? 44 : 0;
-        return goOnOutcomes.some((line) => line.startsWith(`- \`exit ${exit}\``));
-      };
+    it('stage sets a kept item aside at the stash Step 3 names, so the runbook has no manual Keychain check', async () => {
+      assert.ok(section('Step 3: Stage').includes("`qlb:<provider>:kept:<time>`, where `<time>` is that rollback's `cleanedAt` as an ISO time"));
+      assert.doesNotMatch(text, /security (?:find|delete)-generic-password/, 'stage reads the destination itself');
       for (const provider of ['xai', 'kimi-coding'] as const) {
         fx.close();
         fx = createDrillFixture();
-        await rolledBack(true)(fx, provider);
+        const status = await rolledBack(true)(fx, provider);
         const kept = qlbItem(provider);
-        assert.equal(goesOn(provider), false, `${provider}: an item kept after a re-login is a stop`);
-        // The stop is load-bearing on today's code: stage replaces the kept
-        // item without reading it and clears the rollback record.
-        fx.migration(provider).stage();
-        assert.notEqual(qlbItem(provider), kept, `${provider}: stage overwrote the kept item`);
-        assert.equal((statusJson(fx.migration(provider)).detail as Record<string, unknown>).lastRollback, undefined);
-
-        fx.close();
-        fx = createDrillFixture();
-        await rolledBack(false)(fx, provider);
-        assert.equal(goesOn(provider), true, `${provider}: a plain rollback deleted the item`);
-      }
-      for (const provider of DRILL_PROVIDERS) {
-        fx.close();
-        fx = createDrillFixture();
-        assert.equal(goesOn(provider), true, `${provider}: never staged`);
+        const { cleanedAt } = (status.detail as { lastRollback: { cleanedAt: number } }).lastRollback;
+        assert.equal(fx.migration(provider).stage().state, 'MIRRORED', provider);
+        const stash = qlbKeychainService(provider, `kept:${new Date(cleanedAt).toISOString()}`);
+        assert.equal(platformKeychain.getSync(stash, QLB_KEYCHAIN_ACCOUNT), kept, `${provider}: the kept copy is set aside byte-identical`);
+        assert.notEqual(qlbItem(provider), kept, `${provider}: stage then wrote Pi's current login`);
       }
     });
 
-    it('a commit drift rolls back only while Pi holds a login, because a pre-commit rollback deletes the staged item unread', async () => {
-      const message = 'native entry changed since stage; re-run stage';
+    it('a commit drift rolls back at once only while Pi holds a login; a missing login is a stop that logs in first', async () => {
       const body = section('Step 5: Commit');
-      assert.ok(body.includes(`If commit says \`${message}\``));
-      const checks = shLines(body).filter((line) => line.startsWith('jq '));
-      assert.equal(checks.length, 1);
-      const outcomes = body.split('\n').filter((line) => line.startsWith('- '));
-      const rollsBack = (line: string): boolean => /\bRoll back\b/.test(line) && !/\bDo not roll back\b/.test(line);
-      assert.deepEqual(outcomes.filter(rollsBack).map((line) => line.slice(0, 9)), ['- `true`:'], 'only `true` rolls back');
-      const otherwise = outcomes.filter((line) => line.startsWith('- Any other result'));
-      assert.equal(otherwise.length, 1);
-      const runbookBranch = (provider: OAuthProvider): string => {
-        const [words] = shellSegments(checks[0]!, { p: provider }).map(command);
-        assert.equal(words!.at(-1), '~/.pi/agent/auth.json');
-        const result = spawnSync('jq', [...words!.slice(1, -1), fx.authJsonPath], { encoding: 'utf8' });
-        const printed = result.stdout.trim();
-        return outcomes.find((line) => result.status === 0 && line.startsWith(`- \`${printed}\`:`)) ?? otherwise[0]!;
+      assert.deepEqual(shLines(body).filter((line) => !line.startsWith('qlb ')), [], 'the commit message names the case, so there is no auth.json check');
+      const outcomes = body.split('\n').filter((line) => line.startsWith('- **`'));
+      assert.equal(outcomes.length, 2);
+      const outcomeFor = (message: string): string => {
+        const matches = outcomes.filter((line) => message.startsWith(/^- \*\*`([^`]+)`/.exec(line)![1]!));
+        assert.equal(matches.length, 1, `exactly one outcome matches: ${message}`);
+        return matches[0]!;
       };
       const login = (provider: OAuthProvider): unknown => (readJson(fx.authJsonPath)[provider] as { refresh?: unknown } | undefined)?.refresh;
       const { refresh: _dropped, ...noRefresh } = nativeGrant('xai');
@@ -552,23 +550,119 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
           const staged = qlbItem(provider);
           assert.notEqual(staged, null, label);
           writeAuthEntry(fx, provider, drift.entry(provider));
-          assert.equal(refusal(() => fx.migration(provider).commit()).message, message, label);
-
-          const branchText = runbookBranch(provider);
-          assert.equal(!rollsBack(branchText), drift.stop, `${label}: ${branchText}`);
-          if (rollsBack(branchText)) fx.migration(provider).rollback();
+          const outcome = outcomeFor(refusal(() => fx.migration(provider).commit()).message);
+          const loginAt = outcome.indexOf('/login');
+          const rollbackAt = outcome.search(/\broll back\b/i);
+          assert.ok(rollbackAt >= 0, `${label}: ${outcome}`);
           if (!drift.stop) {
+            assert.equal(loginAt, -1, `${label}: a usable login needs no new one`);
+            assert.ok(outcome.includes('repeat from [Step 1: Native turn](#step-1-native-turn)'), label);
+            assert.equal(fx.migration(provider).rollback().state, 'NATIVE', label);
             assert.equal(login(provider), `${provider}-refreshed-refresh`, `${label}: Pi keeps the login the rollback relies on`);
             continue;
           }
-          assert.equal(qlbItem(provider), staged, `${label}: the stop leaves the staged item in place`);
-          // The stop is load-bearing on today's code: a rollback here deletes
-          // the only copy of the grant.
-          fx.migration(provider).rollback();
-          assert.equal(qlbItem(provider), null, `${label}: rollback deleted the staged item`);
-          assert.ok(!(typeof login(provider) === 'string' && login(provider) !== ''), `${label}: Pi holds no login either`);
+          assert.match(outcome, /^- \*\*`[^`]+`:\*\* stop\./, label);
+          assert.ok(loginAt >= 0 && loginAt < rollbackAt, `${label}: the login comes before the rollback`);
+          assert.doesNotMatch(outcome, /repeat from/, `${label}: the sitting ends`);
+          const early = refusal(() => fx.migration(provider).rollback());
+          assert.match(early.message, /^pi-login-missing: /, label);
+          assert.equal(early.exitCode, 3, label);
+          assert.equal(qlbItem(provider), staged, `${label}: a rollback before the login keeps the only copy`);
+          writeAuthEntry(fx, provider, nativeGrant(provider, 'relogin'));
+          assert.equal(fx.migration(provider).rollback().state, 'NATIVE', label);
+          assert.equal(login(provider), `${provider}-relogin-refresh`, `${label}: Pi holds the new login`);
         }
       }
+    });
+
+    it('each stage-guard refusal takes its route in the runbook, and the route is safe on the real code', async () => {
+      const fresh = (): void => {
+        fx.close();
+        fx = createDrillFixture();
+      };
+      const keychainWith = (overrides: Partial<Pick<KeychainBackend, 'getSync' | 'setSync'>>): KeychainBackend =>
+        Object.assign(Object.create(platformKeychain) as KeychainBackend, overrides);
+      const xai = (keychain: KeychainBackend = platformKeychain) =>
+        createSingleGrantMigration(fx.store, keychain, 'xai', fx.authJsonPath, fx.ownerPath, 'xai');
+      const item = (service: string): string | null => {
+        try {
+          return platformKeychain.getSync(service, QLB_KEYCHAIN_ACCOUNT);
+        } catch {
+          return null;
+        }
+      };
+      const keptCopy = async (): Promise<{ kept: string | null; stash: string }> => {
+        const status = await rolledBack(true)(fx, 'xai');
+        const { cleanedAt } = (status.detail as { lastRollback: { cleanedAt: number } }).lastRollback;
+        return { kept: qlbItem('xai'), stash: qlbKeychainService('xai', `kept:${new Date(cleanedAt).toISOString()}`) };
+      };
+      const routed = (refused: { message: string; exitCode: unknown }, cause: string): void => {
+        assert.equal(refused.message.slice(0, refused.message.indexOf(':')), cause, refused.message);
+        assert.equal(refused.exitCode, 3, cause);
+        assert.equal(refusalRoute(cause), STAGE_GUARD_ROUTES[cause], `${cause}: runbook route`);
+      };
+      const destination = qlbKeychainService('xai', 'default');
+      const seen = new Set<string>();
+
+      fresh();
+      const foreign = JSON.stringify({ foreign: 'item' });
+      platformKeychain.setSync(destination, QLB_KEYCHAIN_ACCOUNT, foreign);
+      routed(refusal(() => xai().stage()), 'destination-occupied');
+      assert.equal(qlbItem('xai'), foreign, 'destination-occupied keeps the item');
+      assert.equal(fx.store.getMigration('pi-xai'), null, 'destination-occupied stages nothing');
+      seen.add('destination-occupied');
+
+      fresh();
+      const occupied = await keptCopy();
+      const other = JSON.stringify({ other: 'stash' });
+      platformKeychain.setSync(occupied.stash, QLB_KEYCHAIN_ACCOUNT, other);
+      routed(refusal(() => xai().stage()), 'kept-copy-stash-occupied');
+      assert.equal(qlbItem('xai'), occupied.kept, 'kept-copy-stash-occupied keeps the kept copy');
+      assert.equal(item(occupied.stash), other, 'kept-copy-stash-occupied keeps the stash');
+      seen.add('kept-copy-stash-occupied');
+
+      fresh();
+      const torn = await keptCopy();
+      const tearing = keychainWith({
+        setSync: (service, account, value) => platformKeychain.setSync(service, account, service === torn.stash ? 'torn' : value),
+      });
+      routed(refusal(() => xai(tearing).stage()), 'kept-copy-stash-unverified');
+      assert.equal(qlbItem('xai'), torn.kept, 'kept-copy-stash-unverified keeps the kept copy');
+      assert.equal(xai().stage().state, 'MIRRORED', 'the one retry stages');
+      assert.equal(item(torn.stash), torn.kept, 'the retry set the kept copy aside');
+      seen.add('kept-copy-stash-unverified');
+
+      fresh();
+      const locked = keychainWith({
+        getSync: (service, account) => {
+          if (service === destination) throw new Error('keychain locked');
+          return platformKeychain.getSync(service, account);
+        },
+      });
+      routed(refusal(() => xai(locked).stage()), 'keychain-unavailable');
+      assert.equal(fx.store.getMigration('pi-xai'), null, 'keychain-unavailable stages nothing');
+      assert.equal(xai().stage().state, 'MIRRORED', 'the one retry stages');
+      seen.add('keychain-unavailable');
+
+      fresh();
+      writeAuthEntry(fx, 'xai', undefined);
+      routed(refusal(() => xai().stage()), 'pi-login-missing');
+      assert.equal(fx.store.getMigration('pi-xai'), null, 'pi-login-missing stages nothing');
+      assert.match(refusal(() => xai().stage()).message, /^pi-login-missing: /, 'a retry without the login refuses again');
+      writeAuthEntry(fx, 'xai', nativeGrant('xai', 'relogin'));
+      assert.equal(xai().stage().state, 'MIRRORED', 'after the login the retry stages');
+
+      fresh();
+      await stageAndRehearse(xai());
+      const staged = qlbItem('xai');
+      writeAuthEntry(fx, 'xai', PLACEHOLDER);
+      routed(refusal(() => xai().rollback()), 'pi-login-missing');
+      assert.equal(qlbItem('xai'), staged, 'a rollback refusal keeps the only copy');
+      writeAuthEntry(fx, 'xai', nativeGrant('xai', 'relogin'));
+      assert.equal(xai().rollback().state, 'NATIVE', 'after the login the retry rolls back');
+      seen.add('pi-login-missing');
+
+      assert.deepEqual([...seen].sort(), Object.keys(STAGE_GUARD_ROUTES).sort());
     });
 
     it('the evidence-gap count reads only this provider\'s lines after T1', () => {
@@ -646,15 +740,15 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
     assert.ok(names.has('pi:placeholder'));
   });
 
-  it('every path to stage re-enters at the destination check', () => {
+  it('every path to stage re-enters at the native turn', () => {
     const stageLines = shLines(text).filter((line) => line.startsWith('qlb migrate stage '));
     assert.equal(stageLines.length, 1);
     assert.ok(section('Step 3: Stage').includes(stageLines[0]!));
-    const order = ['Destination Keychain item', 'Step 1: Native turn', 'Step 2: Drain', 'Step 3: Stage'].map((heading) => text.indexOf(`### ${heading}\n`));
+    const order = ['Step 1: Native turn', 'Step 2: Drain', 'Step 3: Stage'].map((heading) => text.indexOf(`### ${heading}\n`));
     assert.ok(order[0]! >= 0);
     assert.deepEqual([...order].sort((a, b) => a - b), order);
     assert.doesNotMatch(text, /\b(?:repeat|re-?run|run) steps? \d|\bsteps? \d(?:, \d)*(?: and \d)? again\b/i, 'a retry never jumps straight back to a numbered step');
-    assert.equal((text.match(/repeat from the \[destination check\]\(#destination-keychain-item\)/g) ?? []).length, 2, 'the expired-token and commit-drift retries');
+    assert.equal((text.match(/repeat from \[Step 1: Native turn\]\(#step-1-native-turn\)/g) ?? []).length, 2, 'the expired-token and commit-drift retries');
     assert.doesNotMatch(text, /keychainDisposition|spare|old copy/i, 'a kept item is never described as safe to replace');
   });
 
@@ -663,9 +757,9 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
     assert.match(routing, /`qlb migrate <sub>: `/);
     assert.doesNotMatch(text, /first word/);
     const causes = [...routing.matchAll(/`([a-z]+(?:-[a-z]+)+)`/g)].map((match) => match[1]!);
-    for (const expected of ['no-restore-source', 'native-entry-missing', 'native-entry-invalid', 'pi-auth-locked', 'keychain-unavailable']) assert.ok(causes.includes(expected), expected);
+    for (const expected of ['no-restore-source', 'native-entry-missing', 'native-entry-invalid', 'pi-auth-locked', 'keychain-unavailable', ...Object.keys(STAGE_GUARD_ROUTES)]) assert.ok(causes.includes(expected), expected);
     const source = ['migration.ts', 'pi-migrate.ts'].map((file) => readFileSync(join(__dirname, '..', '..', 'src', file), 'utf8')).join('\n');
-    for (const cause of causes) assert.match(source, new RegExp(`new Error\\(['\`]${cause}['\`:]`), `${cause} is not a cause the code throws`);
+    for (const cause of causes) assert.match(source, new RegExp(`(?:new Error|stageRefusal)\\(\\s*['\`]${cause}['\`:]`), `${cause} is not a cause the code throws`);
   });
 
   it('keeps shell commands macOS-safe and value-free', () => {
