@@ -1,14 +1,28 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { codexFirstSwitchCheck, codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
 import { LIFECYCLE_STATES, type LifecycleState } from '../src/checks/lifecycle-phase';
+import { codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
+import { applyL13Step, readL13StatusFacts } from '../src/codex-l13-store';
+import type { CodexProcess, CodexProcessFacts } from '../src/codex-sessions';
+import { importActiveCodexSlot } from '../src/codex-slots';
+import { withCodexSwitchLocks } from '../src/codex-switch';
+import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
+import { runCodexAddCommand } from '../src/commands/codex-add';
+import { createCodexVerifyL13Command, l13Procedure, type VerifyL13Deps } from '../src/commands/codex-verify-l13';
+import { defaultConfig } from '../src/config';
+import { platformKeychain } from '../src/keychain';
+import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
 
 const NOW = 1_700_000_000_000;
@@ -254,5 +268,656 @@ describe('H13 codex:first-switch in doctor while Codex switching is dark', () =>
     } finally {
       rmSync(subject.home, { recursive: true, force: true });
     }
+  });
+});
+
+const MIN = 60_000;
+const T = Date.parse('2031-03-05T12:00:00.000Z');
+const A = 'user-a:account-a';
+const B = 'user-b:account-b';
+const CODEX_BIN = '/fixture/codex/bin/codex';
+const PANE = 4242;
+
+function unsignedJwt(payload: Record<string, unknown>): string {
+  return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+}
+
+interface DocTimes { exp?: number; iat?: number; lastRefresh?: string | null; refresh?: string }
+
+function codexDoc(user: string, account: string, times: DocTimes = {}): CodexAuthDocument {
+  const exp = times.exp ?? T + 30 * MIN;
+  return {
+    tokens: {
+      id_token: unsignedJwt({ 'https://api.openai.com/auth': { chatgpt_user_id: user, chatgpt_account_id: account } }),
+      access_token: unsignedJwt({ exp: Math.floor(exp / 1_000), iat: Math.floor((times.iat ?? exp - 60 * MIN) / 1_000) }),
+      refresh_token: times.refresh ?? `fixture-refresh-${user}`,
+      account_id: account,
+    },
+    ...(times.lastRefresh === null ? {} : { last_refresh: times.lastRefresh ?? new Date(T - 30 * MIN).toISOString() }),
+  };
+}
+
+function lstartOf(ms: number): string {
+  const [weekday, day, month, year, time] = new Date(ms).toUTCString().replace(',', '').split(' ');
+  return `${weekday} ${month} ${Number(day)} ${time} ${year}`;
+}
+
+interface Rig {
+  dbPath: string;
+  codexHome: string;
+  authPath: string;
+  piPath: string;
+  journalDir: string;
+  ctx: CommandContext;
+  out: string[];
+  err: string[];
+  panes: CodexProcess[];
+  facts: Map<number, CodexProcessFacts>;
+  clock: { now: number };
+  ids: string[];
+  aDoc: CodexAuthDocument;
+  run(args: string[], overrides?: Partial<VerifyL13Deps>): Promise<number>;
+  sql(statement: string, ...params: Array<string | number | null>): void;
+  config(key: string): string | null;
+  l13Keys(): Record<string, string | null>;
+  close(): void;
+}
+
+function rig(): Rig {
+  const root = mkdtempSync(join(tmpdir(), 'qlb-verify-l13-cx7-'));
+  const home = join(root, 'home');
+  const qlbHome = join(root, 'qlb');
+  const codexHome = join(root, 'codex');
+  for (const dir of [home, qlbHome, codexHome]) mkdirSync(dir, { recursive: true });
+  const authPath = join(codexHome, 'auth.json');
+  const piPath = join(home, 'pi-auth.json');
+  const journalDir = join(qlbHome, 'journal');
+  mkdirSync(journalDir);
+  const config = { ...defaultConfig(home), dbPath: join(qlbHome, 'qlb.db'), codexAuthJsonPath: authPath, piAuthJsonPath: piPath };
+  const out: string[] = [];
+  const err: string[] = [];
+  const variables = { QLB_TEST_MODE: '1', HOME: home, QLB_HOME: qlbHome };
+  const ctx: CommandContext = {
+    stdout: (line) => out.push(line), stderr: (line) => err.push(line), env: variables, config, loadConfig: () => config, home,
+    registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+  };
+  const store = openStore(config.dbPath);
+  const aDoc = codexDoc('user-a', 'account-a');
+  const bDoc = codexDoc('user-b', 'account-b');
+  try {
+    importActiveCodexSlot(bDoc, { store, keychain: platformKeychain, now: () => T - 180 * MIN });
+    importActiveCodexSlot(aDoc, { store, keychain: platformKeychain, now: () => T - 20 * MIN });
+    store.setActiveLogin('openai-codex', A, 'import', T - 20 * MIN);
+    store.recordCodexObservation({ identity: A, lineageFp: codexFingerprint(aDoc), by: 'qlb-switch', now: T - 20 * MIN });
+  } finally {
+    store.close();
+  }
+  const sql = (statement: string, ...params: Array<string | number | null>): void => {
+    const db = openStoreConnection(config.dbPath);
+    try { db.prepare(statement).run(...params); } finally { db.close(); }
+  };
+  sql('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)', 'cutover', T - DAY_MS, T - DAY_MS);
+  writeFileSync(authPath, JSON.stringify(aDoc));
+  const panes: CodexProcess[] = [{ pid: PANE, lstart: lstartOf(T - 10 * MIN), host: 'codex' }];
+  const facts = new Map<number, CodexProcessFacts>([[PANE, { exe: CODEX_BIN, args: ['--no-daemon'], codexHome: realpathSync(codexHome) }]]);
+  const clock = { now: T };
+  const ids = ['a'.repeat(32), 'b'.repeat(32), 'c'.repeat(32)];
+  const readConfig = (key: string): string | null => {
+    const db = openStoreConnection(config.dbPath, true);
+    try { return (db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null; } finally { db.close(); }
+  };
+  return {
+    dbPath: config.dbPath, codexHome, authPath, piPath, journalDir, ctx, out, err, panes, facts, clock, ids, aDoc, sql,
+    config: readConfig,
+    l13Keys: () => {
+      const db = openStoreConnection(config.dbPath, true);
+      try {
+        return Object.fromEntries((db.prepare("SELECT key, value FROM config WHERE key LIKE 'codex.l13%' ORDER BY key").all() as Array<{ key: string; value: string | null }>)
+          .map(({ key, value }) => [key, value]));
+      } finally { db.close(); }
+    },
+    run: async (args, overrides = {}) => createCodexVerifyL13Command({
+      now: () => clock.now,
+      flagEnabled: true,
+      newAttemptId: () => ids.shift() ?? randomBytes(16).toString('hex'),
+      journalDir,
+      listProcesses: async () => panes,
+      processLstart: async (pid) => panes.find((pane) => pane.pid === pid)?.lstart ?? null,
+      inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null, codexHome: null },
+      codexBinary: CODEX_BIN,
+      withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
+      ...overrides,
+    }).execute!(args, ctx),
+    close: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+async function withRig(body: (r: Rig) => Promise<void>): Promise<void> {
+  const r = rig();
+  try { await body(r); } finally { r.close(); }
+}
+
+function switchRow(r: Rig, row: { ts: number; from: string; to: string; outcome: string; trigger?: string; publishedAt?: number | null; committedAt?: number | null }): number {
+  const db = openStoreConnection(r.dbPath);
+  try {
+    return Number(db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, published_at, committed_at)
+      VALUES (?, 'openai-codex', ?, ?, ?, ?, ?, ?)`).run(row.ts, row.from, row.to, row.trigger ?? 'manual', row.outcome,
+      row.publishedAt ?? null, row.committedAt ?? null).lastInsertRowid);
+  } finally { db.close(); }
+}
+
+function journal(from: string, to: string): CodexSwitchJournal {
+  return {
+    v: 2, attemptId: 'fixture-switch', from, to,
+    target: { identity: { chatgpt_user_id: 'user-b', account_id: 'account-b' }, fingerprint: 'sha256:fixture' },
+    adoptingTarget: [], trigger: 'manual', decision: null, openSessions: [],
+    outgoing: { sha256: 'fixture', inode: 1 }, publishedAt: T, owner: { pid: process.pid, lstart: lstartOf(T), state: 'active' },
+  };
+}
+
+/** Begins an attempt and switches A→B at T + 1 min, as the rehearsal's step 5 does. */
+async function begunAndSwitched(r: Rig): Promise<void> {
+  assert.equal(await r.run(['--begin']), 0, r.err.join('\n'));
+  switchRow(r, { ts: T + MIN, from: A, to: B, outcome: 'ok', publishedAt: T + MIN, committedAt: T + MIN + 500 });
+}
+
+const stderrOf = (r: Rig): string => r.err.join('\n');
+
+describe('CX7 qlb codex verify-l13 --begin', () => {
+  it('--begin refuses flag-off', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin'], { flagEnabled: false }), 3);
+    assert.match(stderrOf(r), /refused: flag-off/);
+    assert.deepEqual(r.l13Keys(), {});
+  }));
+
+  it('--begin refuses flag-off before it opens the store', async () => withRig(async (r) => {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${r.dbPath}${suffix}`, { force: true });
+    assert.equal(await r.run(['--begin'], { flagEnabled: false }), 3);
+    assert.match(stderrOf(r), /refused: flag-off/);
+    assert.equal(existsSync(r.dbPath), false);
+  }));
+
+  it('--begin writes nothing when the switch lock is lost before commit', async () => withRig(async (r) => {
+    const lost = new Error('codex switch lock lost');
+    await assert.rejects(r.run(['--begin'], { withLock: (_dbPath, fn) => fn(() => { throw lost; }) }), lost);
+    assert.deepEqual(r.l13Keys(), {});
+  }));
+
+  it('--begin with the shipped flag refuses flag-off and writes nothing', async () => withRig(async (r) => {
+    if (CODEX_SWITCH_COMMAND_ENABLED) return;
+    assert.equal(await createCodexVerifyL13Command().execute!(['--begin'], r.ctx), 3);
+    assert.match(stderrOf(r), /refused: flag-off/);
+    assert.deepEqual(r.l13Keys(), {});
+  }));
+
+  it('--begin refuses a set or unknown latch', async () => {
+    await withRig(async (r) => {
+      r.sql("INSERT INTO codex_stage_events (kind, recorded_at, lifecycle_id, build_stamp, flag_enabled, evidence) VALUES ('latch-set', ?, 1, 'build', 1, 'relogin_events:1')", T - MIN);
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), /refused: stop-latched/);
+    });
+    await withRig(async (r) => {
+      r.sql("INSERT INTO codex_stage_events (kind, recorded_at) VALUES ('from-a-newer-build', ?)", T - MIN);
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), /refused: stop-latched/);
+      assert.deepEqual(r.l13Keys(), {});
+    });
+  });
+
+  it('--begin refuses already-verified and finding-recorded', async () => {
+    await withRig(async (r) => {
+      r.sql("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?)", String(T - DAY_MS));
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), /refused: already-verified/);
+    });
+    await withRig(async (r) => {
+      r.sql("INSERT INTO config (key, value) VALUES ('codex.l13.findingCode', 'identity-left-b'), ('codex.l13.findingAt', ?)", String(T - DAY_MS));
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), /refused: finding-recorded/);
+    });
+  });
+
+  it('--begin refuses outside the 10–45 min window', async () => {
+    for (const exp of [T + 46 * MIN, T + 9 * MIN]) {
+      await withRig(async (r) => {
+        writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { exp })));
+        r.sql('UPDATE codex_slots SET fingerprint = ? WHERE account_id = ?', codexFingerprint(codexDoc('user-a', 'account-a', { exp })), A);
+        assert.equal(await r.run(['--begin']), 3);
+        assert.match(stderrOf(r), /refused: a-window/);
+      });
+    }
+  });
+
+  it('--begin refuses a-not-adopted when the live fingerprint differs from A\'s slot', async () => withRig(async (r) => {
+    writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { refresh: 'fixture-refresh-other' })));
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: a-not-adopted/);
+  }));
+
+  it('--begin refuses watch-open', async () => withRig(async (r) => {
+    r.sql("INSERT INTO codex_watch (switch_id, provider, outgoing, target, next_at, until) VALUES (1, 'openai-codex', ?, ?, ?, ?)", B, A, T, T + 5 * MIN);
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: watch-open/);
+  }));
+
+  it('--begin refuses a-spend-held and prints the D28 recovery', async () => withRig(async (r) => {
+    r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN));
+    assert.equal(await r.run(['--begin']), 3);
+    assert.ok(stderrOf(r).includes(`refused: a-spend-held; recover with: qlb codex refresh ${A} --force, then qlb codex add --replace ${A}`), stderrOf(r));
+  }));
+
+  it('--begin refuses no-a-session', async () => withRig(async (r) => {
+    r.panes.length = 0;
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: no-a-session/);
+  }));
+
+  it('--begin refuses a-sessions-many when another process may hold A and names its pid', async () => withRig(async (r) => {
+    r.panes.push({ pid: 5151, lstart: lstartOf(T - 5 * MIN), host: 'codex' });
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: a-sessions-many \(pids 4242, 5151\)/);
+  }));
+
+  it('--begin refuses a-session-stale when the A session started before A\'s newest lineage row', async () => withRig(async (r) => {
+    r.sql("INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by) VALUES (?, 'openai-codex', ?, 'sha256:old', ?, 'post', 'qlb-cli')",
+      T - 5 * MIN, A, codexFingerprint(r.aDoc));
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: a-session-stale/);
+  }));
+
+  it('--begin refuses a-session-stale for an unparseable lstart', async () => withRig(async (r) => {
+    r.panes[0] = { pid: PANE, lstart: 'not a start time', host: 'codex' };
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: a-session-stale/);
+  }));
+
+  it('--begin refuses pi-shares-a when Pi\'s grant is in A\'s chain', async () => withRig(async (r) => {
+    writeFileSync(r.piPath, JSON.stringify({ 'openai-codex': { access: 'fixture-access', refresh: 'fixture-refresh-user-a', expires: T } }));
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: pi-shares-a/);
+  }));
+
+  it('--begin refuses pi-unreadable when Pi\'s auth file does not parse', async () => withRig(async (r) => {
+    writeFileSync(r.piPath, '{not json');
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: pi-unreadable/);
+  }));
+
+  for (const [name, facts] of [
+    ['for a session under a foreign CODEX_HOME', { codexHome: '/elsewhere/.codex' }],
+    ['when pane 1 runs another codex executable', { exe: '/opt/other/bin/codex' }],
+    ['when pane 1 was started without --no-daemon', { args: [] }],
+    ['when the Codex home cannot be read', { codexHome: null }],
+  ] as const) {
+    it(`--begin refuses a-session-unbound ${name}`, async () => withRig(async (r) => {
+      r.facts.set(PANE, { ...r.facts.get(PANE)!, ...facts });
+      assert.equal(await r.run(['--begin']), 3);
+      assert.match(stderrOf(r), /refused: a-session-unbound/);
+      assert.deepEqual(r.l13Keys(), {});
+    }));
+  }
+
+  it('--begin records aSession with exe and codexHome and aSessionBinding bound', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0, stderrOf(r));
+    const keys = r.l13Keys();
+    assert.equal(keys['codex.l13.attemptId'], 'a'.repeat(32));
+    assert.equal(keys['codex.l13.state'], 'begun');
+    assert.equal(keys['codex.l13.aSlot'], A);
+    assert.equal(keys['codex.l13.aSessionBinding'], 'bound');
+    assert.equal(keys['codex.l13.beginAt'], String(T));
+    assert.equal(keys['codex.l13.aJwtExp'], String(T + 30 * MIN));
+    assert.equal(keys['codex.l13.aGrantAt'], String(T - 20 * MIN));
+    assert.equal(keys['codex.l13.aLineageFp'], codexFingerprint(r.aDoc));
+    assert.deepEqual(JSON.parse(keys['codex.l13.aSession']!), { pid: PANE, lstart: lstartOf(T - 10 * MIN), exe: CODEX_BIN, codexHome: realpathSync(r.codexHome) });
+    assert.deepEqual(r.out, [`C9 attempt ${'a'.repeat(32)} begun: A ${A}, pane 1 pid ${PANE}`]);
+  }));
+
+  it('--begin refuses c9-in-progress without --restart', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0);
+    const before = r.l13Keys();
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: c9-in-progress/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('--begin --restart closes the open attempt restarted and mints a new id', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0);
+    r.clock.now = T + MIN;
+    assert.equal(await r.run(['--begin', '--restart']), 0, stderrOf(r));
+    const keys = r.l13Keys();
+    assert.equal(keys['codex.l13.attemptId'], 'b'.repeat(32));
+    assert.equal(keys['codex.l13.state'], 'begun');
+    assert.deepEqual(JSON.parse(keys['codex.l13.closes']!), [{ attemptId: 'a'.repeat(32), class: 'restarted', code: 'restarted', at: T + MIN }]);
+    assert.equal(keys['codex.l13.lastClose'], `restarted:restarted:${T + MIN}`);
+  }));
+
+  it('--begin refuses a reused attempt id and writes nothing', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0);
+    r.ids.unshift('a'.repeat(32));
+    const before = r.l13Keys();
+    assert.equal(await r.run(['--begin', '--restart']), 3);
+    assert.match(stderrOf(r), /refused: attempt-id-reused/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('--begin refuses an id an earlier closed attempt used', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0);
+    r.clock.now = T + MIN;
+    assert.equal(await r.run(['--begin', '--restart']), 0);
+    r.ids.unshift('a'.repeat(32));
+    const before = r.l13Keys();
+    assert.equal(await r.run(['--begin', '--restart']), 3);
+    assert.match(stderrOf(r), /refused: attempt-id-reused/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('--begin --restart closes as a finding when a reverted-by-codex row lies inside I\'', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    switchRow(r, { ts: T + 3 * MIN, from: B, to: A, outcome: 'reverted-by-codex', trigger: 'watch' });
+    r.clock.now = T + 4 * MIN;
+    assert.equal(await r.run(['--begin', '--restart']), 1);
+    assert.equal(r.out.at(-1), 'FINDING reverted-by-codex');
+    const keys = r.l13Keys();
+    assert.equal(keys['codex.l13.state'], 'closed');
+    assert.equal(keys['codex.l13.findingCode'], 'reverted-by-codex');
+    assert.equal(keys['codex.l13.findingAt'], String(T + 4 * MIN));
+    assert.equal(keys['codex.l13.lastClose'], `finding:reverted-by-codex:${T + 4 * MIN}`);
+  }));
+
+  it('--begin --restart with a switch journal present refuses switch-in-flight and closes nothing', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    writeCodexSwitchJournal(journal(B, A), { journalDir: r.journalDir });
+    const before = r.l13Keys();
+    r.clock.now = T + 4 * MIN;
+    assert.equal(await r.run(['--begin', '--restart']), 3);
+    assert.match(stderrOf(r), /not ready: switch-in-flight/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('--begin --restart reads the journal after it holds the switch lock', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    r.clock.now = T + 4 * MIN;
+    let holding!: () => void;
+    const held = new Promise<void>((resolve) => { holding = resolve; });
+    // A switch holds the lock across its journal, rename and row: --begin must read its row, never its journal alone.
+    const switching = withCodexSwitchLocks({ dbPath: r.dbPath, authLockOptions: { env: r.ctx.env } }, async () => {
+      writeCodexSwitchJournal(journal(B, A), { journalDir: r.journalDir });
+      holding();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      switchRow(r, { ts: T + 3 * MIN, from: B, to: A, outcome: 'reverted-by-codex', trigger: 'watch' });
+      rmSync(join(r.journalDir, 'switch-openai-codex.json'));
+    });
+    await held;
+    const restarted = await r.run(['--begin', '--restart']);
+    await switching;
+    assert.equal(restarted, 1, stderrOf(r));
+    assert.equal(r.out.at(-1), 'FINDING reverted-by-codex');
+  }));
+
+  it('--begin outside cutover refuses with the lifecycle code', async () => withRig(async (r) => {
+    r.sql("UPDATE lifecycle SET state = 'retired'");
+    assert.equal(await r.run(['--begin']), 3);
+    assert.match(stderrOf(r), /refused: phase=retired/);
+  }));
+});
+
+describe('CX7 qlb codex verify-l13 --mark-message', () => {
+  it('--mark-message refuses before exp', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    r.clock.now = T + 30 * MIN;
+    assert.equal(await r.run(['--mark-message']), 3);
+    assert.match(stderrOf(r), /refused: before-exp/);
+    assert.equal(r.config('codex.l13.state'), 'begun');
+  }));
+
+  it('--mark-message after exp marks the attempt', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    r.clock.now = T + 31 * MIN;
+    assert.equal(await r.run(['--mark-message']), 0, stderrOf(r));
+    assert.equal(r.config('codex.l13.state'), 'message-marked');
+    assert.equal(r.config('codex.l13.messageAfterExpAt'), String(T + 31 * MIN));
+    assert.equal(await r.run(['--mark-message']), 3);
+    assert.match(stderrOf(r), /refused: already-marked/);
+  }));
+
+  it('--mark-message with a changed lstart closes a-session-gone', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    r.panes[0] = { pid: PANE, lstart: lstartOf(T + 20 * MIN), host: 'codex' };
+    r.clock.now = T + 31 * MIN;
+    assert.equal(await r.run(['--mark-message']), 1);
+    assert.equal(r.out.at(-1), 'PROOF-GAP a-session-gone');
+    assert.equal(r.config('codex.l13.state'), 'closed');
+    assert.equal(r.config('codex.l13.lastClose'), `proof-gap:a-session-gone:${T + 31 * MIN}`);
+  }));
+
+  it('--mark-message with a gone session closes as the finding inside I\' first', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    switchRow(r, { ts: T + 3 * MIN, from: B, to: A, outcome: 'reverted-by-codex', trigger: 'watch' });
+    r.panes.length = 0;
+    r.clock.now = T + 31 * MIN;
+    assert.equal(await r.run(['--mark-message']), 1);
+    assert.equal(r.out.at(-1), 'FINDING reverted-by-codex');
+    assert.equal(r.config('codex.l13.findingCode'), 'reverted-by-codex');
+  }));
+
+  it('--mark-message with no attempt refuses no-attempt', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--mark-message']), 3);
+    assert.match(stderrOf(r), /refused: no-attempt/);
+  }));
+
+  it('a write carrying a stale attempt id changes nothing', async () => withRig(async (r) => {
+    await begunAndSwitched(r);
+    const before = r.l13Keys();
+    const reader = openStoreConnection(r.dbPath, true);
+    const { stored } = readL13StatusFacts(reader);
+    reader.close();
+    const open = stored.state.attempt!;
+    const stale = { ...stored.state, attempt: { ...open, id: 'f'.repeat(32) } };
+    const marked = { ...stale, attempt: { ...open, id: 'f'.repeat(32), phase: 'message-marked' as const, messageAfterExpAt: T + 31 * MIN } };
+    const db = openStoreConnection(r.dbPath);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      assert.equal(applyL13Step(db, stale, marked, null), 'stale');
+      db.exec('COMMIT');
+    } finally { db.close(); }
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+});
+
+describe('CX7 qlb codex verify-l13 --status', () => {
+  async function statusJson(r: Rig): Promise<Record<string, any>> {
+    r.out.length = 0;
+    assert.equal(await r.run(['--status', '--json']), 0, stderrOf(r));
+    return JSON.parse(r.out.at(-1)!) as Record<string, any>;
+  }
+
+  it('--status writes nothing', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0);
+    const before = readFileSync(r.dbPath);
+    assert.equal(await r.run(['--status']), 0);
+    assert.equal(await r.run(['--status', '--json']), 0);
+    assert.deepEqual(readFileSync(r.dbPath), before);
+  }));
+
+  it('--status refuses no-store and creates no database', async () => withRig(async (r) => {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${r.dbPath}${suffix}`, { force: true });
+    assert.equal(await r.run(['--status']), 3);
+    assert.match(stderrOf(r), /--status refused: no-store/);
+    assert.equal(await r.run(['--status', '--json']), 3);
+    assert.deepEqual(JSON.parse(r.out.at(-1)!), { ok: false, reason: 'no-store' });
+    assert.equal(existsSync(r.dbPath), false);
+  }));
+
+  it('an unreadable attempt row refuses --status and --begin with attempt-unreadable and writes nothing', async () => withRig(async (r) => {
+    r.sql("INSERT INTO config (key, value) VALUES ('codex.l13.attemptId', 'x'), ('codex.l13.state', 'half-written')");
+    const before = r.l13Keys();
+    assert.equal(await r.run(['--status']), 3);
+    assert.match(stderrOf(r), /--status refused: attempt-unreadable/);
+    assert.equal(await r.run(['--begin', '--restart']), 3);
+    assert.match(stderrOf(r), /--begin refused: attempt-unreadable/);
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('--status prints the live token, the window and the short procedure', async () => withRig(async (r) => {
+    const report = await statusJson(r);
+    assert.equal(report.live.identity, A);
+    assert.equal(report.live.adopted, true);
+    assert.equal(report.live.lifetimeMinutes, 60);
+    assert.equal(report.live.exp, new Date(T + 30 * MIN).toISOString());
+    assert.equal(report.live.nextRefreshAt, new Date(T + 25 * MIN).toISOString());
+    assert.deepEqual(report.live.window, { opens: new Date(T - 15 * MIN).toISOString(), closes: new Date(T + 20 * MIN).toISOString() });
+    assert.equal(report.procedure.name, 'short');
+    assert.deepEqual(report.session, { observation: 'unobserved', evidence: { status: 'unavailable', gaps: ['version-unpinned'] } });
+  }));
+
+  it('--status names the long procedure and its pane deadline when last_refresh + 8 d comes before the window', async () => withRig(async (r) => {
+    const lastRefresh = T - 7 * DAY_MS;
+    writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(lastRefresh).toISOString() })));
+    const report = await statusJson(r);
+    assert.deepEqual([report.procedure.name, report.procedure.paneDeadline], ['long', lastRefresh + 8 * DAY_MS]);
+    r.out.length = 0;
+    assert.equal(await r.run(['--status']), 0);
+    assert.ok(r.out.includes(`procedure: long (pane deadline ${new Date(lastRefresh + 8 * DAY_MS).toISOString()})`), r.out.join('\n'));
+  }));
+
+  it('--status says next-cycle when last_refresh is missing or the window has closed', async () => {
+    await withRig(async (r) => {
+      writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { lastRefresh: null })));
+      assert.equal((await statusJson(r)).procedure.name, 'next-cycle');
+    });
+    await withRig(async (r) => {
+      r.clock.now = T + 21 * MIN;
+      assert.equal((await statusJson(r)).procedure.name, 'next-cycle');
+    });
+  });
+
+  it('--status says blackout when the deadline passed and a fresh A session exists', async () => {
+    const lastRefresh = T - 9 * DAY_MS;
+    const doc = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(lastRefresh).toISOString() });
+    await withRig(async (r) => {
+      writeFileSync(r.authPath, JSON.stringify(doc));
+      assert.equal((await statusJson(r)).procedure.name, 'blackout');
+    });
+    await withRig(async (r) => {
+      writeFileSync(r.authPath, JSON.stringify(doc));
+      r.panes.length = 0;
+      assert.equal((await statusJson(r)).procedure.name, 'next-cycle');
+    });
+    await withRig(async (r) => {
+      writeFileSync(r.authPath, JSON.stringify(doc));
+      r.panes[0] = { ...r.panes[0]!, lstart: lstartOf(T - 30 * MIN) };
+      assert.equal((await statusJson(r)).procedure.name, 'next-cycle');
+    });
+  });
+
+  it('--status says unreachable when the lifetime is under 20 minutes', async () => withRig(async (r) => {
+    writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { exp: T + 15 * MIN, iat: T - 4 * MIN })));
+    assert.equal((await statusJson(r)).procedure.name, 'unreachable');
+  }));
+
+  it('--status says spend-held and names the recovery', async () => withRig(async (r) => {
+    r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN));
+    const report = await statusJson(r);
+    assert.deepEqual(report.procedure.recovery, [`qlb codex refresh ${A} --force`, `qlb codex add --replace ${A}`]);
+    r.out.length = 0;
+    assert.equal(await r.run(['--status']), 0);
+    assert.ok(r.out.includes('procedure: spend-held'), r.out.join('\n'));
+  }));
+
+  it('the spend-held recovery --status prints runs through the production parser', async (t) => withRig(async (r) => {
+    // After the C9 forced refresh B is live, so A is inactive and its refresh reaches consume's spend check. B, observed
+    // first, owns the holder prehistory, so no process really running here counts as A's holder.
+    r.sql("UPDATE active_login SET account_id = ? WHERE provider = 'openai-codex'", B);
+    r.sql("INSERT INTO codex_live_observations (ts, identity, lineage_fp, by) VALUES (?, ?, NULL, 'qlb-switch')", T - 180 * MIN, B);
+    r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN));
+    assert.equal(await r.run(['--status']), 0);
+    const printed = r.out.flatMap((line) => /^\s+\d+\. qlb (.+)$/.exec(line)?.[1] ?? []);
+    assert.deepEqual(printed, [`codex refresh ${A} --force`, `codex add --replace ${A}`]);
+    let posts = 0;
+    const refuse = (): never => { posts += 1; throw new Error('the spend-held recovery must not send a refresh'); };
+    t.mock.method(https, 'request', refuse);
+    t.mock.method(http, 'request', refuse);
+    const replaced: Array<string | undefined> = [];
+    for (const line of printed) {
+      const resolved = resolveCommand(line.split(' '));
+      assert.ok(resolved, line);
+      // `codex add` would start `codex login`; its production parser runs with the login stubbed.
+      const exit = resolved.command.name === 'codex add'
+        ? await runCodexAddCommand(resolved.args, r.ctx, {
+          openStore,
+          add: (async (input: { replace?: string }) => { replaced.push(input.replace); return { added: false, slotId: A }; }) as never,
+          productionDeps: (() => ({})) as never,
+        })
+        : await resolved.command.execute!(resolved.args, r.ctx);
+      assert.notEqual(exit, 2, `${line}: ${stderrOf(r)}`);
+    }
+    assert.equal(posts, 0);
+    assert.ok(r.out.includes(`${A}: spend-held`), r.out.join('\n'));
+    assert.deepEqual(replaced, [A]);
+    assert.equal(r.config(`codex.spend.${A}.${codexFingerprint(r.aDoc)}`), String(T - MIN));
+  }));
+
+  it('--watch and --complete exit 3 not-implemented and write nothing', async () => withRig(async (r) => {
+    assert.equal(await r.run(['--begin']), 0);
+    const before = r.l13Keys();
+    for (const args of [['--watch'], ['--complete'], ['--complete', '--pre-switch']]) {
+      assert.equal(await r.run(args), 3);
+      assert.ok(stderrOf(r).includes(`${args[0]} refused: not-implemented`), stderrOf(r));
+    }
+    assert.deepEqual(r.l13Keys(), before);
+  }));
+
+  it('rejects other arguments with usage exit 2', async () => withRig(async (r) => {
+    for (const args of [[], ['--begin', '--json'], ['--status', '--restart'], ['--mark-message', 'x'], ['--complete', '--force']]) {
+      assert.equal(await r.run(args), 2, args.join(' '));
+    }
+  }));
+
+  it('no token or full fingerprint in any output', async () => withRig(async (r) => {
+    r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN));
+    await r.run(['--status']);
+    await r.run(['--status', '--json']);
+    await r.run(['--begin']);
+    r.sql('DELETE FROM config WHERE key LIKE ?', 'codex.spend.%');
+    await r.run(['--begin']);
+    await r.run(['--status']);
+    await r.run(['--status', '--json']);
+    const output = [...r.out, ...r.err].join('\n');
+    for (const secret of [r.aDoc.tokens.access_token, r.aDoc.tokens.refresh_token, r.aDoc.tokens.id_token, codexFingerprint(r.aDoc), 'fixture-refresh']) {
+      assert.equal(output.includes(secret as string), false, `output leaks ${String(secret).slice(0, 12)}`);
+    }
+  }));
+
+  it('live: status, begin, status and restart exit 0 through the production entry', async () => withRig(async (r) => {
+    const exits: number[] = [];
+    exits.push(await r.run(['--status']));
+    exits.push(await r.run(['--begin']));
+    exits.push(await r.run(['--status']));
+    r.clock.now = T + MIN;
+    exits.push(await r.run(['--begin', '--restart']));
+    assert.deepEqual(exits, [0, 0, 0, 0], stderrOf(r));
+    assert.ok(r.out.some((line) => line.startsWith(`attempt: ${'a'.repeat(32)} begun`)), r.out.join('\n'));
+  }));
+});
+
+describe('CX7 D28 procedure', () => {
+  const base = { now: T, exp: T + 30 * MIN, iat: T - 30 * MIN, lastRefresh: T - 30 * MIN, spendHeldA: null, freshASession: false };
+
+  it('spend-held comes first and names refresh --force, then add --replace', () => {
+    assert.deepEqual(l13Procedure({ ...base, iat: T + 25 * MIN, spendHeldA: A }),
+      { name: 'spend-held', recovery: [`qlb codex refresh ${A} --force`, `qlb codex add --replace ${A}`] });
+  });
+
+  it('a last_refresh in the future is next-cycle', () => {
+    assert.deepEqual(l13Procedure({ ...base, lastRefresh: T + MIN }), { name: 'next-cycle' });
+  });
+
+  it('the window closes 10 minutes before expiry', () => {
+    assert.deepEqual(l13Procedure({ ...base, now: T + 20 * MIN }), { name: 'short' });
+    assert.deepEqual(l13Procedure({ ...base, now: T + 20 * MIN + 1 }), { name: 'next-cycle' });
+  });
+
+  it('a lifetime of exactly 20 minutes is reachable', () => {
+    assert.deepEqual(l13Procedure({ ...base, exp: T + 15 * MIN, iat: T - 5 * MIN }), { name: 'short' });
   });
 });

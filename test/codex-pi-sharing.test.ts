@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { mkdtempSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
-import { runCodexPiSharingCommand } from '../src/commands/codex-pi-sharing';
+import { piSharesAttemptGrant, runCodexPiSharingCommand } from '../src/commands/codex-pi-sharing';
 import type { CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
 
@@ -352,5 +352,26 @@ describe('qlb codex pi-sharing', () => {
     } finally {
       close(f);
     }
+  });
+
+  it('the pi-sharing probe output is unchanged', async () => {
+    const f = fixture();
+    try {
+      writeFileSync(f.piPath, JSON.stringify(piDocument('pi-refresh-unchanged')));
+      writeFileSync(f.codexPath, JSON.stringify(document('live-refresh-unchanged')));
+      seedLineage(f, fingerprint('pi-refresh-unchanged'), fingerprint('live-refresh-unchanged'));
+      assert.equal(await runCodexPiSharingCommand([], context(f)), 0);
+      assert.deepEqual(f.output, [`shared pi=${fingerprint('pi-refresh-unchanged').slice(0, 19)} codex=${fingerprint('live-refresh-unchanged').slice(0, 19)}`]);
+    } finally {
+      close(f);
+    }
+  });
+
+  it('piSharesAttemptGrant detects Pi in B\'s chain while A is live', () => {
+    const chainA = [fingerprint('a-0'), fingerprint('a-1')];
+    const chainB = [fingerprint('b-0')];
+    assert.equal(piSharesAttemptGrant(fingerprint('b-0'), chainA, chainB), true);
+    assert.equal(piSharesAttemptGrant(fingerprint('a-1'), chainA, chainB), true);
+    assert.equal(piSharesAttemptGrant(fingerprint('c-0'), chainA, chainB), false);
   });
 });

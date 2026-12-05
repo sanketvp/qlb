@@ -3,21 +3,27 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   appendObservation,
   codexIdentityParts,
   holderEras,
   holderSets,
+  inspectCodexProcess,
+  installedCodexBinary,
   list,
   provenLiveness,
+  readCodexSessionBinding,
   readCodexSwitchHistory,
   renewers,
   stillTheSameProcess,
   type CodexProcess,
+  type CodexProcessFacts,
   type CodexSwitchLogRow,
+  type PsRunner,
 } from '../src/codex-sessions';
 import { codexIdentityKey, type CodexIdentity } from '../src/codex-auth';
 
@@ -880,6 +886,127 @@ describe('Codex session process list and holder eras', () => {
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Codex session binding (C9 pane 1)', () => {
+  const expected = { codexBinary: '/install/codex/bin/codex', codexHome: '/home/watched/.codex' };
+  const bound: CodexProcessFacts = { exe: '/install/codex/bin/codex', args: ['--no-daemon'], codexHome: '/home/watched/.codex' };
+
+  it('is bound only when the binary, --no-daemon and the Codex home all match', () => {
+    assert.equal(readCodexSessionBinding(bound, expected), 'bound');
+    assert.equal(readCodexSessionBinding({ ...bound, exe: '/other/codex' }, expected), 'foreign');
+    assert.equal(readCodexSessionBinding({ ...bound, args: ['resume'] }, expected), 'foreign');
+    assert.equal(readCodexSessionBinding({ ...bound, args: [] }, expected), 'foreign');
+    assert.equal(readCodexSessionBinding({ ...bound, codexHome: '/home/other/.codex' }, expected), 'foreign');
+  });
+
+  it('is unknown when a fact cannot be read, and foreign beats unknown', () => {
+    assert.equal(readCodexSessionBinding({ ...bound, exe: null }, expected), 'unknown');
+    assert.equal(readCodexSessionBinding(bound, { ...expected, codexBinary: null }), 'unknown');
+    assert.equal(readCodexSessionBinding({ ...bound, args: null }, expected), 'unknown');
+    assert.equal(readCodexSessionBinding({ ...bound, codexHome: null }, expected), 'unknown');
+    assert.equal(readCodexSessionBinding({ exe: null, args: null, codexHome: '/home/other/.codex' }, expected), 'foreign');
+  });
+});
+
+describe('inspectCodexProcess', () => {
+  function layout() {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-inspect-'));
+    const binary = join(root, 'cask', 'bin', 'codex');
+    mkdirSync(join(root, 'cask', 'bin'), { recursive: true });
+    writeFileSync(binary, '');
+    const home = join(root, 'watched-home');
+    mkdirSync(join(home, 'log'), { recursive: true });
+    writeFileSync(join(home, 'log', 'codex-tui.log'), '');
+    const other = join(root, 'other-home');
+    mkdirSync(join(other, 'log'), { recursive: true });
+    writeFileSync(join(other, 'log', 'codex-tui.log'), '');
+    return { root, binary, home, other };
+  }
+
+  function runner(answers: Record<string, string | Error>, calls: Array<[string, string[]]>): PsRunner {
+    return async (command, args) => {
+      calls.push([command, args]);
+      const answer = answers[`${command} ${args.join(' ')}`];
+      if (answer === undefined || answer instanceof Error) throw answer ?? new Error('unexpected call');
+      return answer;
+    };
+  }
+
+  it('reads the executable, the arguments and the open codex-tui.log home through ps and lsof only', async () => {
+    const f = layout();
+    try {
+      const linkedHome = join(f.root, 'linked-home');
+      symlinkSync(f.home, linkedHome);
+      const calls: Array<[string, string[]]> = [];
+      const answers = {
+        'ps -p 4242 -o comm=': `${f.binary}\n`,
+        'ps -p 4242 -o args=': `${f.binary} --no-daemon\n`,
+        'lsof -a -p 4242 -w -Fn': `p4242\nfcwd\nn${f.root}\nf3\nn/dev/ttys001\nf12\nn${linkedHome}/log/codex-tui.log\nf13\nn${f.home}/log/codex-tui.log\n`,
+      };
+      const facts = await inspectCodexProcess(4242, { runPs: runner(answers, calls), runLsof: runner(answers, calls) });
+      assert.deepEqual(facts, {
+        exe: realpathSync.native(f.binary),
+        args: ['--no-daemon'],
+        codexHome: realpathSync.native(f.home),
+      });
+      assert.deepEqual(calls.map(([command, args]) => `${command} ${args.join(' ')}`).sort(), Object.keys(answers).sort());
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it('reads no Codex home when the process holds two homes\' logs or lsof fails', async () => {
+    const f = layout();
+    try {
+      const ps = { 'ps -p 7 -o comm=': f.binary, 'ps -p 7 -o args=': `${f.binary} --no-daemon` };
+      const two = await inspectCodexProcess(7, {
+        runPs: runner(ps, []),
+        runLsof: runner({ 'lsof -a -p 7 -w -Fn': `n${f.home}/log/codex-tui.log\nn${f.other}/log/codex-tui.log\n` }, []),
+      });
+      assert.equal(two.codexHome, null);
+      const failed = await inspectCodexProcess(7, { runPs: runner(ps, []), runLsof: runner({}, []) });
+      assert.equal(failed.codexHome, null);
+      const none = await inspectCodexProcess(7, { runPs: runner(ps, []), runLsof: runner({ 'lsof -a -p 7 -w -Fn': `n${f.root}\n` }, []) });
+      assert.equal(none.codexHome, null);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it('reads no executable or arguments when ps fails or names a relative path', async () => {
+    const lsof = { 'lsof -a -p 9 -w -Fn': '' };
+    const failed = await inspectCodexProcess(9, { runPs: runner({}, []), runLsof: runner(lsof, []) });
+    assert.deepEqual(failed, { exe: null, args: null, codexHome: null });
+    const relative = await inspectCodexProcess(9, {
+      runPs: runner({ 'ps -p 9 -o comm=': 'codex', 'ps -p 9 -o args=': 'codex' }, []),
+      runLsof: runner(lsof, []),
+    });
+    assert.deepEqual(relative, { exe: null, args: [], codexHome: null });
+  });
+});
+
+describe('installedCodexBinary', () => {
+  it('resolves the first codex on PATH to its real path, skipping relative and empty entries', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-path-'));
+    try {
+      const target = join(root, 'Caskroom', 'codex', '0.174.0', 'bin', 'codex');
+      mkdirSync(join(root, 'Caskroom', 'codex', '0.174.0', 'bin'), { recursive: true });
+      writeFileSync(target, '');
+      mkdirSync(join(root, 'bin'));
+      symlinkSync(target, join(root, 'bin', 'codex'));
+      mkdirSync(join(root, 'empty'));
+      const second = join(root, 'second');
+      mkdirSync(second);
+      writeFileSync(join(second, 'codex'), '');
+      const path = ['relative', '', join(root, 'empty'), join(root, 'bin'), second].join(delimiter);
+      assert.equal(installedCodexBinary(path), realpathSync.native(target));
+      assert.equal(installedCodexBinary(['relative', join(root, 'empty')].join(delimiter)), null);
+      assert.equal(installedCodexBinary(''), null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
