@@ -3,19 +3,25 @@ import Model
 namespace CodexSlotRepair
 
 private theorem repairable_cases (s : State) (live : Live) (crash : Crash) :
-    (∃ refusal, repairable s live crash = (.refused refusal, s) ∧ refusal = .liveNotSlot) ∨
+    (∃ refusal, repairable s live crash = (.refused refusal, s) ∧
+      (refusal = .liveNotSlot ∨ refusal = .liveSuperseded)) ∨
     (crash = .interfere ∧ ∃ fp, live = .login fp true ∧
       repairable s live crash = (.refused .slotChanged, { s with item := disturb s.item })) ∨
     (crash = .lockLostBeforeCommit ∧ ∃ fp, live = .login fp true ∧ repairable s live crash = (.failed, s)) ∨
     (crash ≠ .interfere ∧ crash ≠ .lockLostBeforeCommit ∧ ∃ fp, live = .login fp true ∧
+      ¬(fp ≠ s.head ∧ superseded s fp) ∧
       repairable s live crash = afterCommit (commitRows s fp) fp crash) := by
   cases live with
-  | none => exact Or.inl ⟨.liveNotSlot, rfl, rfl⟩
+  | none => exact Or.inl ⟨.liveNotSlot, rfl, Or.inl rfl⟩
   | login fp own =>
     cases own with
-    | false => exact Or.inl ⟨.liveNotSlot, rfl, rfl⟩
+    | false => exact Or.inl ⟨.liveNotSlot, rfl, Or.inl rfl⟩
     | true =>
-      cases crash <;> simp [repairable]
+      by_cases hs : fp ≠ s.head ∧ superseded s fp
+      · cases crash
+        case interfere => simp [repairable]
+        all_goals exact Or.inl ⟨.liveSuperseded, by simp [repairable, hs], Or.inr rfl⟩
+      · cases crash <;> simp_all [repairable]
 
 /-- P1: a refusal other than `slot-changed` writes nothing. -/
 theorem refusal_writes_nothing (s : State) (live : Live) (crash : Crash) (refusal : Refusal)
@@ -24,7 +30,7 @@ theorem refusal_writes_nothing (s : State) (live : Live) (crash : Crash) (refusa
   unfold repair at *
   split at * <;> try simp_all
   all_goals
-    rcases repairable_cases s live crash with ⟨r, h, _⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨c1, c2, fp, _, h⟩
+    rcases repairable_cases s live crash with ⟨r, h, _⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨c1, c2, fp, _, _, h⟩
     · simp [h]
     · simp_all
     · simp_all
@@ -37,7 +43,7 @@ theorem slot_changed_writes_nothing (s : State) (live : Live) (crash : Crash)
   unfold repair at *
   split at * <;> try simp_all
   all_goals
-    rcases repairable_cases s live crash with ⟨r, h, hr⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨c1, c2, fp, _, h⟩
+    rcases repairable_cases s live crash with ⟨r, h, hr⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨c1, c2, fp, _, _, h⟩
     · rw [h] at refused; simp_all
     · simp [h]
     · simp_all
@@ -46,8 +52,14 @@ theorem slot_changed_writes_nothing (s : State) (live : Live) (crash : Crash)
 /-- P1: losing the locks before COMMIT writes nothing. -/
 theorem lock_lost_before_commit_writes_nothing (s : State) (live : Live) :
     (repair s live .lockLostBeforeCommit).2 = s := by
-  unfold repair repairable
-  split <;> (try rfl) <;> cases live <;> simp <;> split <;> simp
+  have kept : (repairable s live .lockLostBeforeCommit).2 = s := by
+    rcases repairable_cases s live .lockLostBeforeCommit with ⟨_, h, _⟩ | ⟨c, _⟩ | ⟨_, _, _, h⟩ | ⟨_, c, _⟩
+    · rw [h]
+    · cases c
+    · rw [h]
+    · exact absurd rfl c
+  unfold repair
+  split <;> first | rfl | exact kept
 
 private theorem commitRows_facts (s : State) (fp : Nat) :
     (commitRows s fp).head = fp ∧ (commitRows s fp).row = s.row ∧ (commitRows s fp).item = s.item ∧
@@ -91,14 +103,15 @@ theorem repair_cases (s : State) (live : Live) (crash : Crash) :
       repair s live crash = (.refused .slotChanged, { s with item := disturb s.item })) ∨
     repair s live crash = (.failed, s) ∨
     ((classify s = .missing ∨ classify s = .malformed) ∧ ∃ fp, live = .login fp true ∧
+      ¬(fp ≠ s.head ∧ superseded s fp) ∧
       repair s live crash = afterCommit (commitRows s fp) fp crash) := by
   by_cases start : classify s = .missing ∨ classify s = .malformed
   · rw [repairable_start s live crash start]
-    rcases repairable_cases s live crash with ⟨r, h, hr⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, fp, hl, h⟩
-    · exact Or.inl ⟨r, h, by simp [hr]⟩
+    rcases repairable_cases s live crash with ⟨r, h, hr⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, fp, hl, hs, h⟩
+    · exact Or.inl ⟨r, h, by rcases hr with rfl | rfl <;> simp⟩
     · exact Or.inr (Or.inl ⟨start, h⟩)
     · exact Or.inr (Or.inr (Or.inl h))
-    · exact Or.inr (Or.inr (Or.inr ⟨start, fp, hl, h⟩))
+    · exact Or.inr (Or.inr (Or.inr ⟨start, fp, hl, hs, h⟩))
   · left
     cases hc : classify s <;> simp_all [repair]
 
@@ -106,7 +119,7 @@ theorem repair_cases (s : State) (live : Live) (crash : Crash) :
 theorem write_scope (s : State) (live : Live) (crash : Crash) :
     (repair s live crash).2.prevItem = s.prevItem ∧ (repair s live crash).2.row = s.row ∧
     (repair s live crash).2.audit ≤ s.audit + 1 := by
-  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, _, h⟩
+  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, _, _, h⟩
   all_goals rw [h]
   · simp
   · simp
@@ -121,7 +134,7 @@ theorem crash_safety (s : State) (live : Live) (crash : Crash)
     classify (repair s live crash).2 = .missing ∨ classify (repair s live crash).2 = .malformed ∨
     classify (repair s live crash).2 = .present := by
   have row := start_row s start
-  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, _, h⟩
+  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, _, _, h⟩
   · rw [h]; rcases start with h' | h' <;> simp [h']
   · rw [h]; right; left
     cases s.item <;> simp [classify, row, disturb]
@@ -140,7 +153,7 @@ theorem crash_safety (s : State) (live : Live) (crash : Crash)
 theorem repaired_equals_live (s : State) (live : Live) (crash : Crash)
     (done : (repair s live crash).1 = .repaired) :
     ∃ fp, live = .login fp true ∧ (repair s live crash).2.item = .valid fp true ∧ (repair s live crash).2.head = fp := by
-  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, hl, h⟩
+  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, hl, _, h⟩
   · rw [h] at done; simp at done
   · rw [h] at done; simp at done
   · rw [h] at done; simp at done
@@ -161,5 +174,18 @@ theorem rerun_refuses_present (s : State) (live : Live) (crash : Crash) (live' :
     · rfl
   generalize (repair s live crash).2 = t at row item head
   simp [repair, classify, row, item, head]
+
+/-- P7 (SAN-322): a completed repair installs the head or a login the store does not prove superseded. -/
+theorem repaired_not_superseded (s : State) (live : Live) (crash : Crash)
+    (done : (repair s live crash).1 = .repaired) :
+    ∃ fp, live = .login fp true ∧ (fp = s.head ∨ ¬ superseded s fp) := by
+  rcases repair_cases s live crash with ⟨_, h, _⟩ | ⟨_, h⟩ | h | ⟨_, fp, hl, hs, _⟩
+  · rw [h] at done; simp at done
+  · rw [h] at done; simp at done
+  · rw [h] at done; simp at done
+  · refine ⟨fp, hl, ?_⟩
+    by_cases e : fp = s.head
+    · exact Or.inl e
+    · exact Or.inr fun sup => hs ⟨e, sup⟩
 
 end CodexSlotRepair

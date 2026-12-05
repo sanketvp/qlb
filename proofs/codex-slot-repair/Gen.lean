@@ -29,6 +29,7 @@ private def outcomeJson : Outcome → String
   | .refused .slotDiverged => "\"slot-diverged\""
   | .refused .slotUnreadable => "\"slot-unreadable\""
   | .refused .liveNotSlot => "\"live-not-slot\""
+  | .refused .liveSuperseded => "\"live-superseded\""
   | .refused .slotChanged => "\"slot-changed\""
 
 private def stateJson (s : State) : String :=
@@ -39,7 +40,7 @@ private def runJson (result : Outcome × State) : String :=
   "{\"outcome\":" ++ outcomeJson result.1 ++ ",\"state\":" ++ stateJson result.2 ++ "}"
 
 private def initial (row : Bool) (item : Item) : State :=
-  { row := row, head := 1, rowPrev := some 9, item := item, prevItem := 7, audit := 0 }
+  { row := row, head := 1, rowPrev := some 9, item := item, prevItem := 7, audit := 0, spent := [4, 6] }
 
 /-- One case per branch of `repairCodexSlot`; the theorems in Proofs.lean cover every input. -/
 private def runs : List (Bool × Item × Live × Crash) :=
@@ -47,6 +48,8 @@ private def runs : List (Bool × Item × Live × Crash) :=
   [(false, .missing, .login 1 true, .none), (true, .missing, .none, .none), (true, .malformed 5, .login 3 false, .none)] ++
   ([.missing, .malformed 5, .valid 1 false].flatMap fun item => [1, 3].map fun fp => (true, item, .login fp true, .none)) ++
   ([.missing, .malformed 5].flatMap fun item => [1, 3].map fun fp => (true, item, .login fp true, .interfere)) ++
+  ([.missing, .malformed 5].flatMap fun item => [4, 6, 9].map fun fp => (true, item, .login fp true, .none)) ++
+  [(true, .missing, .login 9 true, .interfere), (true, .missing, .login 9 true, .lockLostBeforeCommit)] ++
   ([.lockLostBeforeCommit, .lockLostBeforeSet, .setThrowsBefore, .setThrowsAfter].flatMap fun crash =>
     [1, 3].map fun fp => (true, .missing, .login fp true, crash))
 

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import { codexFingerprint, codexIdentity, parseCodexAuth, type CodexAuthStableResult } from './codex-auth';
+import { codexSpendHeld } from './codex-consume';
 import { isCredentialNotFound } from './credential-backends';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { openStoreConnection } from './store';
@@ -18,7 +19,7 @@ export type CodexSlotItemRead =
 export type CodexSlotRow = { fingerprint: string | null };
 
 export type CodexRepairRefusal =
-  | 'slot-not-found' | 'slot-present' | 'slot-diverged' | 'slot-unreadable' | 'live-not-slot' | 'slot-changed';
+  | 'slot-not-found' | 'slot-present' | 'slot-diverged' | 'slot-unreadable' | 'live-not-slot' | 'live-superseded' | 'slot-changed';
 
 export type CodexRepairResult = { ok: true } | { ok: false; refusal: CodexRepairRefusal };
 
@@ -57,6 +58,22 @@ export function classifyCodexSlotItem(
 export function readCodexSlotRow(db: DatabaseSync, slotId: string): CodexSlotRow | undefined {
   return db.prepare('SELECT fingerprint FROM codex_slots WHERE account_id = ? AND archived_at IS NULL')
     .get(slotId) as CodexSlotRow | undefined;
+}
+
+/**
+ * SAN-322. The store proves QLB moved past `fingerprint`: a recorded lineage
+ * edge or the row's `:prev` leaves it (so every ancestor of the head, and a
+ * token an earlier restore cut off from it), or its send is still held. An
+ * unknown fingerprint, such as a fresh `codex login`, is not superseded.
+ */
+export function codexLoginSuperseded(db: DatabaseSync, slotId: string, fingerprint: string): boolean {
+  const edge = db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND from_fp = ?
+      AND to_fp IS NOT NULL AND to_fp <> from_fp
+    UNION ALL SELECT 1 FROM codex_slots WHERE account_id = ? AND prev_fingerprint = ? AND archived_at IS NULL
+    LIMIT 1`).get(PROVIDER, slotId, fingerprint, slotId, fingerprint);
+  if (edge !== undefined) return true;
+  const spend = db.prepare('SELECT 1 FROM config WHERE key = ?');
+  return codexSpendHeld((key) => spend.get(key), slotId, fingerprint);
 }
 
 export function codexRepairHint(slotId: string, state: 'missing' | 'malformed'): string {
@@ -116,6 +133,10 @@ export async function repairCodexSlot(slotId: string, deps: CodexRepairDeps): Pr
           return refused('slot-changed');
         }
         if (liveFp !== head) {
+          if (codexLoginSuperseded(db, slotId, liveFp)) {
+            db.exec('ROLLBACK');
+            return refused('live-superseded');
+          }
           db.prepare(`UPDATE codex_slots SET fingerprint = ?, prev_fingerprint = NULL, last_refresh = ?,
             dead = 0, dead_reason = NULL, dead_at = NULL, healed_at = NULL, pending_adopt = 0 WHERE account_id = ?`)
             .run(liveFp, live.doc.last_refresh ?? null, slotId);
