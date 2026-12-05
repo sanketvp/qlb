@@ -1717,7 +1717,7 @@ export class Migration {
 
   /** Checked before the rollback intent is journaled, and again before R4 on resume. */
   private assertPoolRollbackPreconditions(): void {
-    if (this.poolRollbackNeedsAuthReconciliation() && !this.poolAuthDirectoryPresent()) throw this.poolAuthDirectoryMissingError();
+    this.assertPoolAuthDirectoryForAuthState();
     this.assertPoolRollbackOwnerDocumentSafe();
   }
 
@@ -1750,8 +1750,12 @@ export class Migration {
     return Object.assign(new Error(message), { exitCode: 3 });
   }
 
-  /** A v2 owner entry or durable backup is evidence that this rollback owns Pi auth.json. */
-  private poolRollbackNeedsAuthReconciliation(): boolean {
+  private assertPoolAuthDirectoryForAuthState(): void {
+    if (this.poolOwnsAuthState() && !this.poolAuthDirectoryPresent()) throw this.poolAuthDirectoryMissingError();
+  }
+
+  /** A v2 owner entry or durable backup is evidence that this migration owns Pi auth.json state. */
+  private poolOwnsAuthState(): boolean {
     return this.ownerEntryPresentAt(this.ownerMapPath)
       || existsSync(piAuthBackupPath(this.authJsonPath, 'anthropic'))
       || existsSync(legacyPiAuthBackupPath(this.authJsonPath, 'anthropic'));
@@ -2402,6 +2406,7 @@ export class Migration {
     if (this.kind === 'static-key') readPiOwnerProviders(this.ownerMapPath);
     const current = this.status();
     if (this.kind === 'pool') {
+      if (!this.poolAuthDirectoryPresent()) throw this.poolAuthDirectoryMissingError();
       if (this.poolForwardBlocked(current, false)) throw this.poolProofUnavailable();
       return this.commitPoolV2(current);
     }
@@ -2607,6 +2612,7 @@ export class Migration {
     if (facts.rollbackInProgress) {
       return this.continueRollback();
     }
+    if (this.kind === 'pool') this.assertPoolAuthDirectoryForAuthState();
     this.assertNoOrphanOwnershipClaim();
     if (this.kind === 'pool' && this.poolForwardBlocked(current, true)) throw this.poolProofUnavailable();
     // P7b8 resumes only the Anthropic pool's v2 publication window, or the
@@ -3617,7 +3623,7 @@ export class Migration {
     // owner claim. Legacy v1 pool documents never recorded a v2 owner entry
     // or Pi backup, so they do not read auth.json.
     if (existsSync(native)) {
-      if (this.poolRollbackNeedsAuthReconciliation()) {
+      if (this.poolOwnsAuthState()) {
         this.withPoolRollbackAuthLock(() => {
           this.restorePoolAnthropicAuthIfPlaceholder();
           this.removePoolOwnerEntry();
