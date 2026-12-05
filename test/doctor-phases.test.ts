@@ -250,7 +250,7 @@ describe('claude:login-expiry doctor check', () => {
       message: 'Claude login expiry is valid for live slots; struck dead (see claude:slots): struck',
     });
     assert.deepEqual(claudeSlotsCheck(dbPath, 'cutover'), {
-      name: 'claude:slots', level: 'FAIL', message: '1 dead Claude slot(s) require re-login',
+      name: 'claude:slots', level: 'FAIL', message: `1 dead Claude slot(s) require re-login: struck; ${RELOGIN}`,
       detail: [{ accountId: 'struck', reason: 'invalid_grant' }],
     });
   });
