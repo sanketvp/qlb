@@ -164,6 +164,29 @@ describe('usage probe --evidence (CX5)', () => {
     assert.deepEqual(report.parsed, { primary: false, secondary: false });
   });
 
+  it('gauge numbers cannot carry an arbitrary response number into the output', async () => {
+    const { code, report, line } = await evidence([json(200, { rate_limits: {
+      primary: { used_percent: 12.345678901234, window_minutes: 4_155_550_123 },
+      secondary: { used_percent: '7', window_minutes: 10_080 },
+    } })]);
+    assert.equal(code, 0);
+    assert.equal(report.buckets.primary.usedPct, 12);
+    assert.equal(report.buckets.primary.windowMin, 'out-of-range');
+    assert.equal(report.buckets.secondary.windowMin, 10_080);
+    assert.equal(line.includes('4155550123'), false);
+    assert.equal(line.includes('345678'), false);
+  });
+
+  it('an object with more keys than the bound says how many were left out', async () => {
+    const body: Record<string, unknown> = {};
+    for (let index = 0; index < 70; index += 1) body[`unknown_${index}`] = index;
+    body.rate_limits = { primary: { used_percent: 1 } };
+    const { report } = await evidence([json(200, body)]);
+    const shape = report.attempts[0].shape;
+    assert.equal(Object.keys(shape).length, 65);
+    assert.equal(shape['<more-keys>'], 7);
+  });
+
   it('two unknown siblings get distinct placeholders in key order', async () => {
     const { report } = await evidence([json(200, { zeta_unknown: 1, rate_limits: { primary: { used_percent: 1 } }, alpha_unknown: { x: true } })]);
     assert.deepEqual(report.keys, ['<other-1>', 'rate_limits', '<other-2>']);
