@@ -57,11 +57,11 @@ describe('A7 doctor health primitives', () => {
     assert.equal(codex.level, 'PASS');
   });
 
-  it('treats dead-slot and relogin checks as not applicable before cutover', () => {
+  it('fails a dead slot before cutover and keeps relogin not applicable there', () => {
     const dbPath = fixture();
     write(dbPath, "INSERT INTO claude_slots (account_id, config_json, dead, added_at) VALUES (?, '{}', 1, ?)", 'claude-dead', Date.now());
 
-    assert.equal(claudeSlotsCheck(dbPath, 'pre-cutover').level, 'N/A');
+    assert.equal(claudeSlotsCheck(dbPath, 'pre-cutover').level, 'FAIL');
     assert.equal(relogin7dCheck(dbPath, 'pre-cutover').level, 'N/A');
   });
 

@@ -18,6 +18,8 @@ const SLOT_APPLICABLE_PHASES = new Set<string>(LIFECYCLE_STATES.filter((phase) =
   phase === 'cutting-over' || phase === 'cutover' || phase === 'retired'
 )));
 
+export const CLAUDE_RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
+
 export interface DeadClaudeSlot {
   accountId: string;
   reason: string | null;
@@ -47,20 +49,25 @@ export function claudeSlotHeads(dbPath: string): Map<string, string | null> {
   }
 }
 
+function phaseGatedRow(phase: string): HealthCheck | undefined {
+  if (!isLifecycleState(phase)) return { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' };
+  if (SLOT_APPLICABLE_PHASES.has(phase)) return undefined;
+  return { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
+}
+
 export function claudeSlotsCheck(dbPath: string, phase: string): HealthCheck {
+  if (phase === 'unknown') {
+    return { name: 'claude:slots', level: 'WARN', message: 'lifecycle phase unavailable; Claude slots cannot be evaluated' };
+  }
+  const gated = phaseGatedRow(phase);
+  // A dead slot needs the owner in every phase, so it fails before the phase gate;
+  // a store too old to answer keeps the row the gate gave before.
   return guardCheck('claude:slots', () => {
-    if (phase === 'unknown') {
-      return { name: 'claude:slots', level: 'WARN', message: 'lifecycle phase unavailable; Claude slots cannot be evaluated' };
-    }
-    if (!isLifecycleState(phase)) {
-      return { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' };
-    }
-    if (!SLOT_APPLICABLE_PHASES.has(phase)) {
-      return { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
-    }
     const dead = deadClaudeSlots(dbPath).map(({ accountId, reason }) => ({ accountId, reason }));
-    return dead.length === 0
-      ? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' }
-      : { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login`, detail: dead };
-  });
+    if (dead.length > 0) {
+      const ids = dead.map(({ accountId }) => accountId).join(', ');
+      return { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login: ${ids}; ${CLAUDE_RELOGIN}`, detail: dead };
+    }
+    return gated ?? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' };
+  }, () => gated);
 }
