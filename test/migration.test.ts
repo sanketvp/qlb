@@ -2161,6 +2161,66 @@ describe('TB-C11: a pool command whose auth.json directory is missing refuses ex
     }
   });
 
+  async function commitCrashedAfterBackup(h: Harness): Promise<{ at: () => Migration; agent: string }> {
+    const agent = join(h.dir, 'agent');
+    mkdirSync(agent);
+    const authPath = join(agent, 'auth.json');
+    writeFileSync(authPath, JSON.stringify({ anthropic: NATIVE }, null, 2) + '\n', { mode: 0o600 });
+    const at = (extra: Partial<MigrationConfig> = {}) => new Migration(h.store, h.kc, h.poolPath, h.ownerPath, undefined, {
+      authJsonPath: authPath,
+      initialActiveAlias: 'member-0001',
+      anthropicPoolTransport: uuidPoolTransport(FIXTURE_ACCOUNTS.map((account) => ({ access: account.credentials.access, uuid: account.accountUuid })), []),
+      ...extra,
+    } as MigrationConfig);
+    at().stage();
+    await at().rehearse(mockRehearse([]));
+    assert.throws(() => at({ afterWrite: (point) => { if (point === 'backup') throw new Error('fixture crash'); } }).commit(), /fixture crash/);
+    assert.ok(existsSync(piAuthBackupPath(authPath, 'anthropic')), 'the crashed commit left its backup');
+    return { at, agent };
+  }
+
+  it('resume finishes an interrupted pre-commit rollback, as rollback does, without the directory', async () => {
+    for (const command of ['resume', 'rollback'] as const) {
+      const h = setup();
+      try {
+        const { at, agent } = await commitCrashedAfterBackup(h);
+        const deleteSync = mock.method(h.kc, 'deleteSync', () => { throw new Error('fixture delete denied'); });
+        assert.throws(() => at().rollback(), /failed to delete staged Keychain credential/);
+        deleteSync.mock.restore();
+        assert.equal(at().status().detail.intent, 'pre-commit-rollback');
+
+        renameSync(agent, `${agent}.moved`);
+        assert.throws(() => at().commit(), (error: Error & { next?: unknown }) => {
+          assert.equal(error.message, 'rollback-in-progress: resume this migration');
+          assert.equal(error.next, 'resume');
+          return true;
+        });
+        assert.equal(at().status().next, 'rollback');
+        const finished = at()[command]();
+        assert.equal(finished.state, 'NATIVE', `${command} finishes the pre-commit rollback`);
+        assert.equal(existsSync(stagingOwnerPath(h.ownerPath)), false);
+      } finally {
+        h.cleanup();
+      }
+    }
+  });
+
+  it('resume at rest in NATIVE stays a no-op, as status says, without the directory', async () => {
+    const h = setup();
+    try {
+      const { at, agent } = await commitCrashedAfterBackup(h);
+      assert.equal(at().rollback().state, 'NATIVE');
+      renameSync(agent, `${agent}.moved`);
+      const before = at().status();
+      assert.equal(before.resumeAction, 'noop');
+      const rowBefore = h.store.getMigration(PI_POOL_STORE);
+      assert.equal(at().resume().state, 'NATIVE');
+      assert.deepEqual(h.store.getMigration(PI_POOL_STORE), rowBefore, 'resume wrote nothing');
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it('resume of a commit that crashed after publishing the owner entry', async () => {
     const h = setup();
     try {
