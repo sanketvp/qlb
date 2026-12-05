@@ -30,9 +30,6 @@ export type L13Attempt =
     phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: string | null;
   });
 
-/** What `--begin` snapshots for a new attempt; the attempt's `beginAt` is the command's now. */
-export type L13Seed = Omit<L13AttemptKeys, 'beginAt'>;
-
 /** A Codex `switch_log` row recorded since `beginAt`, with its watch verdict. */
 export interface L13SwitchRow {
   id: number;
@@ -78,6 +75,8 @@ export interface L13Evidence {
   pi: L13PiGrant;
   /** Every observation of a session's refresh decision since `beginAt`. */
   session: readonly L13SessionObservation[];
+  /** The session log read is complete for every time before this one. */
+  sessionCoveredTo: number;
 }
 
 export type L13Finding = 'reverted-by-codex' | 'identity-left-b' | 'session-sent-refresh' | 'forced-refresh-refused';
@@ -93,23 +92,26 @@ export type L13ProofGap =
 
 export type L13NotReady =
   | 'switch-in-flight' | 'forced-refresh-missing' | 'manual-rows-missing' | 'watch-open' | 'pi-unreadable'
-  | 'active-slot' | 'transient' | 'busy' | 'stop-latched' | 'not-marked' | 'message-too-recent' | 'b-not-live' | 'c9-unavailable';
+  | 'active-slot' | 'transient' | 'busy' | 'stop-latched' | 'not-marked' | 'message-too-recent' | 'b-not-live' | 'c9-unavailable'
+  | 'session-log-behind' | 'time-invalid';
 
 /** Why the send check refused the C9 POST, in check order. */
 export type L13C9Refusal =
-  | 'attempt-changed' | 'not-marked' | 'message-too-recent' | 'switch-in-flight' | 'manual-row-missing' | 'interval-ended'
+  | 'time-invalid' | 'attempt-changed' | 'not-marked' | 'message-too-recent' | 'switch-in-flight' | 'manual-row-missing' | 'interval-ended'
   | 'b-not-live' | 'lineage-changed';
 
 export type L13BeginRefusal =
-  | 'flag-off' | 'stop-latched' | 'a-not-live' | 'a-not-adopted' | 'watch-open' | 'fence-set' | 'a-window'
+  | 'time-invalid' | 'flag-off' | 'stop-latched' | 'a-not-live' | 'a-not-adopted' | 'watch-open' | 'fence-set' | 'a-window'
   | 'a-spend-held' | 'no-a-session' | 'a-sessions-many' | 'a-session-stale' | 'a-session-unbound'
   | 'pi-shares-a' | 'pi-unreadable';
 
 export type L13Refusal =
   | L13BeginRefusal | 'already-verified' | 'finding-recorded' | 'c9-in-progress' | 'already-marked'
-  | 'before-exp' | 'not-marked' | 'already-sent' | 'message-too-recent' | 'manual-row-missing' | 'b-not-live' | L13C9Refusal;
+  | 'before-exp' | 'not-marked' | 'already-sent' | 'message-too-recent' | 'manual-row-missing' | 'b-not-live' | L13C9Refusal
+  /** The attempt's one POST reached the provider and failed transiently: only `--begin --restart` goes on. */
+  | 'restart-required';
 
-export type L13OkCode = 'begun' | 'marked' | 'proceed' | 'posted' | 'recorded' | 'refreshed' | 'verified';
+export type L13OkCode = 'begun' | 'marked' | 'proceed' | 'posted' | 'released' | 'recorded' | 'refreshed' | 'verified';
 
 export type L13Outcome =
   | { class: 'ok'; code: L13OkCode }
@@ -119,7 +121,7 @@ export type L13Outcome =
   | { class: 'refused'; code: L13Refusal }
   | { class: 'inert' };
 
-export type L13FindingsAnswer = { class: 'finding'; code: L13Finding } | { class: 'not-ready'; code: 'switch-in-flight' } | null;
+export type L13FindingsAnswer = { class: 'finding'; code: L13Finding } | { class: 'not-ready'; code: 'switch-in-flight' | 'time-invalid' } | null;
 
 export type L13Close =
   | { attemptId: string; class: 'verified'; code: 'verified'; at: number }
@@ -162,12 +164,14 @@ export interface L13ConsumeResult {
 type L13EventCommon = { attemptId: string; now: number };
 
 export type L13Event =
-  | { kind: 'begin'; now: number; restart: boolean; evidence: L13Evidence; refusal: L13BeginRefusal }
-  | { kind: 'begin'; now: number; restart: boolean; evidence: L13Evidence; refusal: null; seed: L13Seed }
+  /** `--begin`: the attempt opens from the snapshot, whose `now` is its `beginAt`. */
+  | { kind: 'begin'; attemptId: string; restart: boolean; snapshot: L13BeginSnapshot; evidence: L13Evidence }
   | (L13EventCommon & { kind: 'mark'; sessionGone: boolean; evidence: L13Evidence })
   | (L13EventCommon & { kind: 'pre-switch'; bLive: boolean; evidence: L13Evidence })
   /** The send check under the locks; an admitted send moves the attempt to `sent` before its POST. */
   | { kind: 'send'; c9: L13C9Request; facts: L13SendFacts }
+  /** The consume path proved the admitted POST never left; its spend-hold release moves `sent` back to `message-marked`. */
+  | { kind: 'not-sent'; attemptId: string }
   /** The consume path's persist transaction writing a `sent` attempt's receipt keys. */
   | (L13EventCommon & { kind: 'persist'; successorFp: string })
   | (L13EventCommon & { kind: 'forced'; result: L13ConsumeResult; evidence: L13Evidence })
@@ -184,6 +188,10 @@ const ok = (code: L13OkCode): L13Outcome => ({ class: 'ok', code });
 const gap = (code: L13ProofGap): L13Outcome => ({ class: 'proof-gap', code });
 const notReady = (code: L13NotReady): L13Outcome => ({ class: 'not-ready', code });
 const refused = (code: L13Refusal): L13Outcome => ({ class: 'refused', code });
+
+/** Every number a decision compares (a time in ms, or an id) must be a safe, non-negative integer; anything else refuses. */
+const validNumber = (value: unknown): boolean => typeof value !== 'number' || (Number.isSafeInteger(value) && value >= 0);
+const numbersValid = (records: readonly object[]): boolean => records.every((record) => Object.values(record).every(validNumber));
 
 /** A selected row and the time it bounds `I` with: rowAB's commit or rowBA's publish. */
 export interface L13SelectedRow {
@@ -232,8 +240,14 @@ export function coverageOk(samples: readonly L13Sample[], from: number, to: numb
   return points.every((point, index) => point + maxGapMs >= to || (index + 1 < points.length && points[index + 1]! - point <= maxGapMs));
 }
 
+function findingsInputsValid(attempt: L13Attempt, evidence: L13Evidence, now: number): boolean {
+  return validNumber(now) && evidence.aLineageTs.every(validNumber)
+    && numbersValid([attempt, evidence, ...evidence.switches, ...evidence.samples, ...evidence.session]);
+}
+
 /** Findings over `I`, or `I'` while rowBA is absent; never evaluated while a switch is in flight. */
 export function l13Findings(attempt: L13Attempt, evidence: L13Evidence, now: number): L13FindingsAnswer {
+  if (!findingsInputsValid(attempt, evidence, now)) return { class: 'not-ready', code: 'time-invalid' };
   if (evidence.switchInFlight) return { class: 'not-ready', code: 'switch-in-flight' };
   const rowAB = selectRowAB(attempt, evidence.switches);
   if (rowAB === null) return null;
@@ -262,7 +276,7 @@ function receiptGap(attempt: RefreshedAttempt, evidence: L13Evidence, rowAB: L13
   if (!(from < attempt.aJwtExp && attempt.aJwtExp < attempt.messageAfterExpAt
     && attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS <= attempt.sentAt && attempt.sentAt <= attempt.forcedRefreshAt
     && attempt.forcedRefreshAt < to)) return 'order-violated';
-  if (attempt.aSessionStartedAt === null || attempt.aSessionStartedAt <= attempt.aGrantAt) return 'a-session-stale';
+  if (!(attempt.aSessionStartedAt !== null && attempt.aGrantAt < attempt.aSessionStartedAt)) return 'a-session-stale';
   if (attempt.aSessionBinding !== 'bound') return 'a-session-unbound';
   if (!evidence.session.some((seen) => seen.kind === 'refused' && seen.sessionStartedAt === attempt.aSessionStartedAt
     && seen.grantFp === attempt.aLineageFp && attempt.aJwtExp < seen.at && seen.at < attempt.sentAt)) return 'session-refusal-unobserved';
@@ -275,7 +289,7 @@ function receiptGap(attempt: RefreshedAttempt, evidence: L13Evidence, rowAB: L13
   return null;
 }
 
-/** In flight, then findings, then not-ready, then proof-gaps; a closed attempt is inert. */
+/** Invalid times, then in flight, then findings, then not-ready, then proof-gaps; a closed attempt is inert. */
 export function decideL13Receipt(attempt: L13Attempt | null, evidence: L13Evidence, now: number): L13Outcome {
   if (attempt === null) return INERT;
   const findings = l13Findings(attempt, evidence, now);
@@ -286,6 +300,7 @@ export function decideL13Receipt(attempt: L13Attempt | null, evidence: L13Eviden
   if (rowAB === null || rowBA === null) return notReady('manual-rows-missing');
   if (watchOpen(rowAB.row) || watchOpen(rowBA.row)) return notReady('watch-open');
   if (evidence.pi === 'unknown') return notReady('pi-unreadable');
+  if (!(evidence.sessionCoveredTo >= rowBA.at)) return notReady('session-log-behind');
   const code = receiptGap(attempt, evidence, rowAB, rowBA);
   return code === null ? ok('verified') : gap(code);
 }
@@ -297,6 +312,7 @@ function c9Unavailable(reason: string | null | undefined): L13Outcome {
   switch (reason) {
     case 'attempt-changed':
       return INERT;
+    case 'time-invalid':
     case 'not-marked':
     case 'message-too-recent':
     case 'switch-in-flight':
@@ -365,9 +381,10 @@ export function classifyForcedRefresh(result: L13ConsumeResult, aLineageFp: stri
  * the live file and `active_login` both B; A's slot still the expected predecessor.
  */
 export function c9SendAdmitted(attempt: L13Attempt | null, c9: L13C9Request, facts: L13SendFacts): L13C9Refusal | null {
+  if (!numbersValid([facts, ...facts.switches, ...(attempt === null ? [] : [attempt])])) return 'time-invalid';
   if (attempt === null || attempt.id !== c9.attemptId) return 'attempt-changed';
   if (attempt.phase !== 'message-marked') return 'not-marked';
-  if (facts.now < attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS) return 'message-too-recent';
+  if (!(facts.now >= attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS)) return 'message-too-recent';
   if (facts.switchInFlight) return 'switch-in-flight';
   const rowAB = selectRowAB(attempt, facts.switches);
   if (rowAB === null) return 'manual-row-missing';
@@ -409,32 +426,44 @@ export type L13BeginAnswer =
   | { code: Exclude<L13BeginRefusal, 'a-sessions-many'> }
   | { code: 'a-sessions-many'; pids: number[] };
 
-/** The first `--begin` refusal, or null. */
-export function beginRefusal(snapshot: L13BeginSnapshot): L13BeginAnswer | null {
-  if (!snapshot.flagEnabled) return { code: 'flag-off' };
-  if (snapshot.stopLatched) return { code: 'stop-latched' };
-  const a = snapshot.activeLogin;
-  if (a === null || snapshot.liveIdentity !== a) return { code: 'a-not-live' };
-  if (snapshot.liveFp === null || snapshot.liveFp !== snapshot.aSlotFp) return { code: 'a-not-adopted' };
-  if (snapshot.watchOpen) return { code: 'watch-open' };
-  if (snapshot.fenceSet) return { code: 'fence-set' };
-  const left = snapshot.aJwtExp - snapshot.now;
-  if (left < L13_BEGIN_WINDOW_MS.min || left > L13_BEGIN_WINDOW_MS.max) return { code: 'a-window' };
-  if (snapshot.aSpendHeld) return { code: 'a-spend-held' };
+type L13BeginAdmission = { refusal: L13BeginAnswer } | { keys: Omit<L13AttemptKeys, 'id'> };
+
+function admitBegin(snapshot: L13BeginSnapshot): L13BeginAdmission {
+  const refuse = (code: Exclude<L13BeginRefusal, 'a-sessions-many'>): L13BeginAdmission => ({ refusal: { code } });
+  if (!numbersValid([snapshot, ...snapshot.sessions])) return refuse('time-invalid');
+  if (!snapshot.flagEnabled) return refuse('flag-off');
+  if (snapshot.stopLatched) return refuse('stop-latched');
+  const { now, activeLogin: a, liveFp, aJwtExp, aGrantAt } = snapshot;
+  if (a === null || snapshot.liveIdentity !== a) return refuse('a-not-live');
+  if (liveFp === null || liveFp !== snapshot.aSlotFp) return refuse('a-not-adopted');
+  if (snapshot.watchOpen) return refuse('watch-open');
+  if (snapshot.fenceSet) return refuse('fence-set');
+  if (!(now + L13_BEGIN_WINDOW_MS.min <= aJwtExp && aJwtExp <= now + L13_BEGIN_WINDOW_MS.max)) return refuse('a-window');
+  if (snapshot.aSpendHeld) return refuse('a-spend-held');
   const holdingA = snapshot.sessions.filter((session) => session.holders.includes(a));
   const onlyA = holdingA.filter((session) => session.holders.every((holder) => holder === a));
-  if (onlyA.length === 0) return { code: 'no-a-session' };
-  const others = onlyA.length === 1 ? holdingA.filter((session) => session !== onlyA[0]) : holdingA;
-  if (others.length > 0) return { code: 'a-sessions-many', pids: others.map((session) => session.pid).sort((x, y) => x - y) };
-  const aSession = onlyA[0]!;
-  if (aSession.startedAt === null || aSession.startedAt <= snapshot.aGrantAt) return { code: 'a-session-stale' };
-  if (aSession.binding !== 'bound') return { code: 'a-session-unbound' };
-  if (snapshot.pi === 'shares') return { code: 'pi-shares-a' };
-  if (snapshot.pi === 'unknown') return { code: 'pi-unreadable' };
-  return null;
+  const [aSession] = onlyA;
+  if (aSession === undefined) return refuse('no-a-session');
+  const others = onlyA.length === 1 ? holdingA.filter((session) => session !== aSession) : holdingA;
+  if (others.length > 0) return { refusal: { code: 'a-sessions-many', pids: others.map((session) => session.pid).sort((x, y) => x - y) } };
+  if (!(aSession.startedAt !== null && aGrantAt < aSession.startedAt)) return refuse('a-session-stale');
+  if (aSession.binding !== 'bound') return refuse('a-session-unbound');
+  if (snapshot.pi === 'shares') return refuse('pi-shares-a');
+  if (snapshot.pi === 'unknown') return refuse('pi-unreadable');
+  return {
+    keys: {
+      beginAt: now, aSlot: a, aLineageFp: liveFp, aGrantAt, aJwtExp, aSessionStartedAt: aSession.startedAt, aSessionBinding: aSession.binding,
+    },
+  };
 }
 
-const GATE_REFUSALS: ReadonlySet<L13BeginRefusal> = new Set(['flag-off', 'stop-latched']);
+/** The first `--begin` refusal, or null. */
+export function beginRefusal(snapshot: L13BeginSnapshot): L13BeginAnswer | null {
+  const admission = admitBegin(snapshot);
+  return 'refusal' in admission ? admission.refusal : null;
+}
+
+const GATE_REFUSALS: ReadonlySet<L13BeginRefusal> = new Set(['time-invalid', 'flag-off', 'stop-latched']);
 
 const unchanged = (state: L13State, outcome: L13Outcome): L13StepResult => ({ state, outcome, posts: 0 });
 const changed = (state: L13State, code: L13OkCode): L13StepResult => ({ state, outcome: ok(code), posts: 0 });
@@ -463,24 +492,26 @@ function afterFindings(state: L13State, attempt: L13Attempt, evidence: L13Eviden
 }
 
 function begin(state: L13State, event: Extract<L13Event, { kind: 'begin' }>): L13StepResult {
-  if (event.refusal !== null && GATE_REFUSALS.has(event.refusal)) return unchanged(state, refused(event.refusal));
+  const admission = admitBegin(event.snapshot);
+  if ('refusal' in admission && GATE_REFUSALS.has(admission.refusal.code)) return unchanged(state, refused(admission.refusal.code));
   if (state.verifiedAt !== null) return unchanged(state, refused('already-verified'));
   if (state.finding !== null) return unchanged(state, refused('finding-recorded'));
   const open = state.attempt;
+  const { now } = event.snapshot;
   const snapshot = (): L13StepResult => {
-    if (event.refusal !== null) return unchanged(state, refused(event.refusal));
-    const cleared = open === null ? state : closeWith(state, { attemptId: open.id, class: 'restarted', code: 'restarted', at: event.now });
-    return changed({ ...cleared, attempt: { ...event.seed, beginAt: event.now, phase: 'begun' } }, 'begun');
+    if ('refusal' in admission) return unchanged(state, refused(admission.refusal.code));
+    const cleared = open === null ? state : closeWith(state, { attemptId: open.id, class: 'restarted', code: 'restarted', at: now });
+    return changed({ ...cleared, attempt: { ...admission.keys, id: event.attemptId, phase: 'begun' } }, 'begun');
   };
   if (open === null) return snapshot();
   if (!event.restart) return unchanged(state, refused('c9-in-progress'));
-  return afterFindings(state, open, event.evidence, event.now, snapshot);
+  return afterFindings(state, open, event.evidence, now, snapshot);
 }
 
 function mark(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { kind: 'mark' }>): L13StepResult {
   if (attempt.phase !== 'begun') return unchanged(state, refused('already-marked'));
   if (event.sessionGone) return afterFindings(state, attempt, event.evidence, event.now, () => closeGap(state, attempt, 'a-session-gone', event.now));
-  if (event.now <= attempt.aJwtExp) return unchanged(state, refused('before-exp'));
+  if (!(event.now > attempt.aJwtExp)) return unchanged(state, refused('before-exp'));
   return changed({ ...state, attempt: { ...attempt, phase: 'message-marked', messageAfterExpAt: event.now } }, 'marked');
 }
 
@@ -488,7 +519,7 @@ function preSwitch(state: L13State, attempt: L13Attempt, event: Extract<L13Event
   return afterFindings(state, attempt, event.evidence, event.now, () => {
     if (attempt.phase === 'sent') return unchanged(state, refused('already-sent'));
     if (attempt.phase !== 'message-marked') return unchanged(state, refused('not-marked'));
-    if (event.now < attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS) return unchanged(state, refused('message-too-recent'));
+    if (!(event.now >= attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS)) return unchanged(state, refused('message-too-recent'));
     if (selectRowAB(attempt, event.evidence.switches) === null) return unchanged(state, refused('manual-row-missing'));
     if (!event.bLive) return unchanged(state, refused('b-not-live'));
     return unchanged(state, ok('proceed'));
@@ -501,6 +532,12 @@ function send(state: L13State, event: Extract<L13Event, { kind: 'send' }>): L13S
   const open = state.attempt;
   const attempt = open?.phase === 'message-marked' ? { ...open, phase: 'sent' as const, sentAt: event.facts.now } : open;
   return { state: { ...state, attempt }, outcome: ok('posted'), posts: 1 };
+}
+
+function notSent(state: L13State, attempt: L13Attempt): L13StepResult {
+  if (attempt.phase !== 'sent') return unchanged(state, INERT);
+  const { sentAt: _sentAt, ...marked } = attempt;
+  return changed({ ...state, attempt: { ...marked, phase: 'message-marked' } }, 'released');
 }
 
 function persist(state: L13State, attempt: L13Attempt, event: Extract<L13Event, { kind: 'persist' }>): L13StepResult {
@@ -517,8 +554,10 @@ function forced(state: L13State, attempt: L13Attempt, event: Extract<L13Event, {
     case 'proof-gap':
       return afterFindings(state, attempt, event.evidence, event.now, () => closeGap(state, attempt, outcome.code, event.now));
     case 'ok':
-    case 'not-ready':
       return afterFindings(state, attempt, event.evidence, event.now, () => unchanged(state, outcome));
+    case 'not-ready':
+      return afterFindings(state, attempt, event.evidence, event.now,
+        () => unchanged(state, attempt.phase === 'sent' ? refused('restart-required') : outcome));
     default:
       return unchanged(state, outcome);
   }
@@ -542,6 +581,7 @@ function complete(state: L13State, attempt: L13Attempt, event: Extract<L13Event,
 
 /** One command's decision and the state it leaves; `posts` is 1 only for an admitted C9 send. */
 export function l13Step(state: L13State, event: L13Event): L13StepResult {
+  if (!numbersValid([event])) return unchanged(state, notReady('time-invalid'));
   if (event.kind === 'begin') return begin(state, event);
   if (event.kind === 'send') return send(state, event);
   const attempt = openAttempt(state, event.attemptId);
@@ -551,6 +591,8 @@ export function l13Step(state: L13State, event: L13Event): L13StepResult {
       return mark(state, attempt, event);
     case 'pre-switch':
       return preSwitch(state, attempt, event);
+    case 'not-sent':
+      return notSent(state, attempt);
     case 'persist':
       return persist(state, attempt, event);
     case 'forced':
