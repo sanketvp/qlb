@@ -568,6 +568,7 @@ export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRo
 
 const REMEASURES_KEY = 'cutover.remeasures';
 const MAX_REPLACEMENTS = 1;
+const WINDOW_WIDTHS = [WINDOW_MS, EXTENDED_WINDOW_MS];
 
 export interface ReplacedWindow { generation: number; start: number; end: number; replacedAt: number; windowFailing: string[] }
 export type CutoverWindow =
@@ -588,7 +589,9 @@ function readReplacedWindows(raw: string | null, lifecycleId: number): ReplacedW
     const { lifecycleId: id, generation, start, end, replacedAt, windowFailing } = entry as Record<string, unknown>;
     if (![id, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
     if (!Array.isArray(windowFailing) || !windowFailing.every((name) => typeof name === 'string')) return null;
-    if (id === lifecycleId) replaced.push({ generation, start, end, replacedAt, windowFailing } as ReplacedWindow);
+    const replacement = { generation, start, end, replacedAt, windowFailing } as ReplacedWindow;
+    if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || replacement.replacedAt <= replacement.end) return null;
+    if (id === lifecycleId) replaced.push(replacement);
   }
   return replaced;
 }
@@ -599,8 +602,7 @@ export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindo
   if (replaced === null || replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
   let start = row.cutoverAt;
   for (const [index, replacement] of replaced.entries()) {
-    if (replacement.generation !== index || replacement.start !== start
-      || replacement.end < replacement.start || replacement.replacedAt < replacement.end) return INVALID_WINDOW;
+    if (replacement.generation !== index || replacement.start !== start) return INVALID_WINDOW;
     start = replacement.replacedAt;
   }
   if (row.windowEnd - start !== (row.extendedAt == null ? WINDOW_MS : EXTENDED_WINDOW_MS)) return INVALID_WINDOW;
