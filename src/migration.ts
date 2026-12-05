@@ -3314,10 +3314,15 @@ export class Migration {
     // conflicting key refuses with every staged artifact still in place.
     const authKey = this.kind === 'single-grant' ? this.singleGrantAuthKey() : undefined;
     const journaledSingleGrant = this.kind === 'single-grant' && (this.provider === 'xai' || this.provider === 'kimi-coding');
+    const stagedAccounts = journaledSingleGrant ? undefined : this.readOwnerPayload()?.accounts;
     // Validate the delete authority before removing the staging evidence.
     // `pre-commit-rollback` makes a crash after that removal resumable.
-    if (journaledSingleGrant) this.assertPiStillHoldsLogin(this.singleGrantAuthKey(), this.journalStagedKeychain(this.provider));
-    const stagedAccounts = journaledSingleGrant ? undefined : this.readOwnerPayload()?.accounts;
+    if (authKey !== undefined) {
+      const stagedCopies = journaledSingleGrant
+        ? [this.journalStagedKeychain(this.provider)]
+        : (stagedAccounts ?? []).map((meta) => ({ coords: keychainCoords(meta.provider, meta.id, meta.label), fingerprint: meta.fingerprint }));
+      for (const staged of stagedCopies) this.assertPiStillHoldsLogin(authKey, staged);
+    }
     const staging = this.stagingPath();
     const rollbackStaging = `${staging}.rollback`;
     if (this.claimPathPresent(staging)) {
