@@ -615,6 +615,35 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
       });
     }
 
+    it('a 400 with no length whose body is a bare number is spend-held, since a cut number still parses', async () => {
+      const h = harness();
+      const server = await rawServer((socket) => {
+        socket.once('data', () => socket.end('HTTP/1.1 400 Fixture\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n12'));
+      });
+      try {
+        assert.equal((await within(h.consume(to(server.url('http'))))).status, 'spend-held');
+        assert.equal(slotRow(h).dead, 0);
+      } finally {
+        await server.close();
+        h.close();
+      }
+    });
+
+    for (const [label, framing] of [['a length','Content-Length: 4\r\n\r\nnope'], ['chunks', 'Transfer-Encoding: chunked\r\n\r\n4\r\nnope\r\n0\r\n\r\n']] as const) {
+      it(`a whole 401 framed by ${label} with a body that is not JSON is dead`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => socket.end(`HTTP/1.1 401 Fixture\r\nConnection: close\r\n${framing}`));
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'))))).status, 'dead');
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
     describe('a compressed response is decoded before it is classified', () => {
       // Each server compresses whatever the request's Accept-Encoding says, as a server may.
       async function encodedServer(status: number, encoding: string | readonly string[], body: Buffer) {
