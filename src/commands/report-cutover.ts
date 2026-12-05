@@ -2,10 +2,13 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { doctorQlb, type DoctorReport } from '../diagnostics';
-import { configValue, drillRowsPresent, extendWindow, phase, PI_PROVIDERS, type LifecycleRow } from '../lifecycle';
+import {
+  assertAdmittedInConnection, configValue, drillRowsPresent, extendWindowInConnection, phase, PI_PROVIDERS, type LifecycleRow,
+} from '../lifecycle';
 import { redactJson } from '../redact';
 import { hasRecentPiService, receiptHealthHistory } from '../receipt-gates';
 import { countsAsRelogin, reloginsInWindow } from '../relogin';
+import { raiseRowFloorInConnection } from '../row-floor';
 import { openStore, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 
@@ -148,10 +151,48 @@ function receiptIsDeferred(report: CutoverReport): boolean {
 }
 
 function writeOrClearReceipt(store: Store, now: number, healthLogId: number | undefined, ok: boolean, deferred: boolean): void {
-  store.runImmediate(() => {
-    store.setConfig('report.receiptAt', ok ? String(now) : '');
-    store.setConfig('report.receiptHealthLogId', ok ? String(healthLogId) : '');
-    store.setConfig('report.receiptDeferred', ok && deferred ? '1' : '');
+  store.setConfig('report.receiptAt', ok ? String(now) : '');
+  store.setConfig('report.receiptHealthLogId', ok ? String(healthLogId) : '');
+  store.setConfig('report.receiptDeferred', ok && deferred ? '1' : '');
+}
+
+function sameWindow(measured: LifecycleRow, current: LifecycleRow): boolean {
+  return current.id === measured.id && current.cutoverAt === measured.cutoverAt
+    && current.windowEnd === measured.windowEnd && current.extendedAt === measured.extendedAt;
+}
+
+function failingNames(rows: CutoverReportRow[]): string[] {
+  return rows.filter((value) => value.status === 'FAIL').map((value) => value.name);
+}
+
+type Finalized = { ok: true; report: CutoverReport } | { ok: false; code: string };
+
+function finalize(store: Store, measured: LifecycleRow, now: number, receiptRows: CutoverReportRow[], healthLogId: number | undefined): Finalized {
+  return store.runImmediate(() => {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const admission = assertAdmittedInConnection(db, 'report-cutover');
+    if (!admission.ok) return { ok: false, code: admission.code ?? 'lifecycle-refused' };
+    const current = admission.row!;
+    if (current.rollbackAt != null) return { ok: false, code: 'rollback-recorded' };
+    if (!sameWindow(measured, current)) return { ok: false, code: 'window-changed' };
+    const report = buildCutoverReport(db, current, now, receiptRows);
+    const extend = report.rows.some((value) => value.status === 'EXTEND');
+    if (extend) {
+      const extended = extendWindowInConnection(db, current, now);
+      if (!extended.ok) return { ok: false, code: extended.code! };
+      report.lifecycle.windowEnd = extended.row!.windowEnd!;
+      report.lifecycle.extendedAt = extended.row!.extendedAt;
+    }
+    writeOrClearReceipt(store, now, healthLogId, report.ok, receiptIsDeferred(report));
+    store.setConfig('report.lastOutcome', JSON.stringify({
+      lifecycleId: current.id, generation: 0, start: current.cutoverAt, end: current.windowEnd,
+      outcome: report.ok ? 'PASS' : extend ? 'EXTEND' : 'FAIL',
+      windowFailing: failingNames(report.rows.filter((value) => !receiptRows.includes(value))),
+      receiptFailing: failingNames(receiptRows),
+      at: now,
+    }));
+    raiseRowFloorInConnection(db, Math.max(now, current.windowEnd! + 1));
+    return { ok: true, report };
   });
 }
 
@@ -184,15 +225,9 @@ async function execute(args: string[], ctx: CommandContext, deps: ReportCutoverC
     const doctor = await (deps.doctor ?? doctorQlb)(ctx.config, { appendHealthLog: true, now: () => now });
     const receiptRows: CutoverReportRow[] = [];
     appendReceiptRows(receiptRows, db, now, doctor, historyPasses, piLastServedAt);
-    const report = buildCutoverReport(db, lifecycle, now, receiptRows);
-    if (report.rows.some((value) => value.status === 'EXTEND')) {
-      const extended = extendWindow(store, now);
-      if (!extended.ok) { ctx.stderr(`report cutover refused: ${extended.code}`); return 3; }
-      report.lifecycle.windowEnd = extended.row!.windowEnd!;
-      report.lifecycle.extendedAt = extended.row!.extendedAt;
-    }
-    writeOrClearReceipt(store, now, doctor.healthLogId, report.ok, receiptIsDeferred(report));
-    const redacted = JSON.parse(redactJson(report, ctx.knownSecrets())) as CutoverReport;
+    const finalized = finalize(store, lifecycle, now, receiptRows, doctor.healthLogId);
+    if (!finalized.ok) { ctx.stderr(`report cutover refused: ${finalized.code}`); return 3; }
+    const redacted = JSON.parse(redactJson(finalized.report, ctx.knownSecrets())) as CutoverReport;
     if (json) ctx.stdout(JSON.stringify(redacted));
     else for (const line of formatText(redacted)) ctx.stdout(line);
     if (!redacted.ok) {

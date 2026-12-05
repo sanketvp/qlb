@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
 import { MockKeychain } from '../src/keychain';
+import { openStore } from '../src/store';
 import { switchClaude, type ClaudeSwitchDeps } from '../src/cc-switch';
 import { credential as buildCredential, twoSlotFixture } from '../test-support/claude-fixtures';
 
@@ -25,6 +26,7 @@ async function fixture(options: {
   probeVerdict?: boolean;
   injectFailStep?: 7 | 8 | 9;
   recordRelogin?: (row: Record<string, unknown>) => number;
+  getConfig?: (key: string) => string | null;
 }) {
   const root = mkdtempSync(join(tmpdir(), 'qlb-k9-classify-'));
   const home = join(root, 'home');
@@ -47,7 +49,7 @@ async function fixture(options: {
   const deps: ClaudeSwitchDeps = {
     store: {
       getActiveLogin: () => ({ provider: 'anthropic', accountId: active, since: NOW, setBy: 'manual' }),
-      getConfig: () => null,
+      getConfig: options.getConfig ?? (() => null),
       recordSwitch: (row: Record<string, unknown>) => { rows.push(row); return rows.length; },
       recordRelogin: (row: Record<string, unknown>) => options.recordRelogin?.(row) ?? (relogins.push(row), relogins.length),
       recordClaudeSwitchRefusal: (row: Record<string, unknown>) => { rows.push(row); return rows.length; },
@@ -242,6 +244,22 @@ describe('Claude switch classification routing (K9)', () => {
     assert.deepEqual(stashes, []);
     assert.equal(subject.relogins.length, 1);
     assert.deepEqual(subject.relogins[0], { ts: NOW, provider: 'anthropic', accountId: 'account-a', kind: 'wiped', detail: null, evidence: 'wiped', userDeniedAt: undefined });
+  });
+
+  it('a wiped login the poll already recorded for the outgoing account is not recorded again (T6)', async () => {
+    const wiped = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: NOW + 3_600_000 } });
+    for (const [polled, expected] of [['account-a', 0], ['account-b', 1]] as const) {
+      const store = openStore(':memory:');
+      store.recordClaudeWipeEpisode({ accountId: polled, wiped: true, ts: NOW - 1 });
+      const subject = await fixture({ live: wiped, resolveProfile: async () => null, getConfig: (key) => store.getConfig(key) });
+
+      const result = await switchClaude(subject.deps, subject.input);
+
+      assert.equal(result.outcome, 'ok', polled);
+      assert.equal(result.outgoingKind, 'wiped', polled);
+      assert.equal(subject.relogins.length, expected, polled);
+      store.close();
+    }
   });
 
   it('own-rotated adopts with evidence oracle, own-family with evidence lineage', async () => {

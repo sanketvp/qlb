@@ -1692,7 +1692,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
         }
         assert.match(
           error.message,
-          /dual-ownership: run `qlb pi rollback xai` first, then `qlb migrate rollback --provider xai`/,
+          /dual-ownership: run `qlb pi rollback xai` first, then roll back$/,
         );
         assert.equal(error.exitCode, 3, `${command} is an operator refusal`);
         assert.equal(h.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
@@ -5179,14 +5179,14 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       for (const command of [() => h.mig.stage(), () => h.mig.commit()]) {
         assert.throws(
           command,
-          (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: run `qlb migrate resume`'
+          (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: resume this migration'
             && (error as { exitCode?: unknown }).exitCode === 3,
           'forward mutation is fenced until resume completes the marked rollback',
         );
       }
       await assert.rejects(
         () => h.mig.rehearse(mockRehearse([])),
-        (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: run `qlb migrate resume`'
+        (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: resume this migration'
           && (error as { exitCode?: unknown }).exitCode === 3,
         'rehearse is also a forward mutation fenced until resume completes the marked rollback',
       );
@@ -5226,7 +5226,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
 
           assert.throws(
             () => h.mig[command](),
-            (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === `cannot commit: invalid staging ${staging}; run \`qlb migrate rollback\``
+            (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === `cannot commit: invalid staging ${staging}; roll back`
               && (error as { exitCode?: unknown }).exitCode === 3,
             `${corruption}/${command}`,
           );
@@ -5672,7 +5672,7 @@ describe('static-key migration — openrouter (single API key, no OAuth)', () =>
         assert.throws(
           () => h.mig[command](),
           (error: Error & { exitCode?: unknown }) => {
-            assert.match(error.message, /dual-ownership: run `qlb pi rollback openrouter` first, then `qlb migrate rollback --provider openrouter`/);
+            assert.match(error.message, /dual-ownership: run `qlb pi rollback openrouter` first, then roll back$/);
             assert.equal(error.exitCode, 3);
             return true;
           },
