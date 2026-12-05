@@ -1,7 +1,8 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { describe, it, mock } from 'node:test';
 
@@ -14,15 +15,15 @@ import {
   ADAPTER_ACCOUNT_LABELS,
   createSingleGrantMigration,
   createStaticKeyMigration,
+  Migration,
   stagingOwnerPath,
-  type Migration,
   type MigrationConfig,
 } from '../src/migration';
 import { piAuthBackupPath } from '../src/pi-auth-backup';
 import { PI_AUTH_LOCK_STALE_MS, withPiAuthLock } from '../src/pi-migrate';
 import { isPiPlaceholder } from '../src/pi-placeholder';
 import { sharedSingleGrantCoords } from '../src/single-grant-ownership';
-import { openStoreConnection, type Store } from '../src/store';
+import { openStore, openStoreConnection, type Store } from '../src/store';
 import { createDrillFixture, nativeGrant, readJson, writeAuthEntry, type DrillFixture } from '../test-support/pi-rollback-scenarios';
 
 const fs = require('node:fs') as typeof import('node:fs');
@@ -395,6 +396,11 @@ function crashAt(run: Run, point: string, command: (migration: Migration) => unk
   assert.throws(() => command(run.migration({ [seam]: crash })), /fixture crash/);
 }
 
+async function rollbackCrashedAtS1(run: Run): Promise<void> {
+  await cutOver(run);
+  crashAt(run, 'S1', (migration) => migration.rollback(), 'afterStep');
+}
+
 async function legacyStaged(run: Run): Promise<void> {
   run.migration().stage();
   const row = run.f.store.getMigration('pi-xai')!;
@@ -458,6 +464,8 @@ const FLOWS: Flow[] = [
     },
   },
   { name: 'TB-C3 single-grant post-commit rollback (S1-S7)', provider: 'xai', command: 'rollback', prepare: cutOver },
+  { name: 'TB-C3 rollback continues after a crash at S1', provider: 'xai', command: 'rollback', prepare: rollbackCrashedAtS1 },
+  { name: 'TB-C3 resume continues a rollback that crashed at S1', provider: 'xai', command: 'resume', prepare: rollbackCrashedAtS1 },
   {
     name: 'TB-C3 post-commit rollback, owner map in its own directory, legacy sidecar (S4a, S4b)',
     provider: 'xai',
@@ -599,6 +607,48 @@ describe('P7a-rb: the CLI names the command that finishes after a lost lock', ()
     } finally {
       f.close();
       rmSync(dirname(f.dbPath), { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P7a-rb: other lock failures keep their own shape', () => {
+  function failLockTouch(lock: string, touch: number, code: string): { mock: { restore(): void } } {
+    const utimes = fs.utimesSync;
+    let touches = 0;
+    return mock.method(fs, 'utimesSync', ((path: string, atime: Date, mtime: Date) => {
+      if (String(path) === lock && (touches += 1) === touch) throw Object.assign(new Error(`${code}: utimes ${path}`), { code });
+      return utimes(path, atime, mtime);
+    }) as never);
+  }
+
+  it('a refresh that fails for another reason is not reported as a takeover', () => {
+    const f = createDrillFixture('qlb-lock-recheck-eperm-');
+    const touch = failLockTouch(`${f.authJsonPath}${LOCK_SUFFIX}`, 2, 'EPERM');
+    try {
+      const migration = createSingleGrantMigration(f.store, new MockKeychain(), 'xai', f.authJsonPath, f.ownerPath, 'xai');
+      assert.throws(() => migration.stage(), (error: { code?: unknown; next?: unknown }) => error.code === 'EPERM' && error.next === undefined);
+    } finally {
+      touch.mock.restore();
+      f.close();
+      rmSync(dirname(f.dbPath), { recursive: true, force: true });
+    }
+  });
+
+  it('a pool stage that loses its lock throws the lock helper error unchanged (TB-C4)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-lock-recheck-pool-'));
+    const authPath = join(dir, 'auth.json');
+    const poolPath = join(dir, 'anthropic-pool.json');
+    writeFileSync(poolPath, '{"version":1,"accounts":[]}\n', { mode: 0o600 });
+    const store = openStore(join(dir, 'qlb.db'));
+    const touch = failLockTouch(`${authPath}${LOCK_SUFFIX}`, 1, 'ENOENT');
+    try {
+      const migration = new Migration(store, new MockKeychain(), poolPath, join(dir, 'qlb-owner.json'), undefined, { authJsonPath: authPath });
+      assert.throws(() => migration.stage(), (error: Error & { next?: unknown }) =>
+        error.message === 'pi-auth-lock-lost: another run took the auth.json lock over' && error.next === undefined);
+    } finally {
+      touch.mock.restore();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

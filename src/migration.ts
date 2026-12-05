@@ -555,6 +555,10 @@ function lockLostRefusal(command: MigrateNextStep, wrote: boolean, cause: unknow
   return Object.assign(new Error(message, { cause }), { code: 'pi-auth-lock-lost', exitCode: wrote ? 1 : 3, next: command });
 }
 
+function isLockLost(error: unknown): boolean {
+  return isObjectRecord(error) && error.code === 'pi-auth-lock-lost';
+}
+
 function checkedWrites<T extends object>(target: T, writes: readonly (keyof T & string)[], check: () => void): T {
   const checked = new Set<PropertyKey>(writes);
   return new Proxy(target, {
@@ -3689,7 +3693,7 @@ export class Migration {
       this.afterStep?.('S2-reads');
 
       try {
-        const fenced = this.store.runImmediate(() => {
+        const fenced = this.transaction(() => {
           if (this.store.getGrantGeneration(journalAccount.id) !== g0) throw new RetryS2();
           const transactionKeychainGrant = this.readSingleGrantRollbackKeychain(
             journalAccount.keychain.service,
@@ -3740,6 +3744,16 @@ export class Migration {
     try { return this.holdingLock(refresh, fn); } finally { this.piAuthLockRefresh = undefined; }
   }
 
+  private transaction<T>(fn: () => T): T {
+    const writes = this.durableWrites;
+    try {
+      return this.store.runImmediate(fn);
+    } catch (error) {
+      this.durableWrites = writes;
+      throw error;
+    }
+  }
+
   private holdingLock<T>(refresh: () => void, fn: () => T): T {
     if (this.kind === 'pool') return fn();
     this.heldLockRefreshes.push(refresh);
@@ -3750,19 +3764,20 @@ export class Migration {
     try {
       for (const refresh of this.heldLockRefreshes) refresh();
     } catch (error) {
-      this.lostLock ??= error;
+      if (isLockLost(error)) this.lostLock ??= error;
       throw error;
     }
     this.durableWrites += 1;
   }
 
   private stopOnLostLock<T>(command: MigrateNextStep, run: () => T): T {
+    if (this.kind === 'pool') return run();
     const writesBefore = this.durableWrites;
     this.lostLock = undefined;
     try {
       return run();
     } catch (error) {
-      const lost = this.lostLock ?? (isObjectRecord(error) && error.code === 'pi-auth-lock-lost' ? error : undefined);
+      const lost = this.lostLock ?? (isLockLost(error) ? error : undefined);
       if (lost === undefined) throw error;
       throw lockLostRefusal(command, this.durableWrites > writesBefore, lost);
     }
