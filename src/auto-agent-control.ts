@@ -1,11 +1,12 @@
 import { existsSync } from 'node:fs';
 
+import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import { openStoreConnection, readConfig } from './store';
 
 export const AGENT_TICK_KEY = 'auto.agentTick';
 const AUTO_AGENT_LABEL = 'com.modus.qlb-auto';
-/** launchctl's documented exit status for "Could not find service"; its printed text is not API. */
 const NO_SUCH_SERVICE = 113;
+const ROOT_UID = 0;
 const TOP_LEVEL_PID = /^\tpid = (\d+)$/;
 const READY_TIMEOUT_MS = 180_000;
 const READY_POLL_MS = 2_000;
@@ -40,8 +41,7 @@ function parseAgentTick(raw: string | null): { pid: number; at: number } | null 
 }
 
 export function probeAutoService(exec: LaunchctlExec, uid: number | undefined): ServiceProbe {
-  // Root's gui domain is not the one the agent runs in, so a probe there proves nothing.
-  if (uid === undefined || uid === 0) return { state: 'probe-failed' };
+  if (uid === undefined || uid === ROOT_UID) return { state: 'probe-failed' };
   let output: string | void;
   try {
     output = exec('/bin/launchctl', ['print', `gui/${uid}/${AUTO_AGENT_LABEL}`], {
@@ -61,14 +61,14 @@ export interface ObserveDeps {
   now(): number;
 }
 
-/** Ready only when launchd's registered process for the agent wrote a loop tick after `since`. */
 export function observeAgent(since: number, deps: ObserveDeps): AgentState {
   const service = deps.probe();
   if (service.state !== 'loaded') return service;
   const tick = service.pid === null ? null : parseAgentTick(deps.readTick());
-  return tick !== null && tick.pid === service.pid && tick.at > since
-    ? { state: 'ready', pid: tick.pid, tickAt: tick.at }
-    : { state: 'loaded-unconfirmed', pid: service.pid };
+  if (tick === null || tick.pid !== service.pid || tick.at <= since || tick.at > deps.now() + AUTO_HEARTBEAT_FUTURE_SKEW_MS) {
+    return { state: 'loaded-unconfirmed', pid: service.pid };
+  }
+  return { state: 'ready', pid: tick.pid, tickAt: tick.at };
 }
 
 export async function waitForAgentReady(
@@ -84,7 +84,6 @@ export async function waitForAgentReady(
   }
 }
 
-/** Read-only: a missing store means no tick yet, and the store is never created. */
 export function readAgentTick(dbPath: string): string | null {
   if (!existsSync(dbPath)) return null;
   const db = openStoreConnection(dbPath, true);

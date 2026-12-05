@@ -116,7 +116,6 @@ function quietSignals() {
 
 const stay: AnthropicTickResult = { decision: { kind: 'stay', reason: 'below-threshold', unhealthyTicks: 0 } };
 
-/** One iteration of the real agent loop, then SIGTERM; it writes through the real store. */
 async function agentLoopTick(store: Store, pid: number, at: number, outcome: 'ok' | 'throws' = 'ok'): Promise<void> {
   const term = quietSignals();
   await runAuto({}, {
@@ -133,7 +132,6 @@ async function agentLoopTick(store: Store, pid: number, at: number, outcome: 'ok
   });
 }
 
-/** `qlb auto --once`, which every fault injection uses: it shares the lock and heartbeat with the agent. */
 async function oneShotTick(store: Store, at: number): Promise<void> {
   await runAuto({ once: true }, {
     now: () => at, log: () => {},
@@ -155,7 +153,6 @@ function harness() {
   });
   return {
     root, home, config,
-    /** Runs `qlb auto ready` on a fake clock; `whileWaiting` runs at every poll interval, as the world moves on. */
     async ready(args: string[], service: () => FakeService, whileWaiting: (now: number) => Promise<void> = async () => {}): Promise<ReadyRun> {
       const stdout: string[] = [];
       const stderr: string[] = [];

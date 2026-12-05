@@ -20,7 +20,6 @@ export interface AutoCommandDeps {
   /** Test seam for synchronous resume transaction assertions. */
   openStore?: typeof openStore;
   acquireFlock(lockPath: string): Promise<CswapLockRelease | null>;
-  /** Platform seam for drill-begin; absent in test mode so tests cannot boot the real agent. */
   exec?: LaunchctlExec;
   now?: () => number;
   monotonicNow?: () => number;
@@ -244,7 +243,6 @@ function receipt(result: AutoRunResult, json: boolean): string {
 
 type BootoutResult = { ok: true } | { ok: false; code: string };
 
-/** Test mode never reaches the real launchd: without an injected seam there is no exec at all. */
 function launchctlExec(ctx: CommandContext, deps: AutoCommandDeps): LaunchctlExec | undefined {
   return deps.exec ?? (ctx.env.QLB_TEST_MODE === '1' ? undefined : execFileSync);
 }
@@ -369,7 +367,6 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   }
 }
 
-/** `qlb auto [--once] [--dry-run] [--json]` runs the loop; `install-agent` installs its LaunchAgent; `ready` reports whether it runs. */
 export async function runAutoCommand(
   args: string[],
   ctx: CommandContext,

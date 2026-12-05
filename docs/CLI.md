@@ -160,18 +160,18 @@ Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requir
 
 ## `qlb auto ready`
 
-Reports whether the automatic agent runs. The agent is ready when launchd's registered process for `com.modus.qlb-auto` has ticked since the command started. A `qlb auto --once` run, a `qlb auto` loop started from a terminal, or a release older than this command never makes it ready.
+Reports whether the automatic agent runs. The agent is ready when launchd's registered process for `com.modus.qlb-auto` has ticked since the command started. A tick dated more than 60 seconds ahead of the clock, which a backward clock step leaves behind, does not count. A `qlb auto --once` run, a `qlb auto` loop started from a terminal, or a release older than this command never makes it ready.
 
-The command reads `launchctl print gui/<uid>/com.modus.qlb-auto` and the `auto.agentTick` config key. Only the agent loop writes that key, after each tick, as `{"pid": <process id>, "at": <ms>}`; later releases may add fields. `auto --once` and `--dry-run` never write it, and `auto.heartbeatAt` is unchanged, so `qlb doctor`'s `auto:agent` row reads what it read before. The command opens the store read-only, never creates it, and needs no lifecycle admission. It polls every 2 seconds for up to 180 seconds, which covers launchd's 60-second restart throttle plus one 60-second tick.
+The command reads `launchctl print gui/<uid>/com.modus.qlb-auto` and the `auto.agentTick` config key. Only the agent loop writes that key, after each tick, as `{"pid": <process id>, "at": <ms>}`; later releases may add fields. `auto --once` and `--dry-run` never write it, and `auto.heartbeatAt` is unchanged, so `qlb doctor`'s `auto:agent` row reads what it read before. The command opens the store read-only, never creates it or changes its rows or journal mode, and needs no lifecycle admission. Like any SQLite reader, it may create `qlb.db-shm`, and an empty `qlb.db-wal`, beside the database. It polls every 2 seconds for up to 180 seconds, which covers launchd's 60-second restart throttle plus one 60-second tick.
 
 | State | Meaning | Exit |
 |---|---|---|
-| `ready` | launchd reports pid P and P wrote a tick after the command started | `0` |
+| `ready` | launchd reports pid P, and P wrote a tick after the command started and no more than 60 seconds ahead of the clock | `0` |
 | `loaded-unconfirmed` | the service is loaded, but no tick from its pid arrived in time: its ticks fail, it is between restarts, or an older release is running | `1` |
 | `unloaded` | launchd has no `com.modus.qlb-auto` service (`launchctl print` exit 113) | `1` |
 | `probe-failed` | `launchctl print` timed out, failed another way, printed more than one top-level pid, or ran as root | `1` |
 
-When the 180 seconds run out, the command reports the last state it observed. With `--json` it prints that state as one object, `{"state":"ready","pid":<P>,"tickAt":<ms>}` or `{"state":"loaded-unconfirmed","pid":<P or null>}`, `{"state":"unloaded"}` or `{"state":"probe-failed"}`. Without it, it prints `agent ready: pid <P>, ticked at <ISO time>` or `agent not ready: <state>`. With `QLB_TEST_MODE=1` the command never calls `launchctl`: it prints `qlb auto ready: refused: exec-seam-required` to stderr and exits `3`. A usage error exits `2` (`usage: qlb auto ready [--json]`).
+When the 180 seconds run out, the command reports the last state it observed. With `--json` it prints that state as one object, `{"state":"ready","pid":<P>,"tickAt":<ms>}` or `{"state":"loaded-unconfirmed","pid":<P or null>}`, `{"state":"unloaded"}` or `{"state":"probe-failed"}`. Without it, it prints `agent ready: pid <P>, ticked at <ISO time>`, `agent not ready: loaded-unconfirmed (pid <P>)` when launchd reports a pid, or `agent not ready: <state>`. A store that exists but cannot be read stops the wait: the command prints the error to stderr, prints no state, and exits `1`. With `QLB_TEST_MODE=1` the command never calls `launchctl`: it prints `qlb auto ready: refused: exec-seam-required` to stderr and exits `3`. A usage error exits `2` (`usage: qlb auto ready [--json]`).
 
 ## `qlb auto scope anthropic`
 
