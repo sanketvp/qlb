@@ -1,6 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -33,7 +34,10 @@ interface Fixture { root: string; dbPath: string; dir: string }
 function fixture(withDb = true): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'qlb-backups-prune-'));
   const dbPath = join(root, 'qlb.db');
-  if (withDb) openStore(dbPath).close();
+  if (withDb) {
+    openStore(dbPath).close();
+    recordHistory(dbPath, 1);
+  }
   const dir = join(root, 'backups');
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir);
@@ -52,15 +56,29 @@ function file(path: string, days: number, bytes = 16): string {
   return path;
 }
 
-function snapshot(dir: string, name: string, days: number): string {
-  for (const suffix of ['', '-wal', '-shm']) file(join(dir, `${name}${suffix}`), days);
+function recordHistory(dbPath: string, ts: number): void {
+  exec("INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'pre-cutover', 'PASS', '[]', '[]')", dbPath, ts);
+}
+
+function liveFiles(dbPath: string): void {
+  for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });
+}
+
+function snapshot(dir: string, name: string, days: number, now = NOW): string {
+  const live = join(dir, '..', 'qlb.db');
+  copyFileSync(existsSync(live) ? live : template(), join(dir, name));
+  for (const suffix of ['-wal', '-shm']) file(join(dir, `${name}${suffix}`), days);
+  for (const suffix of ['', '-wal', '-shm']) age(join(dir, `${name}${suffix}`), days, now);
   return name;
 }
 
-function snapshotBeforeToday(dir: string, name: string, days: number): string {
-  snapshot(dir, name, days);
-  for (const suffix of ['', '-wal', '-shm']) age(join(dir, `${name}${suffix}`), days, Date.now());
-  return name;
+let templatePath: string | undefined;
+function template(): string {
+  if (templatePath) return templatePath;
+  templatePath = join(mkdtempSync(join(tmpdir(), 'qlb-backups-template-')), 'qlb.db');
+  openStore(templatePath).close();
+  recordHistory(templatePath, 1);
+  return templatePath;
 }
 
 function releaseName(i: number): string { return `db-${1_700_000_000_000 + i}.sqlite`; }
@@ -277,7 +295,6 @@ describe('qlb backups prune', () => {
   for (const [label, setup] of [
     ['missing', (fx: Fixture) => rmSync(fx.dbPath)],
     ['unreadable', (fx: Fixture) => { rmSync(fx.dbPath); writeFileSync(fx.dbPath, 'not a database at all, just bytes'.repeat(200)); }],
-    ['empty', (fx: Fixture) => { rmSync(fx.dbPath); writeFileSync(fx.dbPath, ''); }],
   ] as const) {
     it(`refuses and deletes nothing when qlb.db is ${label}`, async () => {
       const fx = fixture();
@@ -295,16 +312,69 @@ describe('qlb backups prune', () => {
     });
   }
 
-  it('keeps every snapshot older than qlb.db, as after the database was lost and recreated', async () => {
-    const fx = fixture(false);
-    const all = Array.from({ length: 12 }, (_, i) => snapshotBeforeToday(fx.dir, releaseName(i), 51 - i));
-    openStore(fx.dbPath).close();
+  for (const [label, replace] of [
+    ['lost and created again', (fx: Fixture) => { liveFiles(fx.dbPath); openStore(fx.dbPath).close(); }],
+    ['emptied in place and set up again', (fx: Fixture) => {
+      for (const suffix of ['-wal', '-shm']) rmSync(`${fx.dbPath}${suffix}`, { force: true });
+      truncateSync(fx.dbPath, 0);
+      openStore(fx.dbPath).close();
+    }],
+  ] as const) {
+    it(`keeps every snapshot the live qlb.db does not contain, as after qlb.db was ${label}`, async () => {
+      const fx = fixture();
+      const all = Array.from({ length: 12 }, (_, i) => snapshot(fx.dir, releaseName(i), 51 - i));
+      replace(fx);
+      recordHistory(fx.dbPath, 2);
 
+      const { code, json } = await prune(fx);
+
+      assert.equal(code, 0);
+      assert.deepEqual(json.pruned, []);
+      assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'not-in-live-db');
+    });
+  }
+
+  it('keeps a snapshot newer than an older copy that was restored over qlb.db', async () => {
+    const fx = fixture();
+    const restored = snapshot(fx.dir, releaseName(0), 60);
+    recordHistory(fx.dbPath, 2);
+    const rekeyed = snapshot(fx.dir, migrateName(0), 50);
+    liveFiles(fx.dbPath);
+    copyFileSync(join(fx.dir, restored), fx.dbPath);
+    recordHistory(fx.dbPath, 3);
+    Array.from({ length: 10 }, (_, i) => snapshot(fx.dir, migrateName(1 + i), 40 - i));
+
+    const { json } = await prune(fx);
+
+    assert.deepEqual(json.pruned, []);
+    assert.equal(json.kept.find((group) => group.name === rekeyed)?.reason, 'not-in-live-db');
+  });
+
+  it('keeps a snapshot it cannot read', async () => {
+    const fx = fixture();
+    const all = Array.from({ length: 12 }, (_, i) => snapshot(fx.dir, releaseName(i), 51 - i));
+    writeFileSync(join(fx.dir, all[0]), 'not a database at all, just bytes'.repeat(200));
+    age(join(fx.dir, all[0]), 51);
+
+    const { json } = await prune(fx);
+
+    assert.deepEqual(json.pruned.map((group) => group.name), [all[1]]);
+    assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'not-in-live-db');
+  });
+
+  it('keeps a snapshot that holds no history to compare, and an empty qlb.db proves nothing', async () => {
+    const fx = fixture();
+    exec('DELETE FROM health_log', fx.dbPath);
+    const all = Array.from({ length: 12 }, (_, i) => snapshot(fx.dir, releaseName(i), 51 - i));
+
+    assert.deepEqual((await prune(fx)).json.pruned, []);
+
+    liveFiles(fx.dbPath);
+    writeFileSync(fx.dbPath, '');
     const { code, json } = await prune(fx);
-
     assert.equal(code, 0);
     assert.deepEqual(json.pruned, []);
-    assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'predates-db');
+    assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'not-in-live-db');
   });
 
   it('does not let orphaned -wal or -shm files take the newest slots from real snapshots', async () => {
@@ -390,8 +460,9 @@ describe('qlb release install prunes backups only after a successful install', (
   });
 
   it('keeps every snapshot when the install itself recreated a lost qlb.db', async () => {
-    const fx = fixture(false);
-    Array.from({ length: 12 }, (_, i) => snapshotBeforeToday(fx.dir, releaseName(i), 51 - i));
+    const fx = fixture();
+    Array.from({ length: 12 }, (_, i) => snapshot(fx.dir, releaseName(i), 51 - i, Date.now()));
+    liveFiles(fx.dbPath);
     const before = names(fx.dir);
     const out: string[] = [];
 
@@ -423,7 +494,7 @@ describe('qlb release install prunes backups only after a successful install', (
 
 describe('doctor fs:backups', () => {
   function bigSnapshot(dir: string, name: string, days: number): void {
-    const path = file(join(dir, name), days);
+    const path = join(dir, snapshot(dir, name, days));
     truncateSync(path, 8 * 1024 * 1024);
     age(path, days);
   }
@@ -437,7 +508,7 @@ describe('doctor fs:backups', () => {
 
     assert.equal(row.name, 'fs:backups');
     assert.equal(row.level, 'PASS');
-    assert.match(row.message, /37 files, 592 B/);
+    assert.match(row.message, /^37 files, /);
     assert.match(row.message, /qlb backups prune would remove 6 files/);
   });
 
@@ -448,7 +519,7 @@ describe('doctor fs:backups', () => {
     const row = backupsCheck(fx.dbPath, NOW);
 
     assert.equal(row.level, 'WARN');
-    assert.match(row.message, /18 files, 144\.0 MiB/);
+    assert.match(row.message, /54 files, 144\.0 MiB/);
     assert.match(row.message, /run qlb backups prune/);
   });
 
