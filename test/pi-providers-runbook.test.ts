@@ -515,7 +515,7 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
       assert.doesNotMatch(line, /\\$/, `no line continuations: ${line}`);
       assert.doesNotMatch(line, /\bdate\b.*%N/, line);
       assert.doesNotMatch(line, /(^|[;&|(]\s*)ps\s/, `no ps listing: ${line}`);
-      assert.doesNotMatch(line, /\bpgrep\s+-\w*[alf]/, `pgrep prints PIDs only: ${line}`);
+      assert.doesNotMatch(line, /\bpgrep\s+-\w*[al]/, `pgrep prints PIDs only: ${line}`);
       assert.doesNotMatch(line, /\bqlb token\b/, line);
       if (/\bsqlite3\b/.test(line)) assert.match(line, /\bsqlite3 -readonly /, line);
       if (/\bsecurity\b/.test(line)) assert.doesNotMatch(line, /\s-[wg]\b/, `never print a Keychain secret: ${line}`);
