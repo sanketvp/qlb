@@ -8,11 +8,13 @@
 // Gate lock order is consume → switch; the switch lock is not reentrant.
 // Never acquire a consume lock while holding the switch lock.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, readdir, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { basename, dirname, join } from 'node:path';
+import { checkedWrites } from './checked-writes';
 import { qlbHomeDir } from './home';
 
 /** Claude Code's `proper-lockfile` stale interval for OAuth-refresh locks. */
@@ -159,16 +161,87 @@ export async function withClaudeConsumeLock<T>(
   }, fn);
 }
 
-/** Briefly serialize slot CAS/adoption with Claude switch operations. */
+export class ClaudeSwitchLockLost extends Error {
+  readonly code = 'claude-switch-lock-lost';
+
+  /** `wrote` is true when this holder had already landed a durable write. */
+  constructor(cause?: unknown, readonly wrote = false) {
+    super('Another QLB process took over the Claude switch lock (switch-anthropic.lock), so this one stopped before its next write.', { cause });
+    this.name = 'ClaudeSwitchLockLost';
+  }
+}
+
+/** Capability valid only during a withClaudeSwitchLock callback. */
+export interface HeldClaudeSwitchLock {
+  /** Throws ClaudeSwitchLockLost unless this process still owns the lock directory it created. */
+  assertHeld(): void;
+}
+
+/**
+ * One switch-lock holding's write fence. `beforeWrite` checks ownership,
+ * remembers the first loss and counts the writes it let through. A holding
+ * with no capability (a test's injected lock) is never refused.
+ */
+export class ClaudeSwitchWriteFence {
+  lost: ClaudeSwitchLockLost | undefined;
+  writes = 0;
+
+  constructor(private readonly held: HeldClaudeSwitchLock | undefined) {}
+
+  readonly beforeWrite = (): void => {
+    if (this.lost) throw this.lost;
+    try {
+      this.held?.assertHeld();
+    } catch (error) {
+      this.lost = error instanceof ClaudeSwitchLockLost ? error : new ClaudeSwitchLockLost(error);
+      throw this.lost;
+    }
+    this.writes += 1;
+  };
+
+  wrap<T extends object>(target: T, writes: readonly (keyof T & string)[]): T {
+    return this.held ? checkedWrites(target, writes, this.beforeWrite) : target;
+  }
+}
+
+const switchLockHolding = new AsyncLocalStorage<HeldClaudeSwitchLock>();
+
+/**
+ * Inside a withClaudeSwitchLock callback, throws ClaudeSwitchLockLost once
+ * another process owns the lock; elsewhere a no-op. For writes that follow a
+ * blocking read inside one call, such as a slot write's Keychain reads.
+ */
+export function assertSwitchLockStillHeld(): void {
+  switchLockHolding.getStore()?.assertHeld();
+}
+
+/**
+ * Serialize slot CAS/adoption with Claude switch operations. The callback must
+ * call `held.assertHeld()` (or a ClaudeSwitchWriteFence) immediately before
+ * each durable write: a holder suspended past the stale interval is reclaimed.
+ */
 export async function withClaudeSwitchLock<T>(
-  fn: () => Promise<T> | T,
+  fn: (held: HeldClaudeSwitchLock) => Promise<T> | T,
   options: ClaudeGateLockOptions = {},
 ): Promise<T> {
   return withProperLockfile(join(gateLockHome(options), '.qlb', 'locks', 'switch-anthropic.lock'), {
     ...options,
     timeoutMs: options.timeoutMs ?? 10_000,
     stalenessMs: options.stalenessMs ?? CREDENTIALS_STALENESS_MS,
-  }, fn);
+    // Opt into an owner token; assertHeld reports the loss to the holder.
+    onCompromised: () => {},
+  }, (proper) => {
+    const held: HeldClaudeSwitchLock = {
+      assertHeld: () => {
+        try {
+          proper.assertNotCompromised();
+        } catch (error) {
+          throw new ClaudeSwitchLockLost(error);
+        }
+      },
+    };
+    return switchLockHolding.run(held, () => fn(held));
+  });
 }
 
 /** Options for QLB's lock around a live Codex auth.json attribution/publish flow. */
@@ -349,8 +422,11 @@ async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise
  * Known upstream-shared limitations:
  * - Native Claude Code's `proper-lockfile` does not consult the takeover sidecar
  *   (`claude_locks.py:94-125`).
- * - A holder that loses its lease still touches and releases by pathname
- *   (`claude_locks.py:174-195`).
+ * - A holder that loses its lease still touches by pathname (`claude_locks.py:174-179`).
+ *   It releases only the directory it created: same dev:ino, and its owner token
+ *   when it wrote one. Claude Code's own lock paths get no token, because
+ *   proper-lockfile cannot remove a non-empty directory, so Linux inode reuse
+ *   can still fool their release.
  * - Stale-sidecar reclaim is check-then-delete, so a crashed holder plus three or more contenders
  *   in the same instant can let one contender remove a fresh sidecar (`claude_locks.py:100-123`).
  *
@@ -432,24 +508,24 @@ export async function withProperLockfile<T>(
     }
     return compromised;
   };
+  // Still the directory this holder created: the same dev:ino and, because Linux
+  // may immediately recycle a removed directory's dev/ino pair, its owner token
+  // and no other opt-in owner's token when it wrote one.
+  const ownsLockDir = (): boolean => {
+    try {
+      if (!sameLockIdentity(acquiredIdentity, lockIdentity(lockDir))) return false;
+      if (!acquiredOwnerToken) return true;
+      const entries = readdirSync(lockDir);
+      return entries.includes(acquiredOwnerToken)
+        && !entries.some((entry) => QLB_OWNER_TOKEN.test(entry) && entry !== acquiredOwnerToken);
+    } catch {
+      return false;
+    }
+  };
   const held: HeldProperLockfile = {
     assertNotCompromised: () => {
       if (compromised) throw compromised;
-      try {
-        if (!sameLockIdentity(acquiredIdentity, lockIdentity(lockDir))) throw markCompromised();
-        // Linux may immediately recycle a removed directory's dev/ino pair.
-        // A missing token or any other opt-in owner's token is compromised.
-        if (acquiredOwnerToken) {
-          const entries = readdirSync(lockDir);
-          if (!entries.includes(acquiredOwnerToken) ||
-            entries.some((entry) => QLB_OWNER_TOKEN.test(entry) && entry !== acquiredOwnerToken)) {
-            throw markCompromised();
-          }
-        }
-      } catch (error) {
-        if (error instanceof ProperLockfileCompromised) throw error;
-        throw markCompromised();
-      }
+      if (!ownsLockDir()) throw markCompromised();
     },
   };
 
@@ -468,15 +544,14 @@ export async function withProperLockfile<T>(
     return await fn(held);
   } finally {
     clearInterval(timer);
-    // Like claude_locks.py:186-195, wait for the toucher then release by pathname.
     await touchInFlight;
-    // Existing Claude-compatible callers retain upstream pathname release. QLB
-    // callers that opt into onCompromised must never remove a successor's lock.
-    if (options.onCompromised) {
-      try { held.assertNotCompromised(); } catch { /* a successor owns this path */ }
-      if (!compromised) await releaseHeldLock(lockDir, acquiredOwnerToken);
+    // Release only the directory this holder created, even after a failed
+    // touch stopped its writes; a successor's stays.
+    if (ownsLockDir()) {
+      await releaseHeldLock(lockDir, acquiredOwnerToken);
     } else {
-      await releaseHeldLock(lockDir);
+      markCompromised();
+      console.warn(`Lock ${lockDir} was removed or taken over while held; left it in place`);
     }
   }
 }

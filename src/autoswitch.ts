@@ -131,7 +131,7 @@ type Trigger = 'proactive' | 'at-limit' | 'failover' | 'consume-first';
 
 const IDLE_HOLD_MAX_MS = 30 * 60 * 1000;
 const RECOVERY_HYSTERESIS_MS = 5 * 60 * 1000;
-const RECOVERY_HORIZON_MS = 4 * 60 * 60 * 1000;
+export const RECOVERY_HORIZON_MS = 4 * 60 * 60 * 1000;
 const HORIZON_HEADROOM_RATIO = 2;
 const SPENT_HEADROOM_PCT = 3;
 

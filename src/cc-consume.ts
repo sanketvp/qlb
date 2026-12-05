@@ -19,8 +19,8 @@ import {
   serializeCredentialBlob,
   type HttpRequestDescription,
 } from './anthropic-oauth';
-import { CLAUDE_LOCKED_POST_TIMEOUT_MS, withClaudeConsumeLock, withClaudeSwitchLock } from './cc-locks';
-import { ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ReadClaudeSlot } from './cc-slots';
+import { CLAUDE_LOCKED_POST_TIMEOUT_MS, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, withClaudeConsumeLock, withClaudeSwitchLock, type HeldClaudeSwitchLock } from './cc-locks';
+import { CLAUDE_SLOT_WRITES, ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ClaudeSpendStart, type ReadClaudeSlot } from './cc-slots';
 import { isCredentialNotFound } from './credential-backends';
 
 export interface RefreshHttpResponse {
@@ -53,6 +53,12 @@ export interface ConsumeGateResult {
 }
 
 type GateLock = <T>(fn: () => Promise<T>) => Promise<T>;
+type SwitchGateLock = <T>(fn: (held?: HeldClaudeSwitchLock) => Promise<T>) => Promise<T>;
+
+/** Slot writes made under the switch lock stop once another process owns it. */
+function fencedSlots(slots: ClaudeSlots, held: HeldClaudeSwitchLock | undefined): ClaudeSlots {
+  return new ClaudeSwitchWriteFence(held).wrap(slots, CLAUDE_SLOT_WRITES);
+}
 
 export interface ConsumeGateDeps {
   slots: ClaudeSlots;
@@ -61,7 +67,7 @@ export interface ConsumeGateDeps {
   /** Clock is injected so expiry and stash IDs are deterministic in tests. */
   now: () => number;
   withConsumeLock?: GateLock;
-  withSwitchLock?: GateLock;
+  withSwitchLock?: SwitchGateLock;
   /** A testable, collision-free stash identifier supplied by a host when needed. */
   stashTimestamp?: () => string;
   warn?: (message: string) => void;
@@ -106,7 +112,7 @@ async function strikeIfDead(deps: ConsumeGateDeps, accountId: string, result: Co
   const strike: ClaudeSlotStrike = { reason: result.deadReason ?? 'invalid_grant', struckFp: result.consumedFp, ts: deps.now() };
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
   try {
-    await switchLock(() => strikeRejectedLineage(deps.slots, accountId, strike,
+    await switchLock((held) => strikeRejectedLineage(fencedSlots(deps.slots, held), accountId, strike,
       async () => (await deps.slots.readSlot(accountId, { fresh: true })).credential));
   } catch {
     warnSafely(deps, `Claude slot ${accountId} could not be marked dead; log in to that account again and run qlb claude add --replace ${accountId}`);
@@ -124,7 +130,12 @@ export function defaultStashTimestamp(now: number): string {
  * then locked CAS/persist (or S36 stash). As in N8, only a *changed and
  * non-expired* access token skips the POST.
  */
-async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotInput): Promise<ConsumeGateResult> {
+async function spendClaudeSlot(
+  deps: ConsumeGateDeps,
+  input: ConsumeClaudeSlotInput,
+  /** The stash rescue holds the switch lock across the whole spend and passes its fenced slots for the spend hold. */
+  spendSlots: ClaudeSlots = deps.slots,
+): Promise<ConsumeGateResult> {
   const now = deps.now;
   const consumeLock = deps.withConsumeLock ?? ((fn) => withClaudeConsumeLock(input.accountId, fn));
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
@@ -136,9 +147,9 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
     return await consumeLock(async () => {
       let reread: ReadClaudeSlot;
       try {
-        const preAdopt = await switchLock(async () => {
+        const preAdopt = await switchLock(async (held) => {
           try {
-            await deps.slots.adoptStashedSuccessor(input.accountId);
+            await fencedSlots(deps.slots, held).adoptStashedSuccessor(input.accountId);
             return null;
           } catch (error) {
             if (error instanceof Error && /unclaimed credential unavailable/.test(error.message)) return 'stash-unreadable' as const;
@@ -178,7 +189,11 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
         warn(`Claude refresh not sent for account ${input.accountId}: the Keychain helper cannot store its successor`);
         return { kind: 'transient', consumedFp };
       }
-      const spend = await deps.slots.beginSpend(input.accountId, consumedFp, now());
+      let spend: ClaudeSpendStart;
+      try { spend = await spendSlots.beginSpend(input.accountId, consumedFp, now()); } catch (error) {
+        if (error instanceof ClaudeSwitchLockLost) return { kind: 'transient', consumedFp };
+        throw error;
+      }
       if (spend.kind === 'rejected') return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
       if (spend.kind !== 'recorded') {
         warn(spendHoldWarning(input.accountId, spend));
@@ -249,7 +264,9 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
       };
 
       try {
-        return await switchLock(async () => {
+        // stash() above writes through the unfenced slots: it holds the issued successor's only copy.
+        return await switchLock(async (held) => {
+          const slots = fencedSlots(deps.slots, held);
           let current: ReadClaudeSlot;
           try { current = await deps.slots.readSlot(input.accountId, { fresh: true }); } catch (error) {
             return isCredentialNotFound(error) ? stash('consume-gate-slot-removed') : stash('consume-gate-store-unreadable');
@@ -262,7 +279,7 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
               const successor = refreshedCredential(current.credential, classified, issuedAt);
               if (!successor) return stash('consume-gate-persist-failed');
               try {
-                await deps.slots.writeSlot(input.accountId, successor, { cause: 'post', evidence: 'post' });
+                await slots.writeSlot(input.accountId, successor, { cause: 'post', evidence: 'post' });
                 return { kind: 'refreshed', credential: successor, consumedFp };
               } catch {
                 return stash('consume-gate-persist-failed', successor);
@@ -275,7 +292,7 @@ async function spendClaudeSlot(deps: ConsumeGateDeps, input: ConsumeClaudeSlotIn
             return { kind: 'current', credential: current.credential, consumedFp, stashed: true };
           }
           try {
-            await deps.slots.writeSlot(input.accountId, issued, { cause: 'post', evidence: 'post' });
+            await slots.writeSlot(input.accountId, issued, { cause: 'post', evidence: 'post' });
             return { kind: 'refreshed', credential: issued, consumedFp };
           } catch {
             return stash('consume-gate-persist-failed');
@@ -318,11 +335,12 @@ export async function consumeClaudeSlotOrStash(
   const switchLock = deps.withSwitchLock ?? ((fn) => withClaudeSwitchLock(fn));
   const alreadyHeld: GateLock = (fn) => fn();
   const rejectedLineages = new Set<string>();
-  const spendWhile = (loginUnchanged: () => Promise<boolean>, adopt?: () => Promise<void>): Promise<ConsumeGateResult> =>
-    consumeLock(() => switchLock(() => deps.withCredentialLocks(async () => {
+  const spendWhile = (loginUnchanged: () => Promise<boolean>, adopt?: (slots: ClaudeSlots) => Promise<void>): Promise<ConsumeGateResult> =>
+    consumeLock(() => switchLock((held) => deps.withCredentialLocks(async () => {
       if (!await loginUnchanged()) return { kind: 'busy' };
-      await adopt?.();
-      return spendClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: alreadyHeld }, {
+      const slots = fencedSlots(deps.slots, held);
+      await adopt?.(slots);
+      return spendClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: (fn) => fn(held) }, {
         ...input,
         postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
         beforePost: async (credential, consumedFp) => {
@@ -330,7 +348,7 @@ export async function consumeClaudeSlotOrStash(
           if (deps.loginExpired(credential)) return { kind: 'login-expired', consumedFp };
           return await loginUnchanged() ? null : { kind: 'busy', consumedFp };
         },
-      });
+      }, slots);
     })));
   try {
     let result = await spendClaudeSlot(deps, {
@@ -354,7 +372,7 @@ export async function consumeClaudeSlotOrStash(
       const adoption = await deps.stashAdoption(stash.credential);
       if (adoption.kind === 'needs-owner') return strikeIfDead(deps, input.accountId, result);
       if (adoption.kind !== 'now') return { kind: 'busy' };
-      result = await spendWhile(adoption.loginUnchanged, () => deps.slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp));
+      result = await spendWhile(adoption.loginUnchanged, (slots) => slots.adoptIdentityStash(stash.stashId, input.accountId, deadFp));
     }
   } catch (error) {
     const unreadable = error instanceof Error && /unclaimed credential unavailable/.test(error.message);

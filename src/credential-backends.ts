@@ -59,6 +59,9 @@ export interface CredentialBackend {
   assertHelperUsable?(): void;
 }
 
+/** The CredentialBackend methods that write. */
+export const CREDENTIAL_BACKEND_WRITES = ['set', 'delete', 'setSync', 'deleteSync'] as const satisfies readonly (keyof CredentialBackend)[];
+
 export type CredentialBackendKind =
   | 'macos-keychain'
   | 'linux-libsecret'

@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { ClaudeSwitchLockLost } from '../cc-locks';
 import { ClaudeSlots, isReadableUnclaimedStashId, SqliteClaudeSlotRepository, type DiscardUnclaimedProof } from '../cc-slots';
 import { qlbHomeDir } from '../home';
 import { platformKeychain } from '../keychain';
@@ -51,6 +52,10 @@ export async function runClaudeDiscardUnclaimedCommand(
     ctx.stdout(`discarded unclaimed Claude stash ${stashId}: ${PROOF_TEXT[proof]}`);
     return 0;
   } catch (error) {
+    if (error instanceof ClaudeSwitchLockLost && error.wrote) {
+      ctx.stderr(`qlb claude discard-unclaimed: ${error.message} Run the same command again to finish the discard.`);
+      return 1;
+    }
     ctx.stderr(`qlb claude discard-unclaimed: ${error instanceof Error ? error.message : 'failed'}`);
     return 3;
   }

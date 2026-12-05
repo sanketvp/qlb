@@ -59,6 +59,9 @@ function parsedDocument(refresh?: string) {
   return parsed.doc;
 }
 
+/** A slot head sharing no refresh token with any stash here, so Q32 ordering never filters these lineage tests. */
+const otherHead = parsedDocument('slot-head');
+
 function parsedDocumentWithAccountIds(tokensAccountId: string | undefined, claimAccountId: string | undefined) {
   const claims: Record<string, string> = { chatgpt_user_id: 'fixture-user' };
   if (claimAccountId !== undefined) claims.chatgpt_account_id = claimAccountId;
@@ -545,7 +548,7 @@ describe('Codex slots and import-active', () => {
       const { stashId } = await slots.ensureUnclaimedStash(doc, 1);
       const slotId = planImportActiveCodex(doc).slotId!;
 
-      assert.equal(await slots.findStashedSuccessor(slotId, codexFingerprint(doc)), null);
+      assert.equal(await slots.findStashedSuccessor(slotId, codexFingerprint(doc), doc), null);
       const read = await slots.readUnclaimedDurable(stashId);
       assert.equal(read.fingerprint, codexFingerprint(doc), 'the safety stash is kept');
     } finally {
@@ -554,12 +557,13 @@ describe('Codex slots and import-active', () => {
     }
   });
 
-  it('a stashed successor whose refresh token was not rotated is still adopted', async () => {
+  it('a stashed successor whose refresh token was not rotated is still adopted when it is newer', async () => {
     const h = fixture();
     try {
       const stashDir = join(h.home, 'stash');
       const slots = new CodexSlots({ keychain: h.keychain, stashDir });
       const predecessor = parsedDocument('unrotated-refresh');
+      predecessor.last_refresh = '2026-10-29T00:00:00.000Z';
       const successor = parsedDocument('unrotated-refresh');
       successor.last_refresh = '2026-10-30T00:00:00.000Z';
       const consumedFp = codexFingerprint(predecessor);
@@ -567,7 +571,7 @@ describe('Codex slots and import-active', () => {
       const slotId = planImportActiveCodex(predecessor).slotId!;
       await slots.stashUnclaimedDurably('unrotated-successor', successor, consumedFp, slotId);
 
-      const found = await slots.findStashedSuccessor(slotId, consumedFp);
+      const found = await slots.findStashedSuccessor(slotId, consumedFp, predecessor);
       assert.equal(found?.stashId, 'unrotated-successor');
       assert.equal(found?.document.last_refresh, '2026-10-30T00:00:00.000Z');
     } finally {
@@ -690,7 +694,7 @@ describe('Codex slots and import-active', () => {
       await bodyReady;
 
       // findStashedSuccessor is the consume-path operation that skips its POST.
-      const found = await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')));
+      const found = await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')), parsedDocument('predecessor'));
       assert.equal(found?.document.tokens.refresh_token, 'emergency-successor');
       continueIndex();
       await write;
@@ -718,7 +722,7 @@ describe('Codex slots and import-active', () => {
       await bodyReady;
 
       const recovered = await new CodexSlots({ keychain: h.keychain, stashDir: join(h.home, 'stash') })
-        .findStashedSuccessor(accountId, predecessor);
+        .findStashedSuccessor(accountId, predecessor, otherHead);
       assert.equal(recovered?.document.tokens.refresh_token, 'emergency-successor');
       continueIndex();
       await interruptedOwner;
@@ -745,7 +749,7 @@ describe('Codex slots and import-active', () => {
       });
       const owner = slots.stashSuccessorEmergency(accountId, parsedDocument('emergency-successor'), predecessor, 1);
       await bodyReady;
-      const adopted = await slots.findStashedSuccessor(accountId, predecessor);
+      const adopted = await slots.findStashedSuccessor(accountId, predecessor, otherHead);
       assert.ok(adopted);
       continueIndex();
       await owner;
@@ -768,7 +772,7 @@ describe('Codex slots and import-active', () => {
       );
       rmSync(join(stashDir, `${stashId}.json`));
 
-      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor'))), null);
+      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')), parsedDocument('predecessor')), null);
       assert.equal(existsSync(join(stashDir, 'index', 'openai-codex', `${stashId}.json`)), true);
     } finally {
       h.store.close();
@@ -805,7 +809,7 @@ describe('Codex slots and import-active', () => {
 
       const slots = new CodexSlots({ keychain: h.keychain, stashDir });
       await assert.rejects(
-        slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor'))),
+        slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')), parsedDocument('predecessor')),
         /unclaimed credential unavailable/,
       );
       assert.equal(existsSync(orphan), true);
@@ -825,7 +829,7 @@ describe('Codex slots and import-active', () => {
       writeFileSync(join(stashDir, 'anything-lost-deadbeef.json.tmp'), '{', { mode: 0o600 });
 
       const slots = new CodexSlots({ keychain: h.keychain, stashDir });
-      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor'))), null);
+      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')), parsedDocument('predecessor')), null);
       assert.equal(existsSync(join(stashDir, 'index')), false);
     } finally {
       h.store.close();
@@ -843,7 +847,7 @@ describe('Codex slots and import-active', () => {
       writeFileSync(orphan, '{', { mode: 0o600 });
 
       const slots = new CodexSlots({ keychain: h.keychain, stashDir });
-      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor'))), null);
+      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')), parsedDocument('predecessor')), null);
       assert.equal(existsSync(orphan), true);
       assert.equal(existsSync(join(stashDir, 'index')), false);
     } finally {
@@ -872,7 +876,7 @@ describe('Codex slots and import-active', () => {
       );
       await bodyReady;
 
-      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor'))), null);
+      assert.equal(await slots.findStashedSuccessor(accountId, codexFingerprint(parsedDocument('predecessor')), parsedDocument('predecessor')), null);
       assert.equal(readdirSync(stashDir).filter((name) => name.endsWith('.json')).length, 1);
       assert.equal(existsSync(join(stashDir, 'index')), false);
       continueIndex();
@@ -1152,7 +1156,7 @@ describe('Codex stash file fallback durability', () => {
         if (writer.name === 'a reserved stash') {
           assert.deepEqual(await later.ensureUnclaimedStash(successor, 3), { stashId: 'reserved-stash-unknown', created: false });
         } else {
-          assert.equal((await later.findStashedSuccessor(accountId, successorFp))?.document.tokens.refresh_token, successor.tokens.refresh_token);
+          assert.equal((await later.findStashedSuccessor(accountId, successorFp, otherHead))?.document.tokens.refresh_token, successor.tokens.refresh_token);
         }
         assert.deepEqual(bodyFiles(root).filter((name) => !name.endsWith('.json')), []);
       });
@@ -1211,7 +1215,7 @@ describe('Codex stash file fallback durability', () => {
       let searched: Promise<unknown> | undefined;
       t.mock.method(fsPromises, 'link', async (...args: Parameters<typeof link>) => {
         if (!searched && dirname(String(args[1])) === root) {
-          searched = new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp).catch((error: Error) => error.message);
+          searched = new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp, otherHead).catch((error: Error) => error.message);
           await searched;
         }
         await originalLink(...args);
@@ -1235,7 +1239,7 @@ describe('Codex stash file fallback durability', () => {
         const longAgo = new Date(Date.now() - 5 * 60_000);
         utimesSync(temporary, longAgo, longAgo);
 
-        const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp);
+        const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp, otherHead);
 
         assert.equal(found?.stashId, 'stale-stash');
         assert.deepEqual(bodyFiles(root), ['stale-stash.json']);
@@ -1256,7 +1260,7 @@ describe('Codex stash file fallback durability', () => {
         const temporary = left.replace(`.tmp.${process.pid}.`, `.tmp.${writer.pid}.`);
         renameSync(join(root, left), join(root, temporary));
 
-        await assert.rejects(new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp), /unavailable/);
+        await assert.rejects(new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, successorFp, otherHead), /unavailable/);
 
         assert.equal(readFileSync(join(root, temporary), 'utf8'), body);
         assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.stashId), ['running-stash']);
@@ -1277,7 +1281,7 @@ describe('Codex stash file fallback durability', () => {
         assert.equal(readFileSync(first, 'utf8'), 'first writer');
         assertOnlyUnpublishedBody(root, body, [basename(first)]);
 
-        assert.equal(await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, 'sha256:another-lineage'), null);
+        assert.equal(await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, 'sha256:another-lineage', otherHead), null);
         assertOnlyUnpublishedBody(root, body, [basename(first)]);
       });
     });
@@ -1363,7 +1367,7 @@ describe('Codex stash file fallback durability', () => {
         for (const target of syncTargets) if (target.inodes(home, root).includes(inode)) synced.add(target.name);
       });
 
-      const found = await slots.findStashedSuccessor(accountId, successorFp);
+      const found = await slots.findStashedSuccessor(accountId, successorFp, otherHead);
 
       assert.equal(found?.stashId, 'killed-lost-deadbeef');
       assert.deepEqual([...synced].sort(), syncTargets.map((target) => target.name).sort());
@@ -1445,7 +1449,7 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
       assert.deepEqual(await slots.stashUnclaimedDurably('index-eio', successor, consumedFp, accountId), { stashId: 'index-eio', location: 'file', sync: 'synced' });
       assert.equal(inKeychain(keychain, 'index-eio'), false);
       assert.deepEqual((await listStashes(root, 'openai-codex')).map((entry) => entry.location), ['file']);
-      const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);
+      const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp, otherHead);
       assert.equal(found?.document.tokens.refresh_token, 'successor');
     });
   });
@@ -1457,7 +1461,7 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
       const temporary = join(root, `.${stashId}.tmp.${deadPid()}.0123456789abcdef`);
       writeFileSync(temporary, JSON.stringify({ credential: successor, consumedFp }), { mode: 0o600 });
 
-      assert.equal(await slots.findStashedSuccessor(accountId, consumedFp), null);
+      assert.equal(await slots.findStashedSuccessor(accountId, consumedFp, otherHead), null);
 
       assert.equal(existsSync(join(root, `${stashId}.json`)), false);
       assert.equal(existsSync(temporary), true);
@@ -1502,7 +1506,7 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
       await failIndexDirectorySyncs(t, root);
       t.mock.method(console, 'warn', () => {});
 
-      assert.equal((await slots.findStashedSuccessor(accountId, consumedFp))?.stashId, stashId);
+      assert.equal((await slots.findStashedSuccessor(accountId, consumedFp, otherHead))?.stashId, stashId);
     });
   });
 
@@ -1513,7 +1517,7 @@ describe('a Codex stash whose index fails keeps its successor (SAN-258)', () => 
 
       const { stashId } = await slots.stashSuccessorEmergency(accountId, successor, consumedFp, 1);
       t.mock.restoreAll();
-      const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp);
+      const found = await new CodexSlots({ keychain, stashDir: root }).findStashedSuccessor(accountId, consumedFp, otherHead);
       assert.equal(found?.stashId, stashId);
     });
   });

@@ -22,7 +22,7 @@ import {
   type RequestDescription,
   type CodexAuthDocument as OAuthCodexAuthDocument,
 } from './codex-oauth';
-import { codexFingerprint, codexIdentity, isMalformedCodexSlot, needsRefresh, type CodexAuthDocument } from './codex-auth';
+import { codexFingerprint, codexIdentity, isMalformedCodexSlot, lastRefreshAt, needsRefresh, type CodexAuthDocument } from './codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { isCredentialNotFound } from './credential-backends';
 import type { CodexProcess } from './codex-sessions';
@@ -113,7 +113,7 @@ type SlotStore = Pick<CodexSlots, 'readSlot' | 'writeSlot' | 'stashUnclaimed'> &
   stashUnclaimedDurably?: (stashId: string, document: CodexAuthDocument, consumedFp: string, accountId: string) => Promise<{ stashId: string; sync: StashSync }>;
   /** C6-3's append-only, body-first lock-loss preservation path. */
   stashSuccessorEmergency?: (accountId: string, successor: CodexAuthDocument, consumedFp: string, now: number) => Promise<{ stashId: string }>;
-  findStashedSuccessor?: (accountId: string, consumedFp: string) => Promise<StashedSuccessor | null>;
+  findStashedSuccessor?: (accountId: string, consumedFp: string, current: CodexAuthDocument) => Promise<StashedSuccessor | null>;
   removeStashedSuccessor?: (stashId: string) => Promise<void>;
 };
 
@@ -452,6 +452,25 @@ function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
   } catch {}
 }
 
+/**
+ * SAN-309. A spend row is resolved once a transition from its token committed.
+ * A kept token's row goes when the answer was issued no earlier than the send
+ * the row records (a later send is still unanswered); a rotated token's row
+ * goes once it is neither the slot's token nor the one it replaced. An
+ * unresolved spend, or a row whose send time cannot be read, keeps its row.
+ */
+function pruneResolvedSpends(db: DatabaseSync, accountId: string, successor: CodexAuthDocument, head: string, predecessor: string): void {
+  const answeredAt = lastRefreshAt(successor);
+  if (head === predecessor && answeredAt !== null) {
+    db.prepare(`DELETE FROM config WHERE key = ? AND value <> '' AND value NOT GLOB '*[^0-9]*'
+      AND CAST(value AS INTEGER) <= ?`).run(codexSpendKey(accountId, head), answeredAt);
+  }
+  db.prepare(`DELETE FROM config WHERE key IN (
+    SELECT 'codex.spend.' || account_id || '.' || from_fp FROM lineage_log
+    WHERE provider = ? AND account_id = ? AND cause IN ('post', 'stash-adopt')
+      AND from_fp IS NOT NULL AND to_fp <> from_fp AND from_fp NOT IN (?, ?))`).run(PROVIDER, accountId, head, predecessor);
+}
+
 function refusedUnspent(status: number): boolean {
   return status >= 400 && status < 500 && status !== 421;
 }
@@ -667,6 +686,7 @@ async function persistTransition(
     db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
       VALUES (?, ?, ?, ?, ?, ?, ?, 'post')`)
       .run(now, PROVIDER, options.accountId, current.fingerprint, successorFp, cause, options.by ?? 'qlb-cli');
+    pruneResolvedSpends(db, options.accountId, successor, successorFp, current.fingerprint);
     if (c9) {
       const receipt = db.prepare(`INSERT INTO config (key, value) VALUES ('codex.l13.aForcedRefresh', 'ok')
         ON CONFLICT(key) DO NOTHING`).run();
@@ -705,7 +725,7 @@ async function persistTransition(
 async function adoptSuccessor(options: CodexConsumeOptions, current: CurrentSlot, now: number): Promise<CodexConsumeResult | null> {
   if (!options.slots.findStashedSuccessor) return null;
   let stashed: StashedSuccessor | null;
-  try { stashed = await options.slots.findStashedSuccessor(options.accountId, current.fingerprint); } catch { return { status: 'transient' }; }
+  try { stashed = await options.slots.findStashedSuccessor(options.accountId, current.fingerprint, current.document); } catch { return { status: 'transient' }; }
   if (!stashed) return null;
   const persisted = await persistTransition(options, current, stashed.document, now, 'stash-adopt', false, true);
   if (persisted !== 'committed') return { status: 'stashed', document: stashed.document, stashId: stashed.stashId };

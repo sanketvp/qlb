@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { config, resolveCodexAuthPath } from '../config';
 import { readCodexAuthStable, type CodexAuthDocument } from '../codex-auth';
 import { fetchWithinOrigin } from '../credentialed-fetch';
-import { buildUsageRequest, parseUsage, type UsageParseResult, type UsageWindow } from '../codex-oauth';
+import { buildUsageRequest, parseUsage, usageWindowMatches, type UsageParseResult, type UsageWindow, type UsageWindowMatch } from '../codex-oauth';
 import type { CodexUsageDiagnosticAttempt } from '../codex-usage-diagnostic-shared';
+import { describeResponseShape, type ResponseShape } from './codex-usage-evidence';
 
 export const CODEX_USAGE_WHAM_URL = 'https://chatgpt.com/backend-api/wham/usage';
 export const CODEX_USAGE_FALLBACK_URL = 'https://chatgpt.com/backend-api/api/codex/usage';
@@ -27,6 +28,16 @@ export interface CodexUsageProbeResult {
   retryAfterS?: number;
   /** Redacted finite metadata for the explicitly authorized refresh path. */
   diagnostic?: CodexUsageDiagnosticAttempt;
+  /** Present only when the probe ran with `evidence: true`: one entry per HTTP request, in order. */
+  evidence?: CodexUsageEvidenceAttempt[];
+}
+
+export interface CodexUsageEvidenceAttempt {
+  endpoint: 'wham' | 'codex-api';
+  httpStatus: number | null;
+  shape: ResponseShape;
+  /** The gauges this response parsed to, each with its root; empty unless the status was 2xx. */
+  matches: UsageWindowMatch[];
 }
 
 export interface RolloutSnapshot {
@@ -43,12 +54,15 @@ export interface CodexUsageProbeDeps {
   fetchFn?: FetchFn;
   /** Returns active-account snapshots ordered newest first. */
   readRollout?: (activeAccountId: string) => Promise<RolloutSnapshot[]>;
+  /** Records a value-free shape of each HTTP response for `usage probe --evidence`. */
+  evidence?: boolean;
 }
 
 interface Attempt {
   status: number | null;
   keys: string[];
   parsed: UsageParseResult | undefined;
+  evidence?: CodexUsageEvidenceAttempt;
 }
 
 function objectKeys(bodyText: string): string[] {
@@ -118,7 +132,9 @@ async function attemptUsage(
   accessToken: string,
   activeAccountId: string,
   fetchFn: FetchFn,
+  evidence: boolean,
 ): Promise<Attempt> {
+  const endpoint = url === CODEX_USAGE_WHAM_URL ? 'wham' : 'codex-api';
   try {
     const request = buildUsageRequest(accessToken, activeAccountId);
     const response = await fetchWithinOrigin(fetchFn, {
@@ -128,10 +144,20 @@ async function attemptUsage(
       signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS),
     });
     const body = await response.text();
-    return { status: response.status, keys: objectKeys(body), parsed: parseUsage(response.status, body, response.headers) };
+    const parsed = parseUsage(response.status, body, response.headers);
+    return {
+      status: response.status, keys: objectKeys(body), parsed,
+      ...(evidence ? { evidence: {
+        endpoint, httpStatus: response.status, shape: describeResponseShape(body),
+        matches: isUsable(parsed) ? usageWindowMatches(JSON.parse(body)) : [],
+      } } : {}),
+    };
   } catch {
     // Network errors are intentionally summarized as no status/keys; never surface request details.
-    return { status: null, keys: [], parsed: undefined };
+    return {
+      status: null, keys: [], parsed: undefined,
+      ...(evidence ? { evidence: { endpoint, httpStatus: null, shape: 'no-response' as const, matches: [] } } : {}),
+    };
   }
 }
 
@@ -286,17 +312,20 @@ export async function probeCodexUsage(deps: CodexUsageProbeDeps = {}): Promise<C
   }
 
   const fetchFn = deps.fetchFn ?? fetch;
-  const wham = await attemptUsage(CODEX_USAGE_WHAM_URL, auth.tokens.access_token, activeAccountId, fetchFn);
-  if (isUsable(wham.parsed)) return { status: wham.status, source: 'wham', keys: wham.keys, windows: wham.parsed, diagnostic: diagnosticFor(wham, 'wham', false) };
+  const evidence = deps.evidence === true;
+  const wham = await attemptUsage(CODEX_USAGE_WHAM_URL, auth.tokens.access_token, activeAccountId, fetchFn, evidence);
+  const evidenceOf = (...attempts: Attempt[]) => (evidence ? { evidence: attempts.flatMap((attempt) => attempt.evidence ?? []) } : {});
+  if (isUsable(wham.parsed)) return { status: wham.status, source: 'wham', keys: wham.keys, windows: wham.parsed, diagnostic: diagnosticFor(wham, 'wham', false), ...evidenceOf(wham) };
 
   let last = wham;
   if (wham.status === 404 || wham.status === 410 || isUnparseable(wham.parsed)) {
-    const fallback = await attemptUsage(CODEX_USAGE_FALLBACK_URL, auth.tokens.access_token, activeAccountId, fetchFn);
+    const fallback = await attemptUsage(CODEX_USAGE_FALLBACK_URL, auth.tokens.access_token, activeAccountId, fetchFn, evidence);
     if (isUsable(fallback.parsed)) {
-      return { status: fallback.status, source: 'codex-api', keys: fallback.keys, windows: fallback.parsed, diagnostic: diagnosticFor(fallback, 'codex-api', true) };
+      return { status: fallback.status, source: 'codex-api', keys: fallback.keys, windows: fallback.parsed, diagnostic: diagnosticFor(fallback, 'codex-api', true), ...evidenceOf(wham, fallback) };
     }
     last = fallback;
   }
+  const attempted = evidenceOf(...(last === wham ? [wham] : [wham, last]));
 
   const rollouts = await (deps.readRollout ?? ((id: string) => readRolloutSnapshots(authPath, id)))(activeAccountId);
   for (const snapshot of rollouts) {
@@ -304,11 +333,11 @@ export async function probeCodexUsage(deps: CodexUsageProbeDeps = {}): Promise<C
     const windows = rolloutWindows(snapshot);
     if (windows) {
       const retryAfter = retryAfterS(last);
-      return { status: last.status, source: 'codex-rollout', keys: ['rate_limits'], windows, diagnostic: diagnosticFor(last, last === wham ? 'wham' : 'codex-api', last !== wham), ...(retryAfter === undefined ? {} : { retryAfterS: retryAfter }) };
+      return { status: last.status, source: 'codex-rollout', keys: ['rate_limits'], windows, diagnostic: diagnosticFor(last, last === wham ? 'wham' : 'codex-api', last !== wham), ...(retryAfter === undefined ? {} : { retryAfterS: retryAfter }), ...attempted };
     }
   }
   const retryAfter = retryAfterS(last);
-  return { status: last.status, source: 'unknown', keys: last.keys, diagnostic: diagnosticFor(last, last === wham ? 'wham' : 'codex-api', last !== wham), ...(retryAfter === undefined ? {} : { retryAfterS: retryAfter }) };
+  return { status: last.status, source: 'unknown', keys: last.keys, diagnostic: diagnosticFor(last, last === wham ? 'wham' : 'codex-api', last !== wham), ...(retryAfter === undefined ? {} : { retryAfterS: retryAfter }), ...attempted };
 }
 
 /** Registry-loaded usage adapter entry point used by later provider bindings. */

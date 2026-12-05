@@ -28,7 +28,7 @@ import {
   writeLiveClaudeCredentials,
   type ClaudeCredentialsOptions,
 } from './cc-credentials';
-import { ClaudeCodeLockTimeout, ProperLockfileCompromised, assertClaudeConfigLockHeld, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock, type HeldClaudeConfigLock, type HeldClaudeCredentialLocks } from './cc-locks';
+import { ClaudeCodeLockTimeout, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, ProperLockfileCompromised, assertClaudeConfigLockHeld, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock, type HeldClaudeConfigLock, type HeldClaudeCredentialLocks } from './cc-locks';
 import { claudePaths } from './cc-paths';
 import { consumeClaudeSlot, defaultStashTimestamp, type ConsumeGateDeps } from './cc-consume';
 import {
@@ -49,8 +49,8 @@ import {
   type ClaudeSwitchJournalOptions,
 } from './cc-switch-journal';
 import { resolveCswapCheck } from './cc-resync';
-import { ClaudeSlots, sameTokenCopyIsNewer, type ClaudeSlot } from './cc-slots';
-import { isCredentialNotFound, isSecurityTimeout } from './credential-backends';
+import { CLAUDE_SLOT_WRITES, ClaudeSlots, sameTokenCopyIsNewer, type ClaudeSlot } from './cc-slots';
+import { CREDENTIAL_BACKEND_WRITES, isCredentialNotFound, isSecurityTimeout } from './credential-backends';
 import type { CswapProcess } from './cswap-processes';
 import { atomicWriteText } from './fsutil';
 import { injectionDetail } from './fault-injection';
@@ -100,6 +100,7 @@ export interface ClaudeSwitchDeps {
   journalOps?: {
     /** Rollback-reader seam; production re-reads the on-disk journal. */
     read?: typeof readClaudeSwitchJournal;
+    create?: typeof createClaudeSwitchJournal;
     update: typeof updateClaudeSwitchJournal;
     remove: typeof deleteClaudeSwitchJournal;
   };
@@ -195,6 +196,40 @@ function targetReadFailure(deps: ClaudeSwitchDeps, accountId: string, error: unk
 type SlotRead = { readable: true; credential: string | null } | { readable: false };
 async function readSlotState(deps: ClaudeSwitchDeps, accountId: string): Promise<SlotRead> {
   try { return { readable: true, credential: (await deps.slots.readSlot(accountId, { fresh: true })).credential }; } catch (error) { return isCredentialNotFound(error) ? { readable: true, credential: null } : { readable: false }; }
+}
+
+const SWITCH_STORE_WRITES = ['setActiveLogin', 'recordSwitch', 'recordRelogin', 'commitClaudeSwitch', 'recordClaudeSwitchRefusal'] as const;
+
+type FencedClaudeSwitchDeps = ClaudeSwitchDeps & {
+  journalOps: Required<Pick<NonNullable<ClaudeSwitchDeps['journalOps']>, 'create' | 'update' | 'remove'>> & Pick<NonNullable<ClaudeSwitchDeps['journalOps']>, 'read'>;
+};
+
+/**
+ * The deps a switch or its recovery uses while holding the switch lock: every
+ * store, slot, Keychain, config/credentials-file and journal write first
+ * passes the fence, so a holder that lost the lock stops before its next write.
+ */
+export function fenceClaudeSwitchDeps(deps: ClaudeSwitchDeps, fence: ClaudeSwitchWriteFence): FencedClaudeSwitchDeps {
+  const checked = <A extends unknown[], R>(write: (...args: A) => R) => (...args: A): R => {
+    fence.beforeWrite();
+    return write(...args);
+  };
+  return {
+    ...deps,
+    store: fence.wrap(deps.store, SWITCH_STORE_WRITES),
+    slots: fence.wrap(deps.slots, CLAUDE_SLOT_WRITES),
+    live: {
+      ...deps.live,
+      backend: fence.wrap(deps.live.backend, CREDENTIAL_BACKEND_WRITES),
+      writeText: checked(deps.live.writeText ?? ((path: string, text: string) => { atomicWriteText(path, text, { mode: 0o600 }); })),
+    },
+    journalOps: {
+      read: deps.journalOps?.read,
+      create: checked(deps.journalOps?.create ?? createClaudeSwitchJournal),
+      update: checked(deps.journalOps?.update ?? updateClaudeSwitchJournal),
+      remove: checked(deps.journalOps?.remove ?? deleteClaudeSwitchJournal),
+    },
+  };
 }
 
 /** Build the lock-free, network-permitted Phase-A snapshot. */
@@ -303,6 +338,7 @@ function isCrash(error: unknown): error is CrashSignal { return error instanceof
 export function classifySwitchError(error: unknown): string {
   if (isSecurityTimeout(error)) return 'keychain-timeout';
   if (error instanceof ClaudeCodeLockTimeout || error instanceof ProperLockfileCompromised) return 'lock-timeout';
+  if (error instanceof ClaudeSwitchLockLost) return 'lock-lost';
   if (error instanceof ClaudeConfigFileError) return 'config-write-failed';
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (message.includes('sqlite') || message.includes('database')) return 'sqlite-error';
@@ -333,6 +369,19 @@ function failed(deps: ClaudeSwitchDeps, input: SwitchClaudeInput, attempt: strin
     });
   } catch { warn(deps, 'could not record failed Claude switch'); }
   return result;
+}
+
+/** A switch whose lock another process took over: exit 3 when nothing was written, otherwise exit 1. */
+function switchLockLost(deps: ClaudeSwitchDeps, input: SwitchClaudeInput, attempt: string, writes: number, state: NonNullable<ClaudeSwitchResult['steps']>, options: ClaudeSwitchJournalOptions): ClaudeSwitchResult {
+  const from = activeAccount(deps);
+  if (writes === 0) {
+    warn(deps, 'another QLB process took over the Claude switch lock before this switch wrote anything, so nothing changed; run the switch again');
+    return refusal(deps, input, attempt, from, 'switch-lock-lost');
+  }
+  warn(deps, readClaudeSwitchJournal(options).state === 'absent'
+    ? 'another QLB process took over the Claude switch lock part-way through this switch, so it stopped before its next write; run the switch again'
+    : 'another QLB process took over the Claude switch lock part-way through this switch, so it stopped before its next write and left its journal; the next qlb switch anthropic or agent tick rolls it back');
+  return failed(deps, input, attempt, from, 'switch-lock-lost', 'lock-lost', state);
 }
 
 class InjectedFailStep extends Error {
@@ -506,12 +555,19 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
   const credentialLock = deps.locks?.credential ?? withClaudeCredentialLocks;
   const ownerLock = deps.locks?.owner ?? withClaudeSwitchJournalOwner;
   const configLock = deps.locks?.configPath ?? withClaudeConfigPathLock;
-  const journalUpdate = deps.journalOps?.update ?? updateClaudeSwitchJournal;
-  const journalRemove = deps.journalOps?.remove ?? deleteClaudeSwitchJournal;
+  const unfenced = deps;
   const state = steps();
   let ownerResult: ClaudeSwitchResult | undefined;
   try {
-    const result: ClaudeSwitchResult = await switchLock<ClaudeSwitchResult>(async () => credentialLock<ClaudeSwitchResult>({ configDir: paths.configHome, env: deps.env }, async (credentialHeld) => {
+    const result: ClaudeSwitchResult = await switchLock<ClaudeSwitchResult>(async (held) => {
+      const fence = new ClaudeSwitchWriteFence(held);
+      // Under the lock, every effect goes through the fenced deps.
+      const deps = fenceClaudeSwitchDeps(unfenced, fence);
+      const live = deps.live.paths ? deps.live : { ...deps.live, paths };
+      const { create: journalCreate, update: journalUpdate, remove: journalRemove } = deps.journalOps;
+      let outcome: ClaudeSwitchResult | undefined;
+      try {
+        outcome = await credentialLock<ClaudeSwitchResult>({ configDir: paths.configHome, env: deps.env }, async (credentialHeld) => {
       try {
         return await ownerLock(options, async (ownerHeld) => {
           const outcome = await (async (): Promise<ClaudeSwitchResult> => {
@@ -667,7 +723,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           const owner = deps.journalOwner ?? { pid: process.pid, lstart: await processLstart(process.pid) ?? '' };
           try {
             ownerHeld.assertHeld();
-            createClaudeSwitchJournal({ v: 1, provider: 'anthropic', attemptId: attempt, from, to: transactionInput.to, trigger: transactionInput.trigger, by: deps.by, republish: transactionInput.republish === true, injected: switchWasInjected(deps, transactionInput), detail: transactionInput.detail ?? (transactionInput.republish ? 'republish' : null), decision: transactionInput.decision ?? noDecision(), outgoingKind: classified.kind, bindingJson: transactionInput.bindingJson ?? null, step: 6, stagedBlobService, stagedAccount: 'qlb', stagedWritten: false, keychainService: paths.keychainService, configPath: paths.globalConfigPath, configText: null, configWrittenHash: null, fromOauthAccount: null, credentialsWrittenHash: null, credentialsWriteStarted: false, credentialsWritten: false, configWriteStarted: false, configWritten: false, closed: null, startedAt: deps.now(), owner }, options);
+            journalCreate({ v: 1, provider: 'anthropic', attemptId: attempt, from, to: transactionInput.to, trigger: transactionInput.trigger, by: deps.by, republish: transactionInput.republish === true, injected: switchWasInjected(deps, transactionInput), detail: transactionInput.detail ?? (transactionInput.republish ? 'republish' : null), decision: transactionInput.decision ?? noDecision(), outgoingKind: classified.kind, bindingJson: transactionInput.bindingJson ?? null, step: 6, stagedBlobService, stagedAccount: 'qlb', stagedWritten: false, keychainService: paths.keychainService, configPath: paths.globalConfigPath, configText: null, configWrittenHash: null, fromOauthAccount: null, credentialsWrittenHash: null, credentialsWriteStarted: false, credentialsWritten: false, configWriteStarted: false, configWritten: false, closed: null, startedAt: deps.now(), owner }, options);
             deps.crashAt?.('after-journal');
             await writeStagedRollback(live.backend, stagedBlobService, outgoingLive);
             journalUpdate(ownerHeld, { stagedWritten: true }, options);
@@ -758,7 +814,14 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
         if (reason) return refusal(deps, input, attempt, activeAccount(deps), reason);
         throw error;
       }
-    }), { home: deps.home, env: deps.env });
+        });
+      } catch (error) {
+        if (!fence.lost) throw error;
+      }
+      // An ok outcome committed before the loss; its cleanup names lock-lost.
+      if (!fence.lost || outcome?.outcome === 'ok') return outcome!;
+      return switchLockLost(unfenced, input, attempt, fence.writes, state, options);
+    }, { home: deps.home, env: deps.env });
     if (result.outcome === 'ok') {
       if (result.steps?.cleanup.length) warn(deps, `Claude switch completed with cleanup warnings: ${result.steps.cleanup.join(', ')}`);
       try { await deps.afterSwitch?.(input.to); } catch { warn(deps, 'Claude switch post-switch hook failed'); }

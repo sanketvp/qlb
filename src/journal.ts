@@ -3,21 +3,19 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { credentialFingerprint, type JsonObject } from './anthropic-oauth';
 import { readClaudeConfig, readLiveClaudeCredentials, spliceOauthAccount, writeLiveClaudeCredentials } from './cc-credentials';
-import { ClaudeCodeLockTimeout, ProperLockfileCompromised, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock } from './cc-locks';
+import { ClaudeCodeLockTimeout, ClaudeSwitchWriteFence, ProperLockfileCompromised, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock } from './cc-locks';
 import { claudePaths } from './cc-paths';
 import {
-  deleteClaudeSwitchJournal,
   deleteStagedRollback,
   readStagedRollback,
   probeClaudeSwitchJournalOwner,
-  updateClaudeSwitchJournal,
   readClaudeSwitchJournal,
   validateClaudeSwitchJournalIdentity,
   withClaudeSwitchJournalOwner,
   type ClaudeSwitchJournal,
   type ClaudeSwitchJournalOptions,
 } from './cc-switch-journal';
-import { checkClaudeCswapProcessPrecondition, restoreConfigFromJournal, restoreLiveFromStaged, sameAccountCredential, targetOauthAccount, type ClaudeSwitchDeps } from './cc-switch';
+import { checkClaudeCswapProcessPrecondition, fenceClaudeSwitchDeps, restoreConfigFromJournal, restoreLiveFromStaged, sameAccountCredential, targetOauthAccount, type ClaudeSwitchDeps } from './cc-switch';
 import { stillTheSameProcess } from './codex-sessions';
 import { isCredentialNotFound } from './credential-backends';
 import { atomicWriteText } from './fsutil';
@@ -84,11 +82,16 @@ export async function resolveClaudeSwitchJournal(
   const credentialLock = deps.locks?.credential ?? withClaudeCredentialLocks;
   const ownerLock = deps.locks?.owner ?? withClaudeSwitchJournalOwner;
   const configLock = deps.locks?.configPath ?? withClaudeConfigPathLock;
-  const update = deps.journalOps?.update ?? updateClaudeSwitchJournal;
-  const remove = deps.journalOps?.remove ?? deleteClaudeSwitchJournal;
+  const unfenced = deps;
   let resolved: ClaudeJournalResolveResult | undefined;
   try {
-    return await switchLock(() => credentialLock({ configDir: paths.configHome, env: deps.env }, async (credentialHeld) => ownerLock(options, async (ownerHeld) => {
+    return await switchLock(async (held) => {
+    const fence = new ClaudeSwitchWriteFence(held);
+    // Under the lock, every effect goes through the fenced deps.
+    const deps = fenceClaudeSwitchDeps(unfenced, fence);
+    const { update, remove } = deps.journalOps;
+    try {
+    return await credentialLock({ configDir: paths.configHome, env: deps.env }, async (credentialHeld) => ownerLock(options, async (ownerHeld) => {
     const reread = readClaudeSwitchJournal(options);
     if (reread.state !== 'ok') return { outcome: 'refused', reason: reread.state === 'absent' ? 'journal-absent' : 'journal-malformed' };
     const journal = reread.journal;
@@ -182,7 +185,14 @@ export async function resolveClaudeSwitchJournal(
     );
     resolved = { outcome: 'resolved', fingerprints: [prefix(credentialFingerprint(live))].filter((value): value is string => value !== null), cleanup };
     return resolved;
-    })), { home: deps.home, env: deps.env });
+    }));
+    } catch (error) {
+      if (!fence.lost) throw error;
+      deps.warn?.('another QLB process took over the Claude switch lock, so journal resolve stopped before its next write; run it again');
+      if (fence.writes === 0) return { outcome: 'refused', reason: 'lock-timeout' };
+      throw fence.lost;
+    }
+    }, { home: deps.home, env: deps.env });
   } catch (error) {
     if (resolved !== undefined && (error instanceof ClaudeCodeLockTimeout || error instanceof ProperLockfileCompromised)) {
       return { ...resolved, cleanup: [...(resolved.cleanup ?? []), ...(resolved.cleanup?.includes('lock-timeout') ? [] : ['lock-timeout'])] };
@@ -216,10 +226,14 @@ export async function reconcileClaudeSwitch(deps: ClaudeSwitchDeps): Promise<voi
   const credentialLock = deps.locks?.credential ?? withClaudeCredentialLocks;
   const ownerLock = deps.locks?.owner ?? withClaudeSwitchJournalOwner;
   const configLock = deps.locks?.configPath ?? withClaudeConfigPathLock;
-  const journalUpdate = deps.journalOps?.update ?? updateClaudeSwitchJournal;
-  const journalRemove = deps.journalOps?.remove ?? deleteClaudeSwitchJournal;
+  const unfenced = deps;
 
-  await switchLock(async () => {
+  await switchLock(async (held) => {
+    const fence = new ClaudeSwitchWriteFence(held);
+    // Under the lock, every effect goes through the fenced deps.
+    const deps = fenceClaudeSwitchDeps(unfenced, fence);
+    const { update: journalUpdate, remove: journalRemove } = deps.journalOps;
+    try {
     await credentialLock({ configDir: paths.configHome, env: deps.env }, async (credentialHeld) => {
       await ownerLock(options, async (ownerHeld) => {
         const reread = readClaudeSwitchJournal(options);
@@ -254,5 +268,11 @@ export async function reconcileClaudeSwitch(deps: ClaudeSwitchDeps): Promise<voi
         journalRemove(ownerHeld, options);
       });
     });
+    } catch (error) {
+      if (!fence.lost) throw error;
+      // The journal stays; with nothing written the caller carries on and its own switch-lock wait decides.
+      deps.warn?.('another QLB process took over the Claude switch lock, so crash recovery stopped before its next write; the next qlb switch anthropic or agent tick runs it again');
+      if (fence.writes > 0) throw fence.lost;
+    }
   }, { home: deps.home, env: deps.env });
 }
