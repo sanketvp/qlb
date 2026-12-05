@@ -49,22 +49,25 @@ export function claudeSlotHeads(dbPath: string): Map<string, string | null> {
   }
 }
 
+function phaseGatedRow(phase: string): HealthCheck | undefined {
+  if (!isLifecycleState(phase)) return { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' };
+  if (SLOT_APPLICABLE_PHASES.has(phase)) return undefined;
+  return { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
+}
+
 export function claudeSlotsCheck(dbPath: string, phase: string): HealthCheck {
+  if (phase === 'unknown') {
+    return { name: 'claude:slots', level: 'WARN', message: 'lifecycle phase unavailable; Claude slots cannot be evaluated' };
+  }
+  const gated = phaseGatedRow(phase);
+  // A dead slot needs the owner in every phase, so it fails before the phase gate;
+  // a store too old to answer keeps the row the gate gave before.
   return guardCheck('claude:slots', () => {
-    if (phase === 'unknown') {
-      return { name: 'claude:slots', level: 'WARN', message: 'lifecycle phase unavailable; Claude slots cannot be evaluated' };
-    }
-    // A dead slot needs the owner in every phase, so it fails before any phase gate.
     const dead = deadClaudeSlots(dbPath).map(({ accountId, reason }) => ({ accountId, reason }));
     if (dead.length > 0) {
       const ids = dead.map(({ accountId }) => accountId).join(', ');
       return { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login: ${ids}; ${CLAUDE_RELOGIN}`, detail: dead };
     }
-    if (!isLifecycleState(phase)) {
-      return { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' };
-    }
-    return SLOT_APPLICABLE_PHASES.has(phase)
-      ? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' }
-      : { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
-  });
+    return gated ?? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' };
+  }, () => gated);
 }
