@@ -37,6 +37,7 @@ import { recordRelogin } from '../src/relogin';
 import { recordStash } from '../src/unclaimed-index';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { openStore } from '../src/store';
+import { freshDrillReadings, seedDrillFailoverReady } from '../test-support/drill-failover';
 
 /** The three synthetic AC41 fixtures. They are fake and never read from the environment. */
 export const AC41_FIXTURES = [
@@ -508,7 +509,8 @@ export async function runAutoResumeDrillBegin(): Promise<ScenarioArtifacts> {
   const home = root('auto-cmd');
   try {
     const dbPath = join(home, 'qlb.db');
-    cutoverStore(dbPath).close();
+    const ready = cutoverStore(dbPath);
+    try { seedDrillFailoverReady(ready, 30); } finally { ready.close(); }
     const { ctx, take } = commandContext(home, dbPath);
     const mark = () => { const store = openStore(dbPath); try { store.setConfig('auto.anthropic.suspendedUntil', AC41_BODY); } finally { store.close(); } };
     const deps = {
@@ -521,6 +523,9 @@ export async function runAutoResumeDrillBegin(): Promise<ScenarioArtifacts> {
     const resumeText = take(await runAutoCommand(['resume', 'anthropic'], ctx, deps));
     mark();
     const resumeJson = take(await runAutoCommand(['resume', 'anthropic', '--json'], ctx, deps));
+    // The resume stamps lastResumeAt from the wall clock, far after this scenario's clock; the breaker count would skip the drill's seeds.
+    const unstamp = openStore(dbPath);
+    try { unstamp.setConfig('auto.anthropic.lastResumeAt', ''); } finally { unstamp.close(); }
     const drillText = take(await runAutoCommand(['drill-begin'], ctx, deps));
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
@@ -558,7 +563,10 @@ export async function runAutoDrillAbortBeginFailure(): Promise<ScenarioArtifacts
   try {
     const dbPath = join(home, 'qlb.db');
     const store = cutoverStore(dbPath);
-    try { markDrillBegan(store, 25); } finally { store.close(); }
+    try {
+      seedDrillFailoverReady(store, 30);
+      markDrillBegan(store, 25);
+    } finally { store.close(); }
     const { ctx, take } = commandContext(home, dbPath);
     let mono = 0;
     let printStatus = 1;
@@ -580,6 +588,8 @@ export async function runAutoDrillAbortBeginFailure(): Promise<ScenarioArtifacts
       writer.exec(`CREATE TRIGGER ac41_drill BEFORE UPDATE OF drill_began_at ON lifecycle BEGIN SELECT RAISE(ABORT, '${AC41_BODY}'); END`);
     } finally { writer.close(); }
     printStatus = 113;
+    const fresh = openStore(dbPath);
+    try { freshDrillReadings(fresh, 30 + mono); } finally { fresh.close(); }
     const beginJson = take(await runAutoCommand(['drill-begin', '--json'], ctx, deps));
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {

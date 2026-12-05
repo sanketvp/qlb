@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { basename } from 'node:path';
+import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { type CodexIdentity } from './codex-auth';
+import type { L13SessionBinding } from './codex-l13';
 import { readCodexSwitchJournal } from './codex-switch-journal';
 
 const execFileAsync = promisify(execFile);
@@ -691,4 +693,93 @@ export function renewers(
       && (set.startsAt === null || startedAt >= set.startsAt)
       && (set.endsAt === null || startedAt < set.endsAt));
   });
+}
+
+export interface CodexProcessFacts {
+  exe: string | null;
+  args: readonly string[] | null;
+  codexHome: string | null;
+}
+
+export interface CodexSessionExpectation {
+  codexBinary: string | null;
+  codexHome: string;
+}
+
+/** `ps` joins argv with spaces, so `--no-daemon` is proven only as the whole argument list. */
+function startedNoDaemon(args: readonly string[] | null): boolean | null {
+  if (args === null) return null;
+  if (!args.includes('--no-daemon')) return false;
+  return args.length === 1 ? true : null;
+}
+
+/** Only `codex --no-daemon` runs its own auth manager instead of attaching to the shared background server. */
+export function readCodexSessionBinding(facts: CodexProcessFacts, expected: CodexSessionExpectation): L13SessionBinding {
+  const checks = [
+    facts.exe === null || expected.codexBinary === null ? null : facts.exe === expected.codexBinary,
+    startedNoDaemon(facts.args),
+    facts.codexHome === null ? null : facts.codexHome === expected.codexHome,
+  ];
+  if (checks.includes(false)) return 'foreign';
+  return checks.includes(null) ? 'unknown' : 'bound';
+}
+
+function realPath(path: string): string | null {
+  if (!isAbsolute(path)) return null;
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return null;
+  }
+}
+
+async function psArgs(runPs: PsRunner, pid: number): Promise<string[] | null> {
+  try {
+    const output = (await runPs('ps', ['-p', String(pid), '-o', 'args='], { env: PS_ENV })).trim();
+    return output.length > 0 ? output.split(/\s+/).slice(1) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * argv[0], which `ps` shows, can name any path, so the program file is the `txt` entry `lsof` maps. Codex 0.174.0
+ * names its home to another process only through its environment, which QLB never reads, so the home stays unread.
+ */
+async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | null> {
+  let output: string;
+  try {
+    output = await runLsof('lsof', ['-a', '-p', String(pid), '-w', '-n', '-P', '-Fn'], { env: PS_ENV });
+  } catch {
+    return null;
+  }
+  const programs = new Set<string | null>();
+  let fd = '';
+  for (const line of output.split('\n')) {
+    if (line.startsWith('f')) fd = line.slice(1);
+    if (!line.startsWith('n') || fd !== 'txt') continue;
+    const name = line.slice(1);
+    if (basename(name) === 'codex') programs.add(realPath(name));
+  }
+  return programs.size === 1 ? [...programs][0]! : null;
+}
+
+/** {@link inspectCodexProcess} never reads a session home, so no session can reach `bound` in this build. */
+export const CODEX_PANE_BINDING = 'unavailable-in-this-build';
+
+export async function inspectCodexProcess(
+  pid: number,
+  options: { runPs?: PsRunner; runLsof?: PsRunner } = {},
+): Promise<CodexProcessFacts> {
+  const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFileOf(options.runLsof ?? runPsDefault, pid)]);
+  return { exe, args, codexHome: null };
+}
+
+export function installedCodexBinary(path = process.env.PATH ?? ''): string | null {
+  for (const directory of path.split(delimiter)) {
+    if (!isAbsolute(directory)) continue;
+    const resolved = realPath(join(directory, 'codex'));
+    if (resolved !== null) return resolved;
+  }
+  return null;
 }

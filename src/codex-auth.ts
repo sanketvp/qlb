@@ -177,13 +177,26 @@ export function accessExpiry(doc: CodexAuthDocument): number | null {
   return Number.isSafeInteger(expiry) ? expiry : null;
 }
 
-/** Codex refreshes at five minutes to expiry or after eight days without a refresh. */
-export function needsRefresh(doc: CodexAuthDocument, now: number): boolean {
-  const expiry = accessExpiry(doc);
-  if (expiry === null || expiry <= now + ACCESS_EXPIRY_BUFFER_MS) return true;
+export function accessIssuedAt(doc: CodexAuthDocument): number | null {
+  const iat = decodeJwtPayload(doc.tokens.access_token)?.iat;
+  if (typeof iat !== 'number') return null;
+  const issued = Math.floor(iat * 1_000);
+  return Number.isSafeInteger(issued) ? issued : null;
+}
 
-  const lastRefresh = typeof doc.last_refresh === 'string' ? parseIsoTimestamp(doc.last_refresh) : null;
-  return lastRefresh === null || lastRefresh > now || lastRefresh <= now - REFRESH_AGE_MS;
+export function lastRefreshAt(doc: CodexAuthDocument): number | null {
+  return typeof doc.last_refresh === 'string' ? parseIsoTimestamp(doc.last_refresh) : null;
+}
+
+export function codexNextRefreshAt(doc: CodexAuthDocument, now: number): number {
+  const expiry = accessExpiry(doc);
+  const lastRefresh = lastRefreshAt(doc);
+  if (expiry === null || lastRefresh === null || lastRefresh > now) return now;
+  return Math.min(expiry - ACCESS_EXPIRY_BUFFER_MS, lastRefresh + REFRESH_AGE_MS);
+}
+
+export function needsRefresh(doc: CodexAuthDocument, now: number): boolean {
+  return codexNextRefreshAt(doc, now) <= now;
 }
 
 function parseIsoTimestamp(text: string): number | null {

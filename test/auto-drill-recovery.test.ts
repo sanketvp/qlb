@@ -11,7 +11,7 @@ import { runAuto } from '../src/auto';
 import { agentTickValue, drillLockPath, type LaunchctlExec } from '../src/auto-agent-control';
 import { anthropicBreakerRowsDrill, anthropicTick } from '../src/auto/anthropic';
 import { withClaudeSwitchLock } from '../src/cc-locks';
-import { SqliteClaudeSlotRepository, type ClaudeSlot, type ClaudeSlots } from '../src/cc-slots';
+import type { ClaudeSlots } from '../src/cc-slots';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import lifecycleCommand, { createLifecycleCommand } from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
@@ -19,6 +19,7 @@ import { RETIREMENT_IN_PROGRESS, abortDrill, beginCutover, markDrillBegan, markD
 import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
 import { FAIL_STEP_8_STEPS, recordDrillFacts as recordBoundDrillFacts, recordUndoMarker } from '../test-support/drill-facts';
+import { freshDrillReadings, seedDrillFailoverReady } from '../test-support/drill-failover';
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -207,6 +208,8 @@ function fixture(): Fixture {
   try {
     beginCutover(store, WALL0 - 2 * DAY);
     assert.equal(transition(store, 'cutover', WALL0 - DAY).ok, true);
+    // drill-begin forecasts the drill's failover (T2c), so every fixture starts with one that can happen.
+    seedDrillFailoverReady(store, WALL0 - DAY);
   } finally { store.close(); }
   sql(config.dbPath, 'UPDATE lifecycle SET cutover_at = ?, window_end = ?', WALL0 - DAY, WALL0 + 6 * DAY);
   const machine = new Machine(home, config.dbPath);
@@ -228,7 +231,16 @@ function fixture(): Fixture {
   };
 }
 
-const begin = (f: Fixture): Promise<number> => runAutoCommand(['drill-begin', '--json'], f.ctx, f.deps());
+/** Fresh peer readings, as the agent's polls would leave them, so the failover forecast passes. */
+function freshen(f: Fixture): void {
+  const store = openStore(f.dbPath);
+  try { freshDrillReadings(store, f.machine.wall); } finally { store.close(); }
+}
+
+const begin = (f: Fixture): Promise<number> => {
+  freshen(f);
+  return runAutoCommand(['drill-begin', '--json'], f.ctx, f.deps());
+};
 const abort = (f: Fixture, note = 'rehearsal'): Promise<number> => runAutoCommand(['drill-abort', '--note', note, '--json'], f.ctx, f.deps());
 const done = (f: Fixture): Promise<number> => runExecutingCommand({
   command: createLifecycleCommand({
@@ -271,6 +283,15 @@ async function begun(f: Fixture): Promise<void> {
 
 const fresh = fixture;
 
+/**
+ * drill-begin refuses while a suspension is in force (T2c: the drill's failover could not happen), so a test of how the
+ * drill's end treats one records it after the begin, as drill-begin captures it.
+ */
+function suspendedAtBegin(store: Store, value: string): void {
+  store.setConfig('auto.anthropic.suspendedUntil', value);
+  store.setConfig('drill.preSuspendedUntil', JSON.stringify(value));
+}
+
 function assertDrillLockHeldThroughObservation(f: Fixture): void {
   const events = f.machine.events;
   const released = events.lastIndexOf('release drill.lock');
@@ -285,23 +306,10 @@ function resetCalls(f: Fixture): void {
   f.stderr.length = 0;
 }
 
-function seedAccounts(f: Fixture, store: Store, at: number): ClaudeSlots {
+/** The fixture's two slots, `active` and `next`, as a decision reads them. */
+function seedAccounts(store: Store, at: number): ClaudeSlots {
   store.setActiveLogin('anthropic', 'active', 'fixture', at - DAY);
-  const repository = SqliteClaudeSlotRepository.open(f.dbPath);
-  try {
-    for (const [accountId, slotNum] of [['active', 1], ['next', 2]] as const) {
-      repository.createSlot({ accountId, slotNum, email: null, alias: null, orgUuid: null, configJson: '{}', fingerprint: null,
-        prevFingerprint: null, threshold: null, dead: false, deadReason: null, deadAt: null, healedAt: null,
-        addedAt: at - DAY, lastActiveAt: null, source: 'fixture', archivedAt: null } satisfies ClaudeSlot);
-    }
-  } finally { repository.close(); }
   return { listSlots: () => [{ accountId: 'active', dead: false }, { accountId: 'next', dead: false }] } as unknown as ClaudeSlots;
-}
-
-function freshReadings(store: Store, at: number): void {
-  for (const [accountId, pct] of [['active', 20], ['next', 10]] as const) {
-    store.upsertSnapshot(accountId, '5h', { usedPct: pct, fetchedAt: at - SECOND, source: 'provider-poll', confidence: 'authoritative' });
-  }
 }
 
 function realFailover(store: Store, at: number): void {
@@ -310,7 +318,7 @@ function realFailover(store: Store, at: number): void {
 
 /** One dry tick whose active reading is unknown for the third time in a row, so it decides a failover unless the breaker holds. */
 async function breakerHolds(store: Store, slots: ClaudeSlots, now: number): Promise<boolean> {
-  freshReadings(store, now);
+  freshDrillReadings(store, now);
   store.setConfig('auto.anthropic.unhealthyTicks', '2');
   store.setConfig('auto.anthropic.healthAccount', 'active');
   store.setConfig('auto.anthropic.healthTickAt', String(now));
@@ -344,7 +352,7 @@ function injectBreakerRows(f: Fixture, store: Store, slots: ClaudeSlots, options
 /** Three genuine failovers just before `now`, then a live tick whose third unknown reading trips the breaker. */
 async function tripGenuineSuspension(store: Store, slots: ClaudeSlots, now: number): Promise<string | null> {
   for (const offset of [3, 2, 1]) realFailover(store, now - offset);
-  freshReadings(store, now);
+  freshDrillReadings(store, now);
   store.setConfig('auto.anthropic.unhealthyTicks', '2');
   store.setConfig('auto.anthropic.healthAccount', 'active');
   store.setConfig('auto.anthropic.healthTickAt', String(now));
@@ -365,6 +373,7 @@ describe('T2b drill commands end in an observed agent state', () => {
     const exec = f.machine.exec;
     f.machine.exec = (file, args, opts) => { options.push(opts); return exec(file, args, opts); };
     try {
+      freshen(f);
       assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), exec: f.machine.exec }), 0);
       assert.deepEqual(f.machine.calls, ['bootout', 'print']);
       for (const opts of options) assert.deepEqual(opts, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5_000 });
@@ -398,6 +407,7 @@ describe('T2b drill commands end in an observed agent state', () => {
     const f = fresh();
     const acquire = f.machine.acquireFlock;
     try {
+      freshen(f);
       assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, {
         ...f.deps(),
         acquireFlock: async (path) => {
@@ -492,10 +502,11 @@ describe('T2b drill commands end in an observed agent state', () => {
       const f = fresh();
       const store = openStore(f.dbPath);
       try {
-        const slots = seedAccounts(f, store, WALL0);
-        if (before !== null) store.setConfig('auto.anthropic.suspendedUntil', before);
+        const slots = seedAccounts(store, WALL0);
+        if (before !== null && before !== inForce) store.setConfig('auto.anthropic.suspendedUntil', before);
         await begun(f);
-        freshReadings(store, f.machine.wall);
+        if (before === inForce) suspendedAtBegin(store, inForce);
+        freshDrillReadings(store, f.machine.wall);
         assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
         assert.ok(Number(suspension(store)) > f.machine.wall);
         assert.equal(await abort(f), 0, f.stderr.join('\n'));
@@ -800,6 +811,7 @@ describe('T2b drill commands end in an observed agent state', () => {
     const f = fresh();
     const ctx: CommandContext = { ...f.ctx, stdout: () => { throw new Error('stdout closed'); } };
     try {
+      freshen(f);
       await assert.rejects(runAutoCommand(['drill-begin', '--json'], ctx, f.deps()), /stdout closed/);
       assert.equal(f.machine.count('bootstrap'), 0);
       assert.equal(row(f).drillBeganAt, WALL0);
@@ -872,6 +884,7 @@ describe('T2b drill commands end in an observed agent state', () => {
       assert.deepEqual(f.machine.calls, ['bootout']);
       const secondOut: string[] = [];
       const second: CommandContext = { ...f.ctx, stdout: (line) => secondOut.push(line), stderr: () => {} };
+      freshen(f);
       assert.equal(await runAutoCommand(['drill-begin', '--json'], second, f.deps()), 3);
       assert.deepEqual(JSON.parse(secondOut.at(-1)!), { ok: false, code: 'drill-busy' });
       assert.deepEqual(f.machine.calls, ['bootout']);
@@ -959,8 +972,8 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
         const f = fresh();
         const store = openStore(f.dbPath);
         try {
-          const slots = seedAccounts(f, store, WALL0);
-          freshReadings(store, WALL0);
+          const slots = seedAccounts(store, WALL0);
+          freshDrillReadings(store, WALL0);
           realFailover(store, WALL0 - 20 * MINUTE);
           realFailover(store, WALL0 - 20 * MINUTE + SECOND);
           if (priorResume !== null) store.setConfig('auto.anthropic.lastResumeAt', String(priorResume));
@@ -968,7 +981,7 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
           await begun(f);
 
           await f.machine.sleep(MINUTE);
-          freshReadings(store, f.machine.wall);
+          freshDrillReadings(store, f.machine.wall);
           assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
           assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), String(f.machine.wall + 60 * MINUTE));
 
@@ -1028,6 +1041,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     const f = fresh();
     f.machine.bootout = 'timeout';
     try {
+      freshen(f);
       assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, throwingAutoLockRelease(f)), 1);
       const out = lastJson(f);
       assert.equal(f.machine.count('bootstrap'), 1);
@@ -1042,6 +1056,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
   it('P1b: a lease release that throws after the drill is marked keeps the drill, reports the error, and never bootstraps', async () => {
     const f = fresh();
     try {
+      freshen(f);
       assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, throwingAutoLockRelease(f)), 0, f.stderr.join('\n'));
       assert.equal(lastJson(f).drillBeganAt, WALL0);
       assert.match(f.stderr.join('\n'), /flock release failed/);
@@ -1068,14 +1083,14 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     const f = fresh();
     const store = openStore(f.dbPath);
     try {
-      const slots = seedAccounts(f, store, WALL0);
-      freshReadings(store, WALL0);
+      const slots = seedAccounts(store, WALL0);
+      freshDrillReadings(store, WALL0);
       store.setConfig('auto.anthropic.suspendedUntil', String(WALL0 - 5 * MINUTE));
       await begun(f);
 
       // A one-shot tick during the drill clears the expired suspension.
       await f.machine.sleep(MINUTE);
-      freshReadings(store, f.machine.wall);
+      freshDrillReadings(store, f.machine.wall);
       assert.equal((await anthropicTick({ store, slots, now: () => f.machine.wall })).decision.kind, 'stay');
       assert.equal(suspension(store), null);
 
@@ -1087,7 +1102,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
 
       // The agent's first tick after the drill, then a third genuine failover.
       await f.machine.sleep(MINUTE);
-      freshReadings(store, f.machine.wall);
+      freshDrillReadings(store, f.machine.wall);
       assert.equal((await anthropicTick({ store, slots, now: () => f.machine.wall })).decision.kind, 'stay');
       const now = f.machine.wall + SECOND;
       realFailover(store, now - 1);
@@ -1102,7 +1117,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     const f = fresh();
     const store = openStore(f.dbPath);
     try {
-      const slots = seedAccounts(f, store, WALL0);
+      const slots = seedAccounts(store, WALL0);
       await begun(f);
       await f.machine.sleep(MINUTE);
       const genuine = await tripGenuineSuspension(store, slots, f.machine.wall);
@@ -1120,12 +1135,12 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       const f = fresh();
       const store = openStore(f.dbPath);
       try {
-        const slots = seedAccounts(f, store, WALL0);
+        const slots = seedAccounts(store, WALL0);
         await begun(f);
         await f.machine.sleep(MINUTE);
         const genuine = await tripGenuineSuspension(store, slots, f.machine.wall);
         await f.machine.sleep(MINUTE);
-        freshReadings(store, f.machine.wall);
+        freshDrillReadings(store, f.machine.wall);
         assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
         assert.equal(suspension(store), genuine);
         if (finish === 'done') recordDrillFacts(f, f.machine.wall);
@@ -1143,10 +1158,10 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     const f = fresh();
     const store = openStore(f.dbPath);
     try {
-      const slots = seedAccounts(f, store, WALL0);
+      const slots = seedAccounts(store, WALL0);
       const preDrill = String(WALL0 + 30 * MINUTE);
-      store.setConfig('auto.anthropic.suspendedUntil', preDrill);
       await begun(f);
+      suspendedAtBegin(store, preDrill);
       await f.machine.sleep(MINUTE);
       assert.equal(await runAutoCommand(['resume', 'anthropic', '--json'], f.ctx, f.deps()), 0);
       await f.machine.sleep(MINUTE);
@@ -1164,10 +1179,10 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
     const f = fresh();
     const store = openStore(f.dbPath);
     try {
-      const slots = seedAccounts(f, store, WALL0);
+      const slots = seedAccounts(store, WALL0);
       await begun(f);
       await f.machine.sleep(MINUTE);
-      freshReadings(store, f.machine.wall);
+      freshDrillReadings(store, f.machine.wall);
       const held = pauseAt();
       const injectErr: string[] = [];
       const injection = injectBreakerRows(f, store, slots, {
@@ -1210,6 +1225,7 @@ describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', (
       f.machine.bootout = 'unload';
       const secondOut: string[] = [];
       const second: CommandContext = { ...f.ctx, stdout: (line) => secondOut.push(line), stderr: () => {} };
+      freshen(f);
       assert.equal(await runAutoCommand(['drill-begin', '--json'], second, f.deps()), 0);
       const began = row(f).drillBeganAt;
       assert.equal(typeof began, 'number');
@@ -1268,6 +1284,7 @@ describe('T3: drill-begin marks its attempt under the Claude switch lock', () =>
         waiting.resolve();
         return withClaudeSwitchLock(fn, options);
       };
+      freshen(f);
       const beginB = runAutoCommand(['drill-begin', '--json'], f.ctx, Object.assign(f.deps(), { withSwitchLock }));
       await Promise.race([waiting.promise, beginB]);
       f.machine.wall += 5 * SECOND;
@@ -1290,6 +1307,7 @@ describe('T3: drill-begin marks its attempt under the Claude switch lock', () =>
       }, { home: f.home });
       await holding.promise;
       const withSwitchLock: typeof withClaudeSwitchLock = (fn, options) => withClaudeSwitchLock(fn, { ...options, timeoutMs: 300 });
+      freshen(f);
       try {
         assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, Object.assign(f.deps(), { withSwitchLock })), 3, f.stderr.join('\n'));
       } finally {

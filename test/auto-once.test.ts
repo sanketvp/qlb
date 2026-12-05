@@ -25,6 +25,7 @@ import { openCutoverWindow, recordDrillFacts } from '../test-support/drill-facts
 import { openStore } from '../src/store';
 import { startCollecting, type ChildCollector } from '../test-support/child-output';
 import { commitAndCheckpointWithoutShm, commitToWalWithoutShm, SIDECAR, storeContents, type StoreContents } from '../test-support/wal-store';
+import { seedDrillFailoverReady } from '../test-support/drill-failover';
 
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 
@@ -197,6 +198,7 @@ describe('qlb auto --once (G12)', () => {
     beginCutover(store, 1);
     assert.equal(transition(store, 'cutover', 2).ok, true);
     openCutoverWindow(store, 2);
+    seedDrillFailoverReady(store, 3);
     let ticks = 0;
     let sleeps = 0;
     let wakeSleep!: () => void;

@@ -164,7 +164,7 @@ The credential-free breaker drill is `qlb auto --once --inject breaker-rows anth
 
 An active fire drill can finish with `qlb lifecycle drill-done` only after all four facts were recorded for this drill attempt: an injected `usage-5xx` failover, a rolled-back `qlb switch anthropic <account_id> --inject fail-step 8` whose rollback reversed the credential write (step 7) and had no restore failure, the injected `breaker-rows` refusal, and an undo hand-back plan. A fact counts only when it was committed after this attempt's `drill-begin` and is dated inside the cutover window. A row with the same timestamp as the begin, but written before it, belongs to the earlier attempt. A drill begun by a release that did not record `drill.attempt` has no facts; abort it with `qlb auto drill-abort` and begin it again. Record the last fact without changing credentials with `QLB_FAULT_INJECTION=1 qlb undo cswap --dry-run --record-drill`; `--record-drill` is accepted only with `--dry-run`. If any fact is missing, `drill-done` exits 3 and names the missing facts. `qlb report cutover` and `qlb retire cswap` count the facts of the done attempt only, up to its `drill_done_at`. [Fire drill commands](#fire-drill-commands) covers how the drill starts and ends.
 
-Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]`.
+Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--check] [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]`.
 
 ## `qlb auto ready`
 
@@ -187,24 +187,38 @@ When the 180 seconds run out, the command reports the last state it observed. Wi
 
 Each command ends by reporting the automatic agent's state, with the states and readiness rule of [`qlb auto ready`](#qlb-auto-ready). The command reads the start record just before its own `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.modus.qlb-auto.plist`, so a tick the old agent wrote earlier never counts. The exit status of `launchctl bootstrap` is ignored; only the agent's state decides. `agent-not-ready` means the agent did not become `ready` within 180 seconds; the JSON `agent` object names the state it reached: `loaded-unconfirmed`, `unloaded` or `probe-failed`.
 
-### `qlb auto drill-begin [--json]`
+### `qlb auto drill-begin [--check] [--json]`
 
 Stops the agent and records the drill.
 
-1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when a drill is active (`drill-already-begun`), or when this cutover's drill is already done (`drill-already-done`).
+1. It refuses, with no `launchctl` call, when the lifecycle does not admit it, when a drill is active (`drill-already-begun`), when this cutover's drill is already done (`drill-already-done`), or when the [failover forecast](#failover-forecast) refuses (`drill-failover-not-ready`).
 2. It runs `launchctl bootout gui/<uid>/com.modus.qlb-auto` and waits up to 60 seconds for `~/.qlb/locks/auto.lock` to be free.
 3. It checks that `launchctl print` reports the service unloaded (exit 113). A loaded service, or a probe that fails, refuses `agent-still-loaded`.
-4. It takes the Claude switch lock (`~/.qlb/locks/switch-anthropic.lock`), which every Claude switch holds while it writes its `ok` or `rolled-back` row, so a switch still in flight finishes first. If the lock is not free within 10 seconds, it refuses `switch-lock-held`. Holding the lock, it reads the clock and, in one transaction, records `drill_began_at`, the attempt `drill.attempt` (`{"token","afterSwitchId"}`: a fresh random token and the highest `switch_log` id so far), and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. A lifecycle row without a cutover window refuses `window-state-invalid`. It prints the lifecycle row (`--json`) or `auto drill began` and exits `0`. The agent stays stopped. If releasing `auto.lock` fails after that, the drill stays recorded: the error is printed to stderr as `qlb auto drill-begin: warning: <redacted>` and the exit is still `0`.
+4. It takes the Claude switch lock (`~/.qlb/locks/switch-anthropic.lock`), which every Claude switch holds while it writes its `ok` or `rolled-back` row, so a switch still in flight finishes first. If the lock is not free within 10 seconds, it refuses `switch-lock-held`. Steps 5 and 6 run while it holds the lock.
+5. It runs the failover forecast again on the state the stopped agent and any finished switch left, because the agent can switch accounts before it stops. A refusal here goes through the recovery below.
+6. It reads the clock and, in one transaction, records `drill_began_at`, the attempt `drill.attempt` (`{"token","afterSwitchId"}`: a fresh random token and the highest `switch_log` id so far), and the current `auto.anthropic.suspendedUntil` and `auto.anthropic.lastResumeAt`, which the drill's end restores. A lifecycle row without a cutover window refuses `window-state-invalid`. It prints the lifecycle row with `"failover":{"from":"<A0>","to":"<C>","injectionsMax":<N>}` from step 5 (`--json`) or `auto drill began`, and exits `0`. The agent stays stopped. If releasing `auto.lock` fails after that, the drill stays recorded: the error is printed to stderr as `qlb auto drill-begin: warning: <redacted>` and the exit is still `0`.
 
 When any step after the bootout refuses or throws, the command recovers. It releases `auto.lock`, waits until that lock is free or 75 seconds have passed since the bootout, bootstraps the agent, and waits for it. A release or wait that fails does not stop the recovery: the error is added to `cleanupErrors` in the output (`; cleanup failed: …` without `--json`), and the exit is `1` even when the agent is ready. Right before the bootstrap, the command reads the lifecycle again. A drill that is active then belongs to another drill command, which took `drill.lock` after this one lost it, so the command does not bootstrap: it looks at the agent once and exits `1` with `drill-changed`. If that read fails, it does the same with `drill-state-unknown`.
 
 | After the bootout | Agent | `--json` output | Exit |
 |---|---|---|---|
-| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}` | `3` |
+| refused (`bootout-timeout`, another bootout error, `auto-lock-still-held`, `agent-still-loaded`, `switch-lock-held`, `drill-failover-not-ready`, or a lifecycle refusal) | ready | `{"ok":false,"code":"<refusal>","agent":{…}}`, with `"step"` and `"reason"` for `drill-failover-not-ready` | `3` |
 | refused | not ready | `{"ok":false,"code":"agent-not-ready","refusal":"<refusal>","agent":{…}}` | `1` |
 | threw an error | ready | `{"ok":false,"code":"drill-begin-failed","error":"<redacted>","agent":{…}}` | `1` |
 | threw an error | not ready | `{"ok":false,"code":"agent-not-ready","error":"<redacted>","agent":{…}}` | `1` |
 | refused or threw, and a drill is active at the bootstrap | not bootstrapped | `{"ok":false,"code":"drill-changed","refusal":"<refusal>","agent":{…}}`, with `"error"` in place of `"refusal"` after a throw | `1` |
+
+#### Failover forecast
+
+The forecast asks whether the drill's three switch steps can happen on the stored state. It uses the automatic agent's own decision code and writes nothing. Each check must pass now and again 120 seconds later, because a peer's reading counts for only 300 seconds.
+
+- **Step `a`, the injected failover.** After `N` injected usage failures in a row, where `N` is `autoswitch.unhealthyTicks` (default 3), the agent must decide a `failover` switch to another account C. It applies the injected tick's `http-500` status first, honours `qlb auto scope`, and excludes the peers the agent excludes: dead or archived slots, slots held by an unresolved refresh, and logins the last live tick recorded as expired. It reads no credential, so a login whose stored date passes after that tick is excluded only once an injected tick reads it. C's slot config must hold an `oauthAccount` whose `accountUuid` is C's account id, as the switch requires; otherwise the reason is `target-invalid`. When the two decisions pick different accounts, for example because a peer's window resets in between, the reason is `target-changes`.
+- **Step `b`, the switch back.** The active account A0 must have a slot that is neither dead nor archived and whose config passes the same check; otherwise the reason is `rollback-target-unusable`.
+- **Step `c`, the breaker drill.** `qlb auto --once --inject breaker-rows anthropic` must reach `breaker` on its own input: the stored active status, plus its three seed failovers.
+
+A refusal prints `{"ok":false,"code":"drill-failover-not-ready","step":"<a|b|c>","reason":"<reason>"}` (`--json`) or `qlb auto drill-begin: refused: drill-failover-not-ready (step <step>: <reason>)` to stderr, and exits `3`. The reason is the agent's decision reason, such as `no-candidates`, `no-comparison`, `no-qualifying-candidate`, `breaker` or `active-idle`, or one of `target-invalid`, `target-changes` and `rollback-target-unusable`. `no-candidates`, `target-invalid` and `rollback-target-unusable` need a slot change. The others depend on usage readings, so a later run can pass. A suspension still in force refuses step `a` with `breaker`.
+
+With `--check`, the command runs only the precheck of step 1 and prints the forecast. It takes no `drill.lock`, calls no `launchctl`, writes nothing and needs no injected `launchctl` in test mode. It exits `0` with `{"ok":true,"failover":{"from":"<A0>","to":"<C>","injectionsMax":<N>}}`, or `drill failover ready: <A0> -> <C>; inject up to <N>` without `--json`. When this window's drill is already done, it still forecasts and adds `"drillAlreadyDone":true`. Its refusals are those of step 1 except `drill-already-done`, plus `no-store` when the store does not exist, which it does not create.
 
 ### `qlb auto drill-abort --note "<why>" [--json]`
 
@@ -488,6 +502,40 @@ A request already on its way when a stop is recorded completes; the next one is 
 While a stage run is open, a new Codex doctor warning is a stop too. A run is open from a `qlb codex stage start` until that stage's `stage close` or the next stop. Right after its first latch check, the switch runs the `codex:slots` and `codex:first-switch` doctor checks, and no others. A FAIL, or a WARN whose `<check>:<code>` is not on the allow-list recorded with the run's start, records a stop. That stop's evidence is `doctor:<check>:<code>@<stage-start id>`, and its row keeps the check's level and message. The switch is then refused with `codex-stop-latched`, printing that evidence; `qlb codex stage report` shows the check, level and code from the stop's row without running the checks again. The same warning is recorded once per run; after `qlb codex latch clear`, it stops again only once a new stage start opens a new run. When a check cannot evaluate (the lifecycle phase is unreadable, or the check threw), the switch is refused with `codex-doctor-gate-unavailable`, and no stop is recorded. With no open run, including after `stage close`, the checks do not run.
 
 A clear does not start a stage: no run is active, and automatic switching stays out of scope, until the next `qlb codex stage start`. It is admitted in `cutting-over`, `cutover` and `retired`; other phases refuse with the lifecycle's own code (`phase=<state>`, or `undo-in-progress` while undoing). It does not need `CODEX_SWITCH_COMMAND_ENABLED`, so a dark build can clear a stop. `codex-lock-busy` means a Codex switch, refresh or `codex add` holds a lock: no clear or initialize row was recorded, though recovery or a watch verdict may have been, so retry. Exit `0` on success or a probe, `3` on a refusal, `2` on a usage error; an error from recovery or the watch runner other than a busy lock is thrown. Flags: `[--json]` (prints the outcome object).
+
+## `qlb codex verify-l13`
+
+Run the owner's attended C9 rehearsal: prove that a Codex session left on account A, after A's access token expires, does not refresh A's grant while QLB has switched to account B. **Live state:** `--begin` and `--mark-message` write `~/.qlb/qlb.db`; run them only on the owner's machine, never from an agent session. No form sends a refresh request or switches an account. `--watch` and `--complete` are not built yet and refuse with `not-implemented`.
+
+```console
+$ qlb codex verify-l13 --status
+attempt: none
+last close: none
+finding: none
+receipt: none
+live login: user-a:account-a; access token expires 2031-03-05T12:30:00.000Z, issued 2031-03-05T11:30:00.000Z, lifetime 60 min; last_refresh 2031-03-05T11:30:00.000Z; Codex may refresh it on use from 2031-03-05T12:25:00.000Z
+--begin window: 2031-03-05T11:45:00.000Z to 2031-03-05T12:20:00.000Z
+pane binding: unavailable-in-this-build; --begin refuses a-session-unbound
+procedure: short
+session observation: unobserved; Codex session evidence unavailable (refusal-rows-unconfirmed, rows-untied, retention-unproven, idle-refusal-unproven, log-unreadable, coverage-unproven)
+next: pane binding is unavailable in this build: Codex 0.174.0 shows its session home only in its environment, which QLB never reads, so --begin refuses a-session-unbound and the C9 rehearsal cannot start
+$ qlb codex verify-l13 --begin
+codex verify-l13 --begin refused: a-session-unbound
+```
+
+- `--status [--json]` reads the store read-only and the live Codex `auth.json`, and writes nothing. It prints the open attempt and its phase, the last closed attempt, any recorded finding or receipt, the live access token's expiry, issue time, lifetime and `last_refresh`, the `--begin` window (45 to 10 minutes before the token expires), and the procedure the token allows:
+  - `short`, `long` (with a pane deadline of `last_refresh` plus 8 days) or `blackout`: the token's timing. Pane binding is unavailable in this build (`binding: "unavailable-in-this-build"` in `--json`), so for these three `next` says that `--begin` refuses `a-session-unbound` and the rehearsal cannot start;
+  - `next-cycle`: this token cannot be used; let A refresh once, run `qlb codex import-active`, then check again;
+  - `unreachable`: the token lives under 20 minutes;
+  - `spend-held`: A's current refresh token is held after a refresh whose outcome is unknown. It prints the recovery commands in order, `qlb codex refresh <A> --force` (adopts a stashed successor, if one was already issued, without sending a request) and then `qlb codex add --replace <A>`. QLB never resends the held token.
+
+  It also names the Codex session evidence for the installed Codex version. While that evidence is `unavailable`, the rehearsal cannot pass, and automatic switching stays off. It never creates or migrates the database: it refuses with `no-store`, `store-unreadable`, `schema-newer`, `schema-migration-required` or `attempt-unreadable`, and `--json` then prints `{"ok":false,"reason":...}`.
+- `--begin [--restart]` opens an attempt for the active login A. It needs `CODEX_SWITCH_COMMAND_ENABLED` (refused with `flag-off` before the store is opened) and the `cutover` lifecycle phase. It refuses, writing nothing, with: `stop-latched`, `a-not-live` (the live login is not the active one), `a-not-adopted` (run `qlb codex import-active`), `watch-open`, `fence-set`, `a-window` (outside the window above), `a-spend-held` (prints the recovery commands), `no-a-session`, `a-sessions-many (pids …)` (more than one Codex process may hold A; close the others), `a-session-stale` (pane 1 started before A's current grant), `a-session-unbound` (pane 1 is not shown to be the installed Codex binary, started as exactly `codex --no-daemon` with no other arguments, on the Codex home QLB watches. QLB reads the program file through `lsof` and the arguments through `ps`, which cannot show argument boundaries. It never reads a process's environment, and Codex 0.174.0 shows its home nowhere else: it deletes `codex-tui.log` at startup, keeps its SQLite files under `sqlite_home`, which can be set apart from the home, and creates its session file only at the first message. So `--begin` refuses every 0.174.0 session with this code), `pi-shares-a` or `pi-unreadable`, `c9-in-progress` (an attempt is open; pass `--restart`), `already-verified` or `finding-recorded`.
+- `--mark-message` records that you sent the one pane-1 message after A expired. It refuses with `before-exp` or `already-marked`, and closes the attempt as `PROOF-GAP a-session-gone` when pane 1 is no longer the process `--begin` recorded.
+
+Both writers run under the Codex switch and auth locks, inside one SQLite write transaction that rereads the attempt. They write only when it is still the attempt they read: otherwise they refuse with `attempt-changed`, and an attempt id already used is refused with `attempt-id-reused`. `codex-lock-busy` means a Codex switch, refresh or `codex add` holds a lock, and `attempt-unreadable` means a stored attempt row is invalid; neither writes anything.
+
+Exit `0` on success or a status report, `1` on a `FINDING <code>` or `PROOF-GAP <code>`, `3` on a refusal, `2` on a usage error.
 
 ## `qlb export`
 
