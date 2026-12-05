@@ -143,6 +143,7 @@ interface CensusAccount {
   recoveryAtMs: number | undefined;
   exhausted: boolean;
   hasRoom: boolean;
+  unknownWindow: boolean;
 }
 
 function finite(value: unknown): value is number {
@@ -250,6 +251,7 @@ function census(accounts: readonly AutoswitchAccount[], settings: AutoswitchSett
       recoveryAtMs: bindingRecovery(account, binding, nowMs),
       exhausted: known && (limited || rawPct >= 100),
       hasRoom: known && !limited && rawPct < 100,
+      unknownWindow: Object.values(account.buckets).some((bucket) => !finite(bucket.usedPct)),
     };
   });
 }
@@ -346,6 +348,7 @@ function rankCandidates(all: CensusAccount[], active: CensusAccount, trigger: Tr
   }
   const sortable = qualified.length > 0 ? qualified : fallback;
   sortable.sort((a, b) => {
+    if (a.item.unknownWindow !== b.item.unknownWindow) return a.item.unknownWindow ? 1 : -1;
     for (let i = 0; i < Math.max(a.key.length, b.key.length); i += 1) {
       const left = a.key[i] ?? 0;
       const right = b.key[i] ?? 0;
@@ -451,7 +454,7 @@ export function decideAutoswitch(input: AutoswitchInput): AutoswitchDecision {
   if (!active) {
     // A dead active is intentionally excluded from census but remains a valid
     // failover source; reconstruct only its S45 snapshot as unknown.
-    const fallback: CensusAccount = { account: activeAccount, index: -1, rawHeadroom: null, binding: undefined, recoveryAtMs: undefined, exhausted: false, hasRoom: false };
+    const fallback: CensusAccount = { account: activeAccount, index: -1, rawHeadroom: null, binding: undefined, recoveryAtMs: undefined, exhausted: false, hasRoom: false, unknownWindow: true };
     return decideWithCensus(input, settings, trigger, unhealthyTicks, all, fallback);
   }
   return decideWithCensus(input, settings, trigger, unhealthyTicks, all, active);

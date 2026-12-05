@@ -7,7 +7,7 @@ import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
 import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, phase, phaseForConnection, type LifecycleOperation } from './lifecycle';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
-import { config, resolveConfig, stripConfigArgs } from './config';
+import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
 import { hasLegacyPiOwnerEntry, readPiOwnerProviders } from './pi-migrate';
 import { discoverCommands, resolveCommand, type CommandContext, type CommandDefinition } from './registry';
@@ -54,6 +54,7 @@ import {
   isStaticKeyProvider,
   PI_POOL_STORE,
   readOpenRouterNativeKey,
+  type MigrateNextStep,
   type MigrateProvider,
 } from './migration';
 import { listPolicies, setPolicy } from './policy';
@@ -1695,7 +1696,32 @@ function piOwnerClaimsAnthropic(path: string): boolean {
 }
 const FORWARD_MIGRATE_SUBS = new Set(['stage', 'rehearse', 'commit', 'resume']);
 
-async function runMigrate(opts: MigrateOpts): Promise<number> {
+function shellWord(word: string): string {
+  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The caller's own migrate command with only the subcommand changed, so the advice targets the same files. */
+function migrateCommand(opts: MigrateOpts, sub: MigrateNextStep): string {
+  const words = ['qlb', ...configArgs(process.argv), 'migrate', sub, '--provider', opts.provider, '--pool-file', resolve(opts.poolFile), '--auth-json', resolve(opts.authJson), '--owner-file', resolve(opts.ownerFile)];
+  if (opts.db !== undefined) words.push('--db', resolve(opts.db));
+  if (opts.confirmRealCutover) words.push('--confirm-real-cutover');
+  return words.map(shellWord).join(' ');
+}
+
+async function withNextStepAdvice<T>(opts: MigrateOpts, run: () => T | Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    const next = dataProperty(error, 'next');
+    if (!(error instanceof Error) || (next !== 'rollback' && next !== 'resume')) throw error;
+    throw Object.assign(
+      new Error(`${error.message} with \`${migrateCommand(opts, next)}\``, { cause: error }),
+      { exitCode: dataProperty(error, 'exitCode'), code: dataProperty(error, 'code') },
+    );
+  }
+}
+
+export async function runMigrate(opts: MigrateOpts): Promise<number> {
   const paths = prepareMigratePathAdmission(opts);
   if (opts.phase === 'preflight') {
     return printAnthropicPreflight(opts);
@@ -1773,31 +1799,26 @@ async function runMigrate(opts: MigrateOpts): Promise<number> {
           authJsonPath: opts.authJson,
           allowPoolLegacyConversion: opts.provider === 'anthropic' && opts.providerExplicit,
         });
-    let status;
-    switch (opts.sub) {
-      case 'stage':
-        status = mig.stage();
-        break;
-      case 'rehearse':
-        status = await mig.rehearse(
-          defaultRehearseFn,
-          process.env.QLB_TEST_MODE === '1' ? undefined : anthropicPoolFetchTransport(),
-          opts.initialActive,
-        );
-        break;
-      case 'commit':
-        status = mig.commit();
-        break;
-      case 'rollback':
-        status = mig.rollback();
-        break;
-      case 'resume':
-        status = mig.resume();
-        break;
-      case 'status':
-        status = mig.status();
-        break;
-    }
+    const status = await withNextStepAdvice(opts, () => {
+      switch (opts.sub) {
+        case 'stage':
+          return mig.stage();
+        case 'rehearse':
+          return mig.rehearse(
+            defaultRehearseFn,
+            process.env.QLB_TEST_MODE === '1' ? undefined : anthropicPoolFetchTransport(),
+            opts.initialActive,
+          );
+        case 'commit':
+          return mig.commit();
+        case 'rollback':
+          return mig.rollback();
+        case 'resume':
+          return mig.resume();
+        default:
+          return mig.status();
+      }
+    });
     printMigrate(status, opts.json);
     return 0;
   } finally {

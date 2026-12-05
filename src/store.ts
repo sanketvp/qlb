@@ -13,6 +13,7 @@ import { backup, DatabaseSync, type StatementSync } from 'node:sqlite';
 import { inspectAccountSafety, safetyRefusalMessage } from './accounts-prune';
 import { config } from './config';
 import { redactJson, redactKeyValueText, redactSecrets } from './redact';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import type { BucketReading, Confidence } from './types';
 import { parseCodexRecoveryFence, type CodexRecoveryFence } from './codex-sessions';
 import type { CodexWatch } from './codex-switch';
@@ -20,6 +21,9 @@ import { classifyProviderPercentage } from './routing-authority';
 import { newerSchemaMessage, readUserVersion, SCHEMA_VERSION } from './schema-version';
 import { assertCodexUsageDiagnosticAttempt, type CodexUsageDiagnosticAttempt } from './codex-usage-diagnostic-shared';
 export { SCHEMA_VERSION };
+
+/** The first lineage_log id written by a build that marks a Keychain-ahead row head (H7). */
+export const LINEAGE_MARKS_SINCE_KEY = 'lineage.keychainAheadMarksSince';
 
 export const DEFAULT_DB_PATH = config.dbPath;
 
@@ -96,6 +100,7 @@ function isSupersededPoll(
 export const USAGE_DISCREPANCY_TOLERANCE_PCT = 0;
 export const USAGE_DISCREPANCY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const USAGE_DISCREPANCY_MAX_ROWS = 10_000;
+export const CLAUDE_WIPED_EPISODE_KEY = 'auto.anthropic.wipedEpisode';
 
 export type UsageSourceClass = 'provider-direct' | 'local' | 'import' | 'advisory';
 export type UsageDiscrepancyResolution = 'provider-wins-discrepancy' | 'provider-anomaly-unavailable';
@@ -2067,6 +2072,8 @@ export class Store {
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
       this.scrubReloginEvents();
+      this.db.prepare(`INSERT OR IGNORE INTO config (key, value)
+        SELECT ?, CAST(COALESCE(MAX(id), 0) + 1 AS TEXT) FROM lineage_log`).run(LINEAGE_MARKS_SINCE_KEY);
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* preserve original error */ }
@@ -2861,6 +2868,19 @@ export class Store {
     }
   }
 
+  recordClaudeWipeEpisode(input: { accountId: string; wiped: boolean; ts: number }): void {
+    if (!input.wiped && this.getConfig(CLAUDE_WIPED_EPISODE_KEY) === null) return;
+    this.runImmediate(() => {
+      if (!input.wiped) {
+        this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
+        return;
+      }
+      if (this.getConfig(CLAUDE_WIPED_EPISODE_KEY) === input.accountId) return;
+      this.recordRelogin({ ts: input.ts, provider: 'anthropic', accountId: input.accountId, kind: 'wiped', evidence: 'wiped' });
+      this.setConfig(CLAUDE_WIPED_EPISODE_KEY, input.accountId);
+    });
+  }
+
   /** Record one de-duplicated, credential-free observation of the live Codex login. */
   recordCodexObservation(input: {
     identity: string | null;
@@ -2900,7 +2920,7 @@ export class Store {
       if (input.lineageFp === null) {
         assertStoredReloginFields('wiped', 'wiped');
         this.db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at)
-          VALUES (?, 'openai-codex', NULL, 'wiped', 'wiped', 'wiped', NULL)`).run(input.now);
+          VALUES (${ROW_FLOOR_TS_SQL}, 'openai-codex', NULL, 'wiped', 'wiped', 'wiped', NULL)`).run(input.now);
         wipedEvent = true;
       }
     }
@@ -2918,7 +2938,7 @@ export class Store {
     error?: string | null; injected?: boolean; detail?: string | null; publishedAt?: number | null; committedAt?: number | null;
   }): number {
     const result = this.db.prepare(`INSERT INTO switch_log (ts, provider, from_account, to_account, trigger, outcome, outgoing_kind, binding_json, steps_json, open_sessions_json, error, injected, detail, published_at, committed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       row.ts ?? Date.now(), row.provider, row.fromAccount ?? null, row.toAccount, row.trigger, row.outcome,
       row.outgoingKind ?? null,
       row.bindingJson == null ? null : redactJsonText(row.bindingJson),
@@ -2979,6 +2999,7 @@ export class Store {
         this.setOrDeleteConfig('auto.anthropic.leftRecoveryAt', input.decision.leftRecoveryAt);
         this.setOrDeleteConfig('auto.anthropic.leftTrigger', input.decision.leftTrigger);
       }
+      this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
       const switchId = this.recordSwitch({
         ts: input.now,
         provider: 'anthropic',
@@ -3471,7 +3492,7 @@ export class Store {
       if (input.reloginEvidence != null) {
         assertStoredReloginFields(input.reloginEvidence, input.reloginEvidence);
         this.db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at)
-          VALUES (?, 'openai-codex', ?, 'external-login', ?, ?, NULL)`)
+          VALUES (${ROW_FLOOR_TS_SQL}, 'openai-codex', ?, 'external-login', ?, ?, NULL)`)
           .run(ts, input.accountId, input.reloginEvidence, input.reloginEvidence);
       }
     });
@@ -3534,7 +3555,7 @@ export class Store {
           assertStoredReloginFields(input.reloginEvidence, input.reloginEvidence);
           input.assertNotCompromised?.();
           this.db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at)
-            VALUES (?, 'openai-codex', ?, 'external-login', ?, ?, NULL)`)
+            VALUES (${ROW_FLOOR_TS_SQL}, 'openai-codex', ?, 'external-login', ?, ?, NULL)`)
             .run(ts, input.accountId, input.reloginEvidence, input.reloginEvidence);
         }
         if (input.beforeCommit) {
@@ -3826,7 +3847,7 @@ export class Store {
     const detail = row.detail ?? null;
     const evidence = row.evidence ?? null;
     assertStoredReloginFields(detail, evidence);
-    const result = this.db.prepare('INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+    const result = this.db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at) VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, ?, ?, ?, ?)`).run(
       row.ts ?? Date.now(), row.provider, row.accountId ?? null, row.kind,
       detail, evidence, row.userDeniedAt ?? null,
     );

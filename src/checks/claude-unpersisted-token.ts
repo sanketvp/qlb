@@ -64,7 +64,7 @@ export function claudeUnpersistedTokenCheck(
       const isLiveSlot = db.prepare(`SELECT 1 FROM claude_slots
         WHERE account_id = ? AND dead = 0 AND archived_at IS NULL`);
       const laterLineage = db.prepare(`SELECT 1 FROM lineage_log
-        WHERE provider = 'anthropic' AND account_id = ? AND ts > ?`);
+        WHERE provider = 'anthropic' AND account_id = ? AND ts > ? AND cause <> 'stash-discard'`);
       for (const item of evidence) {
         if (!isLiveSlot.get(item.accountId)) continue;
         if (!laterLineage.get(item.accountId, item.at)) {

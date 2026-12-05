@@ -796,6 +796,16 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     assert.equal(await runClaudeRestoreUnclaimedCommand(['..', 'account-a'], context(output), { restore }), 2);
   });
 
+  it('restore CLI names discard-unclaimed when the lineage does not match (H7)', async () => {
+    const output: string[] = [];
+    const restore = async () => { throw new Error('unclaimed lineage mismatch'); };
+    assert.equal(await runClaudeRestoreUnclaimedCommand(['2026-10-25T12-03-00Z', 'account-a'], context(output), { restore }), 3);
+    assert.deepEqual(output, [
+      'ERR:qlb claude restore-unclaimed: unclaimed lineage mismatch',
+      'ERR:qlb claude restore-unclaimed: if QLB can prove this stash obsolete, qlb claude discard-unclaimed 2026-10-25T12-03-00Z account-a deletes it',
+    ]);
+  });
+
   it('prints a warning when command-level stash cleanup is pending', async () => {
     const output: string[] = [];
     const restore = async () => ({ cleanupPending: true });

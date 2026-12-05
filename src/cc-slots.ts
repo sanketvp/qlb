@@ -12,11 +12,12 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, open, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openStoreConnection, persistUsageObservation } from './store';
+import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, persistUsageObservation } from './store';
 import { assertAdmittedInConnection } from './lifecycle';
 import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
 import { withClaudeSwitchLock } from './cc-locks';
 import { recordRelogin } from './relogin';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import { isCredentialNotFound } from './credential-backends';
 import { errno } from './fsutil';
 import { KeychainReadBackoff, platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from './keychain';
@@ -24,6 +25,7 @@ import {
   isCodexEmergencyStashId, listStashes, recordStash, recoverStashTemps, removeStash, stashWriterFinished, updateStash, writeStashBody,
   type LiveStashWriters, type StashFileOps, type StashFileOptions, type UnclaimedIndexEntry, type UnclaimedIndexWriteOptions,
 } from './unclaimed-index';
+import { reloginDetailFingerprint } from './relogin-fields';
 
 const DISPLAY_CACHE_TTL_MS = 60_000;
 const ANTHROPIC_PROVIDER = 'anthropic';
@@ -182,6 +184,8 @@ export function claudeSpendHold(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprin
   return spend.kind === 'sent' && spend.fp === slot.fingerprint ? 'held' : 'none';
 }
 
+export type LineageMark = 'stash-discard' | 'keychain-ahead';
+
 export interface ClaudeSlotRepository {
   getSlot(accountId: string): ClaudeSlot | null;
   beginSpend(accountId: string, record: ClaudeSpendRecord): ClaudeSpendStart;
@@ -196,6 +200,9 @@ export interface ClaudeSlotRepository {
   /** Evidence `lineage` proves nothing here: `writeSlot` records it when its caller gave none. */
   lineageUsed(accountId: string, fingerprint: string): boolean;
   lineageProven(accountId: string, fingerprint: string): boolean;
+  lineageExchanged(fingerprint: string): boolean;
+  lineageRejected(accountId: string, fingerprint: string): boolean;
+  markLineage(accountId: string, fingerprint: string, mark: LineageMark, ts: number): void;
   identityAdopted(accountId: string, fingerprint: string): boolean;
   /** When the owner last gave this account its login, or 0. A later one may belong to another organization. */
   lastOwnerLoginAt(accountId: string): number;
@@ -282,6 +289,22 @@ export class InMemoryClaudeSlotRepository implements ClaudeSlotRepository {
   lineageProven(accountId: string, fingerprint: string): boolean {
     return this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint
       && (row.cause === 'stash-adopt' || row.evidence === 'post' || row.evidence === 'oracle' || row.evidence === 'identity' || row.evidence === 'import'));
+  }
+
+  lineageExchanged(fingerprint: string): boolean {
+    return this.transitions.some((row) => row.fromFp === fingerprint && row.toFp !== fingerprint && (row.cause === 'post' || row.cause === 'stash-adopt'))
+      && !this.transitions.some((row) => row.fromFp === fingerprint && row.cause === 'keychain-ahead');
+  }
+
+  lineageRejected(accountId: string, fingerprint: string): boolean {
+    const spend = this.spends.get(accountId);
+    return (spend?.fp === fingerprint && spend.rejected === true)
+      || this.relogins.some((row) => row.accountId === accountId && row.kind === 'dead' && row.detail === reloginDetailFingerprint(fingerprint));
+  }
+
+  markLineage(accountId: string, fingerprint: string, mark: LineageMark, ts: number): void {
+    if (this.transitions.some((row) => row.accountId === accountId && row.toFp === fingerprint && row.cause === mark)) return;
+    this.transitions.push({ ts, provider: ANTHROPIC_PROVIDER, accountId, fromFp: fingerprint, toFp: fingerprint, cause: mark, by: 'qlb-cli', evidence: null });
   }
 
   identityAdopted(accountId: string, fingerprint: string): boolean {
@@ -589,6 +612,29 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
       .get(ANTHROPIC_PROVIDER, accountId, fingerprint) !== undefined;
   }
 
+  /** Rows older than the marker came from builds that never marked an unsent head, so they prove nothing. */
+  lineageExchanged(fingerprint: string): boolean {
+    const marked = this.db.prepare('SELECT value FROM config WHERE key = ?').get(LINEAGE_MARKS_SINCE_KEY) as { value: unknown } | undefined;
+    if (typeof marked?.value !== 'string' || !/^[1-9][0-9]{0,14}$/.test(marked.value)) return false;
+    return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND from_fp = ? AND to_fp <> from_fp AND cause IN ('post', 'stash-adopt') AND id >= ?
+      AND NOT EXISTS (SELECT 1 FROM lineage_log WHERE provider = ? AND from_fp = ? AND cause = 'keychain-ahead') LIMIT 1`)
+      .get(ANTHROPIC_PROVIDER, fingerprint, Number(marked.value), ANTHROPIC_PROVIDER, fingerprint) !== undefined;
+  }
+
+  lineageRejected(accountId: string, fingerprint: string): boolean {
+    const spend = this.spendState(accountId);
+    return (spend.kind === 'sent' && spend.fp === fingerprint && spend.rejected === true)
+      || this.db.prepare(`SELECT 1 FROM relogin_events WHERE provider = ? AND account_id = ? AND kind = 'dead' AND detail = ? LIMIT 1`)
+        .get(ANTHROPIC_PROVIDER, accountId, reloginDetailFingerprint(fingerprint)) !== undefined;
+  }
+
+  markLineage(accountId: string, fingerprint: string, mark: LineageMark, ts: number): void {
+    this.db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
+      SELECT ?, ?, ?, ?, ?, ?, 'qlb-cli', NULL
+      WHERE NOT EXISTS (SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ? AND cause = ?)`)
+      .run(ts, ANTHROPIC_PROVIDER, accountId, fingerprint, fingerprint, mark, ANTHROPIC_PROVIDER, accountId, fingerprint, mark);
+  }
+
   identityAdopted(accountId: string, fingerprint: string): boolean {
     return this.db.prepare(`SELECT 1 FROM lineage_log WHERE provider = ? AND account_id = ? AND to_fp = ?
       AND cause = 'stash-adopt' AND evidence = 'identity' LIMIT 1`)
@@ -808,7 +854,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
           fromFp: existing.fingerprint, toFp: input.fingerprint, cause: 'replace', by: 'qlb-cli', evidence: 'identity' });
       }
       this.db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at)
-        VALUES (?, ?, ?, 'identity-replaced', NULL, 'identity', NULL)`).run(input.now, ANTHROPIC_PROVIDER, input.accountId);
+        VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, 'identity-replaced', NULL, 'identity', NULL)`).run(input.now, ANTHROPIC_PROVIDER, input.accountId);
       result = { kind: input.credentialUnchanged ? 'already-current' : 'replaced', slotNum: existing.slotNum ?? 0 };
     }
     this.db.prepare(`INSERT INTO accounts (id, provider, label, status, created_at) VALUES (?, ?, ?, 'active', ?)
@@ -856,7 +902,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     recordRelogin({
       recordRelogin: (row) => {
         const result = this.db.prepare(`INSERT INTO relogin_events
-          (ts, provider, account_id, kind, detail, evidence, user_denied_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          (ts, provider, account_id, kind, detail, evidence, user_denied_at) VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, ?, ?, ?, ?)`)
           .run(row.ts ?? Date.now(), row.provider, row.accountId ?? null, row.kind,
             row.detail ?? null, row.evidence ?? null, row.userDeniedAt ?? null);
         return Number(result.lastInsertRowid);
@@ -877,6 +923,8 @@ export interface UnclaimedRecord {
   consumedFp?: string;
   accountId?: string;
 }
+
+export type DiscardUnclaimedProof = 'spent' | 'rejected' | 'held' | 'body-gone';
 
 export interface RestoreUnclaimedResult {
   cleanupPending: boolean;
@@ -1166,6 +1214,10 @@ export class ClaudeSlots {
       ts: this.now(), provider: ANTHROPIC_PROVIDER, accountId, fromFp: slot.fingerprint,
       toFp: nextFingerprint, cause: transition.cause, by: transition.by ?? 'qlb-cli', evidence: transition.evidence === undefined ? 'lineage' : transition.evidence,
     } satisfies LineageAppend;
+    // Exchange writers send the Keychain copy's lineage (a stash restore sends the row head),
+    // so a Keychain lineage other than the head means the head may never have been sent.
+    const existingFingerprint = existing == null ? null : credentialFingerprint(existing);
+    const unsentHead = lineage && existingFingerprint && existingFingerprint !== slot.fingerprint ? lineage.fromFp : null;
     const prevFingerprint = lineage || saveExistingAsPrevious ? slot.fingerprint : slot.prevFingerprint;
     this.invalidateCache();
     // Register before the first mutation so a backend error after a partial
@@ -1179,6 +1231,7 @@ export class ClaudeSlots {
     // Even without a lineage edge, a changed credential blob must invalidate
     // display readers in other processes via slots.generation.
     this.options.repository.updateCredentialWithLineage(accountId, slot.fingerprint, nextFingerprint, prevFingerprint, lineage);
+    if (unsentHead) this.options.repository.markLineage(accountId, unsentHead, 'keychain-ahead', this.now());
     this.invalidateCache();
   }
 
@@ -1441,6 +1494,56 @@ export class ClaudeSlots {
   /** Restores an S36 record issued from the destination account's lineage, or an unused one proven to be its own once the slot is dead. */
   async restoreUnclaimed(timestamp: string, accountId: string): Promise<RestoreUnclaimedResult> {
     return this.switchLock(() => this.restoreStash(timestamp, accountId, async (slot) => slot.dead === true));
+  }
+
+  async discardUnclaimed(stashId: string, accountId: string): Promise<{ proof: DiscardUnclaimedProof }> {
+    this.assertExistingTimestamp(stashId);
+    assertSlotId(accountId);
+    return this.switchLock(() => this.withSlotWrite(accountId, async () => {
+      const proof = await this.options.repository.withWriteTransaction(() => this.proveStashObsolete(stashId, accountId));
+      await this.deleteUnclaimed(stashId);
+      await removeStash(this.indexRoot(), { provider: ANTHROPIC_PROVIDER, stashId }, this.indexOptions());
+      return { proof };
+    }));
+  }
+
+  private async proveStashObsolete(stashId: string, accountId: string): Promise<DiscardUnclaimedProof> {
+    const entry = (await this.recoverUnclaimedEntries()).find((candidate) => candidate.stashId === stashId);
+    if (!entry) throw new Error('unclaimed stash not found');
+    if (entry.accountId != null && entry.accountId !== accountId) throw new Error('unclaimed stash belongs to a different account');
+    const copies = await this.unclaimedCopies(stashId);
+    if (copies.length === 0) {
+      if (entry.pending != null && this.pendingWriterMayBeAlive(entry.pending)) throw new Error('unclaimed stash is still being written');
+      return 'body-gone';
+    }
+    const records = copies.map((copy) => {
+      if (copy.kind === 'unreadable') throw new Error('unclaimed credential unavailable');
+      if (copy.record.accountId != null && copy.record.accountId !== accountId) throw new Error('unclaimed stash belongs to a different account');
+      return copy.record;
+    });
+    const slot = this.options.repository.getSlot(accountId);
+    if (!slot) throw new Error('Claude slot not found');
+    const proofs: DiscardUnclaimedProof[] = [];
+    for (const record of records) proofs.push(await this.stashObsolescence(record, entry.createdAt, slot));
+    for (const record of records) this.options.repository.markLineage(accountId, this.fingerprint(record.credential), 'stash-discard', this.now());
+    return proofs[0]!;
+  }
+
+  private async stashObsolescence(record: UnclaimedRecord, createdAt: number, slot: ClaudeSlot): Promise<DiscardUnclaimedProof> {
+    if (record.consumedFp && record.consumedFp === slot.fingerprint) {
+      throw new Error('unclaimed stash may be the live successor of this slot; use qlb claude restore-unclaimed');
+    }
+    const fingerprint = this.fingerprint(record.credential);
+    if (this.options.repository.lineageExchanged(fingerprint)) return 'spent';
+    if (this.options.repository.lineageRejected(slot.accountId, fingerprint)) return 'rejected';
+    if (slot.fingerprint === fingerprint) {
+      const current = await this.readExistingCredential(slot.accountId);
+      if (current != null && this.fingerprint(current) === fingerprint) return 'held';
+    }
+    if (this.unusedIdentityStash(record, createdAt, slot.accountId)) {
+      throw new Error('unclaimed stash may be a working login of this slot; nothing was deleted, and qlb claude restore-unclaimed accepts it once the slot is dead');
+    }
+    throw new Error('QLB cannot prove this unclaimed stash obsolete; nothing was deleted');
   }
 
   async newestUnusedIdentityStash(accountId: string): Promise<{ stashId: string; credential: string } | null> {

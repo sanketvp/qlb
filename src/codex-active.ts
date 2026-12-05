@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, needsRefresh, type CodexAuthDocument, type CodexAuthStableWithStatResult } from './codex-auth';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised } from './cc-locks';
 import { consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
-import { codexIdentityParts, holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
+import { holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
 import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, stashUnclaimedAndClearActive, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
 
 const NEAR_EXPIRY_MS = 5 * 60_000;
@@ -146,7 +146,7 @@ export async function activeCodexRenewers(
   const history = readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir });
   const processes = await listOrFail(deps.list)();
   if (!holderSets(history.rows, history.observations).some((set) => set.identities.length > 0)) return processes;
-  return renewers(codexIdentityParts(accountId), processes, history.rows, history.observations);
+  return renewers(accountId, processes, history.rows, history.observations);
 }
 
 /** Adapter used by C10 so both pre- and post-request holder checks use active eras. */
@@ -262,7 +262,7 @@ async function attributeSettledExternal(
   const liveIdentity = codexIdentity(live);
   const holders = liveIdentity === null
     ? []
-    : renewers(codexIdentityParts(liveIdentity), processes, history.rows, history.observations);
+    : renewers(liveIdentity, processes, history.rows, history.observations);
   const attribution = await attributeForPhase({ assertHeld }, 'post', {
     store: deps.store,
     keychain: deps.keychain,

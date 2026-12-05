@@ -391,4 +391,36 @@ describe('Claude switch commit primitive', () => {
       store.close();
     }
   });
+
+  it('a committed switch ends the outgoing account\'s wiped episode, a refused one does not (T6)', () => {
+    const wipedRows = (store: ClaudeStore) => (db(store).prepare("SELECT ts FROM relogin_events WHERE kind = 'wiped' ORDER BY id").all() as Array<{ ts: number }>).map((row) => row.ts);
+    const store = openClaudeStore();
+    try {
+      insertSlots(store);
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 100 });
+      store.recordClaudeSwitchRefusal({ from: 'from', to: 'to', trigger: 'auto', reason: 'fixture-refusal', injected: false, attempt: 'refused-1', now: 150 });
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 200 });
+      store.commitClaudeSwitch(input({ now: 300 }));
+      store.setActiveLogin('anthropic', 'from', 'manual', 400);
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 500 });
+      assert.deepEqual(wipedRows(store), [100, 500]);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('a committed republish of the wiped account also ends its wiped episode (T6)', () => {
+    const wipedRows = (store: ClaudeStore) => (db(store).prepare("SELECT ts FROM relogin_events WHERE kind = 'wiped' ORDER BY id").all() as Array<{ ts: number }>).map((row) => row.ts);
+    const store = openClaudeStore();
+    try {
+      insertSlots(store);
+      store.setActiveLogin('anthropic', 'from', 'manual', 50);
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 100 });
+      store.commitClaudeSwitch(input({ fromAccount: 'from', toAccount: 'from', republish: true, now: 300 }));
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 500 });
+      assert.deepEqual(wipedRows(store), [100, 500]);
+    } finally {
+      store.close();
+    }
+  });
 });

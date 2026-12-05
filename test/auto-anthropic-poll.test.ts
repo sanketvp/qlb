@@ -18,6 +18,7 @@ import { qlbHomeDir } from '../src/home';
 import { MockKeychain, qlbKeychainService } from '../src/keychain';
 import { statusRowsForAccount } from '../src/dashboard';
 import { CANDIDATE_DEFAULT_INTERVAL_S, JITTER_FRAC, MIN_INTERVAL_S } from '../src/poll-policy';
+import { listReloginEvents } from '../src/relogin';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
 import { removedSlotItem, unreadableSlotItem, type SlotItemScenario } from '../test-support/security-read-keychain';
@@ -28,7 +29,7 @@ const credential = (tag: string, expiresAt = (NOW + 3600) * 1000) => claudeCrede
 async function fixture(activeThreshold?: number, slotBackend?: ClaudeSlotBackend) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-auto-anthropic-'));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
-  const store = openStore(':memory:');
+  const store = openStore(join(home, 'qlb.db'));
   const backend = new MockKeychain();
   let now = NOW;
   const repository = new InMemoryClaudeSlotRepository();
@@ -1618,7 +1619,7 @@ describe('the five_hour window of a Claude usage response', () => {
     await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: null } }) });
     const { fiveHour, auto } = current(f);
     assert.equal(fiveHour?.used, 'unknown');
-    assert.deepEqual(auto?.buckets, {});
+    assert.deepEqual(auto?.buckets, { '5h': { usedPct: null } });
   });
 
   it('does not show no limit once a later poll of the account fails', async () => {
@@ -1713,5 +1714,182 @@ describe('a Claude usage poll of a slot whose stored login is gone', () => {
         assert.deepEqual(unreadable.buckets, {});
       });
     }
+  }
+});
+
+describe('auto anthropic ranks unknown usage after known usage', () => {
+  async function threeSlots() {
+    const f = await fixture();
+    await f.slots.createSlot({ accountId: 'third', credential: credential('third'), email: 'third@example.test', orgUuid: 'third-org', slotNum: 3, source: 'fixture' });
+    return f;
+  }
+  const seed = (f: Awaited<ReturnType<typeof fixture>>, accountId: string, bucket: string, usedPct: number | null) => {
+    f.store.upsertSnapshot(accountId, bucket, { usedPct, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative' });
+  };
+
+  it('switches to the known 90% account, not the unknown 5-hour one', async () => {
+    const f = await threeSlots();
+    seed(f, 'active', '5h', 100);
+    seed(f, 'inactive', '5h', null);
+    seed(f, 'inactive', '7d', 0);
+    seed(f, 'third', '5h', 90);
+    seed(f, 'third', '7d', 0);
+    const result = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+    assert.equal(result.decision.kind, 'switch');
+    if (result.decision.kind === 'switch') assert.equal(result.decision.targetId, 'third');
+  });
+
+  it('still switches when the only candidate has an unknown 5-hour window', async () => {
+    const f = await fixture();
+    seed(f, 'active', '5h', 100);
+    seed(f, 'inactive', '5h', null);
+    seed(f, 'inactive', '7d', 10);
+    const result = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+    assert.equal(result.decision.kind, 'switch');
+    if (result.decision.kind === 'switch') assert.equal(result.decision.targetId, 'inactive');
+  });
+
+  it('projects an unknown window to the engine as unknown', async () => {
+    const f = await fixture();
+    seed(f, 'inactive', '5h', null);
+    seed(f, 'inactive', '7d', 10);
+    const inactive = freshAnthropicAccounts(f.slots.listSlots(), f.store, f.store.listUsagePolls('anthropic'), NOW, [])
+      .find((account) => account.accountId === 'inactive');
+    assert.deepEqual(inactive?.buckets, { '5h': { usedPct: null }, '7d': { usedPct: 10 } });
+  });
+});
+
+describe('a wiped live Claude login seen by the active poll (T6, S69)', () => {
+  const wiped = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: (NOW + 3600) * 1000 } });
+
+  async function pollActiveAt(f: Awaited<ReturnType<typeof fixture>>, at: number, live: string | null) {
+    if (live === null) await f.backend.delete(f.paths.keychainService, 'fixture').catch(() => undefined);
+    else await f.backend.set(f.paths.keychainService, 'fixture', live);
+    f.now(at);
+    f.store.writeUsagePollPlans('anthropic', {
+      active: { nextDueAt: at, pollIntervalS: 300 },
+      inactive: { nextDueAt: at + 10_000, pollIntervalS: 300 },
+    });
+    return pollAnthropic(f.deps());
+  }
+
+  const relogins = (f: Awaited<ReturnType<typeof fixture>>) => listReloginEvents(f.store.dbPath)
+    .map(({ ts, provider, accountId, kind, detail, evidence }) => ({ ts, provider, accountId, kind, detail, evidence }));
+
+  it('records one wiped relogin and keeps the poll status and decision of a login with no tokens', async () => {
+    const f = await fixture();
+    const accounts = await pollActiveAt(f, NOW, wiped);
+    const control = await fixture();
+    const controlAccounts = await pollActiveAt(control, NOW, '{}');
+
+    assert.deepEqual(relogins(f), [{ ts: NOW * 1000, provider: 'anthropic', accountId: 'active', kind: 'wiped', detail: null, evidence: 'wiped' }]);
+    assert.deepEqual(relogins(control), []);
+    assert.equal(f.store.listUsagePolls('anthropic').active?.lastStatus, 'no-credentials');
+    assert.deepEqual(f.store.listUsagePolls('anthropic'), control.store.listUsagePolls('anthropic'));
+    assert.deepEqual(accounts, controlAccounts);
+    const tick = (subject: typeof f, projected: typeof accounts) => anthropicTick({ store: subject.store, slots: subject.slots, now: () => NOW * 1000, accounts: projected, dryRun: true });
+    assert.deepEqual((await tick(f, accounts)).decision, (await tick(control, controlAccounts)).decision);
+  });
+
+  it('records the same wiped episode once across polls', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    await pollActiveAt(f, NOW + 300, wiped);
+    await pollActiveAt(f, NOW + 600, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [NOW * 1000]);
+  });
+
+  it('records a second episode after a readable login', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    await pollActiveAt(f, NOW + 300, credential('relogged'));
+    await pollActiveAt(f, NOW + 600, wiped);
+    assert.deepEqual(relogins(f).map((row) => [row.ts, row.kind, row.evidence]), [
+      [NOW * 1000, 'wiped', 'wiped'],
+      [(NOW + 600) * 1000, 'wiped', 'wiped'],
+    ]);
+  });
+
+  it('records a second episode after QLB republishes the wiped login and it is wiped again', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    (f.store as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).db
+      .prepare("INSERT INTO claude_slots (account_id, slot_num, org_uuid, config_json, added_at) VALUES ('active', 1, 'org', '{}', 1)").run();
+    f.store.commitClaudeSwitch({
+      now: (NOW + 100) * 1000, fromAccount: 'active', toAccount: 'active', trigger: 'manual', setBy: 'manual', attempt: 'republish-1',
+      outgoingKind: 'wiped', bindingJson: null, stepsJson: null, publishedAt: null, injected: false, detail: null, republish: true,
+      decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null },
+    });
+    await pollActiveAt(f, NOW + 300, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [NOW * 1000, (NOW + 300) * 1000]);
+  });
+
+  it('records a wipe of a newly active account while another account\'s episode is open', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    f.store.setActiveLogin('anthropic', 'inactive', 'manual', NOW + 100);
+    f.now(NOW + 300);
+    f.store.writeUsagePollPlans('anthropic', {
+      inactive: { nextDueAt: NOW + 300, pollIntervalS: 300 },
+      active: { nextDueAt: NOW + 10_000, pollIntervalS: 300 },
+    });
+    await pollAnthropic(f.deps());
+    assert.deepEqual(relogins(f).map((row) => [row.accountId, row.ts]), [['active', NOW * 1000], ['inactive', (NOW + 300) * 1000]]);
+  });
+
+  it('keeps the poll result when the wipe cannot be recorded, and records it at the next poll', async () => {
+    const f = await fixture();
+    const control = await fixture();
+    const record = f.store.recordClaudeWipeEpisode.bind(f.store);
+    f.store.recordClaudeWipeEpisode = () => { throw new Error('fixture database busy'); };
+    const accounts = await pollActiveAt(f, NOW, wiped);
+    const controlAccounts = await pollActiveAt(control, NOW, wiped);
+    assert.deepEqual(relogins(f), []);
+    assert.deepEqual(f.store.listUsagePolls('anthropic'), control.store.listUsagePolls('anthropic'));
+    assert.deepEqual(accounts, controlAccounts);
+    f.store.recordClaudeWipeEpisode = record;
+    await pollActiveAt(f, NOW + 300, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [(NOW + 300) * 1000]);
+  });
+
+  it('keeps a wiped episode open across polls that could not read the live login', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    await pollActiveAt(f, NOW + 300, null);
+    await pollActiveAt(f, NOW + 600, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [NOW * 1000]);
+  });
+
+  for (const [name, live] of [['missing', null], ['unreadable', 'throw']] as const) {
+    it(`records nothing and keeps the slot fallback when the live login is ${name}`, async () => {
+      const f = await fixture();
+      if (live === 'throw') {
+        await f.backend.set(f.paths.keychainService, 'fixture', wiped);
+        const deps = f.deps();
+        const get = f.backend.get.bind(f.backend);
+        deps.fetchActiveDeps.live.backend.get = async (service, account) => {
+          if (service === f.paths.keychainService) throw new Error('fixture unreadable');
+          return get(service, account);
+        };
+        f.store.writeUsagePollPlans('anthropic', { inactive: { nextDueAt: NOW + 10_000, pollIntervalS: 300 } });
+        await pollAnthropic(deps);
+      } else {
+        await pollActiveAt(f, NOW, live);
+      }
+      assert.deepEqual(relogins(f), []);
+      assert.equal(f.store.listUsagePolls('anthropic').active?.lastStatus, 'ok');
+    });
+  }
+
+  for (const scenario of [...removedSlotItem, ...unreadableSlotItem]) {
+    it(`records nothing for an active slot item that is gone or unreadable (${scenario.label})`, async () => {
+      const slot = scenario.make(qlbKeychainService('anthropic', 'active'));
+      const f = await fixture(undefined, slot.backend);
+      await pollActiveAt(f, NOW, credential('active'));
+      await slot.breakRead();
+      await pollActiveAt(f, NOW + 300, credential('active'));
+      assert.match(f.store.listUsagePolls('anthropic').active?.lastStatus ?? '', /^slot-(removed|unreadable)$/);
+      assert.deepEqual(relogins(f), []);
+    });
   }
 });

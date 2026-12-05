@@ -10,6 +10,8 @@ The steady state after Gates 5, 6, and 7:
 
 `pi-pool` ownership and cswap consume exclude each other. The rule is under Gate 7 below.
 
+Pi's `xai`, `kimi-coding` and `openrouter` move to QLB through [PI-PROVIDERS-CUTOVER-RUNBOOK.md](PI-PROVIDERS-CUTOVER-RUNBOOK.md).
+
 ## Prerequisites and release install
 
 - Node.js 22 or newer, on macOS for the LaunchAgent steps.

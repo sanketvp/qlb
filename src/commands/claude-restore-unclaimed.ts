@@ -50,7 +50,11 @@ export async function runClaudeRestoreUnclaimedCommand(
   } catch (error) {
     // The slot module deliberately uses non-secret messages; do not include
     // any backend stdout/stderr or credential bytes here.
-    ctx.stderr(`qlb claude restore-unclaimed: ${error instanceof Error ? error.message : 'failed'}`);
+    const message = error instanceof Error ? error.message : 'failed';
+    ctx.stderr(`qlb claude restore-unclaimed: ${message}`);
+    if (message === 'unclaimed lineage mismatch') {
+      ctx.stderr(`qlb claude restore-unclaimed: if QLB can prove this stash obsolete, qlb claude discard-unclaimed ${timestamp} ${slot} deletes it`);
+    }
     return 3;
   }
 }

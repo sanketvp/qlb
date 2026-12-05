@@ -29,8 +29,8 @@ import { CREDENTIALS_STALENESS_MS, ClaudeCodeLockTimeout, claudeLockPaths, withC
 import { claudePaths } from '../src/cc-paths';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../src/cc-slots';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { openStore } from '../src/store';
 import { listReloginEvents } from '../src/relogin';
+import { openStore } from '../src/store';
 import { sendRefresh } from '../src/gate/anthropic';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
@@ -878,6 +878,24 @@ describe('Claude active refresh writes only over the credential it spent (SAN-25
     });
   }
 
+  for (const outcome of ['posted', 'restored'] as const) {
+    it(`a ${outcome} live login ends the account's wiped episode (T6)`, async () => {
+      const fixture = await refreshFixture();
+      let creds = credential('slot');
+      if (outcome === 'restored') {
+        const fresh = credential('slot', NOW + 60 * 60_000);
+        await fixture.slots.writeSlot('account-a', fresh, { cause: 'post', by: 'qlb-cli', evidence: 'post' });
+        creds = JSON.stringify({ claudeAiOauth: { accessToken: 'old', refreshToken: 'old', expiresAt: NOW - 1 } });
+        await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', creds);
+        recordSuccessor(fixture, creds, fresh);
+      }
+      fixture.store.recordClaudeWipeEpisode({ accountId: 'account-a', wiped: true, ts: 100 });
+      assert.equal((await refresh(fixture, {}, { creds })).outcome, outcome);
+      fixture.store.recordClaudeWipeEpisode({ accountId: 'account-a', wiped: true, ts: 500 });
+      assert.deepEqual(listReloginEvents(fixture.store.dbPath).filter((row) => row.kind === 'wiped').map((row) => row.ts), [100, 500]);
+    });
+  }
+
   it('writes the successor of a stashed successor that it adopted into the slot before the POST', async () => {
     const fixture = await refreshFixture();
     await fixture.slots.stashUnclaimed('fixture-stash', buildCredential('stashed', { expiresAt: NOW + 1_000 }), credentialLineage(credential('slot'))!, 'account-a');
@@ -1586,4 +1604,31 @@ describe('Claude active refresh orders the live login and the slot by lineage, n
       assert.equal((await fixture.slots.readSlot('account-a')).credential, slotKeeps ? slotCopy : liveCopy);
     });
   }
+});
+
+describe('Claude refresh after a replace that died before its commit (H7)', () => {
+  it('keeps the stash that is the last copy of the replaced token once the refresh posts the Keychain login', async () => {
+    const fixture = await refreshFixture();
+    const replaced = credential('slot');
+    const relogin = credential('relogin');
+    const stashId = '2026-10-01T00-00-00Z';
+    const slotItem = qlbKeychainService('anthropic', 'account-a');
+    const prevItem = qlbKeychainService('anthropic', 'account-a:prev');
+    await fixture.slots.stashUnclaimed(stashId, replaced, 'sha256:an-older-token', 'account-a');
+    // `qlb claude add --replace` persisted the live login into both slot items, then died before its SQLite commit.
+    await fixture.backend.set(fixture.liveOptions.paths.keychainService, 'fixture-user', relogin);
+    await fixture.backend.set(prevItem, QLB_KEYCHAIN_ACCOUNT, replaced);
+    await fixture.backend.set(slotItem, QLB_KEYCHAIN_ACCOUNT, relogin);
+
+    const result = await refresh(fixture, {
+      postRefresh: async () => ({ status: 200, body: JSON.stringify({ access_token: 'access-kept', expires_in: 3600 }) }),
+    }, { creds: relogin });
+
+    assert.equal(result.outcome, 'posted');
+    assert.equal(credentialLineage(await fixture.backend.get(slotItem, QLB_KEYCHAIN_ACCOUNT)), credentialLineage(relogin));
+    assert.equal(await fixture.backend.get(prevItem, QLB_KEYCHAIN_ACCOUNT), relogin, 'the slot items no longer hold the replaced token');
+    await assert.rejects(fixture.slots.discardUnclaimed(stashId, 'account-a'), /cannot prove/);
+    const kept = JSON.parse(await fixture.backend.get(qlbKeychainService('anthropic', `unclaimed:${stashId}`), QLB_KEYCHAIN_ACCOUNT)) as { credential: string };
+    assert.equal(kept.credential, replaced);
+  });
 });

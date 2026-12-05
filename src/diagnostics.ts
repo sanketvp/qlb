@@ -74,7 +74,7 @@ import type { CswapProcess } from './cswap-processes';
 import { claudeActiveCheck } from './checks/claude-active';
 import { claudeLoginExpiryCheck } from './checks/claude-login-expiry';
 import { claudeOauthClientCheck } from './checks/claude-oauth-client';
-import { claudeSlotsCheck, deadClaudeSlots } from './checks/claude-slots';
+import { claudeSlotHeads, claudeSlotsCheck, deadClaudeSlots } from './checks/claude-slots';
 import { claudeSwitchJournalCheck } from './checks/claude-switch-journal';
 import { journalInProgressCheck } from './checks/journal-in-progress';
 import { journalOrphanedCheck } from './checks/journal-orphaned';
@@ -88,7 +88,8 @@ import { claudeVersionDriftCheck } from './checks/version-drift';
 import type { ClaudeVersionRunner } from './claude-version';
 import { codexSlotsCheck } from './checks/codex-slots';
 import { codexRefreshHoldCheck } from './checks/codex-refresh-hold';
-import { codexFirstSwitchCheck } from './checks/codex-first-switch';
+import { codexFirstSwitchDoctorCheck } from './checks/codex-first-switch';
+import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { codexStopLatchCheck } from './checks/codex-stop-latch';
 import { undoIncompleteCheck } from './checks/undo-incomplete';
 import { undoLineageMatchCheck } from './checks/undo-lineage-match';
@@ -103,6 +104,7 @@ import { claudeConfigPathCheck } from './checks/claude-config-path';
 import { claudeConfigFileCheck } from './checks/claude-config-file';
 import { claudeLocksCheck } from './checks/claude-locks';
 import { strayTempDirectories, strayTempsCheck } from './checks/fs-stray-temps';
+import { backupsCheck } from './checks/fs-backups';
 import { libsecretStashChecks } from './checks/stash-libsecret';
 import { stashRootFor } from './single-stash';
 import { appendHealthLog } from './health-log';
@@ -934,12 +936,17 @@ export async function doctorQlb(
   checks.push(await journalInProgressCheck(config.dbPath, phase));
   checks.push(journalOrphanedCheck(config.dbPath, phase));
   let deadSlots: ReturnType<typeof deadClaudeSlots> = [];
-  try { deadSlots = deadClaudeSlots(config.dbPath); } catch { /* claude:slots reports the same failed read */ }
+  let slotHeads: Map<string, string | null> | null = null;
+  try {
+    deadSlots = deadClaudeSlots(config.dbPath);
+    slotHeads = claudeSlotHeads(config.dbPath);
+  } catch {}
   checks.push(await claudeUnclaimedCheck(
     options.claudeUnclaimedStashDir ?? stashRootFor(qlbHomeDir()),
     phase,
     options.now?.() ?? Date.now(),
     new Map(deadSlots.map((slot) => [slot.accountId, slot.fingerprint])),
+    slotHeads,
   ));
   checks.push(claudeUnpersistedTokenCheck(config.dbPath, phase));
   checks.push(claudeRefreshHoldCheck(config.dbPath, phase));
@@ -963,6 +970,7 @@ export async function doctorQlb(
       ],
       stashRoot: stashRootFor(qlbHomeDir()),
     }),
+    backupsCheck(config.dbPath, options.now?.() ?? Date.now()),
     autoBreakerCheck(config.dbPath, 'anthropic', lifecycle),
     autoParkedCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
     autoAgentCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
@@ -978,7 +986,7 @@ export async function doctorQlb(
     claudeSlotsCheck(config.dbPath, phase),
     codexSlotsCheck(config.dbPath, phase),
     codexRefreshHoldCheck(config.dbPath, phase),
-    codexFirstSwitchCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now()),
+    codexFirstSwitchDoctorCheck(config.dbPath, lifecycle, options.now?.() ?? Date.now(), CODEX_SWITCH_COMMAND_ENABLED),
     codexStopLatchCheck(config.dbPath),
     undoIncompleteCheck(config.dbPath, lifecycle),
     await undoLineageMatchCheck(config.dbPath, lifecycle, options.keychain ?? platformKeychain, dirname(config.cswapSequencePath)),

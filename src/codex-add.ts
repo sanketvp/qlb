@@ -12,6 +12,7 @@ import { planImportActiveCodex } from './codex-slots';
 import { codexAdmission, ensureCodexSlotAccount, rekeyCodexAccounts, type RekeySummary } from './codex-rekey';
 import { recordRestoreBaseline } from './codex-restore-baseline';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import type { Store } from './store';
 
 const PROVIDER = 'openai-codex';
@@ -217,7 +218,7 @@ function persist(
         if (exists) {
           assertAuthLockHeld();
           db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence)
-            VALUES (?, ?, ?, 'identity-replaced', NULL, 'identity')`)
+            VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, 'identity-replaced', NULL, 'identity')`)
             .run(now, PROVIDER, identity.slotId);
         }
         if (summary.backupTaken) {

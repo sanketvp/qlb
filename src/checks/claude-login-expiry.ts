@@ -9,12 +9,22 @@ import type { HealthCheck } from './claude-slots';
 export default check('claude:login-expiry');
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
+const RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
 
 interface ExpiryObservation {
   accountId: string;
-  kind: 'removed' | 'unreadable' | 'not-reported' | 'expired' | 'expiring' | 'valid';
+  kind: 'removed' | 'unreadable' | 'not-reported' | 'expired' | 'expired-refreshed' | 'expiring' | 'valid';
   expiresAt?: string;
+  refreshedAt?: string;
 }
+
+interface SlotRow {
+  accountId: string;
+  dead: number;
+  refreshedAt: number | null;
+}
+
+const isoSeconds = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 export function claudeLoginExpiryCheck(
   dbPath: string,
@@ -23,19 +33,25 @@ export function claudeLoginExpiryCheck(
 ): HealthCheck {
   return guardCheck('claude:login-expiry', () => {
     const db = openStoreConnection(dbPath, true);
-    let accountIds: string[];
+    let rows: SlotRow[];
     try {
-      accountIds = (db.prepare(`SELECT account_id AS accountId FROM claude_slots
-        WHERE dead = 0 AND archived_at IS NULL ORDER BY account_id`).all() as Array<{ accountId: string }>)
-        .map((row) => row.accountId);
+      // A `post` lineage row is written only after Anthropic accepted a refresh
+      // QLB sent for this slot. A usage poll proves only the access token.
+      rows = db.prepare(`SELECT s.account_id AS accountId, s.dead AS dead,
+          (SELECT MAX(l.ts) FROM lineage_log l WHERE l.provider = 'anthropic'
+            AND l.account_id = s.account_id AND l.cause = 'post') AS refreshedAt
+        FROM claude_slots s WHERE s.archived_at IS NULL ORDER BY s.account_id`).all() as unknown as SlotRow[];
     } finally {
       db.close();
     }
-    if (accountIds.length === 0) {
-      return { name: 'claude:login-expiry', level: 'PASS', message: 'no live Claude slots' };
+    const struckDead = rows.filter((row) => Number(row.dead) !== 0).map((row) => row.accountId);
+    const deadDetail = struckDead.length > 0 ? `; struck dead (see claude:slots): ${struckDead.join(', ')}` : '';
+    const slots = rows.filter((row) => Number(row.dead) === 0);
+    if (slots.length === 0) {
+      return { name: 'claude:login-expiry', level: 'PASS', message: `no live Claude slots${deadDetail}` };
     }
 
-    const observations = accountIds.map((accountId): ExpiryObservation => {
+    const observations = slots.map(({ accountId, refreshedAt }): ExpiryObservation => {
       let credential: string;
       try {
         credential = keychain.getSync(qlbKeychainService('anthropic', accountId), QLB_KEYCHAIN_ACCOUNT);
@@ -48,7 +64,11 @@ export function claudeLoginExpiryCheck(
         const expiry = loginExpiryField(parsed).iso;
         if (expiry === null) return { accountId, kind: 'not-reported' };
         const expiresAt = new Date(expiry).getTime();
-        if (expiresAt <= now) return { accountId, kind: 'expired', expiresAt: expiry };
+        if (expiresAt <= now) {
+          return refreshedAt !== null && refreshedAt > expiresAt
+            ? { accountId, kind: 'expired-refreshed', expiresAt: expiry, refreshedAt: isoSeconds(refreshedAt) }
+            : { accountId, kind: 'expired', expiresAt: expiry };
+        }
         if (expiresAt - now <= SEVEN_DAYS_MS) return { accountId, kind: 'expiring', expiresAt: expiry };
         return { accountId, kind: 'valid', expiresAt: expiry };
       } catch {
@@ -56,26 +76,31 @@ export function claudeLoginExpiryCheck(
       }
     });
 
-    const expired = observations.filter((item) => item.kind === 'expired');
-    const unreadable = observations.filter((item) => item.kind === 'unreadable');
-    const removed = observations.filter((item) => item.kind === 'removed');
-    const expiring = observations.filter((item) => item.kind === 'expiring');
-    const notReported = observations.filter((item) => item.kind === 'not-reported');
+    const of = (kind: ExpiryObservation['kind']) => observations.filter((item) => item.kind === kind);
+    const dated = (items: ExpiryObservation[]) => items.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ');
+    const ids = (items: ExpiryObservation[]) => items.map((item) => item.accountId).join(', ');
+    const expired = of('expired');
+    const refreshed = of('expired-refreshed');
+    const unreadable = of('unreadable');
+    const removed = of('removed');
+    const expiring = of('expiring');
+    const notReported = of('not-reported');
     const message = [
-      expired.length > 0 && `expired Claude login: ${expired.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ')}`,
-      unreadable.length > 0 && `Claude credential unreadable for slot ${unreadable.map((item) => item.accountId).join(', ')}`,
-      removed.length > 0 && `Claude credential removed for slot ${removed.map((item) => item.accountId).join(', ')}; log in to Claude Code as each account and run qlb claude add --replace <id>`,
-      expiring.length > 0 && `Claude login expires within 7 days: ${expiring.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ')}`,
+      expired.length > 0 && `stored Claude login expired: ${dated(expired)}; ${RELOGIN}`,
+      refreshed.length > 0 && `stored Claude sign-in date passed but a refresh succeeded after it: ${refreshed.map((item) => `${item.accountId} (${item.expiresAt}, refreshed ${item.refreshedAt})`).join(', ')}`,
+      unreadable.length > 0 && `Claude credential unreadable for slot ${ids(unreadable)}`,
+      removed.length > 0 && `Claude credential removed for slot ${ids(removed)}; ${RELOGIN}`,
+      expiring.length > 0 && `stored Claude login expires within 7 days: ${dated(expiring)}; ${RELOGIN}`,
     ].filter((item): item is string => Boolean(item)).join('; ');
-    const level = expired.length > 0 ? 'FAIL' : unreadable.length > 0 || removed.length > 0 || expiring.length > 0 ? 'WARN' : undefined;
-    if (level !== undefined) return { name: 'claude:login-expiry', level, message };
-    if (notReported.length === observations.length) {
-      return { name: 'claude:login-expiry', level: 'PASS', message: 'expiry not reported' };
+    if (message !== '') {
+      return { name: 'claude:login-expiry', level: expired.length > 0 ? 'FAIL' : 'WARN', message: `${message}${deadDetail}` };
     }
-    const detail = notReported.length > 0
-      ? `; expiry not reported for slot ${notReported.map((item) => item.accountId).join(', ')}`
-      : '';
-    return { name: 'claude:login-expiry', level: 'PASS', message: `Claude login expiry is valid${detail}` };
+    if (notReported.length === observations.length) {
+      return { name: 'claude:login-expiry', level: 'PASS', message: `expiry not reported${deadDetail}` };
+    }
+    const unreported = notReported.length > 0 ? `; expiry not reported for slot ${ids(notReported)}` : '';
+    const scope = struckDead.length > 0 ? ' for live slots' : '';
+    return { name: 'claude:login-expiry', level: 'PASS', message: `Claude login expiry is valid${scope}${unreported}${deadDetail}` };
   }, (error) => ({
     name: 'claude:login-expiry', level: 'WARN',
     message: `Claude login expiry cannot be evaluated: ${redactError(error, [])}`,

@@ -4,7 +4,7 @@ import {
   providerForModel,
   type ResolveDecision,
 } from './resolve';
-import { ALL_IN_CEILING, scoreAccount, type Strategy } from './scoring';
+import { ALL_IN_CEILING, scoreAccount, unknownWindows, type Strategy } from './scoring';
 import { isFullyExhausted } from './strategies';
 import { routingAuthority } from './routing-authority';
 import type { Store } from './store';
@@ -79,6 +79,7 @@ function describeLoser(
     drainFirst: Set<string>;
     pinnedTo: string | null;
     winnerId: string | null;
+    winnerUsageKnown: boolean;
     strategy: Strategy | 'pin';
   },
 ): WhyLoser {
@@ -138,6 +139,14 @@ function describeLoser(
       accountId: snap.accountId,
       reason: 'headroom',
       detail: `drain-first prefers ${ctx.winnerId}`,
+    };
+  }
+  const unknown = unknownWindows(snap, ctx.model);
+  if (unknown.length > 0 && ctx.winnerUsageKnown && (ctx.strategy === 'headroom' || ctx.strategy === 'spread')) {
+    return {
+      accountId: snap.accountId,
+      reason: 'headroom',
+      detail: `${unknown.join(', ')} usage unknown; ranked after accounts with known usage`,
     };
   }
   const score = scoreAccount(snap, ctx.model, ctx.ceiling);
@@ -216,6 +225,7 @@ export function explainWhy(req: WhyRequest): WhyReport {
         drainFirst,
         pinnedTo,
         winnerId,
+        winnerUsageKnown: decision.ok && unknownWindows(decision.snapshot, servedModel).length === 0,
         strategy: reportStrategy,
       }),
     );

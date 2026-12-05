@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { basename } from 'node:path';
 import { promisify } from 'node:util';
-import { codexIdentityKey, type CodexIdentity } from './codex-auth';
+import { type CodexIdentity } from './codex-auth';
 import { readCodexSwitchJournal } from './codex-switch-journal';
 
 const execFileAsync = promisify(execFile);
@@ -675,12 +675,11 @@ export function appendObservation(
 
 /** Returns currently listed processes that may renew the supplied identity. */
 export function renewers(
-  identity: CodexIdentity,
+  identity: string,
   processes: readonly CodexProcess[],
   switchLogRows: readonly CodexSwitchLogRow[],
   observations: readonly CodexLiveObservation[] = [],
 ): CodexProcess[] {
-  const identityKey = codexIdentityKey(identity);
   const sets = holderSets(switchLogRows, observations);
 
   return processes.filter((process) => {
@@ -688,7 +687,7 @@ export function renewers(
     // An unparseable lstart is ambiguous. Count it as a holder for every
     // queried identity rather than risking a refresh-token rotation.
     if (startedAt === null) return true;
-    return sets.some((set) => set.identities.includes(identityKey)
+    return sets.some((set) => set.identities.includes(identity)
       && (set.startsAt === null || startedAt >= set.startsAt)
       && (set.endsAt === null || startedAt < set.endsAt));
   });

@@ -1026,8 +1026,8 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       const legacy = legacyKmCoords(provider);
       const invalidAuthJson: Array<[string, string, RegExp]> = [
         ['not a JSON object', JSON.stringify('not an object'), /auth\.json is not a JSON object/],
-        ['no importable grant', '{}', /missing importable OAuth grant under key/],
-        ['no access and refresh', JSON.stringify({ [provider]: { type: 'oauth' } }), /is missing access\/refresh/],
+        ['no importable grant', '{}', /pi-login-missing: .*\(entry missing\)/],
+        ['no access and refresh', JSON.stringify({ [provider]: { type: 'oauth' } }), /pi-login-missing: .*\(refresh missing or empty\)/],
       ];
       for (const [name, authJson, expected] of invalidAuthJson) {
         const kc = new DeleteTrackingKeychain();
@@ -1165,7 +1165,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       detail.accounts.push({ ...detail.accounts[0]!, id: secondId, label: secondId });
       h.store.upsertMigration('pi-openai-codex', 'MIRRORED', JSON.stringify(detail));
       const second = { service: qlbKeychainService('openai-codex', secondId), account: secondId };
-      h.kc.setSync(second.service, second.account, JSON.stringify({ fixture: 'second' }));
+      h.kc.setSync(second.service, second.account, h.kc.getSync(kmCoords('openai-codex').service, kmCoords('openai-codex').account));
       assert.equal(keychainHas(h.kc, 'openai-codex'), true);
 
       h.mig.rollback();
@@ -1191,6 +1191,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
         const h = setup(provider);
         try {
           h.mig.stage();
+          const stagedBytes = h.kc.getSync(shared.service, shared.account);
           rmSync(stagingOwnerPath(join(h.dir, 'qlb-owner.json'), provider));
           const row = h.store.getMigration(journalName)!;
           const detail = JSON.parse(row.detail_json) as { accounts: Array<Record<string, unknown>> };
@@ -1198,7 +1199,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
           else delete detail.accounts[0]!.keychain;
           h.store.upsertMigration(journalName, 'MIRRORED', JSON.stringify(detail));
 
-          const targetBytes = JSON.stringify({ target: recorded });
+          const targetBytes = stagedBytes;
           const decoyBytes = JSON.stringify({ decoy: recorded });
           h.kc.setSync(target.service, target.account, targetBytes);
           h.kc.setSync(decoy.service, decoy.account, decoyBytes);
@@ -1444,6 +1445,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
           assert.equal(h.store.casGrantGeneration(id, 0, 7), 1);
           h.store.setAccountStatus(id, 'handed-back');
           h.store.upsertMigration(`pi-${provider}`, lifecycle, JSON.stringify({
+            ...JSON.parse(h.store.getMigration(`pi-${provider}`)!.detail_json) as Record<string, unknown>,
             commitGeneration: 3,
             handback: { phase: 'completed' },
             lastRollback: { cleanedAt: 1 },
@@ -1690,7 +1692,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
         }
         assert.match(
           error.message,
-          /dual-ownership: run `qlb pi rollback xai` first, then `qlb migrate rollback --provider xai`/,
+          /dual-ownership: run `qlb pi rollback xai` first, then roll back$/,
         );
         assert.equal(error.exitCode, 3, `${command} is an operator refusal`);
         assert.equal(h.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
@@ -2967,7 +2969,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
         () => h.mig.rollback(),
         (error: unknown) => {
           const refusal = error as { message?: unknown; exitCode?: unknown };
-          assert.match(String(refusal.message), /^no-restore-source: log in to Pi natively \(pi --no-extensions, then \/login with a subscription; an API key is not enough\), then run `qlb migrate resume --provider xai`$/);
+          assert.match(String(refusal.message), /^no-restore-source: log in to Pi natively \(pi --no-extensions, then \/login with a subscription; an API key is not enough\), then resume this migration$/);
           assert.equal(refusal.exitCode, 3);
           return true;
         },
@@ -5177,14 +5179,14 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
       for (const command of [() => h.mig.stage(), () => h.mig.commit()]) {
         assert.throws(
           command,
-          (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: run `qlb migrate resume`'
+          (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: resume this migration'
             && (error as { exitCode?: unknown }).exitCode === 3,
           'forward mutation is fenced until resume completes the marked rollback',
         );
       }
       await assert.rejects(
         () => h.mig.rehearse(mockRehearse([])),
-        (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: run `qlb migrate resume`'
+        (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === 'rollback-in-progress: resume this migration'
           && (error as { exitCode?: unknown }).exitCode === 3,
         'rehearse is also a forward mutation fenced until resume completes the marked rollback',
       );
@@ -5224,7 +5226,7 @@ describe('generic single-grant migration — xai / kimi-coding / openai-codex', 
 
           assert.throws(
             () => h.mig[command](),
-            (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === `cannot commit: invalid staging ${staging}; run \`qlb migrate rollback\``
+            (error: unknown) => (error as { message?: unknown; exitCode?: unknown }).message === `cannot commit: invalid staging ${staging}; roll back`
               && (error as { exitCode?: unknown }).exitCode === 3,
             `${corruption}/${command}`,
           );
@@ -5670,7 +5672,7 @@ describe('static-key migration — openrouter (single API key, no OAuth)', () =>
         assert.throws(
           () => h.mig[command](),
           (error: Error & { exitCode?: unknown }) => {
-            assert.match(error.message, /dual-ownership: run `qlb pi rollback openrouter` first, then `qlb migrate rollback --provider openrouter`/);
+            assert.match(error.message, /dual-ownership: run `qlb pi rollback openrouter` first, then roll back$/);
             assert.equal(error.exitCode, 3);
             return true;
           },

@@ -852,3 +852,174 @@ test('report cutover is refused while undo is in progress', async () => {
     assert.match(subject.output[0]!, /undo-in-progress/);
   } finally { subject.close(); }
 });
+
+const CUTOVER_AT = NOW - 15 * DAY;
+const WINDOW_END = CUTOVER_AT + 7 * DAY;
+const PUBLISHED_KEYS = ['report.receiptAt', 'report.receiptHealthLogId', 'report.receiptDeferred', 'report.lastOutcome', 'cutover.rowFloor'];
+
+function lastOutcome(subject: ReturnType<typeof fixture>): unknown {
+  const raw = configRow(subject, 'report.lastOutcome');
+  return raw === undefined ? undefined : JSON.parse(raw);
+}
+
+function published(subject: ReturnType<typeof fixture>): Record<string, string | undefined> {
+  return Object.fromEntries(PUBLISHED_KEYS.map((key) => [key, configRow(subject, key)]));
+}
+
+function seedPublished(subject: ReturnType<typeof fixture>): Record<string, string | undefined> {
+  const db = new DatabaseSync(subject.dbPath);
+  try {
+    for (const [key, value] of [['report.receiptAt', '111'], ['report.receiptHealthLogId', '7'], ['report.receiptDeferred', '1'],
+      ['report.lastOutcome', '{"earlier":true}'], ['cutover.rowFloor', '5']]) {
+      db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(key, value);
+    }
+  } finally { db.close(); }
+  return published(subject);
+}
+
+function changeDuringDoctor(subject: ReturnType<typeof fixture>, change: (db: DatabaseSync) => void): ReportCutoverCommandDeps['doctor'] {
+  const doctor = passingDoctor(subject.dbPath)!;
+  return async (config, options) => {
+    const db = new DatabaseSync(subject.dbPath);
+    try { change(db); } finally { db.close(); }
+    return doctor(config, options);
+  };
+}
+
+test('T4a-1: PASS, EXTEND and FAIL bind lastOutcome to the measured window and split window from receipt failures', async () => {
+  const cases: Array<{ name: string; seed: Parameters<typeof seed>[1]; autoAgent: 'PASS' | 'FAIL'; exit: number; outcome: string; windowFailing: string[]; receiptFailing: string[] }> = [
+    { name: 'PASS', seed: { piDeferred: true, drill: true }, autoAgent: 'PASS', exit: 0, outcome: 'PASS', windowFailing: [], receiptFailing: [] },
+    { name: 'EXTEND', seed: { piDeferred: true, drill: true, switches: 9 }, autoAgent: 'PASS', exit: 1, outcome: 'EXTEND', windowFailing: [], receiptFailing: [] },
+    { name: 'window FAIL', seed: { piDeferred: true }, autoAgent: 'PASS', exit: 1, outcome: 'FAIL', windowFailing: ['drill:four-facts'], receiptFailing: [] },
+    { name: 'receipt FAIL', seed: { piDeferred: true, drill: true }, autoAgent: 'FAIL', exit: 1, outcome: 'FAIL', windowFailing: [], receiptFailing: ['doctor:auto-agent'] },
+  ];
+  for (const value of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, value.seed);
+      assert.equal(await run(subject, { doctor: passingDoctor(subject.dbPath, { autoAgent: value.autoAgent }) }), value.exit, value.name);
+      assert.deepEqual(lastOutcome(subject), {
+        lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: WINDOW_END, outcome: value.outcome,
+        windowFailing: value.windowFailing, receiptFailing: value.receiptFailing, at: NOW,
+      }, value.name);
+      assert.equal(configRow(subject, 'cutover.rowFloor'), String(NOW), value.name);
+    } finally { subject.close(); }
+  }
+});
+
+test('T4a-2: a window changed during the doctor await refuses window-changed and publishes nothing', async () => {
+  const cases: Array<[string, (db: DatabaseSync) => void, { window_end: number; extended_at: number | null }]> = [
+    ['extension', (db) => db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = ?').run(CUTOVER_AT + 14 * DAY, NOW - 1),
+      { window_end: CUTOVER_AT + 14 * DAY, extended_at: NOW - 1 }],
+    ['moved end', (db) => db.prepare('UPDATE lifecycle SET window_end = ?').run(NOW + 7 * DAY), { window_end: NOW + 7 * DAY, extended_at: null }],
+  ];
+  for (const [name, change, lifecycle] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, drill: true });
+      const before = seedPublished(subject);
+      assert.equal(await run(subject, { doctor: changeDuringDoctor(subject, change) }), 3, name);
+      assert.match(subject.output.join('\n'), /report cutover refused: window-changed/, name);
+      assert.deepEqual(published(subject), before, name);
+      assert.deepEqual(lifecycleRow(subject), lifecycle, name);
+    } finally { subject.close(); }
+  }
+});
+
+test('T4a-3: a rollback or undo recorded during the doctor await refuses and publishes nothing', async () => {
+  const cases: Array<[string, (db: DatabaseSync) => void, RegExp]> = [
+    ['rollback', (db) => db.prepare("UPDATE lifecycle SET state = 'rolled-back', undo_began_at = ?, pre_fence_state = 'cutover', rollback_at = ?").run(NOW - 2, NOW - 1),
+      /report cutover refused: rollback-recorded/],
+    ['undo begun', (db) => db.prepare("UPDATE lifecycle SET state = 'undoing', undo_began_at = ?, pre_fence_state = 'cutover'").run(NOW - 1),
+      /report cutover refused: undo-in-progress/],
+  ];
+  for (const [name, change, refusal] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, drill: true });
+      const before = seedPublished(subject);
+      assert.equal(await run(subject, { doctor: changeDuringDoctor(subject, change) }), 3, name);
+      assert.match(subject.output.join('\n'), refusal, name);
+      assert.deepEqual(published(subject), before, name);
+      assert.deepEqual(lifecycleRow(subject), { window_end: WINDOW_END, extended_at: null }, name);
+    } finally { subject.close(); }
+  }
+});
+
+test('T4a-4: an in-window relogin committed during the doctor await fails AC18 in the published verdict', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true, drill: true });
+    const late = changeDuringDoctor(subject, (db) => db.prepare(`INSERT INTO relogin_events (ts, provider, kind, detail, evidence)
+      VALUES (?, 'anthropic', 'external-login', 'sha256:1111111111111111', 'login-expiry-jump')`).run(CUTOVER_AT + DAY));
+    assert.equal(await run(subject, { doctor: late }), 1);
+    const report = JSON.parse(subject.output[0]!);
+    assert.equal(report.rows.find((value: { name: string }) => value.name === 'AC18:relogins').status, 'FAIL');
+    assert.deepEqual(lastOutcome(subject), {
+      lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: WINDOW_END, outcome: 'FAIL',
+      windowFailing: ['AC18:relogins'], receiptFailing: [], at: NOW,
+    });
+    assert.equal(configRow(subject, 'report.receiptAt'), '');
+  } finally { subject.close(); }
+});
+
+test('T4a-5: two reports extending the same window at once leave exactly one extension', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true, drill: true, switches: 9 });
+    const doctor = passingDoctor(subject.dbPath)!;
+    let release!: () => void;
+    const bothWaiting = new Promise<void>((resolve) => { release = resolve; });
+    let waiting = 0;
+    const gated: ReportCutoverCommandDeps['doctor'] = async (config, options) => {
+      waiting += 1;
+      if (waiting === 2) release();
+      await bothWaiting;
+      return doctor(config, options);
+    };
+    const exits = await Promise.all([run(subject, { now: () => NOW, doctor: gated }), run(subject, { now: () => NOW + 1, doctor: gated })]);
+    assert.deepEqual([...exits].sort(), [1, 3]);
+    assert.equal(subject.output.filter((line) => line === 'report cutover refused: window-changed').length, 1);
+    const extended = lifecycleRow(subject);
+    assert.equal(extended.window_end, CUTOVER_AT + 14 * DAY);
+    assert.equal(extended.extended_at, exits[0] === 1 ? NOW : NOW + 1);
+    assert.equal((lastOutcome(subject) as { at: number }).at, extended.extended_at);
+  } finally { subject.close(); }
+});
+
+test('T4a-6: the extending finalize commits on the store connection of a file-backed store in under a second', async () => {
+  const subject = fixture();
+  try {
+    seed(subject, { piDeferred: true, drill: true, switches: 9 });
+    const started = performance.now();
+    assert.equal(await run(subject), 1);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 1000, `finalize took ${elapsed} ms`);
+    assert.equal(subject.output.some((line) => /database is locked/.test(line)), false);
+    assert.deepEqual(lifecycleRow(subject), { window_end: CUTOVER_AT + 14 * DAY, extended_at: NOW });
+    assert.equal((lastOutcome(subject) as { outcome: string }).outcome, 'EXTEND');
+    assert.equal(configRow(subject, 'cutover.rowFloor'), String(NOW));
+  } finally { subject.close(); }
+});
+
+test('T4a-7: the finalize raises cutover.rowFloor to max(now, end + 1) and never lowers it', async () => {
+  const cases: Array<[string, number, string | null, number]> = [
+    ['ended before the report', WINDOW_END, null, NOW],
+    ['report at exactly window_end', NOW, null, NOW + 1],
+    ['shorter text floor', WINDOW_END, '5', NOW],
+    ['higher floor kept', WINDOW_END, String(NOW + 5 * DAY), NOW + 5 * DAY],
+  ];
+  for (const [name, windowEnd, priorFloor, expected] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, drill: true });
+      const db = new DatabaseSync(subject.dbPath);
+      db.prepare('UPDATE lifecycle SET window_end = ?').run(windowEnd);
+      if (priorFloor !== null) db.prepare("INSERT INTO config (key, value) VALUES ('cutover.rowFloor', ?)").run(priorFloor);
+      db.close();
+      assert.notEqual(await run(subject), 3, name);
+      assert.equal(configRow(subject, 'cutover.rowFloor'), String(expected), name);
+      assert.equal((lastOutcome(subject) as { end: number }).end, windowEnd, name);
+    } finally { subject.close(); }
+  }
+});

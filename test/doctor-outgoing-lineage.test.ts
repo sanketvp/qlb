@@ -25,7 +25,9 @@ function fixture(...slots: { id: string; dead?: boolean; archivedAt?: number; he
     (ts, provider, from_account, to_account, trigger, outcome, detail) VALUES (?, 'anthropic', ?, 'target', 'manual', ?, ?)`).run(ts, from, outcome, detail);
   const lineageRow = (ts: number, accountId: string) => db.prepare(`INSERT INTO lineage_log
     (ts, provider, account_id, from_fp, to_fp, cause, by, evidence) VALUES (?, 'anthropic', ?, 'from', 'to', 'post', 'qlb-auto', 'post')`).run(ts, accountId);
-  return { dbPath, switchRow, lineageRow, close: () => db.close() };
+  const discardRow = (ts: number, accountId: string) => db.prepare(`INSERT INTO lineage_log
+    (ts, provider, account_id, from_fp, to_fp, cause, by, evidence) VALUES (?, 'anthropic', ?, 'gone', 'gone', 'stash-discard', 'qlb-cli', NULL)`).run(ts, accountId);
+  return { dbPath, switchRow, lineageRow, discardRow, close: () => db.close() };
 }
 
 describe('qlb doctor claude:outgoing-lineage', () => {
@@ -68,6 +70,14 @@ describe('qlb doctor claude:outgoing-lineage', () => {
     again.switchRow(T + 3, 'acct-a', 'refused', 'outgoing-lineage-unknown');
     again.close();
     assert.equal(claudeOutgoingLineageCheck(again.dbPath, 'cutting-over').level, 'WARN');
+  });
+
+  it('is not cleared by a later stash discard record (H7)', () => {
+    const fx = fixture({ id: 'acct-a' });
+    fx.switchRow(T, 'acct-a', 'refused', 'outgoing-lineage-unknown');
+    fx.discardRow(T + 1, 'acct-a');
+    fx.close();
+    assert.equal(claudeOutgoingLineageCheck(fx.dbPath, 'cutover').level, 'WARN');
   });
 
   it('ignores dead and archived slots', () => {

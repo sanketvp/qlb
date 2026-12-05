@@ -1,7 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { subscribe } from 'node:diagnostics_channel';
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { brotliDecompress, gunzip, inflate, inflateRaw } from 'node:zlib';
 
 import {
   ProperLockfileCompromised,
@@ -26,6 +29,7 @@ import type { CodexProcess } from './codex-sessions';
 import type { CodexSlots, StashSync } from './codex-slots';
 import { codexStopStoreOn, readBuildStamp, readCodexLatch, sweepCodexStops, type CodexStopContext } from './codex-stop';
 import { phaseForConnection } from './lifecycle';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import type { Store } from './store';
 
 const PROVIDER = 'openai-codex';
@@ -153,27 +157,112 @@ export class CodexRefreshNotSent extends Error {
   }
 }
 
-// undici publishes every failure to open a connection (DNS, TCP, TLS) here, before any request byte is written.
-const connectFailures = new WeakSet<object>();
-subscribe('undici:client:connectError', (message) => {
-  const { error } = message as { error?: unknown };
-  if (typeof error === 'object' && error !== null) connectFailures.add(error);
-});
+const REFRESH_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node' };
 
-function neverConnected(error: unknown): boolean {
-  const cause = error instanceof Error ? error.cause : undefined;
-  return typeof cause === 'object' && cause !== null && connectFailures.has(cause);
+const MAX_DECODED_REFRESH_BYTES = 1024 * 1024;
+const MAX_CONTENT_CODINGS = 4;
+
+type Decode = (body: Buffer, options: { maxOutputLength: number; info: true }, callback: (error: Error | null, result: Buffer) => void) => void;
+
+/** `deflate` is meant to be zlib-wrapped, but servers also send raw deflate, and a raw stream can open with bytes that read as a zlib header. */
+const DECODERS = new Map<string, readonly Decode[]>([
+  ['gzip', [gunzip]],
+  ['x-gzip', [gunzip]],
+  ['deflate', [inflate, inflateRaw]],
+  ['br', [brotliDecompress]],
+]);
+
+/** zlib runs off the main thread; with `info` it returns the engine, whose `bytesWritten` is the input it consumed. */
+function decodeWhole(decode: Decode, body: Buffer, maxOutputLength: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => decode(body, { maxOutputLength, info: true }, (error, result) => {
+    if (error) return reject(error);
+    const { buffer, engine } = result as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
+    if (engine.bytesWritten === body.length) resolve(buffer);
+    else reject(new Error('Codex refresh response has bytes after its encoded body'));
+  }));
+}
+
+async function decodeLayer(decoders: readonly Decode[], body: Buffer, maxOutputLength: number): Promise<Buffer> {
+  let failure: unknown;
+  for (const decode of decoders) {
+    try {
+      return await decodeWhole(decode, body, maxOutputLength);
+    } catch (error) {
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+/**
+ * A server may compress despite `accept-encoding: identity`. Too many layers, an unknown coding, a corrupt or
+ * trailing-byte stream, more than the size cap across all layers, or the deadline passing mid-decode throws, so the spend stays held.
+ */
+async function decodedBody(raw: Buffer, contentEncoding: string | undefined, signal: AbortSignal): Promise<string> {
+  const codings = (contentEncoding ?? '').split(',').map((coding) => coding.trim().toLowerCase()).filter((coding) => coding !== '' && coding !== 'identity');
+  if (codings.length > MAX_CONTENT_CODINGS) throw new Error('Codex refresh response has too many Content-Encoding layers');
+  let body = raw;
+  let budget = MAX_DECODED_REFRESH_BYTES;
+  for (const coding of codings.reverse()) {
+    const decoders = DECODERS.get(coding);
+    if (!decoders) throw new Error('Codex refresh response has an unsupported Content-Encoding');
+    body = await untilAborted(decodeLayer(decoders, body, budget), signal);
+    budget -= body.length;
+  }
+  return new TextDecoder().decode(body);
+}
+
+function framed(headers: IncomingHttpHeaders): boolean {
+  return headers['content-length'] !== undefined || headers['transfer-encoding']?.split(',').at(-1)?.trim().toLowerCase() === 'chunked';
+}
+
+function wholeJsonObject(body: string): boolean {
+  try {
+    const value: unknown = JSON.parse(body);
+    return typeof value === 'object' && value !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** An unframed body ends at the close, and Linux reports a reset there as a clean end, so only a body that delimits itself is proven whole. */
+async function wholeBody(incoming: IncomingMessage, raw: Buffer, signal: AbortSignal): Promise<string> {
+  const body = await decodedBody(raw, incoming.headers['content-encoding'], signal);
+  if (!framed(incoming.headers) && !wholeJsonObject(body)) throw new Error('Codex refresh response ended at a close without a whole body');
+  return body;
 }
 
 export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
-  const signal = AbortSignal.timeout(deadlineMs);
-  let response: Response;
-  try {
-    response = await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'manual', signal });
-  } catch (error) {
-    throw neverConnected(error) ? new CodexRefreshNotSent() : error;
-  }
-  return { status: response.status, body: await response.text() };
+  const url = new URL(request.url);
+  const secure = url.protocol === 'https:';
+  return new Promise((resolve, reject) => {
+    let connected = false;
+    let response: IncomingMessage | undefined;
+    const deadline = AbortSignal.timeout(deadlineMs);
+    const outgoing = (secure ? httpsRequest : httpRequest)(url, {
+      method: request.method,
+      headers: { ...REFRESH_HEADERS, ...request.headers },
+      agent: false,
+      signal: deadline,
+    }, (incoming) => {
+      response = incoming;
+      buffer(incoming).then((raw) => wholeBody(incoming, raw, deadline)).then((body) => ({ status: incoming.statusCode ?? 0, body })).then(resolve, reject);
+    });
+    const fail = (error: unknown) => { if (!response?.complete) reject(connected ? error : new CodexRefreshNotSent()); };
+    outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
+    outgoing.on('error', fail);
+    outgoing.once('close', () => fail(new Error('Codex refresh closed before a whole response')));
+    outgoing.end(request.body);
+  });
 }
 
 export interface CodexConsumeEvent {
@@ -315,7 +404,7 @@ function recordInStore(options: CodexConsumeOptions, store: SqlStore, event: Cod
         if (changed) {
           assertHeld(options);
           db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence)
-            VALUES (?, ?, ?, 'dead', NULL, 'dead')`).run(now, PROVIDER, event.accountId);
+            VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, 'dead', NULL, 'dead')`).run(now, PROVIDER, event.accountId);
         }
       }
       db.exec('COMMIT');
@@ -364,7 +453,7 @@ function releaseSpend(options: CodexConsumeOptions, fingerprint: string): void {
 }
 
 function refusedUnspent(status: number): boolean {
-  return status >= 400 && status < 500;
+  return status >= 400 && status < 500 && status !== 421;
 }
 
 export function codexSpendHeldSlots(db: DatabaseSync): string[] {
