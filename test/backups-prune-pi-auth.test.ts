@@ -161,7 +161,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('keeps copies under 30 days old and copies dated in the future', async () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const recent = copy(fx, { refresh: 'shared', days: 29 });
     const future = copy(fx, { refresh: 'shared', days: -5 });
 
@@ -174,7 +174,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('keeps the copies that qlb migrate rollback reads for the configured auth.json and pool file', async () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const auth = copy(fx, { authPath: fx.piAuthJsonPath, refresh: 'shared', days: 300 });
     const pool = copy(fx, { authPath: fx.anthropicPoolPath, key: 'anthropic', refresh: 'shared', days: 300 });
 
@@ -187,7 +187,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('keeps a copy whose cycle any qlb.db value references', async () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const cycle = randomUUID();
     const referenced = copy(fx, { refresh: 'shared', cycle, days: 300 });
     const db = openStoreConnection(fx.dbPath);
@@ -204,7 +204,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('keeps a copy whose auth file still exists, or whose auth file cannot be checked', async () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const livePath = join(fx.root, 'custom', 'auth.json');
     mkdirSync(dirname(livePath), { recursive: true });
     writeFileSync(livePath, '{}');
@@ -252,7 +252,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('never follows a symlink and never touches a file it did not write', async () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const viaDir = copy(fx, { refresh: 'shared', days: 90 });
     const outsideDir = join(fx.root, 'outside-dir');
     renameSync(join(fx.dir, dirname(viaDir)), outsideDir);
@@ -293,7 +293,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('excludes copies it cannot prove QLB wrote: bad JSON, unknown cycle, moved file, unreadable', async () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const badJson = copy(fx, { refresh: 'shared', days: 90 });
     writeFileSync(join(fx.dir, badJson), '{');
     age(join(fx.dir, badJson), 90);
@@ -326,7 +326,7 @@ describe('qlb backups prune: Pi auth copies', () => {
     rmSync(dirname(authPath), { recursive: true });
     const written = relative(fx.dir, piAuthBackupPath(authPath, 'anthropic', fx.root));
     age(join(fx.dir, written), 90);
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
 
     const { json } = await prune(fx);
 
@@ -335,7 +335,7 @@ describe('qlb backups prune: Pi auth copies', () => {
 
   it('does not delete a copy that changed after it was planned', () => {
     const fx = fixture();
-    copy(fx, { refresh: 'shared', days: 1 });
+    copy(fx, { refresh: 'shared', days: 60 });
     const old = copy(fx, { refresh: 'shared', days: 90 });
     const plan = planPiAuthPrune(scope(fx), NOW);
     assert.equal(plan.state, 'ready');

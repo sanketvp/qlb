@@ -143,7 +143,8 @@ function decide(copies: PiAuthCopy[], evidence: Evidence, now: number) {
     if (reason) kept.push({ copy, reason });
     else unkept.push(copy);
   }
-  const held = new Set(kept.map(({ copy }) => copy.grant));
+  // Copies kept by the rules above are slots migrate rewrites or removes, so only another unkept copy may stand in for a pruned one.
+  const held = new Set<string>();
   const prune: PiAuthCopy[] = [];
   unkept.sort((left, right) => right.mtimeMs - left.mtimeMs || left.name.localeCompare(right.name));
   for (const copy of unkept) {
