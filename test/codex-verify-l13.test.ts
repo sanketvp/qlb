@@ -1,18 +1,20 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { codexFirstSwitchCheck } from '../src/checks/codex-first-switch';
-import type { LifecycleState } from '../src/checks/lifecycle-phase';
+import { codexFirstSwitchCheck, codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
+import { LIFECYCLE_STATES, type LifecycleState } from '../src/checks/lifecycle-phase';
+import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { openStore, openStoreConnection } from '../src/store';
 
 const NOW = 1_700_000_000_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const RECEIPT_MESSAGE = 'automatic Codex switching stays off until qlb codex verify-l13 --complete records the C9 receipt (X2 step 4b)';
+const DARK = { name: 'codex:first-switch', level: 'INFO', message: 'Codex switching is off (dark); no first-switch receipt needed yet' };
 
 function fixture(state: LifecycleState, cutoverAt: number | null = null): { home: string; dbPath: string } {
   const home = mkdtempSync(join(tmpdir(), 'qlb-codex-verify-l13-'));
@@ -180,19 +182,77 @@ describe('C6b-4 codex:first-switch', () => {
     }
   });
 
-  it('doctor emits codex:first-switch', () => {
+  it('doctor emits the codex:first-switch row the shipped flag selects for an overdue cutover', () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-codex-verify-l13-doctor-'));
     try {
+      const dbPath = join(home, '.qlb', 'qlb.db');
+      mkdirSync(join(home, '.qlb'), { recursive: true });
+      openStore(dbPath).close();
+      const db = openStoreConnection(dbPath);
+      try {
+        db.prepare('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)').run('cutover', Date.now() - 5 * DAY_MS, Date.now() - 4 * DAY_MS);
+      } finally {
+        db.close();
+      }
       const result = spawnSync(process.execPath, [join(__dirname, '..', 'src', 'cli.js'), 'doctor', '--json'], {
         encoding: 'utf8', env: isolatedEnv(home),
       });
       assert.ok(result.status === 0 || result.status === 1, result.stderr);
       const checks = (JSON.parse(result.stdout) as { checks: Array<{ name: string; level: string; message: string }> }).checks;
-      assert.deepEqual(checks.find((entry) => entry.name === 'codex:first-switch'), {
-        name: 'codex:first-switch', level: 'WARN', code: 'phase-unavailable', message: 'lifecycle phase unavailable',
-      });
+      assert.deepEqual(checks.find((entry) => entry.name === 'lifecycle:phase')?.message, 'phase=cutover');
+      assert.deepEqual(
+        checks.find((entry) => entry.name === 'codex:first-switch'),
+        CODEX_SWITCH_COMMAND_ENABLED
+          ? { name: 'codex:first-switch', level: 'WARN', code: 'receipt-overdue', message: `${RECEIPT_MESSAGE} — overdue` }
+          : DARK,
+      );
     } finally {
       rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+});
+
+describe('H13 codex:first-switch in doctor while Codex switching is dark', () => {
+  it('reports the dark INFO row in every lifecycle phase and never names verify-l13', () => {
+    for (const state of LIFECYCLE_STATES) {
+      const subject = fixture(state, NOW - 4 * DAY_MS);
+      try {
+        const result = codexFirstSwitchDoctorCheck(subject.dbPath, { available: true, phase: state }, NOW, false);
+        assert.deepEqual(result, DARK, state);
+        assert.doesNotMatch(result.message, /verify-l13/);
+      } finally {
+        rmSync(subject.home, { recursive: true, force: true });
+      }
+    }
+    assert.deepEqual(codexFirstSwitchDoctorCheck('unused.db', { available: false, phase: 'unknown', reason: 'fixture' }, NOW, false), DARK);
+  });
+
+  it('keeps the overdue WARN once the flag is on and the receipt is missing', () => {
+    const subject = fixture('cutover', NOW - 4 * DAY_MS);
+    try {
+      assert.deepEqual(codexFirstSwitchDoctorCheck(subject.dbPath, { available: true, phase: 'cutover' }, NOW, true), {
+        name: 'codex:first-switch', level: 'WARN', code: 'receipt-overdue', message: `${RECEIPT_MESSAGE} — overdue`,
+      });
+    } finally {
+      rmSync(subject.home, { recursive: true, force: true });
+    }
+  });
+
+  it('passes once the flag is on and the receipt is recorded', () => {
+    const subject = fixture('cutover', NOW - 4 * DAY_MS);
+    try {
+      const db = openStoreConnection(subject.dbPath);
+      try {
+        db.prepare("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?)").run(String(NOW - DAY_MS));
+      } finally {
+        db.close();
+      }
+      assert.deepEqual(codexFirstSwitchDoctorCheck(subject.dbPath, { available: true, phase: 'cutover' }, NOW, true), {
+        name: 'codex:first-switch', level: 'PASS', message: `C9 receipt recorded at ${new Date(NOW - DAY_MS).toISOString()}`,
+      });
+    } finally {
+      rmSync(subject.home, { recursive: true, force: true });
     }
   });
 });

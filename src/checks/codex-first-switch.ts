@@ -84,3 +84,15 @@ export function codexFirstSwitchCheck(
     }
   });
 }
+
+export function codexFirstSwitchDoctorCheck(
+  dbPath: string,
+  lifecycle: LifecyclePhaseResult,
+  now: number,
+  flagEnabled: boolean,
+): HealthCheck {
+  if (!flagEnabled) {
+    return { name: 'codex:first-switch', level: 'INFO', message: 'Codex switching is off (dark); no first-switch receipt needed yet' };
+  }
+  return codexFirstSwitchCheck(dbPath, lifecycle, now);
+}
