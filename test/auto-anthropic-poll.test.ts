@@ -1938,6 +1938,35 @@ describe('an inactive Claude poll whose stored login date has passed', () => {
     assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'ok');
   });
 
+  it('adopts a stashed successor of the passed login without a refresh', async () => {
+    const f = await fixture();
+    const spent = passedLogin('rt1');
+    await f.slots.writeSlot('inactive', spent, { cause: 'fixture' });
+    await f.slots.stashUnclaimed('successor', credential('rt2'), credentialLineage(spent)!, 'inactive');
+    skipActive(f);
+    await pollAnthropic(f.deps());
+    assert.deepEqual(f.calls(), { gets: 1, posts: 0 });
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'ok');
+    assert.equal(JSON.parse((await f.slots.readSlot('inactive')).credential).claudeAiOauth.refreshToken, 'refresh-rt2');
+  });
+
+  it('does not spend a rescue stash whose stored login date passed', async () => {
+    const f = await fixture();
+    await f.slots.writeSlot('inactive', credential('rt1', ACCESS_EXPIRED), { cause: 'fixture' });
+    await f.slots.stashUnclaimed('rescue', passedLogin('rt2'), undefined, 'inactive');
+    skipActive(f);
+    const deps = f.deps();
+    const posted: string[] = [];
+    deps.consumeDeps.postRefresh = async (request?: { body?: string }) => {
+      posted.push((JSON.parse(request?.body ?? '{}') as { refresh_token: string }).refresh_token);
+      return { status: 400, body: '{"error":"invalid_grant"}' };
+    };
+    await pollAnthropic(deps);
+    assert.deepEqual(posted, ['refresh-rt1']);
+    assert.equal(f.store.listUsagePolls('anthropic').inactive?.lastStatus, 'login-expired');
+    assert.equal(f.slots.getSlot('inactive')?.dead, false);
+  });
+
   it('stops serving the last reading after 180 s, like other hard failures', async () => {
     const f = await fixture();
     await f.slots.writeSlot('inactive', passedLogin('passed'), { cause: 'fixture' });
