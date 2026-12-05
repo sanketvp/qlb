@@ -18,6 +18,8 @@ const SLOT_APPLICABLE_PHASES = new Set<string>(LIFECYCLE_STATES.filter((phase) =
   phase === 'cutting-over' || phase === 'cutover' || phase === 'retired'
 )));
 
+export const CLAUDE_RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
+
 export interface DeadClaudeSlot {
   accountId: string;
   reason: string | null;
@@ -52,15 +54,17 @@ export function claudeSlotsCheck(dbPath: string, phase: string): HealthCheck {
     if (phase === 'unknown') {
       return { name: 'claude:slots', level: 'WARN', message: 'lifecycle phase unavailable; Claude slots cannot be evaluated' };
     }
+    // A dead slot needs the owner in every phase, so it fails before any phase gate.
+    const dead = deadClaudeSlots(dbPath).map(({ accountId, reason }) => ({ accountId, reason }));
+    if (dead.length > 0) {
+      const ids = dead.map(({ accountId }) => accountId).join(', ');
+      return { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login: ${ids}; ${CLAUDE_RELOGIN}`, detail: dead };
+    }
     if (!isLifecycleState(phase)) {
       return { name: 'claude:slots', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' };
     }
-    if (!SLOT_APPLICABLE_PHASES.has(phase)) {
-      return { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
-    }
-    const dead = deadClaudeSlots(dbPath).map(({ accountId, reason }) => ({ accountId, reason }));
-    return dead.length === 0
+    return SLOT_APPLICABLE_PHASES.has(phase)
       ? { name: 'claude:slots', level: 'PASS', message: 'no dead Claude slots' }
-      : { name: 'claude:slots', level: 'FAIL', message: `${dead.length} dead Claude slot(s) require re-login`, detail: dead };
+      : { name: 'claude:slots', level: 'N/A', message: `not applicable in phase=${phase}` };
   });
 }

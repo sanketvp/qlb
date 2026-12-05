@@ -5,12 +5,11 @@ import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '
 import { redactError } from '../redact';
 import { openStoreConnection } from '../store';
 import { check, guardCheck } from './_check';
-import type { HealthCheck } from './claude-slots';
+import { CLAUDE_RELOGIN, type HealthCheck } from './claude-slots';
 
 export default check('claude:login-expiry');
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
-const RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
 
 interface ExpiryObservation {
   accountId: string;
@@ -85,11 +84,11 @@ export function claudeLoginExpiryCheck(
     const expiring = of('expiring');
     const notReported = of('not-reported');
     const message = [
-      expired.length > 0 && `stored Claude login expired: ${dated(expired)}; ${RELOGIN}`,
+      expired.length > 0 && `stored Claude login expired: ${dated(expired)}; ${CLAUDE_RELOGIN}`,
       refreshed.length > 0 && `stored Claude sign-in date passed but a refresh succeeded after it: ${refreshed.map((item) => `${item.accountId} (${item.expiresAt}, refreshed ${item.refreshedAt})`).join(', ')}`,
       unreadable.length > 0 && `Claude credential unreadable for slot ${ids(unreadable)}`,
-      removed.length > 0 && `Claude credential removed for slot ${ids(removed)}; ${RELOGIN}`,
-      expiring.length > 0 && `stored Claude login expires within 7 days: ${dated(expiring)}; ${RELOGIN}`,
+      removed.length > 0 && `Claude credential removed for slot ${ids(removed)}; ${CLAUDE_RELOGIN}`,
+      expiring.length > 0 && `stored Claude login expires within 7 days: ${dated(expiring)}; ${CLAUDE_RELOGIN}`,
     ].filter((item): item is string => Boolean(item)).join('; ');
     if (message !== '') {
       return { name: 'claude:login-expiry', level: expired.length > 0 ? 'FAIL' : 'WARN', message: `${message}${deadDetail}` };
