@@ -36,10 +36,10 @@ export function claudeLoginExpiryCheck(
     const db = openStoreConnection(dbPath, true);
     let rows: SlotRow[];
     try {
+      const slotRows = db.prepare(`SELECT account_id AS accountId, dead FROM claude_slots
+        WHERE archived_at IS NULL ORDER BY account_id`).all() as unknown as Array<Omit<SlotRow, 'refreshedAt'>>;
       const latestRefresh = db.prepare(LATEST_CLAUDE_REFRESH_SQL);
-      rows = (db.prepare(`SELECT account_id AS accountId, dead FROM claude_slots
-        WHERE archived_at IS NULL ORDER BY account_id`).all() as unknown as Array<Omit<SlotRow, 'refreshedAt'>>)
-        .map((row) => ({ ...row, refreshedAt: (latestRefresh.get(row.accountId) as { ts: number | null } | undefined)?.ts ?? null }));
+      rows = slotRows.map((row) => ({ ...row, refreshedAt: (latestRefresh.get(row.accountId) as { ts: number | null } | undefined)?.ts ?? null }));
     } finally {
       db.close();
     }
