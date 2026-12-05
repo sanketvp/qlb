@@ -408,4 +408,19 @@ describe('Claude switch commit primitive', () => {
       store.close();
     }
   });
+
+  it('a committed republish of the wiped account also ends its wiped episode (T6)', () => {
+    const wipedRows = (store: ClaudeStore) => (db(store).prepare("SELECT ts FROM relogin_events WHERE kind = 'wiped' ORDER BY id").all() as Array<{ ts: number }>).map((row) => row.ts);
+    const store = openClaudeStore();
+    try {
+      insertSlots(store);
+      store.setActiveLogin('anthropic', 'from', 'manual', 50);
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 100 });
+      store.commitClaudeSwitch(input({ fromAccount: 'from', toAccount: 'from', republish: true, now: 300 }));
+      store.recordClaudeWipeEpisode({ accountId: 'from', wiped: true, ts: 500 });
+      assert.deepEqual(wipedRows(store), [100, 500]);
+    } finally {
+      store.close();
+    }
+  });
 });

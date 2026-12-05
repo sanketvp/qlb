@@ -1768,6 +1768,20 @@ describe('a wiped live Claude login seen by the active poll (T6, S69)', () => {
     ]);
   });
 
+  it('records a second episode after QLB republishes the wiped login and it is wiped again', async () => {
+    const f = await fixture();
+    await pollActiveAt(f, NOW, wiped);
+    (f.store as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): unknown } } }).db
+      .prepare("INSERT INTO claude_slots (account_id, slot_num, org_uuid, config_json, added_at) VALUES ('active', 1, 'org', '{}', 1)").run();
+    f.store.commitClaudeSwitch({
+      now: (NOW + 100) * 1000, fromAccount: 'active', toAccount: 'active', trigger: 'manual', setBy: 'manual', attempt: 'republish-1',
+      outgoingKind: 'wiped', bindingJson: null, stepsJson: null, publishedAt: null, injected: false, detail: null, republish: true,
+      decision: { leftHeadroom: null, leftRecoveryAt: null, leftTrigger: null },
+    });
+    await pollActiveAt(f, NOW + 300, wiped);
+    assert.deepEqual(relogins(f).map((row) => row.ts), [NOW * 1000, (NOW + 300) * 1000]);
+  });
+
   it('records a wipe of a newly active account while another account\'s episode is open', async () => {
     const f = await fixture();
     await pollActiveAt(f, NOW, wiped);
