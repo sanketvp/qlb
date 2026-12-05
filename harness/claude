@@ -9,10 +9,11 @@ Do not PATH-install this file until live-change approvals land.
 """
 from __future__ import annotations
 
-import http.client
 import json
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -139,8 +140,6 @@ def read_json(path: str) -> Optional[dict[str, Any]]:
 
 
 def port_listening(port: int, host: str = "127.0.0.1") -> bool:
-    import socket
-
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(0.25)
     try:
@@ -152,16 +151,49 @@ def port_listening(port: int, host: str = "127.0.0.1") -> bool:
         sock.close()
 
 
+HEALTH_DEADLINE_S = 2.0
+HEALTH_MAX_BYTES = 64 * 1024
+
+
+def final_status(response: bytes) -> int:
+    while True:
+        head, complete, response = response.partition(b"\r\n\r\n")
+        status = re.match(rb"HTTP/1\.[01] ([0-9]{3})(?: |\r\n|$)", head)
+        if not complete or not status:
+            return 0
+        if status[1] != b"100":
+            return int(status[1])
+
+
+def time_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
 def health_ok(port: int, token: str) -> bool:
-    """http.client follows no redirect and reads no proxy variables, so the token reaches only this port."""
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-    try:
-        conn.request("GET", "/qlb/health", headers={"Authorization": f"Bearer {token}"})
-        return 200 <= conn.getresponse().status < 300
-    except (http.client.HTTPException, OSError):
+    if not re.fullmatch(r"[!-~]+", token):
         return False
-    finally:
-        conn.close()
+    request = (
+        f"GET /qlb/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii")
+    deadline = time.monotonic() + HEALTH_DEADLINE_S
+    response = b""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=HEALTH_DEADLINE_S) as sock:
+            sock.settimeout(time_left(deadline))
+            sock.sendall(request)
+            while len(response) <= HEALTH_MAX_BYTES:
+                sock.settimeout(time_left(deadline))
+                chunk = sock.recv(HEALTH_MAX_BYTES + 1 - len(response))
+                if not chunk:
+                    return 200 <= final_status(response) < 300
+                response += chunk
+    except OSError:
+        pass
+    return False
 
 
 def bypass_proxy_for_loopback(env: dict[str, str]) -> None:
