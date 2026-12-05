@@ -602,3 +602,66 @@ describe('undo cswap: the planner classifies qlb-add slots from three artifacts 
     } finally { close(f); }
   });
 });
+
+describe('undo cswap: a qlb-add hand-back touches only its own C-swap data (T5b, Sol P1s)', () => {
+  it('a matching active member replaced during the active resync refuses before C-swap points at the other account', async () => {
+    const f = fixture({ active: 'qlb-add' });
+    try {
+      writeSequence(f, (s) => { s.accounts['2'] = Q_MEMBER; s.sequence = [A.number, Q.number, C.number]; });
+      assert.equal(await undo(f, { resyncActive: async () => writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; }) }), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), {
+        dryRun: false, refused: 'sequence-member-conflict', slots: [{ accountNumber: Q.number, email: Q.email }],
+        conflictPath: f.sequencePath, nextStep: 'qlb undo cswap --resume',
+      });
+      assert.equal(sequenceOf(f).activeAccountNumber, A.number, 'C-swap still names the account it named before');
+      assert.deepEqual(sequenceOf(f).accounts['2'], Z_MEMBER);
+      assert.equal(lifecycleState(f), 'undoing');
+
+      writeSequence(f, (s) => { s.accounts['2'] = Q_MEMBER; });
+      assert.equal(await resume(f), 0, f.output.join('\n'));
+      await assertHandedBack(f);
+    } finally { close(f); }
+  });
+
+  it('a hand-back deletes only the encrypted fallback named for its own number and email', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      const own = join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`);
+      const foreign = join(f.backup, 'credentials', '.creds-2-foreign@example.test.enc');
+      writeFileSync(own, Buffer.from(credentialWithRefresh(Q.accountId, 'refresh-q-stale')).toString('base64'));
+      const foreignBytes = Buffer.from(credentialWithRefresh('account-foreign', 'refresh-foreign')).toString('base64');
+      writeFileSync(foreign, foreignBytes);
+
+      assert.equal(await dryRun(f), 0, f.output.join('\n'));
+      assert.deepEqual(lastJson(f).deleteEnc, [own]);
+      assert.equal(await undo(f), 0, f.output.join('\n'));
+      await assertHandedBack(f);
+      assert.equal(existsSync(own), false);
+      assert.equal(fileOrNull(foreign), foreignBytes);
+      assert.deepEqual(await undoLineageMatchCheck(f.dbPath, { available: true, phase: 'rolled-back' }, f.keychain, f.sequencePath),
+        { name: 'undo:lineage-match', level: 'PASS', message: 'all undo credential lineages match' });
+    } finally { close(f); }
+  });
+
+  it('a dry run refuses, and records no drill, when the real run would refuse the active sequence before its fence', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      const drill = () => run(f, ['--dry-run', '--record-drill'], {}, { QLB_FAULT_INJECTION: '1' });
+      const refused = ['ERR:qlb undo cswap: refused: C-swap sequence.json is malformed'];
+      writeSequence(f, (s) => { delete s.accounts[String(A.number)]; s.sequence = [C.number]; });
+
+      assert.equal(await drill(), 3, f.output.join('\n'));
+      assert.deepEqual(f.output, refused);
+      assert.equal(drillRecorded(f), false);
+      assert.equal(await run(f, ['--dry-run']), 3);
+      assert.deepEqual(f.output, refused);
+      assert.equal(await undo(f), 3);
+      assert.deepEqual(f.output, refused);
+      assert.equal(lifecycleState(f), 'cutover');
+
+      writeSequence(f, (s) => { s.accounts[String(A.number)] = memberOf(A); s.sequence = [A.number, C.number]; });
+      assert.equal(await drill(), 0, f.output.join('\n'));
+      assert.equal(drillRecorded(f), true);
+    } finally { close(f); }
+  });
+});
