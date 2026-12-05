@@ -139,11 +139,18 @@ describe('status switch and relogin history', () => {
   });
 
   it('T4b-6/7: --window refuses window-state-invalid when the history does not fit the lifecycle row', () => {
-    for (const history of ['[{"generation":', JSON.stringify([{ lifecycleId: 1, generation: 1, start: START, end: END, windowFailing: [], replacedAt: END }])]) {
+    const week = 7 * 24 * 60 * 60 * 1000;
+    const cases: Array<[string, number]> = [
+      ['[{"generation":', END + week],
+      [JSON.stringify([{ lifecycleId: 1, generation: 1, start: START, end: END, windowFailing: [], replacedAt: END }]), END + week],
+      [JSON.stringify([{ lifecycleId: 1, generation: 0, start: START, end: END, windowFailing: [], replacedAt: END }]), END + week],
+      [JSON.stringify([{ lifecycleId: 2, generation: 0, start: START, end: START - 1, windowFailing: [], replacedAt: END + 1 }]), END],
+    ];
+    for (const [history, windowEnd] of cases) {
       const f = fixture();
       seedStore(f).close();
       seedLifecycle(f.dbPath);
-      seedHistory(f.dbPath, history, END + 7 * 24 * 60 * 60 * 1000);
+      seedHistory(f.dbPath, history, windowEnd);
       for (const flag of ['--switches', '--relogins']) {
         const result = runCli(['status', flag, '--window', '--json'], f.env);
         assert.equal(result.status, 3, result.stderr);

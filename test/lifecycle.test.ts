@@ -1236,6 +1236,26 @@ describe('T4b: every reader measures the current window generation', () => {
     } finally { bare.close(); }
   });
 
+  it('Sol P1-1: a malformed entry of another lifecycle makes the history unreadable, so a done drill no longer passes the doctor', () => {
+    const unknown = { level: 'WARN', message: 'cutover window is unknown: window-state-invalid' };
+    const cases: Array<[string, Record<string, unknown>, { level: string; message: string }]> = [
+      ['a well-formed entry', { ...REPLACED_GEN0, lifecycleId: 2 }, { level: 'PASS', message: 'cutover fire drill is recorded' }],
+      ['an end before its start', { ...REPLACED_GEN0, lifecycleId: 2, end: CUTOVER_AT - 1 }, unknown],
+      ['a replacement at its end', { ...REPLACED_GEN0, lifecycleId: 2, replacedAt: GEN0_END }, unknown],
+      ['a zero-width window', { ...REPLACED_GEN0, lifecycleId: 2, end: CUTOVER_AT }, unknown],
+    ];
+    for (const [name, entry, expected] of cases) {
+      const store = cutoverStore();
+      try {
+        assert.equal(markDrillBegan(store, CUTOVER_AT + 10).ok, true);
+        recordDrillFacts(store, CUTOVER_AT + 20);
+        assert.equal(markDrillDone(store, CUTOVER_AT + 30).ok, true);
+        remeasure(store, [entry], GEN0_END);
+        assert.deepEqual(lifecycleCheck(store, 'drill', CUTOVER_AT + 40), expected, name);
+      } finally { store.close(); }
+    }
+  });
+
   it('T4b-6: an invalid history makes both doctor rows WARN, refuses drill-begin and drill-done, and still lets abort end the drill', () => {
     const unknown = { level: 'WARN', message: 'cutover window is unknown: window-state-invalid' };
     const store = cutoverStore();

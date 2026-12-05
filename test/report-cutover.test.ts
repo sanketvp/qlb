@@ -1167,7 +1167,7 @@ test('T4a-7: the finalize raises cutover.rowFloor to max(now, end + 1) and never
   }
 });
 
-const GEN1_START = NOW - 8 * DAY;
+const GEN1_START = WINDOW_END + 1;
 const GEN1_END = GEN1_START + 7 * DAY;
 const REPLACED_GEN0 = {
   lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: WINDOW_END, extendedAt: null, drillBeganAt: null, drillDoneAt: null,
@@ -1282,7 +1282,12 @@ test('T4b-6/7: a history the lifecycle row does not support refuses window-state
     ['a generation-0 start that is not cutover_at', [{ ...REPLACED_GEN0, start: CUTOVER_AT + 1 }]],
     ['an end before its start', [{ ...REPLACED_GEN0, end: CUTOVER_AT - 1 }]],
     ['a replacement before the end', [{ ...REPLACED_GEN0, replacedAt: WINDOW_END - 1 }], WINDOW_END - 1 + 7 * DAY],
-    ['two entries', [REPLACED_GEN0, { ...REPLACED_GEN0, generation: 1, start: GEN1_START, end: GEN1_START, replacedAt: GEN1_START + 1 }], GEN1_START + 1 + 7 * DAY],
+    ['two entries', [REPLACED_GEN0, { ...REPLACED_GEN0, generation: 1, start: GEN1_START, end: GEN1_END, replacedAt: GEN1_END + 1 }], GEN1_END + 1 + 7 * DAY],
+    ['a replacement at the end of the window it replaces', [{ ...REPLACED_GEN0, replacedAt: WINDOW_END }], WINDOW_END + 7 * DAY],
+    ['a zero-width replaced window', [{ ...REPLACED_GEN0, end: CUTOVER_AT, replacedAt: CUTOVER_AT }], WINDOW_END],
+    ['a replaced window 1 ms wide', [{ ...REPLACED_GEN0, end: CUTOVER_AT + 1, replacedAt: CUTOVER_AT + 2 }], CUTOVER_AT + 2 + 7 * DAY],
+    ['another lifecycle\'s end before its start', [{ ...REPLACED_GEN0, lifecycleId: 2, end: CUTOVER_AT - 1 }], WINDOW_END],
+    ['another lifecycle\'s replacement at its end', [{ ...REPLACED_GEN0, lifecycleId: 2, replacedAt: WINDOW_END }], WINDOW_END],
     ['a current window of 9 days', [REPLACED_GEN0], GEN1_START + 9 * DAY],
     ['a generation-0 window of 9 days', null, CUTOVER_AT + 9 * DAY],
     ['14 days without an extension', [REPLACED_GEN0], GEN1_START + 14 * DAY],
@@ -1308,6 +1313,41 @@ test('T4b-6/7: a history the lifecycle row does not support refuses window-state
   }
 });
 
+test('Sol P1-2: a switch committed at the replaced window\'s end never counts for the next generation', async () => {
+  const cases: Array<[string, number, number]> = [
+    ['a replacement recorded at that end', WINDOW_END, 3],
+    ['a replacement 1 ms after that end', WINDOW_END + 1, 1],
+  ];
+  for (const [name, replacedAt, exit] of cases) {
+    const subject = fixture();
+    try {
+      seed(subject, { piDeferred: true, switches: 0 });
+      const db = new DatabaseSync(subject.dbPath);
+      try {
+        const insertSwitch = db.prepare(`INSERT INTO switch_log (ts, provider, to_account, trigger, outcome, injected) VALUES (?, 'anthropic', ?, 'proactive', 'ok', 0)`);
+        insertSwitch.run(WINDOW_END, 'g0-end');
+        db.prepare(`INSERT INTO health_log (ts, phase, overall, failing_json, dead_slots_json) VALUES (?, 'cutover', 'PASS', '[]', '[]')`).run(replacedAt + 1);
+        for (let index = 0; index < 9; index++) insertSwitch.run(replacedAt + 2 + index, `g1-${index}`);
+      } finally { db.close(); }
+      seedDrillAttempt(subject, {
+        beganAt: replacedAt + 1_000, doneAt: replacedAt + 3_000, markerAt: replacedAt + 2_000,
+        facts: { 'usage-5xx': replacedAt + 2_000, 'fail-step-8': replacedAt + 2_000, 'breaker-rows': replacedAt + 2_000 },
+        marker: (id, ts) => `${id}:1:attempt-1:${ts}`,
+      });
+      remeasure(subject, [{ ...REPLACED_GEN0, replacedAt }], replacedAt + 7 * DAY);
+      const before = seedPublished(subject);
+      assert.equal(await run(subject), exit, name);
+      if (exit === 3) {
+        assert.deepEqual(subject.output, ['report cutover refused: window-state-invalid'], name);
+        assert.deepEqual(published(subject), before, name);
+      } else {
+        const report = JSON.parse(subject.output[0]!) as { rows: CutoverReportRowJson[] };
+        assert.match(reportRow(report, 'anthropic:automatic-switches')!.message, /^9\/10 /, name);
+      }
+    } finally { subject.close(); }
+  }
+});
+
 test('T4b: history entries of another lifecycle leave this one at generation 0', async () => {
   const subject = fixture();
   try {
@@ -1324,7 +1364,7 @@ test('T4b: history entries of another lifecycle leave this one at generation 0',
 test('T4b: a history changed during the doctor await refuses and publishes nothing, even with the row unchanged', async () => {
   const sameStart = [{ ...REPLACED_GEN0, end: CUTOVER_AT, replacedAt: CUTOVER_AT }];
   const cases: Array<[string, string, string]> = [
-    ['a new generation with the same start and end', JSON.stringify(sameStart), 'window-changed'],
+    ['a zero-width replacement that keeps the start and end', JSON.stringify(sameStart), 'window-state-invalid'],
     ['an unreadable history', '{', 'window-state-invalid'],
   ];
   for (const [name, history, code] of cases) {
