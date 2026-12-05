@@ -163,7 +163,7 @@ describe('a Codex stash body that is linked but whose directory cannot be synced
       assert.ok(sync.warnings.some((line) => line.includes('is kept')), sync.warnings.join('\n'));
       assert.equal(h.stashBodies().length, 1, 'the successor body is on disk');
       assert.equal(h.slotFp(h.slots), successorFp, 'the slot still holds the successor');
-      const found = await h.slots.findStashedSuccessor(h.plan.slotId, codexFingerprint(h.initial));
+      const found = await h.slots.findStashedSuccessor(h.plan.slotId, codexFingerprint(h.initial), h.initial);
       assert.equal(found && codexFingerprint(found.document), successorFp, 'the kept body is found');
     } finally { h.close(); }
   });

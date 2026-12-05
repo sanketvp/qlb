@@ -169,6 +169,8 @@ export function recordCodexSwitchRefusal(
 export function checkCodexSwitchPreconditions(
   deps: CodexSwitchDeps,
   input: { target: string; trigger: string },
+  // Before the freshen, which adopts a waiting successor of a held spend (SAN-309); the check under the lock never defers.
+  { deferSpendHeld = false }: { deferSpendHeld?: boolean } = {},
 ): CodexSwitchPreconditionsResult {
   const refuse = (reason: CodexSwitchPreconditionReason): CodexSwitchPreconditionsResult => {
     recordCodexSwitchRefusal(deps, {
@@ -190,7 +192,7 @@ export function checkCodexSwitchPreconditions(
   if (target === null) return refuse('target-missing');
   if (target.dead) return refuse('target-dead');
   if (target.pendingAdopt) return refuse('target-pending-adopt');
-  if (target.fingerprint !== null && codexSpendHeld((key) => deps.store.getConfig(key), input.target, target.fingerprint)) {
+  if (!deferSpendHeld && target.fingerprint !== null && codexSpendHeld((key) => deps.store.getConfig(key), input.target, target.fingerprint)) {
     return refuse('target-spend-held');
   }
   if (input.trigger !== 'manual' && codexL13ReceiptAt(deps.store.getConfig('codex.l13VerifiedAt')) == null) {
@@ -840,7 +842,12 @@ export async function freshenCodexTarget(
   };
   const initial = readTarget();
   if (typeof initial === 'string') return { kind: 'refused', reason: `target-freshen-${initial}` };
-  if (expiresAfter(initial, now + 10 * 60_000)) return { kind: 'go' };
+  // A held spend may have a stashed successor; the consume below adopts it, however fresh the slot looks (SAN-309).
+  const spendHeld = (): boolean => {
+    const fingerprint = deps.store.getCodexSlot(target)?.fingerprint;
+    return fingerprint != null && codexSpendHeld((key) => deps.store.getConfig(key), target, fingerprint);
+  };
+  if (!spendHeld() && expiresAfter(initial, now + 10 * 60_000)) return { kind: 'go' };
 
   const holders = async (document: CodexAuthDocument): Promise<CodexProcess[]> => {
     const identity = codexIdentity(document);
@@ -876,7 +883,7 @@ export async function freshenCodexTarget(
       const snapshot = readTarget();
       if (typeof snapshot === 'string') return { kind: 'refused', reason: `target-freshen-${snapshot}` };
       // Another process may have refreshed it while this call waited for the locks.
-      if (expiresAfter(snapshot, now + 10 * 60_000)) return { kind: 'go' };
+      if (!spendHeld() && expiresAfter(snapshot, now + 10 * 60_000)) return { kind: 'go' };
       lockedSnapshot = snapshot;
 
       outcome = await consumeCodexSlot({
@@ -1712,7 +1719,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
   const preflight = await preflightCodexLive(deps);
   recordedFrom = deps.store.getCodexActiveLogin();
   if (preflight.kind === 'refused') return switchResult(recordedFrom, preflight.reason);
-  const preconditions = checkCodexSwitchPreconditions(deps, input);
+  const preconditions = checkCodexSwitchPreconditions(deps, input, { deferSpendHeld: true });
   if (preconditions.kind === 'refused') return switchResult(recordedFrom, preconditions.reason);
   if (!deps.authPath || !deps.journalDir || !deps.slots || !deps.list) throw new Error('Codex switch dependencies are required');
 
