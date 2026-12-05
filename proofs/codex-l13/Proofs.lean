@@ -223,27 +223,31 @@ def Outcome.writes : Outcome → Bool
   | .gap _ => true
   | _ => false
 
-theorem stale_admit (s : State) (id : Nat) (f : SendFacts) (stale : openWith s id = none) :
+/-- No open attempt carries `id`: there is none, or it has another id. -/
+def Stale (s : State) (id : Nat) : Prop := ∀ a, s.attempt = some a → a.id ≠ id
+
+theorem openWith_stale (s : State) (id : Nat) (stale : Stale s id) : openWith s id = none := by
+  unfold openWith
+  cases h : s.attempt with
+  | none => rfl
+  | some a => simp [stale a h]
+
+theorem stale_admit (s : State) (id : Nat) (f : SendFacts) (stale : Stale s id) :
     admit s.attempt id f = some .attemptChanged := by
-  unfold openWith at stale
   cases h : s.attempt with
   | none => simp [admit]
-  | some a =>
-    rw [h] at stale
-    by_cases same : a.id = id
-    · simp [same] at stale
-    · simp [admit, same]
+  | some a => simp [admit, stale a h]
 
 /-- P3: an event carrying an attempt id that is not the open attempt writes no attempt key and sends nothing. -/
 theorem stale_event_inert (s : State) (id now fp : Nat) (gone bLive : Bool) (ev : Evidence) (result : Consume)
-    (f : SendFacts) (stale : openWith s id = none) :
+    (f : SendFacts) (stale : Stale s id) :
     step s (.mark id now gone ev) = unchanged s .inert ∧
     step s (.preSwitch id now bLive ev) = unchanged s .inert ∧
     step s (.persist id fp now) = unchanged s .inert ∧
     step s (.forced id now result ev) = unchanged s .inert ∧
     step s (.complete id now ev) = unchanged s .inert ∧
     step s (.send id f) = unchanged s (.refused (.c9 .attemptChanged)) := by
-  simp [step, stale, stale_admit s id f stale]
+  simp [step, openWith_stale s id stale, stale_admit s id f stale]
 
 /-- P4: an answer that is not ok, a finding or a proof-gap (not-ready, refused, inert) changes no state. -/
 theorem quiet_keeps_state (s : State) (e : Event) (h : (step s e).outcome.writes = false) :

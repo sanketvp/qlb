@@ -318,6 +318,13 @@ test('l13Step: --begin refuses finding-recorded after a finding (P7)', () => {
   assert.deepEqual(l13Step(found.state, beginEvent('attempt-2', 190_000)).outcome, { class: 'refused', code: 'finding-recorded' });
 });
 
+test('l13Step: a stored finding stays the first when an open attempt closes on another (P7)', () => {
+  const stored: L13State = { ...openMarked(), finding: { code: 'reverted-by-codex', at: 1 } };
+  const result = l13Step(stored, { kind: 'pre-switch', attemptId: 'attempt-1', now: 180_000, bLive: true, evidence: { ...evPre, samples: [sample(170_000, A)] } });
+  assert.deepEqual(result.outcome, finding('identity-left-b'));
+  assert.deepEqual(result.state.finding, { code: 'reverted-by-codex', at: 1 });
+});
+
 test('l13Step: --begin --restart closes the open attempt restarted and opens the new one', () => {
   const opened = openMarked();
   const { state, outcomes } = run([beginEvent('attempt-2', 130_000, true, evPre)], opened);
