@@ -1,12 +1,17 @@
+import type { DatabaseSync } from 'node:sqlite';
+
 import {
   agentClock, autoAgentPlistPath, bootstrapAndObserve, describeAgent, launchctlExec, observeAgentOnce, tryAcquireDrillLock,
   type AcquireFlock, type AgentControlDeps,
 } from '../auto-agent-control';
 import { readClaudeVersion } from '../claude-version';
 import { productionTryAcquireLock } from '../cswap-agent';
-import { CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, closeLifecycle, markDrillDone, phase, type LifecycleResult } from '../lifecycle';
+import {
+  CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, closeLifecycle, cutoverWindow, markDrillDone,
+  phaseForConnection, type LifecycleResult, type LifecycleRow,
+} from '../lifecycle';
 import { redactError } from '../redact';
-import { openStore } from '../store';
+import { openStore, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 export interface LifecycleCommandDeps extends AgentControlDeps {
@@ -37,6 +42,16 @@ function drillRefusal(result: LifecycleResult): string {
 function markDrillDoneInStore(dbPath: string, now: number): LifecycleResult {
   const store = openStore(dbPath);
   try { return markDrillDone(store, now); } finally { store.close(); }
+}
+
+type StatusWindow = { generation: number; start: number; end: number; extendedAt: number | null } | 'unknown' | null;
+
+function lifecycleStatus(store: Store): LifecycleRow & { window: StatusWindow } {
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  const row = phaseForConnection(db);
+  if (row.cutoverAt == null || row.windowEnd == null) return { ...row, window: null };
+  const window = cutoverWindow(db, row);
+  return { ...row, window: window.ok ? { generation: window.generation, start: window.start, end: window.end, extendedAt: window.extendedAt } : 'unknown' };
 }
 
 async function drillDone(ctx: CommandContext, json: boolean, deps: LifecycleCommandDeps): Promise<number> {
@@ -121,7 +136,8 @@ async function execute(args: string[], ctx: CommandContext, deps: LifecycleComma
       return result.ok ? 0 : 3;
     }
     if (subcommand === 'status' && rest.length === 0) {
-      emit(ctx, parsed.json, phase(store), `lifecycle: ${phase(store).state}`);
+      const status = lifecycleStatus(store);
+      emit(ctx, parsed.json, status, `lifecycle: ${status.state}`);
       return 0;
     }
   } finally { store.close(); }

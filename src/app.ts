@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { adapters } from './adapters';
 import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
-import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, phase, phaseForConnection, type LifecycleOperation } from './lifecycle';
+import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, cutoverWindow, phase, phaseForConnection, type CutoverWindow, type LifecycleOperation } from './lifecycle';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
 import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
@@ -1316,10 +1316,10 @@ function statusActiveLogins(dbPath: string): Record<string, string | null> {
   }
 }
 
-function statusWindow(db: ReturnType<typeof openStoreConnection>): { start: number; end: number } | null {
+function statusWindow(db: ReturnType<typeof openStoreConnection>): CutoverWindow | { ok: false; code: 'no-cutover-window' } {
   const current = phaseForConnection(db);
-  if (current.id === 0 || current.cutoverAt === null || current.windowEnd === null) return null;
-  return { start: current.cutoverAt, end: current.windowEnd };
+  if (current.id === 0 || current.cutoverAt === null || current.windowEnd === null) return { ok: false, code: 'no-cutover-window' };
+  return cutoverWindow(db, current);
 }
 
 function listStatusSwitches(
@@ -1370,15 +1370,14 @@ async function runStatus(opts: StatusOpts): Promise<number> {
         return 3;
       }
       const window = opts.window ? statusWindow(db) : undefined;
-      if (opts.window && window === null) {
-        console.error('qlb status: no-cutover-window');
+      if (window !== undefined && !window.ok) {
+        console.error(`qlb status: ${window.code}`);
         return 3;
       }
       if (!opts.window) console.error('qlb status: warning: history is not restricted to the cutover window');
-      const activeWindow = window ?? undefined;
       const rows = opts.history === 'switches'
-        ? listStatusSwitches(db, activeWindow)
-        : reloginsInWindow(db, activeWindow).map(formatStatusRelogin);
+        ? listStatusSwitches(db, window)
+        : reloginsInWindow(db, window).map(formatStatusRelogin);
       if (opts.json) {
         console.log(JSON.stringify({ [opts.history]: rows }));
       } else {

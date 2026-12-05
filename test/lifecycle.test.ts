@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import {
+  activeDrillAttempt,
   CSWAP_RESTORE_PENDING,
   CUTOVER_BEGIN_IN_PROGRESS,
   PHASE_RULES,
@@ -41,7 +42,8 @@ import { defaultConfig } from '../src/config';
 import { doctorQlb } from '../src/diagnostics';
 import { gateLifecycleAdmissionCode, runExecutingCommand } from '../src/app';
 import type { CswapAgent } from '../src/cswap-agent';
-import { FAIL_STEP_8_STEPS, openCutoverWindow, recordDrillFacts } from '../test-support/drill-facts';
+import { SCHEMA_VERSION } from '../src/schema-version';
+import { FAIL_STEP_8_STEPS, openCutoverWindow, recordDrillFacts, recordSwitchFacts, recordUndoMarker } from '../test-support/drill-facts';
 
 function fixtureStore() {
   return openStore(join(mkdtempSync(join(tmpdir(), 'qlb-lifecycle-')), 'qlb.db'));
@@ -624,7 +626,7 @@ describe('lifecycle (AC49)', () => {
     try {
       beginCutover(store, 1);
       const db = new DatabaseSync(store.dbPath);
-      try { db.prepare("UPDATE lifecycle SET state = 'cutover', window_end = ?").run(1); } finally { db.close(); }
+      try { db.prepare("UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?").run(1, 1 + 7 * 24 * 60 * 60 * 1000); } finally { db.close(); }
     } finally { store.close(); }
     const report = await doctorQlb(config, { command: () => '', hostCommand: () => '' });
     assert.deepEqual(report.checks.find((check) => check.name === 'lifecycle:window'),
@@ -1123,6 +1125,169 @@ describe('lifecycle (AC49)', () => {
       assert.equal(result.code, 'undo-in-progress');
       assert.equal(phase(store).drillBeganAt, 40);
       assert.equal(configRow(store, 'drill.attempts'), null);
+    } finally { store.close(); }
+  });
+});
+
+describe('T4b: every reader measures the current window generation', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const CUTOVER_AT = 20;
+  const GEN0_END = CUTOVER_AT + 7 * DAY;
+  const GEN1_START = CUTOVER_AT + 8 * DAY;
+  const GEN1_END = GEN1_START + 7 * DAY;
+  const REPLACED_GEN0 = {
+    lifecycleId: 1, generation: 0, start: CUTOVER_AT, end: GEN0_END, extendedAt: null, drillBeganAt: null, drillDoneAt: null,
+    outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt: GEN1_START, note: 'a relogin nobody typed',
+  };
+
+  function cutoverStore() {
+    const store = fixtureStore();
+    beginCutover(store, 10);
+    assert.equal(transition(store, 'cutover', CUTOVER_AT).ok, true);
+    openCutoverWindow(store, CUTOVER_AT);
+    return store;
+  }
+
+  function remeasure(store: ReturnType<typeof openStore>, history: unknown = [REPLACED_GEN0], windowEnd = GEN1_END): void {
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    db.prepare("INSERT INTO config (key, value) VALUES ('cutover.remeasures', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(typeof history === 'string' ? history : JSON.stringify(history));
+    db.prepare('UPDATE lifecycle SET window_end = ?').run(windowEnd);
+  }
+
+  async function lifecycleStatus(dbPath: string): Promise<Record<string, unknown>> {
+    const output: string[] = [];
+    const config = { ...defaultConfig(join(dbPath, '..')), dbPath };
+    const code = await runExecutingCommand({ command: lifecycleCommand, args: ['status', '--json'] }, {
+      stdout: (line) => output.push(line), stderr: (line) => output.push(line), env: { QLB_TEST_MODE: '1' }, config, loadConfig: () => config,
+      home: join(dbPath, '..'), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
+    });
+    assert.equal(code, 0, output.join('\n'));
+    return JSON.parse(output[0]!) as Record<string, unknown>;
+  }
+
+  it('T4b-1: lifecycle status --json carries the validated window, null before cutover and "unknown" when invalid', async () => {
+    const fresh = fixtureStore();
+    const generationOne = cutoverStore();
+    const invalid = cutoverStore();
+    try {
+      remeasure(generationOne);
+      remeasure(invalid, [{ ...REPLACED_GEN0, generation: 1 }]);
+    } finally { for (const store of [fresh, generationOne, invalid]) store.close(); }
+    assert.equal((await lifecycleStatus(fresh.dbPath)).window, null);
+    const status = await lifecycleStatus(generationOne.dbPath);
+    assert.deepEqual([status.state, status.cutoverAt, status.windowEnd], ['cutover', CUTOVER_AT, GEN1_END]);
+    assert.deepEqual(status.window, { generation: 1, start: GEN1_START, end: GEN1_END, extendedAt: null });
+    assert.equal((await lifecycleStatus(invalid.dbPath)).window, 'unknown');
+  });
+
+  it('T4b-1: the one extension runs to the generation start plus 14 days, and an invalid history refuses it', () => {
+    const store = cutoverStore();
+    try {
+      remeasure(store);
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      assert.equal(extendWindowInConnection(db, phase(store), GEN1_END + 1).ok, true);
+      assert.deepEqual([phase(store).windowEnd, phase(store).extendedAt], [GEN1_START + 14 * DAY, GEN1_END + 1]);
+      assert.equal(extendWindowInConnection(db, phase(store), GEN1_END + 2).code, 'window-already-extended');
+    } finally { store.close(); }
+    const invalid = cutoverStore();
+    try {
+      remeasure(invalid, '[');
+      const before = phase(invalid);
+      assert.equal(extendWindowInConnection((invalid as unknown as { db: DatabaseSync }).db, before, GEN1_END + 1).code, 'window-state-invalid');
+      assert.deepEqual(phase(invalid), before);
+    } finally { invalid.close(); }
+  });
+
+  it('T4b-1/2: drill facts dated before the generation-1 start do not count, and the attempt and marker carry generation 1', () => {
+    const store = cutoverStore();
+    try {
+      remeasure(store);
+      assert.equal(markDrillBegan(store, GEN1_START + 10).ok, true);
+      recordSwitchFacts(store, GEN1_START - 1);
+      assert.deepEqual(activeDrillAttempt(store), { lifecycleId: 1, generation: 1, token: JSON.parse(store.getConfig('drill.attempt')!).token });
+      recordUndoMarker(store, GEN1_START + 20);
+      assert.match(store.getConfig('drill.undoDryRunAt')!, new RegExp(`^1:1:[^:]+:${GEN1_START + 20}$`));
+      assert.deepEqual(markDrillDone(store, GEN1_START + 30).missing, ['usage-5xx', 'fail-step-8', 'breaker-rows']);
+      recordSwitchFacts(store, GEN1_START + 25);
+      assert.equal(markDrillDone(store, GEN1_START + 30).ok, true);
+      const attempts = JSON.parse(store.getConfig('drill.attempts')!) as Array<{ generation: number; outcome: string }>;
+      assert.deepEqual(attempts.map((attempt) => [attempt.generation, attempt.outcome]), [[1, 'done']]);
+      assert.deepEqual(lifecycleCheck(store, 'drill'), { level: 'PASS', message: 'cutover fire drill is recorded' });
+    } finally { store.close(); }
+  });
+
+  it('the doctor drill row passes only for the done attempt of the current window', () => {
+    const store = cutoverStore();
+    try {
+      assert.equal(markDrillBegan(store, CUTOVER_AT + 10).ok, true);
+      recordDrillFacts(store, CUTOVER_AT + 20);
+      assert.equal(markDrillDone(store, CUTOVER_AT + 30).ok, true);
+      assert.deepEqual(lifecycleCheck(store, 'drill', CUTOVER_AT + 40), { level: 'PASS', message: 'cutover fire drill is recorded' });
+      remeasure(store);
+      assert.deepEqual(lifecycleCheck(store, 'drill', GEN1_START + 40), { level: 'WARN', message: 'cutover fire drill is not recorded' });
+    } finally { store.close(); }
+    const bare = cutoverStore();
+    try {
+      (bare as unknown as { db: DatabaseSync }).db.prepare('UPDATE lifecycle SET drill_began_at = ?, drill_done_at = ?').run(CUTOVER_AT + 10, CUTOVER_AT + 30);
+      assert.deepEqual(lifecycleCheck(bare, 'drill', CUTOVER_AT + 40), {
+        level: 'WARN', message: 'cutover fire drill is missing facts: usage-5xx, fail-step-8, breaker-rows, undo-dry-run',
+      });
+    } finally { bare.close(); }
+  });
+
+  it('Sol P1-1: a malformed entry of another lifecycle makes the history unreadable, so a done drill no longer passes the doctor', () => {
+    const unknown = { level: 'WARN', message: 'cutover window is unknown: window-state-invalid' };
+    const cases: Array<[string, Record<string, unknown>, { level: string; message: string }]> = [
+      ['a well-formed entry', { ...REPLACED_GEN0, lifecycleId: 2 }, { level: 'PASS', message: 'cutover fire drill is recorded' }],
+      ['an end before its start', { ...REPLACED_GEN0, lifecycleId: 2, end: CUTOVER_AT - 1 }, unknown],
+      ['a replacement at its end', { ...REPLACED_GEN0, lifecycleId: 2, replacedAt: GEN0_END }, unknown],
+      ['a zero-width window', { ...REPLACED_GEN0, lifecycleId: 2, end: CUTOVER_AT }, unknown],
+    ];
+    for (const [name, entry, expected] of cases) {
+      const store = cutoverStore();
+      try {
+        assert.equal(markDrillBegan(store, CUTOVER_AT + 10).ok, true);
+        recordDrillFacts(store, CUTOVER_AT + 20);
+        assert.equal(markDrillDone(store, CUTOVER_AT + 30).ok, true);
+        remeasure(store, [entry], GEN0_END);
+        assert.deepEqual(lifecycleCheck(store, 'drill', CUTOVER_AT + 40), expected, name);
+      } finally { store.close(); }
+    }
+  });
+
+  it('T4b-6: an invalid history makes both doctor rows WARN, refuses drill-begin and drill-done, and still lets abort end the drill', () => {
+    const unknown = { level: 'WARN', message: 'cutover window is unknown: window-state-invalid' };
+    const store = cutoverStore();
+    try {
+      remeasure(store, [{ ...REPLACED_GEN0, start: CUTOVER_AT + 1 }]);
+      assert.deepEqual(lifecycleCheck(store, 'window', GEN1_START), unknown);
+      assert.deepEqual(lifecycleCheck(store, 'drill', GEN1_START), unknown);
+      assert.equal(markDrillBegan(store, GEN1_START + 10).code, 'window-state-invalid');
+      assert.equal(phase(store).drillBeganAt, null);
+    } finally { store.close(); }
+    const active = cutoverStore();
+    try {
+      assert.equal(markDrillBegan(active, CUTOVER_AT + 10).ok, true);
+      remeasure(active, '{');
+      assert.equal(markDrillDone(active, CUTOVER_AT + 30).code, 'window-state-invalid');
+      assert.equal(phase(active).drillDoneAt, null);
+      assert.equal(activeDrillAttempt(active), null);
+      assert.equal(abortDrill(active, 'window unknown', CUTOVER_AT + 40).aborted, true);
+      const attempts = JSON.parse(active.getConfig('drill.attempts')!) as Array<{ generation: number | null; outcome: string }>;
+      assert.deepEqual(attempts.map((attempt) => [attempt.generation, attempt.outcome]), [[null, 'aborted']]);
+    } finally { active.close(); }
+  });
+
+  it('T4b-8: the schema version and the lifecycle columns are unchanged', () => {
+    assert.equal(SCHEMA_VERSION, 6);
+    const store = fixtureStore();
+    try {
+      const columns = (store as unknown as { db: DatabaseSync }).db.prepare('PRAGMA table_info(lifecycle)').all() as Array<{ name: string }>;
+      assert.deepEqual(columns.map((column) => column.name), [
+        'id', 'state', 'began_at', 'cutover_at', 'window_end', 'extended_at', 'undo_began_at', 'rollback_at', 'retired_at',
+        'closed_at', 'release_sha', 'drill_began_at', 'drill_done_at', 'note', 'pre_fence_state',
+      ]);
     } finally { store.close(); }
   });
 });

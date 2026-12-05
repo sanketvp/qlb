@@ -22,6 +22,8 @@ export type LifecycleOperation =
   | `${string}:dry-run`;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const WINDOW_MS = 7 * DAY_MS;
+const EXTENDED_WINDOW_MS = 14 * DAY_MS;
 const OPEN_STATES = ['cutting-over', 'cutover', 'undoing', 'rolled-back', 'retired', 'aborted'];
 export const PI_PROVIDERS = ['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter'] as const;
 export const CUTOVER_BEGIN_IN_PROGRESS = 'cutover-begin-in-progress';
@@ -542,7 +544,7 @@ export function commitCutover(
     const now = opts.now ?? Date.now();
     const changed = db.prepare(`UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?, release_sha = ?
       WHERE id = ? AND state = 'cutting-over'`)
-      .run(now, now + 7 * DAY_MS, opts.releaseSha ?? null, admission.row!.id).changes;
+      .run(now, now + WINDOW_MS, opts.releaseSha ?? null, admission.row!.id).changes;
     if (changed !== 1) return { ok: false, code: 'transition=cutting-over->cutover' };
     if (opts.piDeferred) {
       db.prepare(`INSERT INTO config (key, value) VALUES (?, ?)
@@ -555,21 +557,56 @@ export function commitCutover(
 export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRow, now: number): LifecycleResult {
   if (measured.state !== 'cutover') return { ok: false, code: `phase=${measured.state}`, row: measured };
   if (measured.extendedAt != null) return { ok: false, code: 'window-already-extended', row: measured };
+  const window = cutoverWindow(db, measured);
+  if (!window.ok) return { ok: false, code: window.code, row: measured };
   const changed = db.prepare(`UPDATE lifecycle SET window_end = ?, extended_at = ?
     WHERE id = ? AND state = 'cutover' AND extended_at IS NULL AND window_end = ?`)
-    .run(measured.cutoverAt! + 14 * DAY_MS, now, measured.id, measured.windowEnd).changes;
+    .run(window.start + EXTENDED_WINDOW_MS, now, measured.id, measured.windowEnd).changes;
   if (changed !== 1) return { ok: false, code: 'window-changed', row: phaseForConnection(db) };
   return { ok: true, row: phaseForConnection(db) };
 }
 
-type CutoverWindow =
-  | { ok: true; generation: number; start: number; end: number }
-  | { ok: false; code: 'window-state-invalid' };
-type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
+const REMEASURES_KEY = 'cutover.remeasures';
+const MAX_REPLACEMENTS = 1;
+const WINDOW_WIDTHS = [WINDOW_MS, EXTENDED_WINDOW_MS];
 
-function cutoverWindow(row: LifecycleRow): CutoverWindow {
-  if (row.cutoverAt == null || row.windowEnd == null || row.windowEnd < row.cutoverAt) return { ok: false, code: 'window-state-invalid' };
-  return { ok: true, generation: 0, start: row.cutoverAt, end: row.windowEnd };
+export interface ReplacedWindow { generation: number; start: number; end: number; replacedAt: number; windowFailing: string[] }
+export type CutoverWindow =
+  | { ok: true; generation: number; start: number; end: number; extendedAt: number | null; replaced: ReplacedWindow[] }
+  | { ok: false; code: 'window-state-invalid' };
+export type MeasuredWindow = Extract<CutoverWindow, { ok: true }>;
+
+const INVALID_WINDOW: CutoverWindow = { ok: false, code: 'window-state-invalid' };
+
+function readReplacedWindows(raw: string | null, lifecycleId: number): ReplacedWindow[] | null {
+  if (raw === null) return [];
+  let history: unknown;
+  try { history = JSON.parse(raw); } catch { return null; }
+  if (!Array.isArray(history)) return null;
+  const replaced: ReplacedWindow[] = [];
+  for (const entry of history) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+    const { lifecycleId: id, generation, start, end, replacedAt, windowFailing } = entry as Record<string, unknown>;
+    if (![id, generation, start, end, replacedAt].every((value) => Number.isSafeInteger(value))) return null;
+    if (!Array.isArray(windowFailing) || !windowFailing.every((name) => typeof name === 'string')) return null;
+    const replacement = { generation, start, end, replacedAt, windowFailing } as ReplacedWindow;
+    if (!WINDOW_WIDTHS.includes(replacement.end - replacement.start) || replacement.replacedAt <= replacement.end) return null;
+    if (id === lifecycleId) replaced.push(replacement);
+  }
+  return replaced;
+}
+
+export function cutoverWindow(db: DatabaseSync, row: LifecycleRow): CutoverWindow {
+  if (row.cutoverAt == null || row.windowEnd == null) return INVALID_WINDOW;
+  const replaced = readReplacedWindows(configValue(db, REMEASURES_KEY), row.id);
+  if (replaced === null || replaced.length > MAX_REPLACEMENTS) return INVALID_WINDOW;
+  let start = row.cutoverAt;
+  for (const [index, replacement] of replaced.entries()) {
+    if (replacement.generation !== index || replacement.start !== start) return INVALID_WINDOW;
+    start = replacement.replacedAt;
+  }
+  if (row.windowEnd - start !== (row.extendedAt == null ? WINDOW_MS : EXTENDED_WINDOW_MS)) return INVALID_WINDOW;
+  return { ok: true, generation: replaced.length, start, end: row.windowEnd, extendedAt: row.extendedAt, replaced };
 }
 
 const DRILL_FACTS = ['usage-5xx', 'fail-step-8', 'breaker-rows', 'undo-dry-run'] as const;
@@ -584,7 +621,7 @@ const DRILL_INJECTED_SUSPENSION_KEY = 'drill.injectedSuspendedUntil';
 
 export interface DrillAttempt {
   lifecycleId: number;
-  generation: number;
+  generation: number | null;
   beganAt: number | null;
   endedAt: number;
   outcome: 'aborted' | 'done';
@@ -689,10 +726,10 @@ function appendDrillAttempt(db: DatabaseSync, attempt: DrillAttempt): void {
 }
 
 function endDrillAttempt(
-  db: DatabaseSync, current: LifecycleRow, outcome: DrillAttempt['outcome'], note: string | null, missing: string[], now: number,
+  db: DatabaseSync, current: LifecycleRow, generation: number | null, outcome: DrillAttempt['outcome'], note: string | null, missing: string[], now: number,
 ): void {
   appendDrillAttempt(db, {
-    lifecycleId: current.id, generation: 0, beganAt: current.drillBeganAt, endedAt: now, outcome, note,
+    lifecycleId: current.id, generation, beganAt: current.drillBeganAt, endedAt: now, outcome, note,
     factsPresent: DRILL_FACTS.filter((fact) => !missing.includes(fact)),
   });
   restoreBreakerState(db, now);
@@ -704,7 +741,7 @@ export function markDrillBegan(store: Store, now: number = Date.now()): Lifecycl
     const admission = assertAdmittedInConnection(db, 'auto:drill-begin');
     if (!admission.ok) return admission;
     const current = admission.row!;
-    const window = cutoverWindow(current);
+    const window = cutoverWindow(db, current);
     if (!window.ok) return { ok: false, code: window.code, row: current };
     if (drillActive(current)) return { ok: false, code: 'drill-already-begun', row: current };
     if (current.drillDoneAt != null) return { ok: false, code: 'drill-already-done', row: current };
@@ -776,7 +813,7 @@ export type RecordedDrillFacts =
   | { ok: false; code: 'window-state-invalid' | 'drill-not-recorded' | 'drill-rows-missing'; missing: string[] };
 
 export function recordedDrillFacts(db: DatabaseSync, row: LifecycleRow): RecordedDrillFacts {
-  const window = cutoverWindow(row);
+  const window = cutoverWindow(db, row);
   if (!window.ok) return { ok: false, code: window.code, missing: [...DRILL_FACTS] };
   const doneAt = row.drillDoneAt;
   if (doneAt == null || doneAt < window.start || doneAt > window.end) return { ok: false, code: 'drill-not-recorded', missing: [...DRILL_FACTS] };
@@ -786,7 +823,7 @@ export function recordedDrillFacts(db: DatabaseSync, row: LifecycleRow): Recorde
 
 function activeAttemptInConnection(db: DatabaseSync): DrillAttemptRef | null {
   const row = phaseForConnection(db);
-  const window = cutoverWindow(row);
+  const window = cutoverWindow(db, row);
   const binding = readAttemptBinding(db);
   return drillActive(row) && window.ok && binding !== null ? { lifecycleId: row.id, generation: window.generation, token: binding.token } : null;
 }
@@ -814,14 +851,14 @@ export function markDrillDone(store: Store, now: number = Date.now()): Lifecycle
     if (!admission.ok) return admission;
     const current = admission.row!;
     if (!drillActive(current)) return { ok: false, code: 'drill-not-active', row: current };
-    const window = cutoverWindow(current);
+    const window = cutoverWindow(db, current);
     if (!window.ok) return { ok: false, code: window.code, row: current };
     if (now > window.end) return { ok: false, code: 'window-ended', row: current };
     const drill = drillRowsPresent(db, current, window, now);
     if (!drill.ok) return { ok: false, code: 'drill-rows-missing', missing: drill.missing, row: current };
     const changed = db.prepare('UPDATE lifecycle SET drill_done_at = ? WHERE id = ? AND state = ?').run(now, current.id, current.state).changes;
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
-    endDrillAttempt(db, current, 'done', null, drill.missing, now);
+    endDrillAttempt(db, current, window.generation, 'done', null, drill.missing, now);
     return { ok: true, row: phaseForConnection(db) };
   });
 }
@@ -834,9 +871,9 @@ export function abortDrill(store: Store, note: string, now: number = Date.now())
     const current = admission.row!;
     if (!drillActive(current)) return { ok: true, aborted: false, row: current };
     db.prepare('UPDATE lifecycle SET drill_began_at = NULL WHERE id = ?').run(current.id);
-    const window = cutoverWindow(current);
+    const window = cutoverWindow(db, current);
     const { missing } = window.ok ? drillRowsPresent(db, current, window, now) : { missing: [...DRILL_FACTS] };
-    endDrillAttempt(db, current, 'aborted', note, missing, now);
+    endDrillAttempt(db, current, window.ok ? window.generation : null, 'aborted', note, missing, now);
     return { ok: true, aborted: true, row: phaseForConnection(db) };
   });
 }
@@ -859,15 +896,21 @@ export function closeLifecycle(store: Store, id: number, note: string, now: numb
     ? after.note : `phase=${after.state}`, row: after };
 }
 
-export function lifecycleCheck(store: Pick<Store, 'dbPath'>, kind: 'window' | 'drill', now: number = Date.now()): { level: 'PASS' | 'WARN' | 'FAIL'; message: string } {
-  const current = phase(store);
-  if (current.state !== 'cutover') return { level: 'PASS', message: `not applicable in ${current.state}` };
-  if (kind === 'window') {
-    return current.windowEnd != null && now > current.windowEnd
-      ? { level: 'WARN', message: 'cutover window has ended; run report cutover' }
-      : { level: 'PASS', message: 'cutover window is active' };
-  }
-  return current.drillDoneAt == null
-    ? { level: 'WARN', message: 'cutover fire drill is not recorded' }
-    : { level: 'PASS', message: 'cutover fire drill is recorded' };
+export function lifecycleCheck(store: Pick<Store, 'dbPath'>, kind: 'window' | 'drill', now: number = Date.now()): { level: 'PASS' | 'WARN'; message: string } {
+  return withDb(store, (db) => {
+    const current = phaseForConnection(db);
+    if (current.state !== 'cutover') return { level: 'PASS', message: `not applicable in ${current.state}` };
+    const window = cutoverWindow(db, current);
+    if (!window.ok) return { level: 'WARN', message: `cutover window is unknown: ${window.code}` };
+    if (kind === 'window') {
+      return now > window.end
+        ? { level: 'WARN', message: 'cutover window has ended; run report cutover' }
+        : { level: 'PASS', message: 'cutover window is active' };
+    }
+    const drill = recordedDrillFacts(db, current);
+    if (drill.ok) return { level: 'PASS', message: 'cutover fire drill is recorded' };
+    return drill.code === 'drill-rows-missing'
+      ? { level: 'WARN', message: `cutover fire drill is missing facts: ${drill.missing.join(', ')}` }
+      : { level: 'WARN', message: 'cutover fire drill is not recorded' };
+  });
 }

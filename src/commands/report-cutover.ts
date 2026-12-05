@@ -3,8 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { codexL13ReceiptAt } from '../codex-l13-receipt';
 import { doctorQlb, type DoctorReport } from '../diagnostics';
 import {
-  assertAdmittedInConnection, configValue, extendWindowInConnection, phase, PI_PROVIDERS, recordedDrillFacts, type LifecycleRow,
-  type RecordedDrillFacts,
+  assertAdmittedInConnection, configValue, cutoverWindow, extendWindowInConnection, phase, PI_PROVIDERS, recordedDrillFacts, type LifecycleRow,
+  type MeasuredWindow, type RecordedDrillFacts,
 } from '../lifecycle';
 import { redactJson } from '../redact';
 import { hasRecentPiService, receiptHealthHistory } from '../receipt-gates';
@@ -13,9 +13,9 @@ import { raiseRowFloorInConnection } from '../row-floor';
 import { openStore, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 
-export type CutoverReportStatus = 'PASS' | 'FAIL' | 'EXTEND' | 'DEFERRED';
+export type CutoverReportStatus = 'PASS' | 'FAIL' | 'EXTEND' | 'DEFERRED' | 'INFO';
 export interface CutoverReportRow {
-  group: 'correctness' | 'coverage';
+  group: 'correctness' | 'coverage' | 'history';
   name: string;
   status: CutoverReportStatus;
   code?: string;
@@ -23,7 +23,7 @@ export interface CutoverReportRow {
 }
 export interface CutoverReport {
   ok: boolean;
-  lifecycle: { id: number; state: string; cutoverAt: number; windowEnd: number; extendedAt: number | null };
+  lifecycle: { id: number; state: string; cutoverAt: number; generation: number; start: number; windowEnd: number; extendedAt: number | null };
   rows: CutoverReportRow[];
 }
 
@@ -37,7 +37,7 @@ function row(group: CutoverReportRow['group'], name: string, status: CutoverRepo
 }
 
 function reportPasses(rows: CutoverReportRow[]): boolean {
-  return rows.every((value) => value.status === 'PASS' || value.status === 'DEFERRED');
+  return rows.every((value) => value.status === 'PASS' || value.status === 'DEFERRED' || value.status === 'INFO');
 }
 
 const DRILL_FAILURE: Record<Exclude<RecordedDrillFacts, { ok: true }>['code'], (missing: string[]) => string> = {
@@ -46,9 +46,12 @@ const DRILL_FAILURE: Record<Exclude<RecordedDrillFacts, { ok: true }>['code'], (
   'drill-rows-missing': (missing) => `missing fire-drill facts: ${missing.join(', ')}`,
 };
 
-function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, now: number): CutoverReportRow[] {
-  const start = lifecycle.cutoverAt!;
-  const end = lifecycle.windowEnd!;
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredWindow, now: number): CutoverReportRow[] {
+  const { start, end } = window;
   const inWindow = [start, end];
   const rows: CutoverReportRow[] = [];
 
@@ -121,14 +124,22 @@ function reportRows(db: DatabaseSync, lifecycle: LifecycleRow, now: number): Cut
         ? row('coverage', `pi:${provider}`, 'DEFERRED', `Pi ${provider} migration deliberately deferred`, 'pi-deferred')
         : row('coverage', `pi:${provider}`, 'FAIL', `Pi ${provider} migration is missing`, 'pi-deferred'));
   }
+
+  for (const replaced of window.replaced) {
+    rows.push(row('history', `history:window-${replaced.generation}`, 'INFO',
+      `window ${replaced.generation} ${iso(replaced.start)} to ${iso(replaced.end)}, replaced at ${iso(replaced.replacedAt)}; failing: ${replaced.windowFailing.join(', ') || 'none'}`));
+  }
   return rows;
 }
 
-export function buildCutoverReport(db: DatabaseSync, lifecycle: LifecycleRow, now: number, receiptRows: CutoverReportRow[]): CutoverReport {
-  const rows = [...reportRows(db, lifecycle, now), ...receiptRows];
+export function buildCutoverReport(db: DatabaseSync, lifecycle: LifecycleRow, window: MeasuredWindow, now: number, receiptRows: CutoverReportRow[]): CutoverReport {
+  const rows = [...reportRows(db, lifecycle, window, now), ...receiptRows];
   return {
     ok: reportPasses(rows),
-    lifecycle: { id: lifecycle.id, state: lifecycle.state, cutoverAt: lifecycle.cutoverAt!, windowEnd: lifecycle.windowEnd!, extendedAt: lifecycle.extendedAt },
+    lifecycle: {
+      id: lifecycle.id, state: lifecycle.state, cutoverAt: lifecycle.cutoverAt!, generation: window.generation, start: window.start,
+      windowEnd: window.end, extendedAt: window.extendedAt,
+    },
     rows,
   };
 }
@@ -163,7 +174,7 @@ function writeOrClearReceipt(store: Store, now: number, healthLogId: number | un
   store.setConfig('report.receiptDeferred', ok && deferred ? '1' : '');
 }
 
-function sameWindow(measured: LifecycleRow, current: LifecycleRow): boolean {
+function sameRow(measured: LifecycleRow, current: LifecycleRow): boolean {
   return current.id === measured.id && current.cutoverAt === measured.cutoverAt
     && current.windowEnd === measured.windowEnd && current.extendedAt === measured.extendedAt;
 }
@@ -174,15 +185,20 @@ function failingNames(rows: CutoverReportRow[]): string[] {
 
 type Finalized = { ok: true; report: CutoverReport } | { ok: false; code: string };
 
-function finalize(store: Store, measured: LifecycleRow, now: number, receiptRows: CutoverReportRow[], healthLogId: number | undefined): Finalized {
+function finalize(
+  store: Store, measured: LifecycleRow, measuredWindow: MeasuredWindow, now: number, receiptRows: CutoverReportRow[], healthLogId: number | undefined,
+): Finalized {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const admission = assertAdmittedInConnection(db, 'report-cutover');
     if (!admission.ok) return { ok: false, code: admission.code ?? 'lifecycle-refused' };
     const current = admission.row!;
     if (current.rollbackAt != null) return { ok: false, code: 'rollback-recorded' };
-    if (!sameWindow(measured, current)) return { ok: false, code: 'window-changed' };
-    const report = buildCutoverReport(db, current, now, receiptRows);
+    if (!sameRow(measured, current)) return { ok: false, code: 'window-changed' };
+    const window = cutoverWindow(db, current);
+    if (!window.ok) return { ok: false, code: window.code };
+    if (window.generation !== measuredWindow.generation || window.start !== measuredWindow.start) return { ok: false, code: 'window-changed' };
+    const report = buildCutoverReport(db, current, window, now, receiptRows);
     const extend = report.rows.some((value) => value.status === 'EXTEND');
     if (extend) {
       const extended = extendWindowInConnection(db, current, now);
@@ -192,13 +208,13 @@ function finalize(store: Store, measured: LifecycleRow, now: number, receiptRows
     }
     writeOrClearReceipt(store, now, healthLogId, report.ok, receiptIsDeferred(report));
     store.setConfig('report.lastOutcome', JSON.stringify({
-      lifecycleId: current.id, generation: 0, start: current.cutoverAt, end: current.windowEnd,
+      lifecycleId: current.id, generation: window.generation, start: window.start, end: window.end,
       outcome: report.ok ? 'PASS' : extend ? 'EXTEND' : 'FAIL',
       windowFailing: failingNames(report.rows.filter((value) => !receiptRows.includes(value))),
       receiptFailing: failingNames(receiptRows),
       at: now,
     }));
-    raiseRowFloorInConnection(db, Math.max(now, current.windowEnd! + 1));
+    raiseRowFloorInConnection(db, Math.max(now, window.end + 1));
     return { ok: true, report };
   });
 }
@@ -209,7 +225,7 @@ function parse(args: string[]): boolean | null {
 
 function formatText(report: CutoverReport): string[] {
   return [
-    `lifecycle cutoverAt=${new Date(report.lifecycle.cutoverAt).toISOString()} windowEnd=${new Date(report.lifecycle.windowEnd).toISOString()} extendedAt=${report.lifecycle.extendedAt === null ? 'none' : new Date(report.lifecycle.extendedAt).toISOString()}`,
+    `lifecycle cutoverAt=${iso(report.lifecycle.cutoverAt)} generation=${report.lifecycle.generation} start=${iso(report.lifecycle.start)} windowEnd=${iso(report.lifecycle.windowEnd)} extendedAt=${report.lifecycle.extendedAt === null ? 'none' : iso(report.lifecycle.extendedAt)}`,
     ...report.rows.map((value) => `${value.status} ${value.group} ${value.name}${value.code ? ` [${value.code}]` : ''}: ${value.message}`),
   ];
 }
@@ -224,15 +240,17 @@ async function execute(args: string[], ctx: CommandContext, deps: ReportCutoverC
     if (lifecycle.cutoverAt == null || lifecycle.windowEnd == null) {
       ctx.stderr('report cutover refused: no-open-lifecycle'); return 3;
     }
-    const now = (deps.now ?? Date.now)();
-    if (now < lifecycle.windowEnd) { ctx.stderr(`report cutover refused: window-not-ended; windowEnd=${new Date(lifecycle.windowEnd).toISOString()}`); return 3; }
     const db = (store as unknown as { db: DatabaseSync }).db;
+    const window = cutoverWindow(db, lifecycle);
+    if (!window.ok) { ctx.stderr(`report cutover refused: ${window.code}`); return 3; }
+    const now = (deps.now ?? Date.now)();
+    if (now < window.end) { ctx.stderr(`report cutover refused: window-not-ended; windowEnd=${iso(window.end)}`); return 3; }
     const historyPasses = receiptHealthHistory(db, now).passes;
     const piLastServedAt = new Map(PI_PROVIDERS.map((provider) => [provider, configValue(db, `pi.${provider}.lastServedAt`)]));
     const doctor = await (deps.doctor ?? doctorQlb)(ctx.config, { appendHealthLog: true, now: () => now });
     const receiptRows: CutoverReportRow[] = [];
     appendReceiptRows(receiptRows, db, now, doctor, historyPasses, piLastServedAt);
-    const finalized = finalize(store, lifecycle, now, receiptRows, doctor.healthLogId);
+    const finalized = finalize(store, lifecycle, window, now, receiptRows, doctor.healthLogId);
     if (!finalized.ok) { ctx.stderr(`report cutover refused: ${finalized.code}`); return 3; }
     const redacted = JSON.parse(redactJson(finalized.report, ctx.knownSecrets())) as CutoverReport;
     if (json) ctx.stdout(JSON.stringify(redacted));

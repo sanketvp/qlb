@@ -13,7 +13,7 @@ import { openStore, openStoreConnection, sanitizeReloginFieldsForRead } from '..
 
 const cliPath = join(__dirname, '..', 'src', 'cli.js');
 const START = Date.UTC(2026, 10, 1, 12, 0, 0);
-const END = START + 60_000;
+const END = START + 7 * 24 * 60 * 60 * 1000;
 
 type Fixture = { env: NodeJS.ProcessEnv; dbPath: string };
 type CliResult = { status: number; stdout: string; stderr: string };
@@ -63,6 +63,16 @@ function seedLifecycle(dbPath: string): void {
   }
 }
 
+function seedHistory(dbPath: string, history: string, windowEnd: number): void {
+  const db = openStoreConnection(dbPath);
+  try {
+    db.prepare("INSERT INTO config (key, value) VALUES ('cutover.remeasures', ?)").run(history);
+    db.prepare('UPDATE lifecycle SET window_end = ?').run(windowEnd);
+  } finally {
+    db.close();
+  }
+}
+
 function seedStore(f: Fixture): ReturnType<typeof openStore> {
   return openStore(f.dbPath);
 }
@@ -103,6 +113,51 @@ describe('status switch and relogin history', () => {
     assert.equal(body.relogins.length, 1);
     assert.equal(body.relogins[0].kind, 'external-login');
     assert.equal(body.relogins[0].ts, new Date(START + 1).toISOString());
+  });
+
+  it('T4b-1/2: --window measures the current generation, so rows of the replaced window are left out', () => {
+    const f = fixture();
+    const replacedAt = END + 1_000;
+    const store = seedStore(f);
+    store.recordSwitch({ ts: END - 1, provider: 'anthropic', toAccount: 'replaced', trigger: 'manual', outcome: 'ok' });
+    store.recordSwitch({ ts: replacedAt + 1, provider: 'anthropic', toAccount: 'current', trigger: 'manual', outcome: 'ok' });
+    recordRelogin(store, { ts: END - 1, provider: 'anthropic', accountId: 'replaced', kind: 'dead' });
+    recordRelogin(store, { ts: replacedAt + 1, provider: 'anthropic', accountId: 'current', kind: 'dead' });
+    store.close();
+    seedLifecycle(f.dbPath);
+    seedHistory(f.dbPath, JSON.stringify([{
+      lifecycleId: 1, generation: 0, start: START, end: END, extendedAt: null, drillBeganAt: null, drillDoneAt: null,
+      outcome: 'FAIL', windowFailing: ['AC18:relogins'], replacedAt, note: 'remeasured',
+    }]), replacedAt + 7 * 24 * 60 * 60 * 1000);
+
+    const switches = runCli(['status', '--switches', '--window', '--json'], f.env);
+    assert.equal(switches.status, 0, switches.stderr);
+    assert.deepEqual((JSON.parse(switches.stdout) as { switches: Array<{ to: string }> }).switches.map((row) => row.to), ['current']);
+    const relogins = runCli(['status', '--relogins', '--window', '--json'], f.env);
+    assert.equal(relogins.status, 0, relogins.stderr);
+    assert.deepEqual((JSON.parse(relogins.stdout) as { relogins: Array<{ accountId: string }> }).relogins.map((row) => row.accountId), ['current']);
+  });
+
+  it('T4b-6/7: --window refuses window-state-invalid when the history does not fit the lifecycle row', () => {
+    const week = 7 * 24 * 60 * 60 * 1000;
+    const cases: Array<[string, number]> = [
+      ['[{"generation":', END + week],
+      [JSON.stringify([{ lifecycleId: 1, generation: 1, start: START, end: END, windowFailing: [], replacedAt: END }]), END + week],
+      [JSON.stringify([{ lifecycleId: 1, generation: 0, start: START, end: END, windowFailing: [], replacedAt: END }]), END + week],
+      [JSON.stringify([{ lifecycleId: 2, generation: 0, start: START, end: START - 1, windowFailing: [], replacedAt: END + 1 }]), END],
+    ];
+    for (const [history, windowEnd] of cases) {
+      const f = fixture();
+      seedStore(f).close();
+      seedLifecycle(f.dbPath);
+      seedHistory(f.dbPath, history, windowEnd);
+      for (const flag of ['--switches', '--relogins']) {
+        const result = runCli(['status', flag, '--window', '--json'], f.env);
+        assert.equal(result.status, 3, result.stderr);
+        assert.equal(result.stderr.trim(), 'qlb status: window-state-invalid');
+        assert.equal(result.stdout, '');
+      }
+    }
   });
 
   it('--window without a cutover row exits 3', () => {
