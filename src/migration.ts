@@ -541,11 +541,37 @@ function stageRefusal(message: string, cause?: unknown): Error {
   return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { exitCode: 3 });
 }
 
-/** The `qlb migrate` subcommand a refusal names; the CLI appends it with the caller's own flags. */
-export type MigrateNextStep = 'rollback' | 'resume';
+export const MIGRATE_NEXT_STEPS = ['stage', 'commit', 'rollback', 'resume'] as const;
+export type MigrateNextStep = (typeof MIGRATE_NEXT_STEPS)[number];
 
 function refusalWithNext(message: string, next: MigrateNextStep, fields: { exitCode?: 3; code?: string } = {}): Error {
   return Object.assign(new Error(message), fields, { next });
+}
+
+function lockLostRefusal(command: MigrateNextStep, wrote: boolean, cause: unknown): Error {
+  const message = wrote
+    ? `pi-auth-lock-lost: another run took a Pi auth lock over, so ${command} stopped before its next write and the migration is part-way. When that run is done, finish it`
+    : `pi-auth-lock-lost: another run took a Pi auth lock over before ${command} wrote anything, so nothing was changed. When that run is done, run it again`;
+  return Object.assign(new Error(message, { cause }), { code: 'pi-auth-lock-lost', exitCode: wrote ? 1 : 3, next: command });
+}
+
+function isLockLost(error: unknown): boolean {
+  return isObjectRecord(error) && error.code === 'pi-auth-lock-lost';
+}
+
+function checkedWrites<T extends object>(target: T, writes: readonly (keyof T & string)[], check: () => void): T {
+  const checked = new Set<PropertyKey>(writes);
+  return new Proxy(target, {
+    get(object, property) {
+      const value: unknown = Reflect.get(object, property, object);
+      if (typeof value !== 'function') return value;
+      if (!checked.has(property)) return value.bind(object);
+      return (...args: unknown[]) => {
+        check();
+        return value.apply(object, args);
+      };
+    },
+  });
 }
 
 function parseDetail(raw: string | null | undefined): Record<string, unknown> {
@@ -590,12 +616,6 @@ function claimPathPresent(path: string): boolean {
     // durable evidence, so recovery must not classify them as absent.
     return !isObjectRecord(error) || error.code !== 'ENOENT';
   }
-}
-
-/** Remove any lstat-visible staging entry, including a dangling symlink. */
-function unlinkIfExists(path: string): void {
-  if (!claimPathPresent(path)) return;
-  rmSync(path);
 }
 
 function stagedPoolAccount(member: AdmittedAnthropicMember): {
@@ -971,6 +991,9 @@ export class Migration {
   private readonly sleepSync: (ms: number) => void;
   /** Keeps Pi's auth.json lock fresh during S2's lease wait; throws lock-lost. */
   private piAuthLockRefresh: (() => void) | undefined;
+  private readonly heldLockRefreshes: Array<() => void> = [];
+  private durableWrites = 0;
+  private lostLock: unknown;
   private readonly now: () => number;
   private readonly anthropicPoolTransport: AnthropicPoolTransport | undefined;
   private readonly authLockTiming: AuthLockTiming | undefined;
@@ -985,8 +1008,8 @@ export class Migration {
     storeName: string = PI_POOL_STORE,
     config: MigrationConfig = {},
   ) {
-    this.store = store;
-    this.keychain = keychain;
+    this.store = checkedWrites(store, ['upsertMigration', 'upsertAccount', 'setAccountStatus', 'casGrantGeneration'], () => this.beforeDurableWrite());
+    this.keychain = checkedWrites(keychain, ['setSync', 'deleteSync'], () => this.beforeDurableWrite());
     this.poolFilePath = poolFilePath;
     this.ownerFilePath = ownerFilePath;
     this.ownerMapPath = join(dirname(ownerFilePath), 'qlb-owner.json');
@@ -1598,7 +1621,7 @@ export class Migration {
         this.recordAnthropicPoolExtension(this.disableAnthropicPoolExtension());
       });
     });
-    if (stagingPresent) unlinkIfExists(staging);
+    if (stagingPresent) this.unlinkIfExists(staging);
     return this.finishHygiene();
   }
 
@@ -1644,7 +1667,7 @@ export class Migration {
   }
 
   private withOwnerMapLock<T>(fn: () => T): T {
-    return withPiAuthLock(join(dirname(this.ownerMapPath), 'auth.json'), () => fn());
+    return withPiAuthLock(join(dirname(this.ownerMapPath), 'auth.json'), (refresh) => this.holdingLock(refresh, fn));
   }
 
   /** RC: called while the pool rollback holds Pi's configured auth.json lock. */
@@ -1664,7 +1687,7 @@ export class Migration {
     if (legacyProviders?.includes('anthropic')) {
       const others = [...new Set(legacyProviders.filter((provider) => provider !== 'anthropic'))];
       if (others.length > 0) throw new PiOwnerLegacyError(others);
-      unlinkIfExists(this.ownerFilePath);
+      this.unlinkIfExists(this.ownerFilePath);
     }
     if (this.ownerEntryPresentAt(this.ownerMapPath)) {
       this.withOwnerMapLockUnlessHeld(() => writePiOwnerEntry(this.ownerMapPath, 'anthropic', false));
@@ -1734,7 +1757,7 @@ export class Migration {
     if (!backup.filePresent && !backup.entryPresent && existsSync(this.authJsonPath)) {
       const restoredAuth: unknown = JSON.parse(readFileSync(this.authJsonPath, 'utf8'));
       if (!isObjectRecord(restoredAuth)) throw this.poolRollbackRefusal('Pi auth.json is not an object');
-      if (Object.keys(restoredAuth).length === 0) unlinkIfExists(this.authJsonPath);
+      if (Object.keys(restoredAuth).length === 0) this.unlinkIfExists(this.authJsonPath);
     }
     const verified = existsSync(this.authJsonPath)
       ? (JSON.parse(readFileSync(this.authJsonPath, 'utf8')) as Record<string, unknown>).anthropic
@@ -1776,7 +1799,7 @@ export class Migration {
   private unlinkSingleGrantLegacyOwnerFiles(): string[] {
     const directories = new Set<string>([resolve(dirname(this.ownerMapPath))]);
     const unlinkClaim = (path: string): void => {
-      unlinkIfExists(path);
+      this.unlinkIfExists(path);
       directories.add(resolve(dirname(path)));
     };
 
@@ -2005,34 +2028,36 @@ export class Migration {
    * Static-key (OpenRouter): 1 API key from native Keychain (read-only).
    */
   stage(): MigrationStatus {
-    // D-B68 / OD-10: stage's P7a ownership check and first write share
-    // Pi's auth.json lock with `qlb pi migrate`'s started journal write.
-    if (this.kind === 'single-grant') {
-      this.beforeOwnershipLock?.();
-      return withPiAuthLock(resolve(this.poolFilePath), () => this.stageSingleGrant());
-    }
+    return this.stopOnLostLock('stage', () => {
+      // D-B68 / OD-10: stage's P7a ownership check and first write share
+      // Pi's auth.json lock with `qlb pi migrate`'s started journal write.
+      if (this.kind === 'single-grant') {
+        this.beforeOwnershipLock?.();
+        return withPiAuthLock(resolve(this.poolFilePath), (refresh) => this.holdingLock(refresh, () => this.stageSingleGrant()));
+      }
 
-    this.assertNotP7aOwned();
-    this.assertNoActiveHandbackMarker();
-    this.assertNoUnreadableOwnershipClaim();
-    this.assertNoOrphanOwnershipClaim();
-    // OpenRouter publishes into the v2 map, so reject a v1 Anthropic
-    // document before creating any staged Keychain or filesystem state.
-    if (this.kind === 'static-key') readPiOwnerProviders(this.ownerMapPath);
-    const current = this.status();
-    if (current.ownerFile === 'present' || current.state === 'QLB_OWNED' || current.state === 'RETIRED') {
-      throw new Error(
-        `cannot stage: migration already ${current.state} (owner file ${current.ownerFile})`,
-      );
-    }
-    if (this.kind === 'static-key') {
-      return this.stageStaticKey(current);
-    }
-    if (!existsSync(this.poolFilePath)) {
-      throw new Error(`pool file not found: ${this.poolFilePath}`);
-    }
+      this.assertNotP7aOwned();
+      this.assertNoActiveHandbackMarker();
+      this.assertNoUnreadableOwnershipClaim();
+      this.assertNoOrphanOwnershipClaim();
+      // OpenRouter publishes into the v2 map, so reject a v1 Anthropic
+      // document before creating any staged Keychain or filesystem state.
+      if (this.kind === 'static-key') readPiOwnerProviders(this.ownerMapPath);
+      const current = this.status();
+      if (current.ownerFile === 'present' || current.state === 'QLB_OWNED' || current.state === 'RETIRED') {
+        throw new Error(
+          `cannot stage: migration already ${current.state} (owner file ${current.ownerFile})`,
+        );
+      }
+      if (this.kind === 'static-key') {
+        return this.stageStaticKey(current);
+      }
+      if (!existsSync(this.poolFilePath)) {
+        throw new Error(`pool file not found: ${this.poolFilePath}`);
+      }
 
-    return this.withPoolRollbackAuthLock(() => this.stageAdmittedPool());
+      return this.withPoolRollbackAuthLock(() => this.stageAdmittedPool());
+    });
   }
 
   private stageAdmittedPool(): MigrationStatus {
@@ -2295,10 +2320,9 @@ export class Migration {
   }
 
   commit(): MigrationStatus {
-    if (this.kind === 'single-grant') {
-      return withPiAuthLock(resolve(this.poolFilePath), () => this.commitUnlocked());
-    }
-    return this.commitUnlocked();
+    return this.stopOnLostLock('commit', () => (this.kind === 'single-grant'
+      ? withPiAuthLock(resolve(this.poolFilePath), (refresh) => this.holdingLock(refresh, () => this.commitUnlocked()))
+      : this.commitUnlocked()));
   }
 
   private commitUnlocked(): MigrationStatus {
@@ -2337,9 +2361,9 @@ export class Migration {
         // Write-ahead journal: a crash after O can still be classified as this
         // path's commit rather than P7a-only ownership.
         this.journal(current.state, { commitStarted: true });
-        writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), true);
+        this.writeOwnerEntryLocked(true);
       });
-      unlinkIfExists(staging);
+      this.unlinkIfExists(staging);
       return this.finishHygiene();
     }
 
@@ -2374,13 +2398,14 @@ export class Migration {
     }
     this.journal(current.state, { commitGeneration: generation });
     const cycle = this.ensureAuthBackupCycle();
+    this.beforeDurableWrite();
     writePiAuthBackup(this.poolFilePath, authKey, cycle);
     this.afterWrite?.('backup');
-    this.withOwnerMapLockUnlessHeld(() => writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), true));
+    this.withOwnerMapLockUnlessHeld(() => this.writeOwnerEntryLocked(true));
     this.afterWrite?.('owner-entry');
     this.writeSingleGrantPlaceholder(authKey);
     this.afterWrite?.('placeholder');
-    unlinkIfExists(staging);
+    this.unlinkIfExists(staging);
     return this.finishHygiene();
   }
 
@@ -2411,8 +2436,9 @@ export class Migration {
   }
 
   rollback(): MigrationStatus {
-    if (this.kind === 'single-grant') return this.withSingleGrantRollbackAuthLock(() => this.rollbackUnlocked());
-    return this.rollbackUnlocked();
+    return this.stopOnLostLock('rollback', () => (this.kind === 'single-grant'
+      ? this.withSingleGrantRollbackAuthLock(() => this.rollbackUnlocked())
+      : this.rollbackUnlocked()));
   }
 
   private rollbackUnlocked(): MigrationStatus {
@@ -2470,8 +2496,9 @@ export class Migration {
    *   - MIRRORED / staging leftovers         → preCommitRollback
    */
   resume(): MigrationStatus {
-    if (this.kind === 'single-grant') return this.withSingleGrantRollbackAuthLock(() => this.resumeUnlocked());
-    return this.resumeUnlocked();
+    return this.stopOnLostLock('resume', () => (this.kind === 'single-grant'
+      ? this.withSingleGrantRollbackAuthLock(() => this.resumeUnlocked())
+      : this.resumeUnlocked()));
   }
 
   private resumeUnlocked(): MigrationStatus {
@@ -2523,7 +2550,7 @@ export class Migration {
       && this.claimPathPresent(this.stagingPath())
       && this.readStagingOwnerFile() !== null
     ) {
-      return this.kind === 'single-grant' ? this.commitUnlocked() : this.commit();
+      return this.commitUnlocked();
     }
     if (current.state === 'MIRRORED' || this.claimPathPresent(this.stagingPath())) {
       return this.preCommitRollback();
@@ -2671,7 +2698,7 @@ export class Migration {
     if (staged && !sameCoords(staged.coords, keychain)) {
       this.deleteStagedCopy(staged.coords, this.provider, staged.label, 'stage', staged.fingerprint);
       this.afterStep?.('S1-legacy-delete');
-      unlinkIfExists(this.stagingPath());
+      this.unlinkIfExists(this.stagingPath());
       this.afterStep?.('S1-legacy-unlink');
     }
 
@@ -2761,6 +2788,7 @@ export class Migration {
   }
 
   private writeStagingOwnerFile(owner: OwnerFile): void {
+    this.beforeDurableWrite();
     atomicWriteText(this.stagingPath(), JSON.stringify(owner, null, 2) + '\n', {
       mode: 0o600, followSymlinks: false, chmod: 'best-effort', reportEveryFailure: true, syncDirectory: this.fsyncDirectory,
     });
@@ -2909,14 +2937,15 @@ export class Migration {
       const legacyBackup = legacyPiAuthBackupPath(this.poolFilePath, authKey);
       // S6a precedes S6b/S7. Any failure leaves the marker durable so the
       // next resume retries backup removal before clearing the hand-back.
-      removePiAuthBackup(this.poolFilePath, authKey);
+      this.unlinkIfExists(exactBackup);
+      this.unlinkIfExists(legacyBackup);
       // A retry must re-sync backup parents: an earlier unlink may not be
       // durable yet. S6a must be durable before S7 clears the retry marker.
       fsyncDirectoryOnce(dirname(exactBackup));
       fsyncDirectoryOnce(dirname(legacyBackup));
     }
     const staging = this.stagingPath();
-    unlinkIfExists(staging);
+    this.unlinkIfExists(staging);
     // S6b must be durable before S7 clears the retry marker.
     fsyncDirectoryIfPresent(dirname(staging));
     // S6c1: the recorded verdict is the sole deletion authority. Read the
@@ -3253,29 +3282,34 @@ export class Migration {
     return key;
   }
 
-  /** Complete the owner-entry → placeholder half of a crashed single-grant commit. */
+  /** Finish a single-grant commit that stopped after its owner entry: backup if missing, placeholder, then staging removal. */
   private completeSingleGrantClaimForward(current: MigrationStatus): void {
     if (this.kind !== 'single-grant' || !this.ownerEntryPresentAt(this.ownerMapPath)
       || STATE_RANK[current.state] >= STATE_RANK.QLB_OWNED) return;
     const authKey = this.singleGrantAuthKey();
     const auth = this.readSingleGrantAuth();
-    if (isPiPlaceholder(auth[authKey])) return this.resyncPlaceholderLeftByEarlierAttempt();
-    const cycle = this.ensureAuthBackupCycle();
-    const existing = readPiAuthBackup(this.poolFilePath, authKey);
-    if (existing?.cycleId === cycle) {
-      const live = auth[authKey];
-      const backedUp = existing.entry;
-      if (!isObjectRecord(live) || typeof live.refresh !== 'string'
-        || !isObjectRecord(backedUp) || typeof backedUp.refresh !== 'string'
-        || fingerprintRefresh(live.refresh) !== fingerprintRefresh(backedUp.refresh)) {
-        throw this.nativeEntryChangedSinceStage();
-      }
+    if (isPiPlaceholder(auth[authKey])) {
+      this.resyncPlaceholderLeftByEarlierAttempt();
     } else {
-      writePiAuthBackup(this.poolFilePath, authKey, cycle);
-      this.afterWrite?.('backup');
+      const cycle = this.ensureAuthBackupCycle();
+      const existing = readPiAuthBackup(this.poolFilePath, authKey);
+      if (existing?.cycleId === cycle) {
+        const live = auth[authKey];
+        const backedUp = existing.entry;
+        if (!isObjectRecord(live) || typeof live.refresh !== 'string'
+          || !isObjectRecord(backedUp) || typeof backedUp.refresh !== 'string'
+          || fingerprintRefresh(live.refresh) !== fingerprintRefresh(backedUp.refresh)) {
+          throw this.nativeEntryChangedSinceStage();
+        }
+      } else {
+        this.beforeDurableWrite();
+        writePiAuthBackup(this.poolFilePath, authKey, cycle);
+        this.afterWrite?.('backup');
+      }
+      this.writeSingleGrantPlaceholder(authKey);
+      this.afterWrite?.('placeholder');
     }
-    this.writeSingleGrantPlaceholder(authKey);
-    this.afterWrite?.('placeholder');
+    this.unlinkIfExists(this.stagingPath());
   }
 
   private nativeEntryChangedSinceStage(): Error {
@@ -3295,13 +3329,16 @@ export class Migration {
     const cycle = parseDetail(this.store.getMigration(this.storeName)?.detail_json).authBackupCycle;
     if (typeof cycle !== 'string') return;
     const backup = readPiAuthBackup(this.poolFilePath, authKey);
-    if (backup?.cycleId === cycle) removePiAuthBackup(this.poolFilePath, authKey);
+    if (backup?.cycleId !== cycle) return;
+    this.unlinkIfExists(piAuthBackupPath(this.poolFilePath, authKey));
+    this.unlinkIfExists(legacyPiAuthBackupPath(this.poolFilePath, authKey));
   }
 
   /** Call only while the single-grant auth lock is held. */
   private writeSingleGrantPlaceholder(authKey: string): void {
     const auth = this.readSingleGrantAuth();
     auth[authKey] = piPlaceholder();
+    this.beforeDurableWrite();
     atomicWriteText(this.poolFilePath, JSON.stringify(auth, null, 2) + '\n', { mode: 0o600, followSymlinks: false, reportEveryFailure: true, syncDirectory: this.fsyncDirectory });
   }
 
@@ -3350,6 +3387,7 @@ export class Migration {
       this.journal(this.journalState(), { intent: 'pre-commit-rollback' });
       // Rename proves the staging entry can leave its claim path before K_m is
       // deleted. The marker lets resume complete a crash in this interval.
+      this.beforeDurableWrite();
       renameSync(staging, rollbackStaging);
     }
     try {
@@ -3360,10 +3398,13 @@ export class Migration {
       }
     } catch (error) {
       // Keep the ordinary retry surface when the Keychain delete is refused.
-      if (this.claimPathPresent(rollbackStaging)) renameSync(rollbackStaging, staging);
+      if (this.claimPathPresent(rollbackStaging)) {
+        this.beforeDurableWrite();
+        renameSync(rollbackStaging, staging);
+      }
       throw error;
     }
-    unlinkIfExists(rollbackStaging);
+    this.unlinkIfExists(rollbackStaging);
     if (authKey !== undefined) this.removeCurrentCycleAuthBackup(authKey);
     this.journal('NATIVE', {
       intent: undefined,
@@ -3425,10 +3466,10 @@ export class Migration {
         // a non-not-found failure leaves the claim in place for a safe retry.
         this.deleteStaticKeychain();
         if (this.ownerEntryPresentAt(this.ownerMapPath)) {
-          this.withOwnerMapLock(() => writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), false));
+          this.withOwnerMapLock(() => this.writeOwnerEntryLocked(false));
         }
         const legacy = this.legacySidecarPath();
-        if (legacy) unlinkIfExists(legacy);
+        if (legacy) this.unlinkIfExists(legacy);
       } else {
         // S2 runs after S1's durable intent. It checks a live refresh lease
         // inside its fence transaction, then waits before the existing un-own
@@ -3455,7 +3496,7 @@ export class Migration {
         // unlink below handles it, as before S4a.
         const unown = () => {
           try {
-            writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), false);
+            this.writeOwnerEntryLocked(false);
           } catch (error: unknown) {
             if (!(error instanceof PiOwnerLegacyError)) throw error;
           }
@@ -3473,7 +3514,7 @@ export class Migration {
         // withPiAuthLock is not re-entrant.
         return this.recordSingleGrantHandbackAndCleanup(journalAccount, authKey);
       }
-      unlinkIfExists(this.stagingPath());
+      this.unlinkIfExists(this.stagingPath());
       return this.finishRollbackJournal();
     }
 
@@ -3507,7 +3548,7 @@ export class Migration {
       } else {
         this.removePoolOwnerEntry();
       }
-      unlinkIfExists(this.stagingPath());
+      this.unlinkIfExists(this.stagingPath());
     } else {
       // Cannot yet drop the owner file — native is not restored. Leave it.
       return this.status();
@@ -3652,7 +3693,7 @@ export class Migration {
       this.afterStep?.('S2-reads');
 
       try {
-        const fenced = this.store.runImmediate(() => {
+        const fenced = this.transaction(() => {
           if (this.store.getGrantGeneration(journalAccount.id) !== g0) throw new RetryS2();
           const transactionKeychainGrant = this.readSingleGrantRollbackKeychain(
             journalAccount.keychain.service,
@@ -3700,7 +3741,57 @@ export class Migration {
 
   private holdingPiAuthLock<T>(refresh: () => void, fn: () => T): T {
     this.piAuthLockRefresh = refresh;
-    try { return fn(); } finally { this.piAuthLockRefresh = undefined; }
+    try { return this.holdingLock(refresh, fn); } finally { this.piAuthLockRefresh = undefined; }
+  }
+
+  private transaction<T>(fn: () => T): T {
+    const writes = this.durableWrites;
+    try {
+      return this.store.runImmediate(fn);
+    } catch (error) {
+      this.durableWrites = writes;
+      throw error;
+    }
+  }
+
+  private holdingLock<T>(refresh: () => void, fn: () => T): T {
+    if (this.kind === 'pool') return fn();
+    this.heldLockRefreshes.push(refresh);
+    try { return fn(); } finally { this.heldLockRefreshes.pop(); }
+  }
+
+  private beforeDurableWrite(): void {
+    try {
+      for (const refresh of this.heldLockRefreshes) refresh();
+    } catch (error) {
+      if (isLockLost(error)) this.lostLock ??= error;
+      throw error;
+    }
+    this.durableWrites += 1;
+  }
+
+  private stopOnLostLock<T>(command: MigrateNextStep, run: () => T): T {
+    if (this.kind === 'pool') return run();
+    const writesBefore = this.durableWrites;
+    this.lostLock = undefined;
+    try {
+      return run();
+    } catch (error) {
+      const lost = this.lostLock ?? (isLockLost(error) ? error : undefined);
+      if (lost === undefined) throw error;
+      throw lockLostRefusal(command, this.durableWrites > writesBefore, lost);
+    }
+  }
+
+  private unlinkIfExists(path: string): void {
+    if (!claimPathPresent(path)) return;
+    this.beforeDurableWrite();
+    rmSync(path);
+  }
+
+  private writeOwnerEntryLocked(owned: boolean): void {
+    this.beforeDurableWrite();
+    writePiOwnerEntry(this.ownerMapPath, this.ownerProvider(), owned);
   }
 
   /** S3 guards: retain a valid native entry; otherwise restore the recorded non-none source under the held auth lock. */
@@ -3779,6 +3870,7 @@ export class Migration {
     if (record.entryPresent && !isValidEntry(record.entry)) {
       throw Object.assign(new Error('rollback-source-malformed'), { exitCode: 3 });
     }
+    this.beforeDurableWrite();
     this.restoreSingleGrantPiAuthEntry(authKey, record);
     const restored = this.readSingleGrantAuth();
     const restoredPresent = Object.prototype.hasOwnProperty.call(restored, authKey);
@@ -3902,8 +3994,8 @@ export class Migration {
   /** RH1 + RH2 */
   private finishRollbackJournal(): MigrationStatus {
     if (this.kind !== 'static-key' && this.poolFilePath) {
-      unlinkIfExists(sidecarPath(this.poolFilePath));
-      unlinkIfExists(preQlbPath(this.poolFilePath));
+      this.unlinkIfExists(sidecarPath(this.poolFilePath));
+      this.unlinkIfExists(preQlbPath(this.poolFilePath));
     }
     this.journal('VALIDATED', {
       intent: undefined,
