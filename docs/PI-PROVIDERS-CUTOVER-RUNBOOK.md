@@ -157,7 +157,7 @@ Expect exit 0, then `true`.
 
 Commit refuses when Pi's entry for the provider differs from what stage copied: with exit 1 when Pi holds a different login, and with exit 3 when Pi holds none. The message names the case:
 
-- **`native entry changed since stage; re-run stage`:** Pi refreshed its login after stage and still holds a usable login. Roll back as for an expired token in [Step 4: Rehearse](#step-4-rehearse), run the [before-commit end-state check](#end-state-before-commit), then repeat from [Step 1: Native turn](#step-1-native-turn).
+- **`native entry changed since stage; roll back`:** Pi refreshed its login after stage and still holds a usable login. Roll back as for an expired token in [Step 4: Rehearse](#step-4-rehearse), run the [before-commit end-state check](#end-state-before-commit), then repeat from [Step 1: Native turn](#step-1-native-turn).
 - **`pi-login-missing`:** stop. Pi's `auth.json` has no usable login for the provider, so QLB's staged copy is the only copy of the grant. Pi was drained, so nothing should have removed the login. First log in to Pi natively as the only Pi process: start `pi --no-extensions`, run `/login`, then quit Pi. Only then roll back as in [Step 4: Rehearse](#step-4-rehearse), and run the [before-commit end-state check](#end-state-before-commit). A rollback before the login refuses `pi-login-missing` and changes nothing. Bring the commit message to the owner. The sitting ends here.
 
 ### Step 6: Smoke

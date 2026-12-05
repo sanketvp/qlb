@@ -1650,8 +1650,8 @@ async function printAnthropicPreflight(opts: MigrateOpts): Promise<number> {
   }
 }
 
-function printMigrate(status: ReturnType<Migration['status']>, json: boolean): void {
-  if (json) {
+function printMigrate(status: ReturnType<Migration['status']>, opts: MigrateOpts): void {
+  if (opts.json) {
     console.log(JSON.stringify(status, null, 2));
     return;
   }
@@ -1662,7 +1662,7 @@ function printMigrate(status: ReturnType<Migration['status']>, json: boolean): v
   console.log(`owner:     ${status.ownerFile}`);
   console.log(`native:    ${status.nativeStore}`);
   console.log(`pi next:   ${status.piAtNextLaunch}`);
-  console.log(`resume:    ${status.resumeAction}`);
+  console.log(`resume:    ${status.resumeAction}${status.next ? ` with \`${migrateCommand(opts, status.next)}\`` : ''}`);
   if (status.handback) {
     const value = (field: string): string => {
       const current = status.handback![field];
@@ -1820,7 +1820,7 @@ export async function runMigrate(opts: MigrateOpts): Promise<number> {
           return mig.status();
       }
     });
-    printMigrate(status, opts.json);
+    printMigrate(status, opts);
     return 0;
   } finally {
     if (opened) store.close();

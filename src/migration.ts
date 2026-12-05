@@ -170,7 +170,7 @@ import {
   type SingleGrantKeychainProvider,
 } from './single-grant-ownership';
 import { parseGrant } from './refresh-lease';
-import { hasLegacyPiOwnerEntry, PiOwnerLegacyError, readPiOwnerProviders, withPiAuthLock, writePiOwnerEntry, type AuthLockTiming } from './pi-migrate';
+import { hasLegacyPiOwnerEntry, legacyOwnerAccountProviders, PiOwnerLegacyError, readPiOwnerProviders, withPiAuthLock, writePiOwnerEntry, type AuthLockTiming } from './pi-migrate';
 import { isPiPlaceholder, piPlaceholder } from './pi-placeholder';
 import { validatePiOwnerDocument } from './pi-owner-document';
 import { OPENROUTER_GATE_KEYCHAIN_SERVICE } from './token/openrouter';
@@ -329,6 +329,8 @@ export interface MigrationStatus {
   nativeStore: 'intact' | 'pre-qlb' | 'missing' | 'both';
   piAtNextLaunch: 'native works' | 'QLB works' | 'unknown';
   resumeAction: string;
+  /** Set when resumeAction names a migrate subcommand that acts on it. */
+  next?: MigrateNextStep;
   detail: Record<string, unknown>;
   /** Cleanup-pending hand-back marker, formatted for status output. */
   handback?: Record<string, unknown>;
@@ -1335,12 +1337,8 @@ export class Migration {
     if (!existsSync(this.ownerFilePath)) return null;
     const parsed: unknown = JSON.parse(readFileSync(this.ownerFilePath, 'utf8'));
     if (!isObjectRecord(parsed) || Object.prototype.hasOwnProperty.call(parsed, 'providers')) return null;
-    if (parsed.owner !== 'qlb' || !Array.isArray(parsed.accounts)) throw new PiOwnerLegacyError();
-    const providers: string[] = [];
-    for (const account of parsed.accounts) {
-      if (!isObjectRecord(account) || typeof account.provider !== 'string') throw new PiOwnerLegacyError();
-      providers.push(account.provider);
-    }
+    const providers = legacyOwnerAccountProviders(parsed);
+    if (providers === null) throw PiOwnerLegacyError.namingNoProvider(this.ownerFilePath);
     return providers;
   }
 
@@ -1349,19 +1347,22 @@ export class Migration {
     return [...new Set((providers ?? []).filter((provider) => provider !== 'anthropic'))];
   }
 
-  private poolLegacyOwnerClaimsOnlyAnthropic(): boolean {
-    try {
-      const providers = this.poolLegacyOwnerProviders();
-      return providers !== null && providers.length > 0 && providers.every((provider) => provider === 'anthropic');
-    } catch {
-      return false;
-    }
-  }
-
   private assertPoolLegacyOwnerClaimsOnlyAnthropic(): void {
     if (!this.poolLegacyOwnerPresent()) return;
     const others = this.poolLegacyOwnerOtherProviders();
-    if (!this.poolLegacyOwnerClaimsOnlyAnthropic()) throw new PiOwnerLegacyError(others);
+    if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
+  }
+
+  /** Status advice for a v1 document only the owner can repair, or null when it names only Anthropic. */
+  private poolLegacyOwnerRepairAdvice(): string | null {
+    let others: string[];
+    try {
+      others = this.poolLegacyOwnerOtherProviders();
+    } catch (error) {
+      if (!(error instanceof PiOwnerLegacyError)) throw error;
+      return `malformed v1 owner document: fix or remove the entries that name no provider in ${this.ownerFilePath}, then re-run`;
+    }
+    return others.length > 0 ? `mixed v1 owner document: remove the other providers' entries from ${this.ownerFilePath}, then re-run` : null;
   }
 
   private poolCustomOwnerDocumentChangedDuringConversion(): boolean {
@@ -1413,7 +1414,7 @@ export class Migration {
   }
 
   private poolNativeEntryChangedSinceStageError(): Error {
-    return refusalWithNext('native entry changed since stage; re-stage, or roll back', 'rollback', { exitCode: 3 });
+    return refusalWithNext('native entry changed since stage; roll back', 'rollback', { exitCode: 3 });
   }
 
   private poolProofUnavailable(): Error {
@@ -1669,7 +1670,7 @@ export class Migration {
     const legacyProviders = this.poolLegacyOwnerProviders();
     if (!legacyProviders?.includes('anthropic')) return;
     const others = [...new Set(legacyProviders.filter((provider) => provider !== 'anthropic'))];
-    if (others.length > 0) throw new PiOwnerLegacyError(others);
+    if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
   }
 
   private removePoolOwnerEntry(): void {
@@ -1680,7 +1681,7 @@ export class Migration {
     const legacyProviders = this.poolLegacyOwnerProviders();
     if (legacyProviders?.includes('anthropic')) {
       const others = [...new Set(legacyProviders.filter((provider) => provider !== 'anthropic'))];
-      if (others.length > 0) throw new PiOwnerLegacyError(others);
+      if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
       this.unlinkIfExists(this.ownerFilePath);
     }
     if (this.ownerEntryPresentAt(this.ownerMapPath)) {
@@ -1918,7 +1919,10 @@ export class Migration {
 
     const retains = this.retainsNative();
     const staticKey = this.kind === 'static-key';
+    const poolLegacyRepair = poolLegacyOwner ? this.poolLegacyOwnerRepairAdvice() : null;
     let resumeAction: string;
+    /** The one command that acts on resumeAction, when it names one; the CLI prints it with the caller's flags. */
+    let next: MigrateNextStep | undefined;
     if (rawHandback) {
       resumeAction = 'hand-back complete, cleanup pending — run `qlb migrate resume`';
     } else if (intent) {
@@ -1939,14 +1943,14 @@ export class Migration {
       resumeAction = 'owner-file-orphan: v2 Anthropic ownership has no staging file or pool publication journal; remove its Anthropic claim before retrying';
     } else if (poolV2Owner && poolAuthMalformed) {
       resumeAction = 'Pi auth.json is malformed; repair it before resuming';
-    } else if (poolLegacyOwner && state === 'QLB_OWNED' && !this.poolLegacyOwnerClaimsOnlyAnthropic()) {
-      resumeAction = `mixed v1 owner document: remove the other providers' entries from ${this.ownerFilePath}, then re-run`;
+    } else if (poolLegacyRepair !== null) {
+      resumeAction = poolLegacyRepair;
     } else if (poolV2Owner && !poolPlaceholder && this.poolCustomOwnerDocumentChangedDuringConversion()) {
-      resumeAction = 'owner-file-orphan: custom owner document changed during conversion; run `qlb migrate rollback --provider anthropic`';
+      resumeAction = 'owner-file-orphan: custom owner document changed during conversion; roll back';
+      next = 'rollback';
     } else if (this.kind === 'pool' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
-      resumeAction = ownerPresent
-        ? 'stale native writer: auth.json[anthropic] is not the placeholder; run `qlb migrate rollback --provider anthropic`'
-        : 'stale native writer: auth.json[anthropic] is not the placeholder; run `qlb migrate rollback --provider anthropic` or re-stage';
+      resumeAction = 'stale native writer: auth.json[anthropic] is not the placeholder; roll back';
+      next = 'rollback';
     } else if (poolLegacyOwner && !poolV2Owner && !(state === 'VALIDATED' && this.readOwnerFileAt(this.ownerFilePath) !== null)) {
       resumeAction = 'proof-unavailable';
     } else if (ownerPresent && STATE_RANK[state] < STATE_RANK.QLB_OWNED) {
@@ -1964,16 +1968,16 @@ export class Migration {
       resumeAction = this.kind === 'pool' && poolV2Owner
         ? this.poolPublicationGuidance()
         : 'finish hygiene: rename native → .pre-qlb';
+    } else if (ownerPresent && singleGrantV2Owner && !singleGrantPlaceholder) {
+      resumeAction = `stale native writer: auth.json[${this.singleGrantAuthKey()}] is not the placeholder; roll back`;
+      next = 'rollback';
     } else if (ownerPresent) {
+      // A pool whose native entry changed was answered above.
       resumeAction = staticKey
         ? 'noop (already QLB_OWNED; native Keychain retained)'
-        : singleGrantV2Owner && !singleGrantPlaceholder
-          ? `stale native writer: auth.json[${this.singleGrantAuthKey()}] is not the placeholder; rollback or re-stage`
-          : poolV2Owner && !poolPlaceholder
-            ? this.poolNativeEntryChangedSinceStage()
-              ? 'stale native writer: auth.json[anthropic] is not the placeholder; rollback or re-stage'
-              : 'v2 Anthropic owner is missing its Pi auth.json placeholder; run `qlb migrate resume --provider anthropic`'
-            : retains
+        : poolV2Owner && !poolPlaceholder
+          ? 'v2 Anthropic owner is missing its Pi auth.json placeholder; run `qlb migrate resume --provider anthropic`'
+          : retains
             ? 'noop (already QLB_OWNED; auth.json placeholder present)'
             : 'noop (already QLB_OWNED)';
     } else if (state === 'QLB_OWNED' && !ownerPresent && nativePresent) {
@@ -1992,7 +1996,10 @@ export class Migration {
       resumeAction = this.kind === 'single-grant' ? 'nothing to roll back' : 'noop';
     }
     const extensionRefusal = this.anthropicPoolExtensionRefusal();
-    if (extensionRefusal) resumeAction = extensionRefusal;
+    if (extensionRefusal) {
+      resumeAction = extensionRefusal;
+      next = undefined;
+    }
 
     return {
       store: this.storeName,
@@ -2002,6 +2009,7 @@ export class Migration {
       nativeStore,
       piAtNextLaunch,
       resumeAction,
+      ...(next === undefined ? {} : { next }),
       detail: projectMigrationStatusDetail(detail, this.kind === 'pool'),
       handback,
       nativeStrategy: this.strategy(),
@@ -3324,7 +3332,7 @@ export class Migration {
   }
 
   private nativeEntryChangedSinceStage(): Error {
-    return new Error('native entry changed since stage; re-run stage');
+    return refusalWithNext('native entry changed since stage; roll back', 'rollback');
   }
 
   /** The backup cycle is durable before B is written, including C5 recovery of old journals. */

@@ -1545,6 +1545,13 @@ describe('TB-C7: each pool refusal names one step that works, and status names t
         const status = h.mig.status();
         assert.equal(status.resumeAction, 'stale native writer: auth.json[anthropic] is not the placeholder; roll back');
         assert.equal(status.next, 'rollback');
+        const extensionDirs = ['extensions', 'extensions-disabled-by-qlb'].map((dir) => join(h.dir, dir, 'anthropic-pool'));
+        assert.deepEqual(extensionDirs.map((dir) => existsSync(dir)), [false, false]);
+        for (const dir of extensionDirs) mkdirSync(dir, { recursive: true });
+        const ambiguous = h.mig.status();
+        assert.equal(ambiguous.resumeAction, 'anthropic-pool-dir-ambiguous');
+        assert.equal(ambiguous.next, undefined, 'a status that names no command carries no next step');
+        for (const dir of extensionDirs) rmSync(dir, { recursive: true });
 
         const rolled = h.mig.rollback();
         assert.equal(rolled.state, end);
@@ -1614,18 +1621,27 @@ describe('TB-C7: each pool refusal names one step that works, and status names t
       installHistory(h, ANTHROPIC_POOL_HISTORY.legacyRollback, h.ownerPath);
       const malformed = JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'anthropic' }, { bogus: 1 }] }) + '\n';
       writeFileSync(h.ownerPath, malformed, { mode: 0o600 });
-      const before = { owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath) };
-      for (const command of [() => h.mig.rollback(), () => h.mig.resume()]) {
+      const world = () => ({ owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath), row: h.store.getMigration(PI_POOL_STORE) });
+      const assertNamesRepair = (command: () => unknown): void => {
+        const before = world();
         const error = refusal(command);
         assert.equal(error.message, `owner-file-legacy-v1: ${h.ownerPath} has an entry that names no provider; fix or remove that entry, then run the same command again`);
         assert.equal(error.exitCode, 3);
         assert.equal(error.next, undefined, 'the same command is the next step, after the repair');
-      }
-      assert.deepEqual({ owner: readFileSync(h.ownerPath), pool: readFileSync(preQlbPath(h.poolPath)), auth: readFileSync(h.authPath) }, before);
+        assert.deepEqual(world(), before, 'nothing changed');
+      };
+      assertNamesRepair(() => h.mig.rollback());
       assert.equal(h.mig.status().resumeAction, `malformed v1 owner document: fix or remove the entries that name no provider in ${h.ownerPath}, then re-run`);
 
+      // A rollback that crashed after journaling its intent resumes into the same check.
       writeFileSync(h.ownerPath, v1(['anthropic']), { mode: 0o600 });
-      assert.equal(h.mig.rollback().state, 'VALIDATED');
+      const crash = migrationAt(h, h.ownerPath, { afterStep: (point) => { if (point === 'S1') throw new Error('fixture crash'); } });
+      assert.throws(() => crash.rollback(), /fixture crash/);
+      writeFileSync(h.ownerPath, malformed, { mode: 0o600 });
+      assertNamesRepair(() => h.mig.resume());
+
+      writeFileSync(h.ownerPath, v1(['anthropic']), { mode: 0o600 });
+      assert.equal(h.mig.resume().state, 'VALIDATED');
       assert.equal(existsSync(h.ownerPath), false);
     } finally {
       h.cleanup();

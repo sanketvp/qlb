@@ -307,6 +307,47 @@ describe('qlb migrate refusals name a next step that parses and is safe from tha
     assert.deepEqual(commands.map((words) => words.slice(0, 3)), [['qlb', 'pi', 'rollback'], ['qlb', 'migrate', 'rollback']]);
   });
 
+  it('TB-C7: native entry changed since stage names one rollback, and that rollback keeps the newer Pi login', async () => {
+    const f = fixture();
+    await stageAndRehearse(f.migration('xai'));
+    const newer = nativeGrant('xai', 'refreshed-after-stage');
+    writeAuthEntry(f, 'xai', newer);
+
+    const refused = await refusedCli(migrateArgv(f, 'commit', 'xai'));
+
+    assert.match(refused.message, /^native entry changed since stage; roll back with `/);
+    assert.equal(refused.exitCode, undefined, 'exit 1, as the runbook says for a changed login');
+    const commands = await adviceCommands(refused.message, refused.opts);
+    assert.deepEqual(migrateSubs(commands), ['rollback']);
+    assert.equal(await run(parseArgs(prepareCommandArgv(['node', ...commands[0]!])) as MigrateOpts, commands[0]!.slice(1)), 0);
+    assert.equal(statusJson(f.migration('xai')).state, 'NATIVE');
+    assert.deepEqual(JSON.parse(readFileSync(f.authJsonPath, 'utf8')).xai, newer);
+  });
+
+  it('TB-C7: status of a stale native writer prints one rollback with the caller\'s flags, and that rollback works', async () => {
+    const f = fixture();
+    await cutOver(f, 'xai');
+    const relogin = nativeGrant('xai', 'relogin');
+    writeAuthEntry(f, 'xai', relogin);
+    const argv = migrateArgv(f, 'status', 'xai');
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (line: string) => { lines.push(line); };
+    try {
+      assert.equal(await run(parseMigrate(argv), argv), 0);
+    } finally {
+      console.log = log;
+    }
+
+    const resume = lines.find((line) => line.startsWith('resume:'));
+    assert.match(resume ?? '', /^resume: {4}stale native writer: auth\.json\[xai\] is not the placeholder; roll back with `qlb /);
+    const commands = await adviceCommands(resume!, parseMigrate(argv));
+    assert.deepEqual(migrateSubs(commands), ['rollback']);
+    assert.equal(await run(parseArgs(prepareCommandArgv(['node', ...commands[0]!])) as MigrateOpts, commands[0]!.slice(1)), 0);
+    assert.equal(statusJson(f.migration('xai')).state, 'NATIVE');
+    assert.deepEqual(JSON.parse(readFileSync(f.authJsonPath, 'utf8')).xai, relogin);
+  });
+
   it('migration refusals never hand-write a qlb migrate command; the CLI renders it with the caller\'s flags', () => {
     const source = readFileSync(join(__dirname, '..', '..', 'src', 'migration.ts'), 'utf8');
     const refusalLines = source.split('\n').filter((line) => /new Error\(|stageRefusal\(|refusalWithNext\(/.test(line));

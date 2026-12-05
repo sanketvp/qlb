@@ -82,12 +82,30 @@ function readAuth(path: string): JsonObject { return existsSync(path) ? asObject
 export class PiOwnerLegacyError extends Error {
   readonly code = 'owner-file-legacy-v1';
   readonly exitCode = 3;
-  constructor(otherProviders: readonly string[] = []) {
-    super(otherProviders.length > 0
-      ? `owner-file-legacy-v1: legacy owner document also claims ${otherProviders.join(', ')}; remove the other providers' entries before retrying`
-      : 'owner-file-legacy-v1: run `qlb migrate resume --provider anthropic` to convert it');
+  /** The default is for a v1 document where a v2 map is expected, which any provider may meet: only the Anthropic pool rollback removes it. */
+  constructor(detail = 'the Pi owner file is a pre-v2 QLB owner document; roll back the Anthropic pool migration that wrote it, then retry') {
+    super(`owner-file-legacy-v1: ${detail}`);
     this.name = 'PiOwnerLegacyError';
   }
+
+  static claimingOthers(otherProviders: readonly string[]): PiOwnerLegacyError {
+    return new PiOwnerLegacyError(`legacy owner document also claims ${otherProviders.join(', ')}; remove the other providers' entries before retrying`);
+  }
+
+  static namingNoProvider(path: string): PiOwnerLegacyError {
+    return new PiOwnerLegacyError(`${path} has an entry that names no provider; fix or remove that entry, then run the same command again`);
+  }
+}
+/** The provider each account of a v1 owner document names, or null when the document is not a QLB v1 document or an entry names none. */
+export function legacyOwnerAccountProviders(owner: JsonObject): string[] | null {
+  if (owner.owner !== 'qlb' || !Array.isArray(owner.accounts)) return null;
+  const providers: string[] = [];
+  for (const account of owner.accounts) {
+    const provider: unknown = account && typeof account === 'object' && !Array.isArray(account) ? (account as JsonObject).provider : undefined;
+    if (typeof provider !== 'string') return null;
+    providers.push(provider);
+  }
+  return providers;
 }
 /** Read only the canonical v2 provider map; v1 documents must be converted by the Anthropic path. */
 export function readPiOwnerProviders(path: string): JsonObject {
@@ -115,17 +133,16 @@ export interface WritePiOwnerEntryOptions {
 }
 
 function legacyDocumentChangedDuringConversion(): Error {
-  return refusal('owner-file-orphan', 'legacy owner document changed during conversion; re-stage');
+  return Object.assign(refusal('owner-file-orphan', 'legacy owner document changed during conversion; roll back'), { next: 'rollback' });
 }
 
 function assertLegacyDocumentClaimsOnly(path: string, provider: string): void {
   const owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
   if (Object.prototype.hasOwnProperty.call(owner, 'providers')) throw legacyDocumentChangedDuringConversion();
-  const accounts = owner.accounts;
-  if (owner.owner !== 'qlb' || !Array.isArray(accounts) || accounts.some((account) => !account || typeof account !== 'object'
-    || Array.isArray(account) || (account as JsonObject).provider !== provider)) {
-    throw new PiOwnerLegacyError();
-  }
+  const providers = legacyOwnerAccountProviders(owner);
+  if (providers === null) throw new PiOwnerLegacyError();
+  const others = [...new Set(providers.filter((name) => name !== provider))];
+  if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
 }
 
 /** Atomic, caller-lock-protected mutation of the canonical v2 owner map. */
