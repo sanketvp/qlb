@@ -47,12 +47,12 @@ type ModelAttempt =
   | ModelKeys & { phase: 'sent'; messageAfterExpAt: number; sentAt: number }
   | ModelKeys & { phase: 'refreshed'; messageAfterExpAt: number; sentAt: number; forcedRefreshAt: number; successorFp: number | null };
 type ModelConsume = { status: CodexConsumeStatus; reason?: string | null; c9Recorded?: boolean; successorFp?: number | null };
-type ModelFacts = { expectedFp: number; freshFp: number; activeLogin: number | null; liveIdentity: number | null; evidence: EvidenceRef };
+type ModelFacts = { now: number; expectedFp: number; freshFp: number; activeLogin: number | null; liveIdentity: number | null; evidence: EvidenceRef };
 type ModelEvent =
   | { kind: 'begin'; refusal: L13BeginRefusal | null; restart: boolean; seed: ModelKeys; evidence: EvidenceRef }
   | { kind: 'mark'; attemptId: number; now: number; sessionGone: boolean; evidence: EvidenceRef }
   | { kind: 'pre-switch'; attemptId: number; now: number; bLive: boolean; evidence: EvidenceRef }
-  | { kind: 'send'; attemptId: number; now: number; facts: ModelFacts }
+  | { kind: 'send'; attemptId: number; facts: ModelFacts }
   | { kind: 'persist'; attemptId: number; successorFp: number; now: number }
   | { kind: 'forced'; attemptId: number; now: number; result: ModelConsume; evidence: EvidenceRef }
   | { kind: 'complete'; attemptId: number; now: number; evidence: EvidenceRef };
@@ -133,7 +133,7 @@ function send(id: number, model: ModelFacts): { c9: L13C9Request; facts: L13Send
   return {
     c9: { attemptId: attemptId(id), expectedPredecessorFp: fp(model.expectedFp) },
     facts: {
-      freshFp: fp(model.freshFp), activeLogin: orNull(model.activeLogin, slot), liveIdentity: orNull(model.liveIdentity, slot),
+      now: model.now, freshFp: fp(model.freshFp), activeLogin: orNull(model.activeLogin, slot), liveIdentity: orNull(model.liveIdentity, slot),
       switchInFlight, switches,
     },
   };
@@ -152,7 +152,7 @@ function event(model: ModelEvent): L13Event {
     case 'pre-switch':
       return { kind: 'pre-switch', attemptId: attemptId(model.attemptId), now: model.now, bLive: model.bLive, evidence: evidence(model.evidence) };
     case 'send':
-      return { kind: 'send', now: model.now, ...send(model.attemptId, model.facts) };
+      return { kind: 'send', ...send(model.attemptId, model.facts) };
     case 'persist':
       return { kind: 'persist', attemptId: attemptId(model.attemptId), successorFp: fp(model.successorFp), now: model.now };
     case 'forced':
@@ -191,7 +191,7 @@ test('the committed fixture covers every receipt row, consume status, send refus
   ];
   assert.deepEqual(new Set(ofRule('classify').map((entry) => entry.input.result.status)), new Set(statuses));
   assert.deepEqual(new Set(ofRule('admit').map((entry) => entry.expected)), new Set([
-    null, 'attempt-changed', 'not-marked', 'switch-in-flight', 'manual-row-missing', 'interval-ended', 'b-not-live', 'lineage-changed',
+    null, 'attempt-changed', 'not-marked', 'message-too-recent', 'switch-in-flight', 'manual-row-missing', 'interval-ended', 'b-not-live', 'lineage-changed',
   ]));
   const traces = ofRule('trace');
   assert.deepEqual(new Set(traces.flatMap((entry) => entry.input.events.map((step) => step.kind))),

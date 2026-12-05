@@ -67,13 +67,13 @@ def evFull : Evidence := { evPre with rows := [rowAB, rowBA], samples := watched
 def withA (ev : Evidence) (start : Nat) : Evidence := { ev with samples := ev.samples ++ [sample start slotA] }
 
 def sendFacts (ev : Evidence := evPre) : SendFacts :=
-  { expectedFp := fpA, freshFp := fpA, activeLogin := some slotB, liveIdentity := some slotB, ev := ev }
+  { now := sendAt, expectedFp := fpA, freshFp := fpA, activeLogin := some slotB, liveIdentity := some slotB, ev := ev }
 
 def happy (id : Nat := 1) (binding : Binding := .bound) (pre : Evidence := evPre) (full : Evidence := evFull) : List Event :=
   [ .begin none false (seed id binding) evNone,
     .mark id markAt false pre,
     .preSwitch id preSwitchAt true pre,
-    .send id sendAt (sendFacts pre),
+    .send id (sendFacts pre),
     .persist id fpSuccessor refreshAt,
     .forced id forcedAt (.refreshed true (some fpSuccessor)) pre,
     .complete id completeAt full ]
@@ -109,7 +109,7 @@ def foreignHome : List Event := happy (binding := .foreign)
 def intervalEndedBeforeSend : List Event :=
   let underLock := { evPre with rows := [rowAB, rowBC] }
   (happy).take 3 ++
-    [ .send 1 sendAt (sendFacts underLock),
+    [ .send 1 (sendFacts underLock),
       .forced 1 forcedAt (.c9Unavailable (some .intervalEnded)) underLock ]
 
 def casMissHealthyLocks : List Event :=

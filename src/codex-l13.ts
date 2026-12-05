@@ -93,11 +93,11 @@ export type L13ProofGap =
 
 export type L13NotReady =
   | 'switch-in-flight' | 'forced-refresh-missing' | 'manual-rows-missing' | 'watch-open' | 'pi-unreadable'
-  | 'active-slot' | 'transient' | 'busy' | 'stop-latched' | 'not-marked' | 'b-not-live' | 'c9-unavailable';
+  | 'active-slot' | 'transient' | 'busy' | 'stop-latched' | 'not-marked' | 'message-too-recent' | 'b-not-live' | 'c9-unavailable';
 
 /** Why the send check refused the C9 POST, in check order. */
 export type L13C9Refusal =
-  | 'attempt-changed' | 'not-marked' | 'switch-in-flight' | 'manual-row-missing' | 'interval-ended'
+  | 'attempt-changed' | 'not-marked' | 'message-too-recent' | 'switch-in-flight' | 'manual-row-missing' | 'interval-ended'
   | 'b-not-live' | 'lineage-changed';
 
 export type L13BeginRefusal =
@@ -146,6 +146,7 @@ export interface L13C9Request {
 
 /** What the send check reads under the consume and switch locks, after the fresh slot read. */
 export interface L13SendFacts extends Pick<L13Evidence, 'switchInFlight' | 'switches'> {
+  now: number;
   freshFp: string;
   activeLogin: string | null;
   liveIdentity: string | null;
@@ -166,7 +167,7 @@ export type L13Event =
   | (L13EventCommon & { kind: 'mark'; sessionGone: boolean; evidence: L13Evidence })
   | (L13EventCommon & { kind: 'pre-switch'; bLive: boolean; evidence: L13Evidence })
   /** The send check under the locks; an admitted send moves the attempt to `sent` before its POST. */
-  | { kind: 'send'; now: number; c9: L13C9Request; facts: L13SendFacts }
+  | { kind: 'send'; c9: L13C9Request; facts: L13SendFacts }
   /** The consume path's persist transaction writing a `sent` attempt's receipt keys. */
   | (L13EventCommon & { kind: 'persist'; successorFp: string })
   | (L13EventCommon & { kind: 'forced'; result: L13ConsumeResult; evidence: L13Evidence })
@@ -208,12 +209,12 @@ export function selectRowAB(attempt: L13Attempt, switches: readonly L13SwitchRow
 }
 
 /**
- * rowBA: the row after rowAB with the earliest publish at or after rowAB's commit,
+ * rowBA: the row after rowAB with the earliest publish after rowAB's commit,
  * of any outcome or trigger; `at` ends `I`.
  */
 export function selectRowBA(rowAB: L13SelectedRow, switches: readonly L13SwitchRow[]): L13SelectedRow | null {
   return pickFirst(switches, (row) =>
-    row.id > rowAB.row.id && row.publishedAt !== null && rowAB.at <= row.publishedAt ? row.publishedAt : null);
+    row.id > rowAB.row.id && row.publishedAt !== null && rowAB.at < row.publishedAt ? row.publishedAt : null);
 }
 
 /** A sample counts only when every byte it read was in `auth.json` inside `[from, to)`. */
@@ -243,7 +244,7 @@ export function l13Findings(attempt: L13Attempt, evidence: L13Evidence, now: num
   if (evidence.switches.some((row) => row.outcome === 'reverted-by-codex' && from <= row.ts && row.ts < to)) return finding('reverted-by-codex');
   if (validInside(evidence.samples, from, to).some((sample) => sample.identity === attempt.aSlot)) return finding('identity-left-b');
   if (evidence.session.some((seen) => seen.kind === 'sent' && seen.sessionStartedAt === attempt.aSessionStartedAt
-    && from <= seen.at && seen.at < to)) return finding('session-sent-refresh');
+    && seen.grantFp === attempt.aLineageFp && from <= seen.at && seen.at < to)) return finding('session-sent-refresh');
   return null;
 }
 
@@ -297,6 +298,7 @@ function c9Unavailable(reason: string | null | undefined): L13Outcome {
     case 'attempt-changed':
       return INERT;
     case 'not-marked':
+    case 'message-too-recent':
     case 'switch-in-flight':
     case 'b-not-live':
       return notReady(reason);
@@ -365,6 +367,7 @@ export function classifyForcedRefresh(result: L13ConsumeResult, aLineageFp: stri
 export function c9SendAdmitted(attempt: L13Attempt | null, c9: L13C9Request, facts: L13SendFacts): L13C9Refusal | null {
   if (attempt === null || attempt.id !== c9.attemptId) return 'attempt-changed';
   if (attempt.phase !== 'message-marked') return 'not-marked';
+  if (facts.now < attempt.messageAfterExpAt + L13_MESSAGE_SETTLE_MS) return 'message-too-recent';
   if (facts.switchInFlight) return 'switch-in-flight';
   const rowAB = selectRowAB(attempt, facts.switches);
   if (rowAB === null) return 'manual-row-missing';
@@ -496,7 +499,7 @@ function send(state: L13State, event: Extract<L13Event, { kind: 'send' }>): L13S
   const refusal = c9SendAdmitted(state.attempt, event.c9, event.facts);
   if (refusal !== null) return unchanged(state, refused(refusal));
   const open = state.attempt;
-  const attempt = open?.phase === 'message-marked' ? { ...open, phase: 'sent' as const, sentAt: event.now } : open;
+  const attempt = open?.phase === 'message-marked' ? { ...open, phase: 'sent' as const, sentAt: event.facts.now } : open;
   return { state: { ...state, attempt }, outcome: ok('posted'), posts: 1 };
 }
 

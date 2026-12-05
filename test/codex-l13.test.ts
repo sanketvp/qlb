@@ -91,6 +91,8 @@ const receiptRows: [string, L13Attempt | null, L13Evidence, L13Outcome][] = [
   ['an A sample that starts before rowAB\'s commit counts for nothing', refreshed(), evidence({ samples: [...watched, sample(109_900, A)] }), verified],
   ['an invalid A sample is not a finding', refreshed(), evidence({ samples: [...watched, sample(150_000, A, false)] }), verified],
   ['finding session-sent-refresh: the session sent a refresh inside I', refreshed(), evidence({ session: [refusal, seen({ kind: 'sent', at: 183_000 })] }), finding('session-sent-refresh')],
+  ['finding session-sent-refresh: the session sent at I\'s start', refreshed(), evidence({ session: [refusal, seen({ kind: 'sent', at: 110_000 })] }), finding('session-sent-refresh')],
+  ['the session\'s refresh of another grant inside I is not a finding', refreshed(), evidence({ session: [refusal, seen({ kind: 'sent', at: 183_000, grantFp: 'fp-b' })] }), verified],
   ['another session\'s send inside I is not the A session\'s finding', refreshed(), evidence({ session: [refusal, seen({ kind: 'sent', at: 183_000, sessionStartedAt: 60_000 })] }), verified],
   ['a fence copy of rowAB\'s publish ends nothing', refreshed(), evidence({ switches: [rowAB, fenceCopy, rowBA] }), verified],
   ['a fence copy of rowAB\'s publish hides no A sample inside I', refreshed(), evidence({ switches: [rowAB, fenceCopy, rowBA], samples: [...watched, sample(150_000, A)] }), finding('identity-left-b')],
@@ -175,6 +177,7 @@ const forcedRows: [string, L13ConsumeResult, L13Outcome][] = [
   ['slot-split is a-slot-split', { status: 'slot-split' }, gap('a-slot-split')],
   ['c9-unavailable attempt-changed is inert', { status: 'c9-unavailable', reason: 'attempt-changed' }, { class: 'inert' }],
   ['c9-unavailable not-marked is not-ready', { status: 'c9-unavailable', reason: 'not-marked' }, notReady('not-marked')],
+  ['c9-unavailable message-too-recent is not-ready', { status: 'c9-unavailable', reason: 'message-too-recent' }, notReady('message-too-recent')],
   ['c9-unavailable b-not-live is not-ready', { status: 'c9-unavailable', reason: 'b-not-live' }, notReady('b-not-live')],
   ['c9-unavailable switch-in-flight is not-ready', { status: 'c9-unavailable', reason: 'switch-in-flight' }, notReady('switch-in-flight')],
   ['c9-unavailable manual-row-missing is not-ready', { status: 'c9-unavailable', reason: 'manual-row-missing' }, notReady('manual-rows-missing')],
@@ -200,7 +203,7 @@ test('classifyForcedRefresh: held and codex-won-inactive are unreachable and thr
 });
 
 const underLock = (over: Partial<L13SendFacts> = {}): L13SendFacts => ({
-  freshFp: FP_A, activeLogin: B, liveIdentity: B, switchInFlight: false, switches: [rowAB], ...over,
+  now: SENT_AT, freshFp: FP_A, activeLogin: B, liveIdentity: B, switchInFlight: false, switches: [rowAB], ...over,
 });
 const c9 = { attemptId: 'attempt-1', expectedPredecessorFp: FP_A };
 const rowBC: L13SwitchRow = { ...rowBA, id: 22, ts: 180_200, publishedAt: 180_100, committedAt: 180_200, to: C, publishedFp: 'fp-c', verdict: null };
@@ -212,12 +215,15 @@ const sendRows: [string, L13Attempt | null, typeof c9, L13SendFacts, string | nu
   ['not-marked: the attempt is begun', begun, c9, underLock(), 'not-marked'],
   ['not-marked: the attempt already sent its one POST', sent, c9, underLock(), 'not-marked'],
   ['not-marked: the attempt already refreshed', refreshed(), c9, underLock(), 'not-marked'],
+  ['message-too-recent: the send 1 ms inside the settle', marked, c9, underLock({ now: 179_999 }), 'message-too-recent'],
+  ['a send exactly 60 s after the message is admitted', marked, c9, underLock({ now: 180_000 }), null],
   ['switch-in-flight: a switch journal or fence exists', marked, c9, underLock({ switchInFlight: true }), 'switch-in-flight'],
   ['manual-row-missing: no manual A→B row', marked, c9, underLock({ switches: [] }), 'manual-row-missing'],
   ['interval-ended: B→C committed between --pre-switch and the lock', marked, c9, underLock({ switches: [rowAB, rowBC], liveIdentity: C, activeLogin: C }), 'interval-ended'],
   ['interval-ended: a publish after rowAB that has not committed', marked, c9, underLock({ switches: [rowAB, { ...rowBC, committedAt: null, to: B }] }), 'interval-ended'],
   ['a refused switch after rowAB that published nothing leaves the interval open', marked, c9, underLock({ switches: [rowAB, { ...rowBC, publishedAt: null }] }), null],
   ['a fence copy of rowAB\'s publish leaves the interval open', marked, c9, underLock({ switches: [rowAB, fenceCopy] }), null],
+  ['a publish at rowAB\'s commit leaves the interval open', marked, c9, underLock({ switches: [rowAB, { ...fenceCopy, publishedAt: 110_000 }] }), null],
   ['b-not-live: the live file is A', marked, c9, underLock({ liveIdentity: A }), 'b-not-live'],
   ['b-not-live: active_login is A', marked, c9, underLock({ activeLogin: A }), 'b-not-live'],
   ['b-not-live: active_login is unknown', marked, c9, underLock({ activeLogin: null }), 'b-not-live'],
@@ -377,7 +383,7 @@ test('l13Step: --mark-message refuses before exp and closes a-session-gone for a
   assert.equal(gone.state.attempt, null);
 });
 
-const sendEvent = (facts: L13SendFacts = underLock()): L13Event => ({ kind: 'send', now: SENT_AT, c9, facts });
+const sendEvent = (facts: L13SendFacts = underLock()): L13Event => ({ kind: 'send', c9, facts });
 const reuse: L13ConsumeResult = { status: 'dead', reason: 'refresh_token_reused' };
 
 test('l13Step: an admitted send counts one POST and moves the attempt to sent; no second send is admitted', () => {

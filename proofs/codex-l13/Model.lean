@@ -113,7 +113,7 @@ inductive Gap where
 
 inductive NotReady where
   | switchInFlight | forcedRefreshMissing | manualRowsMissing | watchOpen | piUnreadable
-  | activeSlot | transient | busy | stopLatched | notMarked | bNotLive | c9Unavailable
+  | activeSlot | transient | busy | stopLatched | notMarked | messageTooRecent | bNotLive | c9Unavailable
   deriving Repr, DecidableEq
 
 /-- A `--begin` refusal computed from the snapshot (`beginRefusal`). -/
@@ -128,7 +128,8 @@ def BeginRefusal.isGate : BeginRefusal → Bool
 
 /-- Why the send check refused the C9 POST, in check order. -/
 inductive C9Refusal where
-  | attemptChanged | notMarked | switchInFlight | manualRowMissing | intervalEnded | bNotLive | lineageChanged
+  | attemptChanged | notMarked | messageTooRecent | switchInFlight | manualRowMissing | intervalEnded | bNotLive
+  | lineageChanged
   deriving Repr, DecidableEq
 
 inductive Refusal where
@@ -174,7 +175,7 @@ def abKey (a : Attempt) (r : Row) : Option Nat :=
 def baKey (ab : Row) (lo : Nat) (r : Row) : Option Nat :=
   if ab.id < r.id then
     match r.publishedAt with
-    | some p => if lo ≤ p then some p else none
+    | some p => if lo < p then some p else none
     | none => none
   else none
 
@@ -216,7 +217,8 @@ def findings (a : Attempt) (ev : Evidence) (now : Nat) : Findings :=
         .found .revertedByCodex
       else if ev.samples.any (fun s => s.valid && inside s lo hi && decide (s.identity = some a.aSlot)) then
         .found .identityLeftB
-      else if ev.session.any (fun o => o.sent && decide (some o.sessionStart = a.aSessionStart) && decide (lo ≤ o.at_)
+      else if ev.session.any (fun o => o.sent && decide (some o.sessionStart = a.aSessionStart) && decide (o.grantFp = a.aLineageFp)
+          && decide (lo ≤ o.at_)
           && decide (o.at_ < hi)) then .found .sessionSentRefresh
       else .clear
 
@@ -312,6 +314,7 @@ def classify (result : Consume) (aLineageFp : Nat) : Outcome :=
   | .dead reason => if isReuse reason then .finding .forcedRefreshRefused else .gap (.forcedRefreshDead reason)
   | .c9Unavailable (some .attemptChanged) => .inert
   | .c9Unavailable (some .notMarked) => .notReady .notMarked
+  | .c9Unavailable (some .messageTooRecent) => .notReady .messageTooRecent
   | .c9Unavailable (some .switchInFlight) => .notReady .switchInFlight
   | .c9Unavailable (some .manualRowMissing) => .notReady .manualRowsMissing
   | .c9Unavailable (some .intervalEnded) => .gap .intervalBroken
@@ -337,6 +340,7 @@ def classify (result : Consume) (aLineageFp : Nat) : Outcome :=
 
 /-- The facts the send check reads under the consume and switch locks. -/
 structure SendFacts where
+  now : Nat
   expectedFp : Nat
   freshFp : Nat
   activeLogin : Option Nat
@@ -356,8 +360,9 @@ def admit (attempt : Option Attempt) (id : Nat) (f : SendFacts) : Option C9Refus
   | some a =>
     if a.id ≠ id then some .attemptChanged
     else match a.phase with
-      | .marked _ =>
-        if f.ev.switchInFlight then some .switchInFlight
+      | .marked messageAt =>
+        if f.now < messageAt + settleMs then some .messageTooRecent
+        else if f.ev.switchInFlight then some .switchInFlight
         else match selectAB a f.ev.rows with
           | none => some .manualRowMissing
           | some (ab, lo) =>
@@ -401,7 +406,7 @@ inductive Event where
   | mark (id now : Nat) (sessionGone : Bool) (ev : Evidence)
   | preSwitch (id now : Nat) (bLive : Bool) (ev : Evidence)
   /-- The send check under the locks; an admitted send moves the attempt to `sent` before its POST. -/
-  | send (id now : Nat) (facts : SendFacts)
+  | send (id : Nat) (facts : SendFacts)
   /-- The consume path's persist transaction: writes the receipt keys of a `sent` attempt (the slot write is not modelled). -/
   | persist (id successorFp now : Nat)
   | forced (id now : Nat) (result : Consume) (ev : Evidence)
@@ -493,9 +498,9 @@ def step (s : State) : Event → Result
           else unchanged s (.ok .proceed)
         | .sent _ _ => unchanged s (.refused .alreadySent)
         | _ => unchanged s (.refused .notMarked)
-  | .send id now facts =>
+  | .send id facts =>
     match admit s.attempt id facts with
-    | none => { state := { s with attempt := s.attempt.map (·.sendAt now) }, outcome := .ok .posted, posts := 1 }
+    | none => { state := { s with attempt := s.attempt.map (·.sendAt facts.now) }, outcome := .ok .posted, posts := 1 }
     | some reason => unchanged s (.refused (.c9 reason))
   | .persist id successorFp now =>
     match openWith s id with
