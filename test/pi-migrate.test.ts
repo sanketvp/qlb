@@ -2856,8 +2856,6 @@ describe('TB-C9 (P7-5r): anthropic rollback entry rules and the DQ-6 fail-closed
     } finally { h.cleanup(); }
   });
 
-  // DQ-6 (owner, 2026-11-21): keep fail-closed for every provider. A dangling
-  // qlb-owner.json symlink is not read as "no owner file".
   for (const provider of ['xai', 'kimi-coding', 'openrouter', 'openai-codex'] as const) {
     const deps = (h: ReturnType<typeof setup>) => ({
       keychain: h.keychain,

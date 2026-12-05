@@ -82,10 +82,13 @@ function readAuth(path: string): JsonObject { return existsSync(path) ? asObject
 export class PiOwnerLegacyError extends Error {
   readonly code = 'owner-file-legacy-v1';
   readonly exitCode = 3;
-  /** The default is for a v1 document where a v2 map is expected, which any provider may meet: only the Anthropic pool rollback removes it. */
-  constructor(detail = 'the Pi owner file is a pre-v2 QLB owner document; roll back the Anthropic pool migration that wrote it, then retry') {
+  private constructor(detail: string) {
     super(`owner-file-legacy-v1: ${detail}`);
     this.name = 'PiOwnerLegacyError';
+  }
+
+  static whereV2Expected(): PiOwnerLegacyError {
+    return new PiOwnerLegacyError('the Pi owner file is a pre-v2 QLB owner document; roll back the Anthropic pool migration that wrote it, then retry');
   }
 
   static claimingOthers(otherProviders: readonly string[]): PiOwnerLegacyError {
@@ -116,7 +119,7 @@ export function readPiOwnerProviders(path: string): JsonObject {
   if (!lstatPresent(path)) return {};
   const owner = asObject(JSON.parse(readFileSync(path, 'utf8')), 'Pi owner file is not an object');
   if (Object.prototype.hasOwnProperty.call(owner, 'providers') && owner.providers && typeof owner.providers === 'object' && !Array.isArray(owner.providers)) return owner.providers as JsonObject;
-  if (!Object.prototype.hasOwnProperty.call(owner, 'providers') && (Object.prototype.hasOwnProperty.call(owner, 'owner') || Object.prototype.hasOwnProperty.call(owner, 'accounts'))) throw new PiOwnerLegacyError();
+  if (!Object.prototype.hasOwnProperty.call(owner, 'providers') && (Object.prototype.hasOwnProperty.call(owner, 'owner') || Object.prototype.hasOwnProperty.call(owner, 'accounts'))) throw PiOwnerLegacyError.whereV2Expected();
   throw new Error('Pi owner file is malformed');
 }
 /** Whether a v1 owner record claims this provider. */

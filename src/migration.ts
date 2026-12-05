@@ -329,7 +329,6 @@ export interface MigrationStatus {
   nativeStore: 'intact' | 'pre-qlb' | 'missing' | 'both';
   piAtNextLaunch: 'native works' | 'QLB works' | 'unknown';
   resumeAction: string;
-  /** Set when resumeAction names a migrate subcommand that acts on it. */
   next?: MigrateNextStep;
   detail: Record<string, unknown>;
   /** Cleanup-pending hand-back marker, formatted for status output. */
@@ -548,6 +547,10 @@ export const MIGRATE_NEXT_STEPS = ['stage', 'commit', 'rollback', 'resume'] as c
 export type MigrateNextStep = (typeof MIGRATE_NEXT_STEPS)[number];
 
 const POOL_CUSTOM_OWNER_RACE = 'owner-file-orphan: custom owner document changed during conversion; roll back';
+
+function providersBesideAnthropic(providers: readonly string[]): string[] {
+  return [...new Set(providers.filter((provider) => provider !== 'anthropic'))];
+}
 
 function refusalWithNext(message: string, next: MigrateNextStep, fields: { exitCode?: 3; code?: string } = {}): Error {
   return Object.assign(new Error(message), fields, { next });
@@ -1269,7 +1272,6 @@ export class Migration {
     }
   }
 
-  /** Status reports an owner document the pool commands refuse to read, instead of failing. */
   private poolOwnerDocumentUnreadable(): boolean {
     try {
       this.poolLegacyOwnerPresent();
@@ -1298,8 +1300,9 @@ export class Migration {
   }
 
   private poolNativeEntryChangedSinceStage(): boolean {
-    const cycle = parseDetail(this.store.getMigration(this.storeName)?.detail_json).authBackupCycle;
-    if (typeof cycle !== 'string') return false;
+    const row = this.store.getMigration(this.storeName);
+    const cycle = parseDetail(row?.detail_json).authBackupCycle;
+    if (asState(row?.state) === 'NATIVE' || typeof cycle !== 'string') return false;
     let backup: PiAuthBackup | null;
     try {
       backup = readPiAuthBackup(this.authJsonPath, 'anthropic');
@@ -1370,34 +1373,22 @@ export class Migration {
     return accounts.providers;
   }
 
-  private poolLegacyOwnerOtherProviders(): string[] {
-    const providers = this.poolLegacyOwnerProviders();
-    return [...new Set((providers ?? []).filter((provider) => provider !== 'anthropic'))];
-  }
-
   private assertPoolLegacyOwnerClaimsOnlyAnthropic(): void {
     if (!this.poolLegacyOwnerPresent()) return;
-    const others = this.poolLegacyOwnerOtherProviders();
+    const others = providersBesideAnthropic(this.poolLegacyOwnerProviders() ?? []);
     if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
   }
 
-  /** Status advice for a v1 document only the owner can repair, or null when it names only Anthropic. */
   private poolLegacyOwnerRepairAdvice(): string | null {
-    let others: string[];
-    try {
-      others = this.poolLegacyOwnerOtherProviders();
-    } catch (error) {
-      if (!(error instanceof PiOwnerLegacyError)) throw error;
+    const accounts = this.poolLegacyOwnerAccounts();
+    if (accounts?.kind === 'names-no-provider') {
       return `malformed v1 owner document: fix or remove the entries that name no provider in ${this.ownerFilePath}, then re-run`;
     }
-    return others.length > 0 ? `mixed v1 owner document: remove the other providers' entries from ${this.ownerFilePath}, then re-run` : null;
+    return accounts?.kind === 'v1' && providersBesideAnthropic(accounts.providers).length > 0
+      ? `mixed v1 owner document: remove the other providers' entries from ${this.ownerFilePath}, then re-run`
+      : null;
   }
 
-  /**
-   * Beside a published v2 Anthropic claim, a custom owner document that is no longer a
-   * well-formed v1 document changed during conversion. It is not QLB's to read or remove:
-   * the legacy readers skip it, and rollback removes only the v2 claim.
-   */
   private poolCustomOwnerDocumentChangedDuringConversion(): boolean {
     if (this.kind !== 'pool' || this.ownerFilePath === this.ownerMapPath || !existsSync(this.ownerFilePath)) return false;
     if (!this.ownerEntryPresentAt(this.ownerMapPath) && !this.rollbackLeftCustomOwnerDocument()) return false;
@@ -1609,7 +1600,7 @@ export class Migration {
       throw new Error(`cannot commit: missing ${staging}`);
     }
 
-    return this.withPoolRollbackAuthLock(() => {
+    return this.withPoolAuthLockUnlessHeld(() => {
       this.withOwnerMapLockUnlessHeld(() => {
         this.beforePoolCommitLock?.();
         this.beforeFinalPublicationAdmission?.();
@@ -1715,17 +1706,15 @@ export class Migration {
     return withPiAuthLock(join(dirname(this.ownerMapPath), 'auth.json'), (refresh) => this.holdingLock(refresh, fn));
   }
 
-  /** Checked before the rollback intent is journaled, and again before R4 on resume. */
   private assertPoolRollbackPreconditions(): void {
     this.assertPoolAuthDirectoryForAuthState();
     this.assertPoolRollbackOwnerDocumentSafe();
   }
 
-  /** Runs under Pi's configured auth.json lock whenever that lock can be taken. */
   private assertPoolRollbackOwnerDocumentSafe(): void {
     const legacyProviders = this.poolLegacyOwnerProviders();
     if (!legacyProviders?.includes('anthropic')) return;
-    const others = [...new Set(legacyProviders.filter((provider) => provider !== 'anthropic'))];
+    const others = providersBesideAnthropic(legacyProviders);
     if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
   }
 
@@ -1736,7 +1725,7 @@ export class Migration {
     // before unlinking: foreign provider claims must survive unchanged.
     const legacyProviders = this.poolLegacyOwnerProviders();
     if (legacyProviders?.includes('anthropic')) {
-      const others = [...new Set(legacyProviders.filter((provider) => provider !== 'anthropic'))];
+      const others = providersBesideAnthropic(legacyProviders);
       if (others.length > 0) throw PiOwnerLegacyError.claimingOthers(others);
       this.unlinkIfExists(this.ownerFilePath);
     }
@@ -1983,7 +1972,6 @@ export class Migration {
     const staticKey = this.kind === 'static-key';
     const poolLegacyRepair = poolLegacyOwner ? this.poolLegacyOwnerRepairAdvice() : null;
     let resumeAction: string;
-    /** The one command that acts on resumeAction, when it names one; the CLI prints it with the caller's flags. */
     let next: MigrateNextStep | undefined;
     if (rawHandback) {
       resumeAction = 'hand-back complete, cleanup pending; resume';
@@ -1997,7 +1985,6 @@ export class Migration {
     } else if (poolOwnerUnreadable) {
       resumeAction = `${ownerFileUnreadableAdvice(this.ownerFilePath)}, then re-run`;
     } else if (poolLegacyRepair !== null) {
-      // Every pool command, rollback included, refuses this document until the owner repairs it.
       resumeAction = poolLegacyRepair;
     } else if (
       ownerPresent
@@ -2015,8 +2002,7 @@ export class Migration {
     } else if (!poolPlaceholder && this.poolCustomOwnerDocumentChangedDuringConversion()) {
       resumeAction = POOL_CUSTOM_OWNER_RACE;
       next = 'rollback';
-    } else if (this.kind === 'pool' && state !== 'NATIVE' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
-      // A pre-commit rollback keeps the backup; at NATIVE, Pi's newer login is simply Pi's own.
+    } else if (this.kind === 'pool' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
       resumeAction = 'stale native writer: auth.json[anthropic] is not the placeholder; roll back';
       next = 'rollback';
     } else if (poolLegacyOwner && !poolV2Owner && !(state === 'VALIDATED' && this.readOwnerFileAt(this.ownerFilePath) !== null)) {
@@ -2127,7 +2113,7 @@ export class Migration {
         throw new Error(`pool file not found: ${this.poolFilePath}`);
       }
 
-      return this.withPoolRollbackAuthLock(() => this.stageAdmittedPool());
+      return this.withPoolAuthLockUnlessHeld(() => this.stageAdmittedPool());
     });
   }
 
@@ -2503,8 +2489,7 @@ export class Migration {
     return this.withRollbackAuthLock(resolve(this.poolFilePath), fn);
   }
 
-  /** Pi's configured auth.json lock for pool writes. A lock rollback()/resume() already hold is reused: it is not re-entrant. */
-  private withPoolRollbackAuthLock<T>(fn: () => T): T {
+  private withPoolAuthLockUnlessHeld<T>(fn: () => T): T {
     if (this.piAuthLockRefresh) return fn();
     if (!this.poolAuthDirectoryPresent()) throw this.poolAuthDirectoryMissingError();
     return this.withRollbackAuthLock(this.authJsonPath, fn);
@@ -2521,19 +2506,14 @@ export class Migration {
     );
   }
 
-  /**
-   * Rollback and resume hold Pi's auth.json lock for the whole command. A pool whose
-   * auth.json directory is missing has no lock to take: it runs without one only while
-   * it needs no auth.json write, and refuses pi-auth-dir-missing before one.
-   */
-  private withRollbackCommandLock<T>(fn: () => T): T {
+  private withPiAuthLockWhenTakeable<T>(fn: () => T): T {
     if (this.kind === 'single-grant') return this.withSingleGrantRollbackAuthLock(fn);
-    if (this.kind === 'pool' && this.poolAuthDirectoryPresent()) return this.withPoolRollbackAuthLock(fn);
+    if (this.kind === 'pool' && this.poolAuthDirectoryPresent()) return this.withPoolAuthLockUnlessHeld(fn);
     return fn();
   }
 
   rollback(): MigrationStatus {
-    return this.stopOnLostLock('rollback', () => this.withRollbackCommandLock(() => this.rollbackUnlocked()));
+    return this.stopOnLostLock('rollback', () => this.withPiAuthLockWhenTakeable(() => this.rollbackUnlocked()));
   }
 
   private rollbackUnlocked(): MigrationStatus {
@@ -2551,7 +2531,7 @@ export class Migration {
     // do not re-journal intent through postCommitRollback or re-rank a
     // recorded decision.
     if (facts.rollbackInProgress) {
-      return this.continueRollback();
+      return this.continueJournaledRollback();
     }
     // C5: a VALIDATED journal with this path's own commit evidence (`Gen`) is
     // a crash after the commit point. Finish the forward journal transition,
@@ -2591,7 +2571,7 @@ export class Migration {
    *   - MIRRORED / staging leftovers         → preCommitRollback
    */
   resume(): MigrationStatus {
-    return this.stopOnLostLock('resume', () => this.withRollbackCommandLock(() => this.resumeUnlocked()));
+    return this.stopOnLostLock('resume', () => this.withPiAuthLockWhenTakeable(() => this.resumeUnlocked()));
   }
 
   private resumeUnlocked(): MigrationStatus {
@@ -2610,7 +2590,7 @@ export class Migration {
     // Pi's retained native entry satisfies S3's guard, so continue the
     // existing post-commit path without re-ranking or invoking commit().
     if (facts.rollbackInProgress) {
-      return this.continueRollback();
+      return this.continueJournaledRollback();
     }
     if (this.kind === 'pool') this.assertPoolAuthDirectoryForAuthState();
     this.assertNoOrphanOwnershipClaim();
@@ -3536,12 +3516,16 @@ export class Migration {
   }
 
   private postCommitRollback(): MigrationStatus {
-    // Refuse before writing the rollback intent.
     if (this.kind === 'pool') this.assertPoolRollbackPreconditions();
     this.journal(this.journalState(), {
       intent: 'rollback',
     });
     this.afterStep?.('S1');
+    return this.continueRollback();
+  }
+
+  private continueJournaledRollback(): MigrationStatus {
+    if (this.kind === 'pool') this.assertPoolRollbackPreconditions();
     return this.continueRollback();
   }
 
@@ -3605,10 +3589,6 @@ export class Migration {
       return this.finishRollbackJournal();
     }
 
-    // A resumed (C4) rollback re-checks before R4: a claim another provider
-    // added, or an auth.json directory removed, after the crash must refuse
-    // with nothing written.
-    this.assertPoolRollbackPreconditions();
     const native = this.poolFilePath;
     const retired = preQlbPath(native);
 
@@ -3620,11 +3600,10 @@ export class Migration {
     if (existsSync(native)) this.restoreAnthropicPoolExtension();
 
     // RC — restore any P7b8 Anthropic placeholder and only then unlink its
-    // owner claim. Legacy v1 pool documents never recorded a v2 owner entry
-    // or Pi backup, so they do not read auth.json.
+    // owner claim.
     if (existsSync(native)) {
       if (this.poolOwnsAuthState()) {
-        this.withPoolRollbackAuthLock(() => {
+        this.withPoolAuthLockUnlessHeld(() => {
           this.restorePoolAnthropicAuthIfPlaceholder();
           this.removePoolOwnerEntry();
           this.unlinkIfExists(piAuthBackupPath(this.authJsonPath, 'anthropic'));

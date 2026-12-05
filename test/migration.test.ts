@@ -1512,7 +1512,6 @@ describe('TB-C7: each pool refusal names one step that works, and status names t
     return JSON.stringify({ owner: 'qlb', accounts: providers.map((provider) => ({ provider })) }) + '\n';
   }
 
-  /** A real stage → rehearse → commit that crashed right after publishing the v2 entry: a dual claim once a custom v1 document is added. */
   async function crashedAfterOwnerEntry(h: Harness): Promise<void> {
     writeAuth(h, NATIVE);
     h.mig.stage();
@@ -1633,7 +1632,6 @@ describe('TB-C7: each pool refusal names one step that works, and status names t
       assertNamesRepair(() => h.mig.rollback());
       assert.equal(h.mig.status().resumeAction, `malformed v1 owner document: fix or remove the entries that name no provider in ${h.ownerPath}, then re-run`);
 
-      // A rollback that crashed after journaling its intent resumes into the same check.
       writeFileSync(h.ownerPath, v1(['anthropic']), { mode: 0o600 });
       const crash = migrationAt(h, h.ownerPath, { afterStep: (point) => { if (point === 'S1') throw new Error('fixture crash'); } });
       assert.throws(() => crash.rollback(), /fixture crash/);
@@ -1783,26 +1781,24 @@ describe('TB-C8: a pool rolled back to NATIVE never reads as a stale native writ
 describe('TB-C10: a custom owner document that is malformed after v2 publication is a conversion race', () => {
   const NATIVE = { type: 'oauth', access: 'native-c10-access', refresh: 'native-c10-refresh', expires: Date.now() + 3_600_000 };
   const RACE = 'owner-file-orphan: custom owner document changed during conversion; roll back';
-  /** Each document, and what status says once the rollback has removed the v2 claim beside it. */
-  const MALFORMED: { name: string; bytes: string; after: (custom: string) => string }[] = [
+  const MALFORMED: { name: string; bytes: string; statusAfterRollback: (custom: string) => string }[] = [
     {
       name: 'unparseable',
       bytes: '{"owner": "qlb", "accounts": [',
-      after: (custom) => `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then re-run`,
+      statusAfterRollback: (custom) => `owner-file-unreadable: QLB cannot read ${custom} as an owner document; fix or remove it, then re-run`,
     },
     {
       name: 'an entry that names no provider',
       bytes: JSON.stringify({ owner: 'qlb', accounts: [{ provider: 'anthropic' }, { bogus: 1 }] }) + '\n',
-      after: (custom) => `malformed v1 owner document: fix or remove the entries that name no provider in ${custom}, then re-run`,
+      statusAfterRollback: (custom) => `malformed v1 owner document: fix or remove the entries that name no provider in ${custom}, then re-run`,
     },
-    { name: 'not a QLB document', bytes: JSON.stringify({ owner: 'someone-else' }) + '\n', after: () => 'noop' },
+    { name: 'not a QLB document', bytes: JSON.stringify({ owner: 'someone-else' }) + '\n', statusAfterRollback: () => 'noop' },
   ];
 
   function migrationAt(h: Harness, ownerPath: string, extra: Partial<MigrationConfig> = {}): Migration {
     return new Migration(h.store, h.kc, h.poolPath, ownerPath, undefined, { authJsonPath: h.authPath, ...extra } as MigrationConfig);
   }
 
-  /** Stage → rehearse → a commit that crashed right after publishing the v2 entry, beside a custom v1 document. */
   async function dualClaim(h: Harness): Promise<string> {
     writeFileSync(h.authPath, JSON.stringify({ anthropic: NATIVE }, null, 2) + '\n', { mode: 0o600 });
     h.mig.stage();
@@ -1823,8 +1819,7 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
     assert.fail('expected a refusal');
   }
 
-  /** Status names the race and its rollback; the rollback removes only QLB's v2 claim; status still runs after it. */
-  function assertStatusAndRollbackRun(h: Harness, custom: string, { bytes, after }: (typeof MALFORMED)[number]): void {
+  function assertStatusAndRollbackRun(h: Harness, custom: string, { bytes, statusAfterRollback }: (typeof MALFORMED)[number]): void {
     const plain = migrationAt(h, custom);
     const status = plain.status();
     assert.equal(status.resumeAction, RACE);
@@ -1839,7 +1834,7 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
     assert.equal(readFileSync(custom, 'utf8'), bytes, 'a document QLB cannot read is not QLB\'s to remove');
     assert.equal(existsSync(h.ownerPath), false, 'QLB\'s v2 Anthropic claim is gone');
     assert.deepEqual((JSON.parse(readFileSync(h.authPath, 'utf8')) as { anthropic: unknown }).anthropic, NATIVE);
-    assert.equal(plain.status().resumeAction, after(custom), 'status runs after the rollback');
+    assert.equal(plain.status().resumeAction, statusAfterRollback(custom), 'status runs after the rollback');
   }
 
   for (const variant of MALFORMED) {
@@ -1888,7 +1883,7 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
       assert.equal(error.exitCode, 3);
       assert.deepEqual(readFileSync(h.authPath), authBefore);
       assert.equal(existsSync(h.ownerPath), false, 'nothing was published');
-      assert.equal(plain.status().resumeAction, MALFORMED[0]!.after(custom));
+      assert.equal(plain.status().resumeAction, MALFORMED[0]!.statusAfterRollback(custom));
 
       rmSync(custom);
       assert.equal(plain.commit().state, 'QLB_OWNED');
@@ -1921,7 +1916,7 @@ describe('TB-C10: a custom owner document that is malformed after v2 publication
         assert.equal(plain.resume().state, 'VALIDATED');
         assert.equal(readFileSync(custom, 'utf8'), variant.bytes, 'a document QLB cannot read is not QLB\'s to remove');
         assert.equal(existsSync(backup), false);
-        assert.equal(plain.status().resumeAction, variant.after(custom));
+        assert.equal(plain.status().resumeAction, variant.statusAfterRollback(custom));
       } finally {
         h.cleanup();
       }

@@ -494,7 +494,6 @@ function writeV1PoolOwner(run: Run, providers: string[] = ['anthropic']): void {
   writeFileSync(run.ownerPath, JSON.stringify({ owner: 'qlb', accounts: providers.map((provider) => ({ provider })) }) + '\n', { mode: 0o600 });
 }
 
-/** A pre-P7b8 cutover (v1 owner document, retired pool, no Pi auth state) whose rollback crashed after journaling its intent. */
 async function legacyRollbackCrashedAtS1(run: Run): Promise<void> {
   writeV1PoolOwner(run);
   renameSync(poolPath(run), preQlbPath(poolPath(run)));
@@ -502,7 +501,6 @@ async function legacyRollbackCrashedAtS1(run: Run): Promise<void> {
   crashAt(run, 'S1', (migration) => migration.rollback(), 'afterStep');
 }
 
-/** A v2 cutover that also carries a custom v1 document, whose rollback crashed after journaling its intent. */
 async function dualClaimRollbackCrashedAtS1(run: Run): Promise<void> {
   await cutOver(run);
   writeV1PoolOwner(run);
