@@ -138,36 +138,49 @@ export function parseCodexAuth(text: string): CodexAuthParseResult {
   };
 }
 
-/** Returns the S29 composite Codex identity key; email is deliberately not an identity field. */
-export function codexIdentity(doc: CodexAuthDocument): string | null {
-  const payload = decodeJwtPayload(doc.tokens.id_token);
+function identityPart(value: unknown): value is string {
+  return typeof value === 'string' && /^\S+$/.test(value);
+}
+
+/**
+ * Reads the S29 identity from a token's auth claims. A blank or non-string
+ * stored account id defers to the claim; a part containing whitespace is no
+ * identity, so two ids that differ only by whitespace never match.
+ */
+function identityFromClaims(token: string, storedAccountId: unknown): CodexIdentity | null {
+  const payload = decodeJwtPayload(token);
   const authClaims = payload ? payload[OPENAI_AUTH_CLAIM] : undefined;
   if (!isObject(authClaims)) return null;
 
   const chatgptUserId = authClaims.chatgpt_user_id;
-  const accountId = doc.tokens.account_id || authClaims.chatgpt_account_id;
-  if (!nonEmptyString(chatgptUserId) || !nonEmptyString(accountId)) return null;
-  return codexIdentityKey({ chatgpt_user_id: chatgptUserId, account_id: accountId });
+  const accountId = nonEmptyString(storedAccountId) ? storedAccountId : authClaims.chatgpt_account_id;
+  if (!identityPart(chatgptUserId) || !identityPart(accountId)) return null;
+  return { chatgpt_user_id: chatgptUserId, account_id: accountId };
+}
+
+/** Returns the S29 identity parts of a document; email is deliberately not an identity field. */
+export function codexDocumentIdentity(doc: CodexAuthDocument): CodexIdentity | null {
+  return identityFromClaims(doc.tokens.id_token, doc.tokens.account_id);
+}
+
+/** Returns the S29 composite Codex identity key. */
+export function codexIdentity(doc: CodexAuthDocument): string | null {
+  const identity = codexDocumentIdentity(doc);
+  return identity && codexIdentityKey(identity);
 }
 
 /** Returns the S29 slot id from a Pi access grant, or null when its identity is incomplete. */
 export function codexSlotIdFromAccessToken(access: string, bareAccountId?: string): string | null {
-  const payload = decodeJwtPayload(access);
-  const authClaims = payload ? payload[OPENAI_AUTH_CLAIM] : undefined;
-  if (!isObject(authClaims)) return null;
-
-  const chatgptUserId = authClaims.chatgpt_user_id;
-  const accountId = bareAccountId || authClaims.chatgpt_account_id;
-  if (!nonEmptyString(chatgptUserId) || !nonEmptyString(accountId)) return null;
-  return codexIdentityKey({ chatgpt_user_id: chatgptUserId, account_id: accountId });
+  const identity = identityFromClaims(access, bareAccountId);
+  return identity && codexIdentityKey(identity);
 }
 
 /** Returns the access-token JWT expiry in milliseconds, or null for an invalid JWT. */
 export function accessExpiry(doc: CodexAuthDocument): number | null {
   const payload = decodeJwtPayload(doc.tokens.access_token);
   const exp = payload?.exp;
-  if (typeof exp !== 'number' || !Number.isSafeInteger(exp)) return null;
-  const expiry = exp * 1_000;
+  if (typeof exp !== 'number') return null;
+  const expiry = Math.floor(exp * 1_000);
   return Number.isSafeInteger(expiry) ? expiry : null;
 }
 
@@ -176,11 +189,21 @@ export function needsRefresh(doc: CodexAuthDocument, now: number): boolean {
   const expiry = accessExpiry(doc);
   if (expiry === null || expiry <= now + ACCESS_EXPIRY_BUFFER_MS) return true;
 
-  if (typeof doc.last_refresh !== 'string') return true;
-  const isIsoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
-  if (!isIsoTimestamp.test(doc.last_refresh)) return true;
-  const lastRefresh = Date.parse(doc.last_refresh);
-  return !Number.isFinite(lastRefresh) || lastRefresh > now || lastRefresh <= now - REFRESH_AGE_MS;
+  const lastRefresh = typeof doc.last_refresh === 'string' ? parseIsoTimestamp(doc.last_refresh) : null;
+  return lastRefresh === null || lastRefresh > now || lastRefresh <= now - REFRESH_AGE_MS;
+}
+
+/** Parses an ISO-8601 timestamp, or returns null for one naming a date or time that does not exist. */
+function parseIsoTimestamp(text: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(text);
+  if (!match) return null;
+  const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
+  const calendar = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  const exists = calendar.getUTCFullYear() === year && calendar.getUTCMonth() === month - 1
+    && calendar.getUTCDate() === day && calendar.getUTCHours() === hour
+    && calendar.getUTCMinutes() === minute && calendar.getUTCSeconds() === second;
+  const parsed = Date.parse(text);
+  return exists && Number.isFinite(parsed) ? parsed : null;
 }
 
 /** A non-reversible identifier suitable for equality checks and persisted metadata. */
