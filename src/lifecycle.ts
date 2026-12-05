@@ -550,16 +550,15 @@ export function commitCutover(
   });
 }
 
-/** S55 permits exactly one extension from the fixed +7d window to +14d. */
-export function extendWindow(store: Store, now: number = Date.now()): LifecycleResult {
-  const current = phase(store);
-  if (current.state !== 'cutover') return { ok: false, code: `phase=${current.state}`, row: current };
-  if (current.extendedAt != null) return { ok: false, code: 'window-already-extended', row: current };
-  return withDb(store, (db) => {
-    db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = ? WHERE id = ?')
-      .run((current.cutoverAt ?? now) + 14 * DAY_MS, now, current.id);
-    return { ok: true, row: phase(store) };
-  });
+/** S55 permits exactly one extension from the fixed +7d window to +14d, only of the window `measured` read. */
+export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRow, now: number): LifecycleResult {
+  if (measured.state !== 'cutover') return { ok: false, code: `phase=${measured.state}`, row: measured };
+  if (measured.extendedAt != null) return { ok: false, code: 'window-already-extended', row: measured };
+  const changed = db.prepare(`UPDATE lifecycle SET window_end = ?, extended_at = ?
+    WHERE id = ? AND state = 'cutover' AND extended_at IS NULL AND window_end = ?`)
+    .run(measured.cutoverAt! + 14 * DAY_MS, now, measured.id, measured.windowEnd).changes;
+  if (changed !== 1) return { ok: false, code: 'window-changed', row: phaseForConnection(db) };
+  return { ok: true, row: phaseForConnection(db) };
 }
 
 /** Record a new fire-drill window after the auto agent is fully stopped. */
