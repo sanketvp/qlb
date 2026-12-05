@@ -643,6 +643,88 @@ describe('undo cswap: a qlb-add hand-back touches only its own C-swap data (T5b,
     } finally { close(f); }
   });
 
+  /** `cswap add --slot 2` for an account with q's email in another organization: it takes number 2 and every name C-swap gives q there. */
+  async function cswapAddsSameEmailAccountAtTwo(f: Fixture): Promise<{ assertUntouched: () => Promise<void> }> {
+    const credential = credentialWithRefresh('account-z', 'refresh-z');
+    const enc = join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`);
+    const encBytes = Buffer.from(credential).toString('base64');
+    const config = JSON.stringify({ oauthAccount: { accountUuid: 'account-z', emailAddress: Q.email, organizationUuid: 'org-z' } });
+    writeSequence(f, (s) => { s.accounts['2'] = { ...Z_MEMBER, email: Q.email }; });
+    writeFileSync(configPath(f), config);
+    writeFileSync(enc, encBytes);
+    await f.keychain.set('claude-swap', Q_ITEM, credential);
+    return {
+      assertUntouched: async () => {
+        assert.equal(await f.keychain.get('claude-swap', Q_ITEM), credential, "the other account's C-swap Keychain item is untouched");
+        assert.equal(fileOrNull(enc), encBytes, "the other account's encrypted fallback is untouched");
+        assert.equal(readFileSync(configPath(f), 'utf8'), config, "the other account's config is untouched");
+      },
+    };
+  }
+
+  function seedHandedBackQ(f: Fixture): void {
+    writeSequence(f, (s) => { s.accounts['2'] = Q_MEMBER; s.sequence = [A.number, Q.number, C.number]; });
+    writeFileSync(configPath(f), JSON.stringify({ oauthAccount: Q_OAUTH }));
+    writeFileSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`), Buffer.from(credentialWithRefresh(Q.accountId, 'refresh-q-stale')).toString('base64'));
+  }
+
+  const lateConflict = (f: Fixture) => ({
+    dryRun: false, refused: 'sequence-member-conflict', slots: [{ accountNumber: Q.number, email: Q.email }],
+    conflictPath: f.sequencePath, nextStep: 'qlb undo cswap --resume',
+  });
+
+  it('an account with the same email taking the active qlb-add slot during the active resync keeps its C-swap item, fallback and config', async () => {
+    const f = fixture({ active: 'qlb-add' });
+    try {
+      seedHandedBackQ(f);
+      let takeover: Awaited<ReturnType<typeof cswapAddsSameEmailAccountAtTwo>> | undefined;
+      assert.equal(await undo(f, { resyncActive: async () => { takeover = await cswapAddsSameEmailAccountAtTwo(f); } }), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), lateConflict(f));
+      await takeover!.assertUntouched();
+      assert.equal(sequenceOf(f).activeAccountNumber, A.number);
+    } finally { close(f); }
+  });
+
+  it('an account with the same email taking an inactive qlb-add slot during its export keeps its C-swap item, fallback and config', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      seedHandedBackQ(f);
+      let takeover: Awaited<ReturnType<typeof cswapAddsSameEmailAccountAtTwo>> | undefined;
+      let reads = 0;
+      const get = f.keychain.get.bind(f.keychain);
+      f.keychain.get = async (service, account) => {
+        // The first read is the plan's; the second is the export's own read, just before it writes.
+        if (service === `qlb:anthropic:${Q.accountId}` && ++reads === 2) takeover = await cswapAddsSameEmailAccountAtTwo(f);
+        return get(service, account);
+      };
+      assert.equal(await undo(f), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), lateConflict(f));
+      await takeover!.assertUntouched();
+    } finally { close(f); }
+  });
+
+  it('an inactive qlb-add member replaced after its export refuses with the conflict and the resume step, not a bare verification failure', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      writeSequence(f, (s) => { s.accounts['2'] = Q_MEMBER; s.sequence = [A.number, Q.number, C.number]; });
+      assert.equal(await undo(f, { resyncActive: async () => writeSequence(f, (s) => { s.accounts['2'] = Z_MEMBER; }) }), 3, f.output.join('\n'));
+      assert.deepEqual(lastJson(f), lateConflict(f));
+      assert.equal(lifecycleState(f), 'undoing');
+    } finally { close(f); }
+  });
+
+  it('a fallback named with the email in another case is deleted exactly when C-swap would open it for this account', async () => {
+    const f = fixture({ active: 'imported' });
+    try {
+      const variant = join(f.backup, 'credentials', `.creds-2-${Q.email.toUpperCase()}.enc`);
+      writeFileSync(variant, Buffer.from(credentialWithRefresh(Q.accountId, 'refresh-q-stale')).toString('base64'));
+      const cswapOpensIt = existsSync(join(f.backup, 'credentials', `.creds-2-${Q.email}.enc`));
+      assert.equal(await undo(f), 0, f.output.join('\n'));
+      await assertHandedBack(f);
+      assert.equal(existsSync(variant), !cswapOpensIt);
+    } finally { close(f); }
+  });
+
   it('a dry run refuses, and records no drill, when the real run would refuse the active sequence before its fence', async () => {
     const f = fixture({ active: 'imported' });
     try {
