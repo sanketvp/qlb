@@ -1,23 +1,30 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { describe, it } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   appendObservation,
   codexIdentityParts,
   holderEras,
   holderSets,
+  inspectCodexProcess,
+  installedCodexBinary,
   list,
   provenLiveness,
+  readCodexSessionBinding,
   readCodexSwitchHistory,
   renewers,
   stillTheSameProcess,
   type CodexProcess,
+  type CodexProcessFacts,
   type CodexSwitchLogRow,
+  type PsRunner,
 } from '../src/codex-sessions';
 import { codexIdentityKey, type CodexIdentity } from '../src/codex-auth';
 
@@ -880,6 +887,149 @@ describe('Codex session process list and holder eras', () => {
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Codex session binding (C9 pane 1)', () => {
+  const expected = { codexBinary: '/install/codex/bin/codex', codexHome: '/home/watched/.codex' };
+  const bound: CodexProcessFacts = { exe: '/install/codex/bin/codex', args: ['--no-daemon'], codexHome: '/home/watched/.codex' };
+
+  it('is bound only when the binary, --no-daemon and the Codex home all match', () => {
+    assert.equal(readCodexSessionBinding(bound, expected), 'bound');
+    assert.equal(readCodexSessionBinding({ ...bound, exe: '/other/codex' }, expected), 'foreign');
+    assert.equal(readCodexSessionBinding({ ...bound, args: ['resume'] }, expected), 'foreign');
+    assert.equal(readCodexSessionBinding({ ...bound, args: [] }, expected), 'foreign');
+    assert.equal(readCodexSessionBinding({ ...bound, codexHome: '/home/other/.codex' }, expected), 'foreign');
+  });
+
+  it('is unknown when a fact cannot be read, and foreign beats unknown', () => {
+    assert.equal(readCodexSessionBinding({ ...bound, exe: null }, expected), 'unknown');
+    assert.equal(readCodexSessionBinding(bound, { ...expected, codexBinary: null }), 'unknown');
+    assert.equal(readCodexSessionBinding({ ...bound, args: null }, expected), 'unknown');
+    assert.equal(readCodexSessionBinding({ ...bound, codexHome: null }, expected), 'unknown');
+    assert.equal(readCodexSessionBinding({ exe: null, args: null, codexHome: '/home/other/.codex' }, expected), 'foreign');
+  });
+
+  it('is never bound when --no-daemon shares the argument list, since ps joins argv and loses its boundaries', () => {
+    for (const args of [['explain', '--no-daemon'], ['--no-daemon', 'resume'], ['--', '--no-daemon'], ['-c', 'note=x', '--no-daemon']]) {
+      assert.equal(readCodexSessionBinding({ ...bound, args }, expected), 'unknown', args.join(' '));
+    }
+  });
+});
+
+describe('inspectCodexProcess', () => {
+  function layout() {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-inspect-'));
+    const binary = join(root, 'cask', 'bin', 'codex');
+    mkdirSync(join(root, 'cask', 'bin'), { recursive: true });
+    writeFileSync(binary, '');
+    const other = join(root, 'tools', 'sleep');
+    mkdirSync(join(root, 'tools'), { recursive: true });
+    writeFileSync(other, '');
+    const home = join(root, 'watched-home');
+    mkdirSync(join(home, 'log'), { recursive: true });
+    writeFileSync(join(home, 'log', 'codex-tui.log'), '');
+    writeFileSync(join(home, 'state_5.sqlite'), '');
+    return { root, binary, other, home };
+  }
+
+  function runner(answers: Record<string, string | Error>, calls: Array<[string, string[]]> = []): PsRunner {
+    return async (command, args) => {
+      calls.push([command, args]);
+      const answer = answers[`${command} ${args.join(' ')}`];
+      if (answer === undefined || answer instanceof Error) throw answer ?? new Error('unexpected call');
+      return answer;
+    };
+  }
+
+  const LSOF = (pid: number): string => `lsof -a -p ${pid} -w -n -P -Fn`;
+  const ARGS = (pid: number): string => `ps -p ${pid} -o args=`;
+
+  it('reads the program file from lsof and the arguments from ps, and no Codex home from any file it holds open', async () => {
+    const f = layout();
+    try {
+      const linkedHome = join(f.root, 'linked-home');
+      symlinkSync(f.home, linkedHome);
+      const calls: Array<[string, string[]]> = [];
+      const answers = {
+        [ARGS(4242)]: 'codex --no-daemon\n',
+        [LSOF(4242)]: `p4242\nfcwd\nn${f.root}\nftxt\nn${f.binary}\nftxt\nn/usr/lib/dyld\nf3\nn/dev/ttys001\n`
+          + `f12\nn${linkedHome}/log/codex-tui.log\nf13\nn${f.home}/state_5.sqlite\n`,
+      };
+      const facts = await inspectCodexProcess(4242, { runPs: runner(answers, calls), runLsof: runner(answers, calls) });
+      assert.deepEqual(facts, { exe: realpathSync.native(f.binary), args: ['--no-daemon'], codexHome: null });
+      assert.deepEqual(calls.map(([command, args]) => `${command} ${args.join(' ')}`).sort(), Object.keys(answers).sort());
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it('reads no executable unless exactly one resolvable program file named codex is mapped', async () => {
+    const f = layout();
+    try {
+      const ps = { [ARGS(7)]: '/opt/homebrew/bin/codex --no-daemon' };
+      const exeFor = async (txt: string[]): Promise<string | null> => (await inspectCodexProcess(7, {
+        runPs: runner(ps),
+        runLsof: runner({ [LSOF(7)]: `p7\n${txt.map((path) => `ftxt\nn${path}\n`).join('')}` }),
+      })).exe;
+      assert.equal(await exeFor([f.other, '/usr/lib/dyld']), null, 'an argv[0] naming codex is not the program');
+      assert.equal(await exeFor([join(f.root, 'gone', 'codex')]), null, 'a program file replaced since it started');
+      const second = join(f.root, 'second', 'codex');
+      mkdirSync(join(f.root, 'second'));
+      writeFileSync(second, '');
+      assert.equal(await exeFor([f.binary, second]), null, 'two program files named codex');
+      assert.equal(await exeFor([f.binary]), realpathSync.native(f.binary));
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it('reads no arguments when ps fails', async () => {
+    const facts = await inspectCodexProcess(9, { runPs: runner({}), runLsof: runner({ [LSOF(9)]: '' }) });
+    assert.deepEqual(facts, { exe: null, args: null, codexHome: null });
+  });
+
+  it('reads a live process\'s program file, not the argv[0] it was started with', { skip: process.platform !== 'darwin' && 'macOS only' }, async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'qlb-codex-live-')));
+    const codex = join(root, 'bin', 'codex');
+    mkdirSync(join(root, 'bin'));
+    // macOS refuses to run a copied platform binary, so the program file is a clone of this Node binary.
+    copyFileSync(realpathSync.native(process.execPath), codex, fsConstants.COPYFILE_FICLONE);
+    const idle = ['-e', 'setTimeout(() => {}, 30000)'];
+    const real = spawn(codex, idle, { argv0: 'codex', stdio: 'ignore' });
+    const spoofed = spawn(process.execPath, idle, { argv0: codex, stdio: 'ignore' });
+    try {
+      await Promise.all([once(real, 'spawn'), once(spoofed, 'spawn')]);
+      assert.equal((await inspectCodexProcess(real.pid!)).exe, codex);
+      assert.equal((await inspectCodexProcess(spoofed.pid!)).exe, null);
+    } finally {
+      real.kill();
+      spoofed.kill();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('installedCodexBinary', () => {
+  it('resolves the first codex on PATH to its real path, skipping relative and empty entries', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-codex-path-'));
+    try {
+      const target = join(root, 'Caskroom', 'codex', '0.174.0', 'bin', 'codex');
+      mkdirSync(join(root, 'Caskroom', 'codex', '0.174.0', 'bin'), { recursive: true });
+      writeFileSync(target, '');
+      mkdirSync(join(root, 'bin'));
+      symlinkSync(target, join(root, 'bin', 'codex'));
+      mkdirSync(join(root, 'empty'));
+      const second = join(root, 'second');
+      mkdirSync(second);
+      writeFileSync(join(second, 'codex'), '');
+      const path = ['relative', '', join(root, 'empty'), join(root, 'bin'), second].join(delimiter);
+      assert.equal(installedCodexBinary(path), realpathSync.native(target));
+      assert.equal(installedCodexBinary(['relative', join(root, 'empty')].join(delimiter)), null);
+      assert.equal(installedCodexBinary(''), null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

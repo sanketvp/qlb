@@ -807,6 +807,27 @@ export function readOnlySchemaRefusal(db: DatabaseSync): 'schema-migration-requi
     : null;
 }
 
+export type ReadOnlyStoreRefusal = 'no-store' | 'store-unreadable' | 'schema-newer' | 'schema-migration-required';
+
+export function openReadOnlyStore(dbPath: string): { db: DatabaseSync } | { ok: false; reason: ReadOnlyStoreRefusal } {
+  if (!existsSync(dbPath)) return { ok: false, reason: 'no-store' };
+  let db: DatabaseSync;
+  try {
+    db = openStoreConnection(dbPath, true);
+  } catch {
+    return { ok: false, reason: 'store-unreadable' };
+  }
+  let reason: ReadOnlyStoreRefusal | null;
+  try {
+    reason = readUserVersion(db) > SCHEMA_VERSION ? 'schema-newer' : readOnlySchemaRefusal(db);
+  } catch {
+    reason = 'store-unreadable';
+  }
+  if (reason === null) return { db };
+  db.close();
+  return { ok: false, reason };
+}
+
 /** Applies the one-time legacy relogin scrub without writing the store. */
 export function scrubReloginFields(row: { detail: unknown; evidence: unknown }): {
   detail: string | null;
@@ -1587,6 +1608,11 @@ function toReading(row: {
 export function readConfig(db: DatabaseSync, key: string): string | null {
   const row = db.prepare('SELECT value FROM config WHERE key = ?').get(key) as { value: string } | undefined;
   return row?.value ?? null;
+}
+
+/** True when a config row exists, even one whose value is NULL. */
+export function hasConfigRow(db: DatabaseSync, key: string): boolean {
+  return db.prepare('SELECT 1 FROM config WHERE key = ?').get(key) !== undefined;
 }
 
 export interface ActiveLoginRow {
@@ -2852,9 +2878,8 @@ export class Store {
     return readConfig(this.db, key);
   }
 
-  /** True when a config row exists, even one whose value is NULL. */
   hasConfig(key: string): boolean {
-    return this.db.prepare('SELECT 1 FROM config WHERE key = ?').get(key) !== undefined;
+    return hasConfigRow(this.db, key);
   }
 
   setConfig(key: string, value: string): void {

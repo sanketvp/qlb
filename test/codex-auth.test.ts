@@ -20,6 +20,7 @@ import {
   readCodexAuthStable,
   readCodexAuthStableWithStat,
   writeCodexAuthAtomic,
+  codexNextRefreshAt,
 } from '../src/codex-auth';
 import { redactSecrets } from '../src/redact';
 
@@ -778,5 +779,30 @@ describe('codex auth.json helpers', () => {
     if (result.status !== 'ok') throw new Error('expected stable auth document');
     assert.notEqual(result.sha256, codexFingerprint(parseValid()));
     assert.match(result.sha256, /^sha256-file:[a-f0-9]{64}$/);
+  });
+
+  it('codexNextRefreshAt matches needsRefresh', () => {
+    const now = Date.parse('2026-12-05T12:00:00.000Z');
+    const minute = 60_000;
+    const day = 24 * 60 * minute;
+    const exps = [now - minute, now + 4 * minute, now + 5 * minute, now + 5 * minute + 1, now + 30 * minute, now + 3 * day];
+    const lastRefreshes = [undefined, 'not a date', new Date(now + minute).toISOString(), new Date(now - 8 * day).toISOString(),
+      new Date(now - 8 * day + 1_000).toISOString(), new Date(now - minute).toISOString()];
+    for (const exp of exps) {
+      for (const lastRefresh of lastRefreshes) {
+        const doc = parseValid({
+          tokens: { id_token: jwt({}), access_token: jwt({ exp: exp / 1_000 }), refresh_token: 'test-refresh-token', account_id: 'stored-account' },
+          ...(lastRefresh === undefined ? {} : { last_refresh: lastRefresh }),
+        });
+        const next = codexNextRefreshAt(doc, now);
+        assert.equal(needsRefresh(doc, now), next <= now, `${exp} ${lastRefresh}`);
+        assert.ok(next >= now || needsRefresh(doc, now));
+      }
+    }
+    const fresh = parseValid({
+      tokens: { id_token: jwt({}), access_token: jwt({ exp: (now + 30 * minute) / 1_000 }), refresh_token: 'test-refresh-token', account_id: 'stored-account' },
+      last_refresh: new Date(now - 30 * minute).toISOString(),
+    });
+    assert.equal(codexNextRefreshAt(fresh, now), now + 25 * minute);
   });
 });

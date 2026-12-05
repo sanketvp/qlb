@@ -12,7 +12,6 @@
  * reasons only as "recorded", and the whole report passes through redactJson.
  */
 
-import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { codexFirstSwitchCheck } from '../checks/codex-first-switch';
@@ -23,8 +22,7 @@ import { CODEX_DOCTOR_STOP_POINTER, CODEX_SWEEP_STOP_POINTER, codexStopEvidenceF
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../codex-switch';
 import { lifecyclePhase } from '../lifecycle-read';
 import { redactJson } from '../redact';
-import { readUserVersion, SCHEMA_VERSION } from '../schema-version';
-import { openStoreConnection, readCodexStageLogFrom, readOnlySchemaRefusal, type CodexStageEvent } from '../store';
+import { openReadOnlyStore, readCodexStageLogFrom, type CodexStageEvent } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { CODEX_STAGE_PREREQUISITES, type CodexStagePrerequisite } from './codex-stage';
 
@@ -197,31 +195,8 @@ function preconditions(
   };
 }
 
-/** Opens the store read-only, or names why it cannot be read; never creates or migrates it. */
-function openReadOnly(dbPath: string): { db: DatabaseSync } | { ok: false; reason: string } {
-  // A read-only open of a missing file would fail; never create one.
-  if (!existsSync(dbPath)) return { ok: false, reason: 'no-store' };
-  let db: DatabaseSync;
-  try {
-    db = openStoreConnection(dbPath, true);
-  } catch {
-    // The SQLite error can carry the absolute path; the report names the refusal only.
-    return { ok: false, reason: 'store-unreadable' };
-  }
-  let reason: string | null;
-  try {
-    // A newer schema is a refusal here, where the migrating store would throw.
-    reason = readUserVersion(db) > SCHEMA_VERSION ? 'schema-newer' : readOnlySchemaRefusal(db);
-  } catch {
-    reason = 'store-unreadable';
-  }
-  if (reason === null) return { db };
-  db.close();
-  return { ok: false, reason };
-}
-
 export function buildCodexStageReport(dbPath: string, deps: CodexStageReportDeps): CodexStageReportResult {
-  const opened = openReadOnly(dbPath);
+  const opened = openReadOnlyStore(dbPath);
   if (!('db' in opened)) return opened;
   const { db } = opened;
   // One read transaction, so every row in the report comes from one snapshot.
