@@ -167,7 +167,6 @@ function failingNames(rows: CutoverReportRow[]): string[] {
 
 type Finalized = { ok: true; report: CutoverReport } | { ok: false; code: string };
 
-/** Reads the window rows and publishes the verdict in one transaction, only for the window measured before the doctor await. */
 function finalize(store: Store, measured: LifecycleRow, now: number, receiptRows: CutoverReportRow[], healthLogId: number | undefined): Finalized {
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;

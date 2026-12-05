@@ -550,7 +550,6 @@ export function commitCutover(
   });
 }
 
-/** S55 permits exactly one extension from the fixed +7d window to +14d, only of the window `measured` read. */
 export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRow, now: number): LifecycleResult {
   if (measured.state !== 'cutover') return { ok: false, code: `phase=${measured.state}`, row: measured };
   if (measured.extendedAt != null) return { ok: false, code: 'window-already-extended', row: measured };
