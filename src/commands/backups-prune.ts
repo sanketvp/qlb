@@ -7,7 +7,7 @@ function group({ name, kind, files, bytes }: BackupGroup) {
   return { name, kind, files: files.map((file) => file.name), bytes };
 }
 
-export function executeBackupsPrune(args: string[], ctx: CommandContext): number {
+export function executeBackupsPrune(args: string[], ctx: CommandContext, now: number = Date.now()): number {
   const dryRun = args.includes('--dry-run');
   const json = args.includes('--json');
   if (args.some((arg) => arg !== '--dry-run' && arg !== '--json')) {
@@ -15,7 +15,7 @@ export function executeBackupsPrune(args: string[], ctx: CommandContext): number
     return 2;
   }
 
-  const plan = planBackupPrune(ctx.config.dbPath);
+  const plan = planBackupPrune(ctx.config.dbPath, now);
   if (plan.state === 'refused') {
     if (json) ctx.stdout(JSON.stringify({ ok: false, code: plan.code, message: plan.message, dir: plan.dir }));
     else ctx.stderr(`qlb backups prune: refused: ${plan.code}: ${plan.message}`);

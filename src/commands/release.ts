@@ -14,8 +14,8 @@ export interface ReleaseCommandDeps {
   prune?: (dbPath: string, ctx: CommandContext) => void;
 }
 
-function pruneBackups(dbPath: string, ctx: CommandContext): void {
-  const plan = planBackupPrune(dbPath);
+export function pruneBackupsAfterInstall(dbPath: string, ctx: CommandContext, now: number = Date.now()): void {
+  const plan = planBackupPrune(dbPath, now);
   if (plan.state === 'refused') {
     ctx.stderr(`qlb release: installed, but backups were not pruned: ${plan.code}: ${plan.message}`);
     return;
@@ -96,7 +96,7 @@ export async function runReleaseCommand(
     throw err;
   }
   try {
-    (deps.prune ?? pruneBackups)(dbPath, ctx);
+    (deps.prune ?? pruneBackupsAfterInstall)(dbPath, ctx);
   } catch (error) {
     ctx.stderr(`qlb release: installed, but backups were not pruned: ${redactError(error, [])}`);
   }

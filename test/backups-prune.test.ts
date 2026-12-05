@@ -19,14 +19,14 @@ import { describe, it } from 'node:test';
 import { applyBackupPrune, planBackupPrune } from '../src/backups';
 import { backupsCheck } from '../src/checks/fs-backups';
 import { executeBackupsPrune } from '../src/commands/backups-prune';
-import { runReleaseCommand } from '../src/commands/release';
+import { pruneBackupsAfterInstall, runReleaseCommand } from '../src/commands/release';
 import { defaultConfig } from '../src/config';
 import { ReleaseIntegrityError } from '../src/release';
 import type { CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
 
 const DAY = 24 * 60 * 60 * 1000;
-const NOW = Date.now();
+const NOW = Date.now() + 400 * DAY;
 
 interface Fixture { root: string; dbPath: string; dir: string }
 
@@ -40,8 +40,8 @@ function fixture(withDb = true): Fixture {
   return { root, dbPath, dir };
 }
 
-function age(path: string, days: number): void {
-  const at = new Date(NOW - days * DAY);
+function age(path: string, days: number, now = NOW): void {
+  const at = new Date(now - days * DAY);
   utimesSync(path, at, at);
 }
 
@@ -54,6 +54,12 @@ function file(path: string, days: number, bytes = 16): string {
 
 function snapshot(dir: string, name: string, days: number): string {
   for (const suffix of ['', '-wal', '-shm']) file(join(dir, `${name}${suffix}`), days);
+  return name;
+}
+
+function snapshotBeforeToday(dir: string, name: string, days: number): string {
+  snapshot(dir, name, days);
+  for (const suffix of ['', '-wal', '-shm']) age(join(dir, `${name}${suffix}`), days, Date.now());
   return name;
 }
 
@@ -92,7 +98,7 @@ interface PruneJson {
 async function prune(fx: Fixture, ...args: string[]): Promise<{ code: number; json: PruneJson; err: string[] }> {
   const out: string[] = [];
   const err: string[] = [];
-  const code = await executeBackupsPrune([...args, '--json'], context(fx, out, err));
+  const code = await executeBackupsPrune([...args, '--json'], context(fx, out, err), NOW);
   return { code, json: JSON.parse(out.join('\n')) as PruneJson, err };
 }
 
@@ -147,6 +153,19 @@ describe('qlb backups prune', () => {
 
     assert.deepEqual(json.pruned.map((group) => group.name), [all[1]]);
     assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'lifecycle-baseline');
+  });
+
+  it('never lets an orphaned -wal/-shm pair stand in for the pre-cutover baseline', async () => {
+    const fx = fixture();
+    const baseline = snapshot(fx.dir, releaseName(0), 50);
+    for (const suffix of ['-wal', '-shm']) file(join(fx.dir, `${releaseName(1)}${suffix}`), 46);
+    Array.from({ length: 10 }, (_, i) => snapshot(fx.dir, releaseName(10 + i), 40 - i));
+    exec("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)", fx.dbPath, NOW - 45 * DAY);
+
+    const { json } = await prune(fx);
+
+    assert.equal(json.kept.find((group) => group.name === baseline)?.reason, 'lifecycle-baseline');
+    assert.deepEqual(json.pruned.map((group) => group.name), [releaseName(1)]);
   });
 
   it('never touches credential copies, journals, plists, archives or unknown names', async () => {
@@ -246,6 +265,7 @@ describe('qlb backups prune', () => {
   for (const [label, setup] of [
     ['missing', (fx: Fixture) => rmSync(fx.dbPath)],
     ['unreadable', (fx: Fixture) => { rmSync(fx.dbPath); writeFileSync(fx.dbPath, 'not a database at all, just bytes'.repeat(200)); }],
+    ['empty', (fx: Fixture) => { rmSync(fx.dbPath); writeFileSync(fx.dbPath, ''); }],
   ] as const) {
     it(`refuses and deletes nothing when qlb.db is ${label}`, async () => {
       const fx = fixture();
@@ -262,6 +282,30 @@ describe('qlb backups prune', () => {
       assert.deepEqual(names(fx.dir), before);
     });
   }
+
+  it('keeps every snapshot older than qlb.db, as after the database was lost and recreated', async () => {
+    const fx = fixture(false);
+    const all = Array.from({ length: 12 }, (_, i) => snapshotBeforeToday(fx.dir, releaseName(i), 51 - i));
+    openStore(fx.dbPath).close();
+
+    const { code, json } = await prune(fx);
+
+    assert.equal(code, 0);
+    assert.deepEqual(json.pruned, []);
+    assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'predates-db');
+  });
+
+  it('does not let orphaned -wal or -shm files take the newest slots from real snapshots', async () => {
+    const fx = fixture();
+    const real = [snapshot(fx.dir, releaseName(0), 60), snapshot(fx.dir, releaseName(1), 50)];
+    const orphans = Array.from({ length: 10 }, (_, i) => file(join(fx.dir, `${releaseName(10 + i)}-shm`), 40 - i));
+
+    const { json } = await prune(fx);
+
+    for (const name of real) assert.equal(json.kept.find((group) => group.name === name)?.reason, 'newest');
+    assert.equal(json.pruned.length, orphans.length);
+    for (const path of orphans) assert.equal(existsSync(path), false);
+  });
 
   it('does nothing when the backups directory does not exist', async () => {
     const fx = fixture();
@@ -294,6 +338,7 @@ describe('qlb release install prunes backups only after a successful install', (
 
     const code = await runReleaseCommand(['install', '--sha', 'prune-sha'], releaseContext(fx, out, err), {
       sourceDir: fx.root, install: installed, shaForSource: () => 'unused',
+      prune: (dbPath, ctx) => pruneBackupsAfterInstall(dbPath, ctx, NOW),
     });
 
     assert.equal(code, 0, err.join('\n'));
@@ -330,6 +375,23 @@ describe('qlb release install prunes backups only after a successful install', (
 
     assert.equal(code, 0);
     assert.match(err.join('\n'), /installed, but backups were not pruned: disk on fire/);
+  });
+
+  it('keeps every snapshot when the install itself recreated a lost qlb.db', async () => {
+    const fx = fixture(false);
+    Array.from({ length: 12 }, (_, i) => snapshotBeforeToday(fx.dir, releaseName(i), 51 - i));
+    const before = names(fx.dir);
+    const out: string[] = [];
+
+    const code = await runReleaseCommand(['install', '--sha', 'recreate-sha'], releaseContext(fx, out, []), {
+      sourceDir: fx.root,
+      install: async () => { openStore(fx.dbPath).close(); return installed(); },
+      shaForSource: () => 'unused',
+    });
+
+    assert.equal(code, 0);
+    for (const name of before) assert.equal(existsSync(join(fx.dir, name)), true, name);
+    assert.doesNotMatch(out.join('\n'), /pruned/);
   });
 
   it('still succeeds when pruning refuses', async () => {
