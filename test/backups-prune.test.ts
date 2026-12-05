@@ -155,6 +155,18 @@ describe('qlb backups prune', () => {
     assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'lifecycle-baseline');
   });
 
+  it('dates a snapshot by its main file, not by a -shm file that a later read touched', async () => {
+    const fx = fixture();
+    const all = Array.from({ length: 12 }, (_, i) => snapshot(fx.dir, releaseName(i), 50 - i));
+    exec("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)", fx.dbPath, NOW - 49.5 * DAY);
+    age(join(fx.dir, `${all[1]}-shm`), 0);
+
+    const { json } = await prune(fx);
+
+    assert.deepEqual(json.pruned.map((group) => group.name), [all[1]]);
+    assert.equal(json.kept.find((group) => group.name === all[0])?.reason, 'lifecycle-baseline');
+  });
+
   it('never lets an orphaned -wal/-shm pair stand in for the pre-cutover baseline', async () => {
     const fx = fixture();
     const baseline = snapshot(fx.dir, releaseName(0), 50);
