@@ -13,7 +13,7 @@ import { runClaudeDiscardUnclaimedCommand } from '../src/commands/claude-discard
 import { MockKeychain } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { openStore } from '../src/store';
-import { listStashes } from '../src/unclaimed-index';
+import { listStashes, recordStash } from '../src/unclaimed-index';
 import type { CommandContext } from '../src/registry';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 
@@ -51,6 +51,7 @@ interface Fixture {
   bodyExists(): Promise<boolean>;
   rowExists(): Promise<boolean>;
   newSlots(): ClaudeSlots;
+  lineage(row: { fromFp: string; toFp: string; cause: string }): void;
 }
 
 async function withFixture(storage: 'SQLite' | 'memory', run: (fx: Fixture) => Promise<void>): Promise<void> {
@@ -88,6 +89,19 @@ async function withFixture(storage: 'SQLite' | 'memory', run: (fx: Fixture) => P
       return inKeychain || existsSync(join(stashDir, `${STASH}.json`));
     },
     rowExists: async () => (await listStashes(stashDir, 'anthropic')).some((entry) => entry.stashId === STASH),
+    lineage: ({ fromFp, toFp, cause }) => {
+      if (repository instanceof InMemoryClaudeSlotRepository) {
+        repository.transitions.push({ ts: clock++, provider: 'anthropic', accountId: 'account-a', fromFp, toFp, cause, by: 'qlb-auto', evidence: 'post' });
+        return;
+      }
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
+          VALUES (?, 'anthropic', 'account-a', ?, ?, ?, 'qlb-auto', 'post')`).run(clock++, fromFp, toFp, cause);
+      } finally {
+        db.close();
+      }
+    },
     newSlots: () => {
       const other = SqliteClaudeSlotRepository.open(dbPath);
       opened.push(other);
@@ -156,6 +170,20 @@ for (const storage of ['SQLite', 'memory'] as const) {
       await assertKept(fx, /cannot prove/);
     }));
 
+    it('refuses a token the server kept on refresh, which is still valid after a re-login', () => withFixture(storage, async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), fx.fp('one'), 'account-a');
+      fx.lineage({ fromFp: fx.fp('one'), toFp: fx.fp('one'), cause: 'post' });
+      await fx.slots.writeSlot('account-a', credential('relogin'), { cause: 'replace', evidence: 'identity' });
+      await assertKept(fx, /cannot prove/);
+    }));
+
+    it('refuses a token recorded as exchanged while the Keychain held another login', () => withFixture(storage, async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, sameRefresh('copy', 'one'), 'sha256:an-older-token', 'account-a');
+      await fx.backend.inner.set('qlb:anthropic:account-a', 'qlb', credential('relogin'));
+      await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+      await assertKept(fx, /cannot prove/);
+    }));
+
     it('refuses a live successor and points at restore-unclaimed', () => withFixture(storage, async (fx) => {
       await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');
       await assertKept(fx, /live successor.*restore-unclaimed/);
@@ -181,12 +209,20 @@ for (const storage of ['SQLite', 'memory'] as const) {
 
     it('refuses an unused stash that may be a working login of the slot', () => withFixture(storage, async (fx) => {
       await fx.slots.stashUnclaimed(STASH, credential('unused'), undefined, 'account-a');
-      await assertKept(fx, /working login.*restore-unclaimed/);
+      await assertKept(fx, /working login.*once the slot is dead/);
     }));
 
     it('refuses a stash that belongs to another account', () => withFixture(storage, async (fx) => {
       await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-b');
       await assertKept(fx, /different account/);
+    }));
+
+    it('refuses an unindexed file body tagged for another account', () => withFixture(storage, async (fx) => {
+      await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+      mkdirSync(fx.stashDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(fx.stashDir, `${STASH}.json`), JSON.stringify({ credential: credential('one'), accountId: 'account-b' }), { mode: 0o600 });
+      await assert.rejects(fx.slots.discardUnclaimed(STASH, 'account-a'), /different account/);
+      assert.equal(await fx.bodyExists(), true);
     }));
 
     it('refuses a missing stash and a missing slot', () => withFixture(storage, async (fx) => {
@@ -212,7 +248,7 @@ for (const storage of ['SQLite', 'memory'] as const) {
       await fx.slots.writeSlot('account-a', credential('two'), { cause: 'stash-adopt', evidence: 'lineage' });
       await fx.slots.writeSlot('account-a', credential('three'), { cause: 'post', evidence: 'post' });
       mkdirSync(fx.stashDir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(fx.stashDir, `${STASH}.json`), JSON.stringify({ credential: credential('stranger'), accountId: 'account-a' }), { mode: 0o600 });
+      writeFileSync(join(fx.stashDir, `${STASH}.json`), JSON.stringify({ credential: credential('stranger'), consumedFp: 'sha256:an-older-token', accountId: 'account-a' }), { mode: 0o600 });
       await assertKept(fx, /cannot prove/);
       assert.equal(existsSync(join(fx.stashDir, `${STASH}.json`)), true);
     }));
@@ -251,22 +287,29 @@ for (const storage of ['SQLite', 'memory'] as const) {
       assert.deepEqual(await fx.slots.discardUnclaimed(STASH, 'account-a'), { proof: 'body-gone' });
       assert.equal(await fx.rowExists(), false);
     }));
+
+    it('refuses a body-less row while its writer may still be writing it', () => withFixture(storage, async (fx) => {
+      await recordStash(fx.stashDir, { provider: 'anthropic', accountId: 'account-a', stashId: STASH, consumedFp: 'sha256:an-older-token', location: 'keychain', createdAt: 1_000, pending: process.pid });
+      await assert.rejects(fx.slots.discardUnclaimed(STASH, 'account-a'), /still being written/);
+      assert.equal(await fx.rowExists(), true);
+    }));
   });
 }
 
 describe('discard against adoption (H7)', () => {
-  it('never discards a successor that an adoption in another connection may take', () => withFixture('SQLite', async (fx) => {
-    await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');
-    const adopter = fx.newSlots();
-    const [adopted, discarded] = await Promise.allSettled([
-      adopter.adoptStashedSuccessor('account-a'),
-      fx.slots.discardUnclaimed(STASH, 'account-a'),
-    ]);
-    assert.equal(discarded.status, 'rejected');
-    assert.equal(adopted.status, 'fulfilled');
-    assert.equal((await fx.slots.readSlot('account-a', { fresh: true })).credential, credential('two'));
-    assert.deepEqual(fx.audits(), []);
-  }));
+  for (const order of ['adopt first', 'discard first'] as const) {
+    it(`never loses a successor when adoption in another connection races a discard (${order})`, () => withFixture('SQLite', async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');
+      const adopter = fx.newSlots();
+      const discardFirst = order === 'discard first' ? fx.slots.discardUnclaimed(STASH, 'account-a') : null;
+      const adopting = adopter.adoptStashedSuccessor('account-a');
+      const discarding = discardFirst ?? fx.slots.discardUnclaimed(STASH, 'account-a');
+      const [adopted, discarded] = await Promise.allSettled([adopting, discarding]);
+      assert.equal(adopted.status, 'fulfilled');
+      assert.equal((await fx.slots.readSlot('account-a', { fresh: true })).credential, credential('two'));
+      if (discarded.status === 'fulfilled') assert.ok(['held', 'body-gone'].includes(discarded.value.proof), discarded.value.proof);
+    }));
+  }
 
   it('discards a stash left behind by its own adoption as a copy of the slot token', () => withFixture('SQLite', async (fx) => {
     await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');

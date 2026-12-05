@@ -31,7 +31,7 @@ export function outgoingRefusalCheck(
           AND NOT EXISTS (SELECT 1 FROM switch_log later WHERE later.provider = 'anthropic'
             AND later.from_account = refused.from_account AND later.outcome = 'ok' AND later.id > refused.id)
           AND NOT EXISTS (SELECT 1 FROM lineage_log WHERE provider = 'anthropic'
-            AND account_id = refused.from_account AND ts > refused.ts)
+            AND account_id = refused.from_account AND ts > refused.ts AND cause <> 'stash-discard')
         ORDER BY refused.from_account`).all(row.outcome, row.reason, `republish:${row.reason}`) as unknown as { accountId: string }[]).map(({ accountId }) => accountId);
       return stuck.length === 0
         ? { name, level: 'PASS', message: messages.pass }
