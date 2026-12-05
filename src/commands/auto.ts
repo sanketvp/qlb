@@ -2,16 +2,18 @@ import { chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, open
 import { dirname, join } from 'node:path';
 
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
+import { projectDrillFailover, type DrillFailover, type DrillFailoverForecast } from '../auto/anthropic';
 
 import {
   agentClock, agentObserver, autoAgentPlistPath, autoLockPath, bootoutAutoAgent, bootstrapAndObserve, describeAgent,
   launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
   type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
+import { readClaudeSlots, type ClaudeSlots } from '../cc-slots';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
-import { abortDrill, assertAdmitted, assertAdmittedInConnection, drillActive, markDrillBegan, phase, type LifecycleResult } from '../lifecycle';
+import { abortDrill, assertAdmitted, assertAdmittedInConnection, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
 import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openStore, type Store } from '../store';
@@ -270,10 +272,56 @@ async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommand
   return agent.state === 'ready' ? 0 : 1;
 }
 
-function refuse(ctx: CommandContext, name: string, json: boolean, code: string): number {
-  if (json) ctx.stdout(JSON.stringify({ ok: false, code }));
-  else ctx.stderr(`qlb auto ${name}: refused: ${code}`);
+/** A drill-begin refusal; a failover forecast refusal names the drill step and decision reason that failed. */
+type DrillRefusal = { code: string; step?: 'a' | 'b' | 'c'; reason?: string };
+
+function refusalText({ code, step, reason }: DrillRefusal): string {
+  return step === undefined ? code : `${code} (step ${step}: ${reason})`;
+}
+
+function refuse(ctx: CommandContext, name: string, json: boolean, refusal: string | DrillRefusal): number {
+  const detail = typeof refusal === 'string' ? { code: refusal } : refusal;
+  if (json) ctx.stdout(JSON.stringify({ ok: false, ...detail }));
+  else ctx.stderr(`qlb auto ${name}: refused: ${refusalText(detail)}`);
   return 3;
+}
+
+async function forecastDrillFailover(store: Store, now: number): Promise<DrillFailoverForecast> {
+  const db = (store as unknown as { db: Parameters<typeof readClaudeSlots>[0] }).db;
+  const slots = { listSlots: () => readClaudeSlots(db) } as ClaudeSlots;
+  return projectDrillFailover({ store, slots, now: () => now, models: anthropicModelScope(store) });
+}
+
+function forecastRefusal(forecast: Extract<DrillFailoverForecast, { ready: false }>): DrillRefusal {
+  return { code: 'drill-failover-not-ready', step: forecast.step, reason: forecast.reason };
+}
+
+/** drill-begin's read-only precheck. `--check` forecasts past a done drill, because a remeasure clears it. */
+async function drillPrecheck(
+  store: Store, now: number, check: boolean,
+): Promise<{ refusal: DrillRefusal } | { failover: DrillFailover; drillAlreadyDone: boolean }> {
+  const admission = assertAdmitted(store, 'auto:drill-begin');
+  if (!admission.ok) return { refusal: { code: admission.code ?? 'not-admitted' } };
+  if (drillActive(admission.row!)) return { refusal: { code: 'drill-already-begun' } };
+  const drillAlreadyDone = admission.row!.drillDoneAt != null;
+  if (drillAlreadyDone && !check) return { refusal: { code: 'drill-already-done' } };
+  const forecast = await forecastDrillFailover(store, now);
+  if (!forecast.ready) return { refusal: forecastRefusal(forecast) };
+  return { failover: forecast.failover, drillAlreadyDone };
+}
+
+async function drillBeginCheck(ctx: CommandContext, json: boolean, deps: AutoCommandDeps): Promise<number> {
+  const store = openStore(ctx.config.dbPath);
+  try {
+    const precheck = await drillPrecheck(store, agentClock(deps).now(), true);
+    if ('refusal' in precheck) return refuse(ctx, 'drill-begin', json, precheck.refusal);
+    const { failover, drillAlreadyDone } = precheck;
+    if (json) ctx.stdout(JSON.stringify({ ok: true, ...(drillAlreadyDone ? { drillAlreadyDone } : {}), failover }));
+    else ctx.stdout(`drill failover ready: ${failover.from} -> ${failover.to}; inject up to ${failover.injectionsMax}${drillAlreadyDone ? '; this window\'s drill is already done' : ''}`);
+    return 0;
+  } finally {
+    store.close();
+  }
 }
 
 /** A lease release that throws is recorded, not thrown: it must not skip the step after it. */
@@ -281,29 +329,37 @@ async function release(lease: CswapLockRelease, cleanupErrors: unknown[]): Promi
   try { await lease(); } catch (error) { cleanupErrors.push(error); }
 }
 
+type Marked = { ok: true; row: LifecycleRow; failover: DrillFailover } | { ok: false; refusal: DrillRefusal };
+
 async function stopAgentAndMark(
   ctx: CommandContext, store: Store, exec: LaunchctlExec, deps: AutoCommandDeps, clock: AgentClock, cleanupErrors: unknown[],
-): Promise<LifecycleResult> {
+): Promise<Marked> {
   const bootout = bootoutAutoAgent(exec);
-  if (!bootout.ok) return { ok: false, code: bootout.code };
+  if (!bootout.ok) return { ok: false, refusal: { code: bootout.code } };
   const lockPath = autoLockPath(ctx.home);
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const lease = await waitForAutoLock(lockPath, clock.monotonicNow() + AUTO_LOCK_WAIT_MS, deps.acquireFlock, clock);
-  if (lease === null) return { ok: false, code: 'auto-lock-still-held' };
+  if (lease === null) return { ok: false, refusal: { code: 'auto-lock-still-held' } };
   try {
-    if (probeAutoService(exec, process.getuid?.()).state !== 'unloaded') return { ok: false, code: 'agent-still-loaded' };
-    return markDrillBegan(store, clock.now());
+    if (probeAutoService(exec, process.getuid?.()).state !== 'unloaded') return { ok: false, refusal: { code: 'agent-still-loaded' } };
+    // The agent may have switched before it stopped, so forecast again on the state it left.
+    const forecast = await forecastDrillFailover(store, clock.now());
+    if (!forecast.ready) return { ok: false, refusal: forecastRefusal(forecast) };
+    const marked = markDrillBegan(store, clock.now());
+    if (!marked.ok) return { ok: false, refusal: { code: marked.code ?? 'not-admitted' } };
+    return { ok: true, row: marked.row!, failover: forecast.failover };
   } finally {
     await release(lease, cleanupErrors);
   }
 }
 
 async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommandDeps): Promise<number> {
-  if (args.length > 1 || (args.length === 1 && args[0] !== '--json')) {
-    ctx.stderr('usage: qlb auto drill-begin [--json]');
+  if (args.some((arg) => arg !== '--json' && arg !== '--check') || new Set(args).size !== args.length) {
+    ctx.stderr('usage: qlb auto drill-begin [--check] [--json]');
     return 2;
   }
-  const json = args[0] === '--json';
+  const json = args.includes('--json');
+  if (args.includes('--check')) return drillBeginCheck(ctx, json, deps);
   const exec = launchctlExec(ctx.env, deps.exec);
   if (!exec) return refuse(ctx, 'drill-begin', json, 'exec-seam-required');
   const drillLock = await tryAcquireDrillLock(ctx.home, deps.acquireFlock);
@@ -311,26 +367,24 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   try {
     const store = openStore(ctx.config.dbPath);
     try {
-      const admission = assertAdmitted(store, 'auto:drill-begin');
-      if (!admission.ok) return refuse(ctx, 'drill-begin', json, admission.code ?? 'not-admitted');
-      if (drillActive(admission.row!)) return refuse(ctx, 'drill-begin', json, 'drill-already-begun');
-      if (admission.row!.drillDoneAt != null) return refuse(ctx, 'drill-begin', json, 'drill-already-done');
-
       const clock = agentClock(deps);
+      const precheck = await drillPrecheck(store, clock.now(), false);
+      if ('refusal' in precheck) return refuse(ctx, 'drill-begin', json, precheck.refusal);
+
       const bootoutAt = clock.monotonicNow();
       const cleanupErrors: unknown[] = [];
-      let marked: LifecycleResult | { thrown: unknown };
+      let marked: Marked | { thrown: unknown };
       try {
         marked = await stopAgentAndMark(ctx, store, exec, deps, clock, cleanupErrors);
       } catch (error) {
         marked = { thrown: error };
       }
       if ('ok' in marked && marked.ok) {
-        ctx.stdout(json ? JSON.stringify(marked.row) : 'auto drill began');
+        ctx.stdout(json ? JSON.stringify({ ...marked.row, failover: marked.failover }) : 'auto drill began');
         for (const error of cleanupErrors) ctx.stderr(`qlb auto drill-begin: warning: ${redactError(error, ctx.knownSecrets())}`);
         return 0;
       }
-      const failure: DrillBeginFailure = 'thrown' in marked ? { error: marked.thrown } : { code: marked.code ?? 'not-admitted' };
+      const failure: DrillBeginFailure = 'thrown' in marked ? { error: marked.thrown } : marked.refusal;
       try {
         const settled = await waitForAutoLock(autoLockPath(ctx.home), bootoutAt + AUTO_LOCK_SETTLE_MS, deps.acquireFlock, clock);
         if (settled !== null) await release(settled, cleanupErrors);
@@ -347,7 +401,7 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   }
 }
 
-type DrillBeginFailure = { code: string } | { error: unknown };
+type DrillBeginFailure = DrillRefusal | { error: unknown };
 
 /**
  * Recovery runs only when this begin did not mark the drill, so an active drill belongs to another drill command that
@@ -374,6 +428,7 @@ function reportDrillBeginRecovery(
   const cause: { refusal: string } | { error: string } = 'code' in failure
     ? { refusal: failure.code }
     : { error: redactError(failure.error, ctx.knownSecrets()) };
+  const forecast = 'code' in failure && failure.step !== undefined ? { step: failure.step, reason: failure.reason } : {};
   const cleanupErrors = cleanup.map((error) => redactError(error, ctx.knownSecrets()));
   let code: string;
   if (skipped !== null) code = skipped;
@@ -381,9 +436,9 @@ function reportDrillBeginRecovery(
   else code = 'refusal' in cause ? cause.refusal : 'drill-begin-failed';
   const cleanRefusal = 'refusal' in cause && code === cause.refusal;
   if (json) {
-    ctx.stdout(JSON.stringify({ ok: false, code, ...(cleanRefusal ? {} : cause), agent, ...(cleanupErrors.length === 0 ? {} : { cleanupErrors }) }));
+    ctx.stdout(JSON.stringify({ ok: false, code, ...(cleanRefusal ? {} : cause), ...forecast, agent, ...(cleanupErrors.length === 0 ? {} : { cleanupErrors }) }));
   } else {
-    const what = 'refusal' in cause ? `refused: ${cause.refusal}` : `${skipped === null ? code : 'error'}: ${cause.error}`;
+    const what = 'error' in cause ? `${skipped === null ? code : 'error'}: ${cause.error}` : `refused: ${refusalText(failure as DrillRefusal)}`;
     const skip = skipped === null ? '' : `${skipped}; not bootstrapping; `;
     const failed = cleanupErrors.length === 0 ? '' : `; cleanup failed: ${cleanupErrors.join('; ')}`;
     ctx.stderr(`qlb auto drill-begin: ${skip}${what}; ${describeAgent(agent)}${failed}`);
@@ -519,7 +574,7 @@ export async function runAutoCommand(
 
   const options = parse(args);
   if (!options || (inject !== null && ((inject.kind !== 'usage-5xx' && inject.kind !== 'breaker-rows') || !options.once || options.dryRun))) {
-    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]');
+    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--check] [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]');
     return 2;
   }
 

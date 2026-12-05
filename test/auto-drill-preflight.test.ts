@@ -179,6 +179,11 @@ function withStore<T>(f: Fixture, fn: (store: Store) => T): T {
   try { return fn(store); } finally { store.close(); }
 }
 
+async function withStoreAsync<T>(f: Fixture, fn: (store: Store) => Promise<T>): Promise<T> {
+  const store = f.store();
+  try { return await fn(store); } finally { store.close(); }
+}
+
 function drillBeganAt(f: Fixture): number | null {
   return withStore(f, (store) => phase(store).drillBeganAt ?? null);
 }
@@ -228,7 +233,7 @@ describe('qlb auto drill-begin failover preflight (T2c)', () => {
       const checked = await check(f);
       assert.equal(checked.code, 0, JSON.stringify(checked.json));
       assert.deepEqual(checked.json, { ok: true, failover: { from: 'a0', to: 'c2', injectionsMax: 4 } });
-      await withStore(f, async (store) => {
+      await withStoreAsync(f, async (store) => {
         const results = [];
         for (let i = 0; i < 4; i += 1) results.push(await injectedTick(f, store, WALL0 + i * MINUTE));
         assert.deepEqual(results.slice(0, 3), Array(3).fill({ kind: 'stay', reason: 'unknown' }));
@@ -324,7 +329,7 @@ describe('qlb auto drill-begin failover preflight (T2c)', () => {
     } finally { ready.cleanup(); }
     const afterFailover = fixture();
     try {
-      await withStore(afterFailover, async (store) => {
+      await withStoreAsync(afterFailover, async (store) => {
         for (let i = 0; i < 3; i += 1) await injectedTick(afterFailover, store, WALL0 + i * SECOND);
         store.setActiveLogin('anthropic', 'c1', 'fixture', WALL0 + 3 * SECOND);
         const drill = anthropicBreakerRowsDrill({ store, slots: afterFailover.slots(store), now: () => WALL0 + 4 * SECOND, models: ['all'], drillAdmittedUnder: null });

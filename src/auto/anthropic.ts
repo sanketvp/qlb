@@ -25,7 +25,7 @@ import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
 import { ClaudeSlots, claudeSpendHold } from '../cc-slots';
 import { decideAutoswitch, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
-import { switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
+import { switchClaude, targetOauthAccount, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { admitBreakerRowsWrite } from '../lifecycle';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
 import { redactSecrets } from '../redact';
@@ -446,6 +446,67 @@ export interface AnthropicTickResult {
 
 export type BreakerRowsDrillResult = AnthropicTickResult & { drillChanged?: true };
 
+/** The decision of the last of `unhealthyTicks` injected ticks in a row, persisting nothing. */
+function lastInjectedDecision(input: AutoswitchInput, extraBreakerRows: AutoswitchInput['breakerRows'] = []): AutoswitchDecision {
+  return decideAutoswitch({
+    ...input,
+    activeUsageUnknown: true,
+    unhealthyTicks: (input.settings?.unhealthyTicks ?? 3) - 1,
+    breakerRows: [...(input.breakerRows ?? []), ...extraBreakerRows],
+  });
+}
+
+/** The breaker drill's decision: three seeded automatic failovers count only in this projection. */
+function breakerDrillDecision(input: AutoswitchInput): AutoswitchDecision {
+  return lastInjectedDecision(input, [1, 2, 3].map((offset) => ({
+    ts: input.nowMs - offset, trigger: 'failover', outcome: 'ok', automatic: true, injected: false,
+  })));
+}
+
+/** Peer readings count for 300 s; the drill's first steps must still see them 120 s after the forecast. */
+const DRILL_FORECAST_MARGIN_MS = 120_000;
+
+export type DrillFailover = { from: string; to: string; injectionsMax: number };
+
+export type DrillFailoverForecast =
+  | { ready: true; failover: DrillFailover }
+  | { ready: false; step: 'a' | 'b' | 'c'; reason: string };
+
+function decisionReason(decision: AutoswitchDecision): string {
+  return decision.kind === 'parked' ? 'parked' : decision.reason;
+}
+
+/**
+ * Forecast the fire drill's three switch steps on the stored state, with the agent's own decision code: (a) the
+ * injected failover, (b) the switch back to the active account, (c) the breaker drill. Each must hold now and
+ * `DRILL_FORECAST_MARGIN_MS` later. Expired logins are the ones the last live tick recorded, as `qlb auto --dry-run`
+ * reads them, so no credential is read. Persists nothing.
+ */
+export async function projectDrillFailover(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'models'>): Promise<DrillFailoverForecast> {
+  const slots = deps.slots.listSlots();
+  const from = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
+  const rollback = slots.find((slot) => slot.accountId === from);
+  if (from === null || rollback === undefined || rollback.dead || rollback.archivedAt != null || targetOauthAccount(rollback.configJson, from) === null) {
+    return { ready: false, step: 'b', reason: 'rollback-target-unusable' };
+  }
+  const expired = new Set((await expiredInactiveLogins({ ...deps, recordedLoginExpiry: true })).map((login) => login.accountId));
+  const nowMs = deps.now();
+  const instants = [nowMs, nowMs + DRILL_FORECAST_MARGIN_MS];
+  let to: string | null = null;
+  for (const at of instants) {
+    const failover = lastInjectedDecision(decisionInput({ ...deps, now: () => at }, expired, 'http-500'));
+    if (failover.kind !== 'switch' || failover.reason !== 'failover') return { ready: false, step: 'a', reason: decisionReason(failover) };
+    const target = slots.find((slot) => slot.accountId === failover.targetId);
+    if (targetOauthAccount(target?.configJson, failover.targetId) === null) return { ready: false, step: 'a', reason: 'target-invalid' };
+    to ??= failover.targetId;
+  }
+  for (const at of instants) {
+    const breaker = breakerDrillDecision(decisionInput({ ...deps, now: () => at }));
+    if (breaker.kind !== 'stay' || breaker.reason !== 'breaker') return { ready: false, step: 'c', reason: decisionReason(breaker) };
+  }
+  return { ready: true, failover: { from, to: to!, injectionsMax: deps.store.getAutoswitchSettings().unhealthyTicks } };
+}
+
 /**
  * A credential-free breaker drill: its rows affect this decision only. `drillAdmittedUnder` is the drill attempt the
  * run was admitted under (null outside a drill); when it changed before the write, nothing is written.
@@ -455,17 +516,7 @@ export function anthropicBreakerRowsDrill(
 ): BreakerRowsDrillResult {
   const input = decisionInput(deps);
   const activeAccountId = input.activeAccountId;
-  const seedRows = [1, 2, 3].map((offset) => ({
-    ts: input.nowMs - offset, trigger: 'failover', outcome: 'ok', automatic: true, injected: false,
-  }));
-  const decision = decideAutoswitch({
-    ...input,
-    // Project one final unknown reading without persisting an unhealthy tick.
-    activeUsageUnknown: true,
-    unhealthyTicks: (input.settings?.unhealthyTicks ?? 3) - 1,
-    // The durable seed rows remain injected; only this dry projection counts them.
-    breakerRows: [...(input.breakerRows ?? []), ...seedRows],
-  });
+  const decision = breakerDrillDecision(input);
   if (decision.kind !== 'stay' || decision.reason !== 'breaker' || activeAccountId === null || decision.suspendedUntilMs === undefined) {
     return { decision };
   }
@@ -516,14 +567,25 @@ async function expiredInactiveLogins(deps: Pick<AnthropicTickDeps, 'store' | 'sl
   return expired;
 }
 
-function decisionInput(deps: AnthropicTickDeps, excluded: ReadonlySet<string> = new Set()): AutoswitchInput {
+/** `activeStatus` projects a poll result the active account has not recorded yet, as an injected tick records it. */
+function decisionInput(deps: AnthropicTickDeps, excluded: ReadonlySet<string> = new Set(), activeStatus?: string): AutoswitchInput {
   const nowMs = deps.now();
   const nowS = Math.floor(nowMs / 1000);
   const settings = deps.store.getAutoswitchSettings();
   const activeAccountId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
   const include = autoBucketIncludes(deps.models ?? []);
   const slots = deps.slots.listSlots();
-  const polls = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
+  const stored = pollingState(slots, deps.store.listUsagePolls(PROVIDER));
+  const polls = activeStatus === undefined || activeAccountId === null ? stored : {
+    ...stored,
+    [activeAccountId]: {
+      ...(stored[activeAccountId] ?? {
+        accountId: activeAccountId, lastFetchAt: null, nextDueAt: null, pollIntervalS: null, consecutiveFailures: 0,
+        backoffUntil: null, last429At: null, heldUntil: null,
+      }),
+      lastAttemptAt: nowS, lastStatus: activeStatus,
+    },
+  };
   const activeSlot = slots.find((slot) => slot.accountId === activeAccountId);
   const activeHeld = activeSlot !== undefined && spendHeld(deps.store, activeSlot);
   const healthTickAt = configNumber(deps.store, `${AUTO_PREFIX}healthTickAt`);
