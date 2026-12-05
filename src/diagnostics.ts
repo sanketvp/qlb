@@ -74,7 +74,7 @@ import type { CswapProcess } from './cswap-processes';
 import { claudeActiveCheck } from './checks/claude-active';
 import { claudeLoginExpiryCheck } from './checks/claude-login-expiry';
 import { claudeOauthClientCheck } from './checks/claude-oauth-client';
-import { claudeSlotsCheck, deadClaudeSlots } from './checks/claude-slots';
+import { claudeSlotHeads, claudeSlotsCheck, deadClaudeSlots } from './checks/claude-slots';
 import { claudeSwitchJournalCheck } from './checks/claude-switch-journal';
 import { journalInProgressCheck } from './checks/journal-in-progress';
 import { journalOrphanedCheck } from './checks/journal-orphaned';
@@ -936,12 +936,17 @@ export async function doctorQlb(
   checks.push(await journalInProgressCheck(config.dbPath, phase));
   checks.push(journalOrphanedCheck(config.dbPath, phase));
   let deadSlots: ReturnType<typeof deadClaudeSlots> = [];
-  try { deadSlots = deadClaudeSlots(config.dbPath); } catch { /* claude:slots reports the same failed read */ }
+  let slotHeads: Map<string, string | null> | null = null;
+  try {
+    deadSlots = deadClaudeSlots(config.dbPath);
+    slotHeads = claudeSlotHeads(config.dbPath);
+  } catch {}
   checks.push(await claudeUnclaimedCheck(
     options.claudeUnclaimedStashDir ?? stashRootFor(qlbHomeDir()),
     phase,
     options.now?.() ?? Date.now(),
     new Map(deadSlots.map((slot) => [slot.accountId, slot.fingerprint])),
+    slotHeads,
   ));
   checks.push(claudeUnpersistedTokenCheck(config.dbPath, phase));
   checks.push(claudeRefreshHoldCheck(config.dbPath, phase));

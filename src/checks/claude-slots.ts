@@ -36,6 +36,17 @@ export function deadClaudeSlots(dbPath: string): DeadClaudeSlot[] {
   }
 }
 
+export function claudeSlotHeads(dbPath: string): Map<string, string | null> {
+  const db = openStoreConnection(dbPath, true);
+  try {
+    const rows = db.prepare('SELECT account_id AS accountId, fingerprint FROM claude_slots WHERE archived_at IS NULL')
+      .all() as unknown as Array<{ accountId: string; fingerprint: string | null }>;
+    return new Map(rows.map(({ accountId, fingerprint }) => [accountId, fingerprint]));
+  } finally {
+    db.close();
+  }
+}
+
 export function claudeSlotsCheck(dbPath: string, phase: string): HealthCheck {
   return guardCheck('claude:slots', () => {
     if (phase === 'unknown') {

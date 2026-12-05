@@ -381,6 +381,32 @@ describe('claude:unclaimed doctor check', () => {
     });
   });
 
+  it('names restore for a live successor and discard for any other old stash once slot heads are known (H7)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-heads-'));
+    const old = NOW - 31 * 24 * 60 * 60 * 1_000;
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId: 'a-successor', consumedFp: 'head-1', location: 'keychain', createdAt: old });
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId: 'b-spent', consumedFp: 'older-1', location: 'keychain', createdAt: old });
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-2', stashId: 'c-tagged', consumedFp: '', location: 'file', createdAt: old });
+    await recordStash(root, { provider: 'anthropic', accountId: null, stashId: 'd-legacy', consumedFp: 'head-1', location: 'file', createdAt: old });
+    const heads = new Map([['slot-1', 'head-1'], ['slot-2', 'head-2']]);
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map(), heads), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: '4 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed a-successor slot-1; '
+        + 'qlb claude discard-unclaimed b-spent slot-1; qlb claude discard-unclaimed c-tagged slot-2; qlb claude restore-unclaimed d-legacy <slot>',
+    });
+  });
+
+  it('keeps naming restore for a dead slot stash when slot heads are known (H7)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-heads-dead-'));
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId, consumedFp: '', location: 'keychain', createdAt: NOW - 31 * 24 * 60 * 60 * 1_000 });
+    const restore = `qlb claude restore-unclaimed ${stashId} slot-1`;
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map([['slot-1', 'dead-head']]), new Map([['slot-1', 'dead-head']])), {
+      name: 'claude:unclaimed', level: 'WARN',
+      message: `1 unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restore}; `
+        + `1 unclaimed Claude stash(es) older than 30 days: ${restore}`,
+    });
+  });
+
   it('PASSes when no stashes exist', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-none-'));
     assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW), {
@@ -563,6 +589,20 @@ describe('claude:unpersisted-token doctor check', () => {
     recordUsage(dbPath, 'active', 'consume-consume-gate-unpersisted', Math.floor(NOW / 1000));
     insertLineage(dbPath, 'active', NOW + 1);
     assert.equal(claudeUnpersistedTokenCheck(dbPath, 'cutover').level, 'PASS');
+  });
+
+  it('claude:unpersisted-token is not cleared by a later stash discard record (H7)', () => {
+    const dbPath = fixture();
+    insertSlot(dbPath, 'active');
+    recordUsage(dbPath, 'active', 'consume-consume-gate-unpersisted', Math.floor(NOW / 1000));
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by)
+        VALUES (?, 'anthropic', 'active', 'discarded', 'discarded', 'stash-discard', 'qlb-cli')`).run(NOW + 1);
+    } finally {
+      db.close();
+    }
+    assert.equal(claudeUnpersistedTokenCheck(dbPath, 'cutover').level, 'FAIL');
   });
 
   it('claude:unpersisted-token retains poll evidence after a later successful poll', () => {

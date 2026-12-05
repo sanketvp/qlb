@@ -22,6 +22,9 @@ import { newerSchemaMessage, readUserVersion, SCHEMA_VERSION } from './schema-ve
 import { assertCodexUsageDiagnosticAttempt, type CodexUsageDiagnosticAttempt } from './codex-usage-diagnostic-shared';
 export { SCHEMA_VERSION };
 
+/** The first lineage_log id written by a build that marks a Keychain-ahead row head (H7). */
+export const LINEAGE_MARKS_SINCE_KEY = 'lineage.keychainAheadMarksSince';
+
 export const DEFAULT_DB_PATH = config.dbPath;
 
 export interface AccountRow {
@@ -2069,6 +2072,8 @@ export class Store {
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       }
       this.scrubReloginEvents();
+      this.db.prepare(`INSERT OR IGNORE INTO config (key, value)
+        SELECT ?, CAST(COALESCE(MAX(id), 0) + 1 AS TEXT) FROM lineage_log`).run(LINEAGE_MARKS_SINCE_KEY);
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* preserve original error */ }
