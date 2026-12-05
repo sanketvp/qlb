@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { parseArgs, prepareCommandArgv } from '../src/app';
 import { runUsageProbe } from '../src/commands/usage-probe';
 import { listCheckNames } from '../src/diagnostics';
+import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { discoverCommands, resolveCommand } from '../src/registry';
 import { openStore } from '../src/store';
@@ -18,12 +19,17 @@ import {
   ROLLBACK_SCENARIOS,
   createDrillFixture,
   cutOver,
+  dropQlbRestoreSources,
   gate,
+  nativeGrant,
+  refusal,
   stageAndRehearse,
   statusJson,
   type DrillFixture,
   type DrillProvider,
+  type OAuthProvider,
   type RollbackScenario,
+  writeAuthEntry,
 } from '../test-support/pi-rollback-scenarios';
 
 const RUNBOOK = join(__dirname, '..', '..', 'docs', 'PI-PROVIDERS-CUTOVER-RUNBOOK.md');
@@ -268,6 +274,25 @@ const owned: Build = async (fx, provider) => {
   await cutOver(fx, provider);
   return statusJson(fx.migration(provider));
 };
+const qlbItemPresent = (provider: DrillProvider): boolean => {
+  try {
+    platformKeychain.getSync(qlbKeychainService(provider, 'default'), QLB_KEYCHAIN_ACCOUNT);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const rolledBack = (relogin: boolean): Build => async (fx, provider) => {
+  await cutOver(fx, provider);
+  if (relogin) writeAuthEntry(fx, provider as OAuthProvider, nativeGrant(provider as OAuthProvider, 'relogin'));
+  fx.migration(provider).rollback();
+  assert.equal(qlbItemPresent(provider), relogin, `${provider}: the QLB item is kept only after a newer native login`);
+  return statusJson(fx.migration(provider));
+};
+const restagedAfterRelogin: Build = async (fx, provider) => {
+  await rolledBack(true)(fx, provider);
+  return staged(fx, provider);
+};
 interface StatusCheck {
   heading: string;
   cases: Array<{ provider: DrillProvider; build: Build; pass: boolean; name: string }>;
@@ -284,6 +309,7 @@ const STATUS_CHECKS: StatusCheck[] = [
     heading: 'Pre-flight checks',
     cases: [
       ...each(native, true, 'fresh NATIVE'),
+      ...each(rolledBack(true), true, 'rolled back after a re-login', ['xai', 'kimi-coding']),
       ...branch('post-commit-single-grant', true),
       ...branch('post-commit-openrouter', true),
       ...branch('pre-commit', true),
@@ -292,7 +318,15 @@ const STATUS_CHECKS: StatusCheck[] = [
       ...branch('refusal', false),
     ],
   },
-  { heading: 'Step 3: Stage', cases: [...each(staged, true, 'MIRRORED'), ...each(native, false, 'NATIVE'), ...each(validated, false, 'VALIDATED')] },
+  {
+    heading: 'Destination Keychain item',
+    cases: [
+      ...each(rolledBack(true), true, 'item kept after a re-login', ['xai', 'kimi-coding']),
+      ...each(rolledBack(false), false, 'item deleted by a plain rollback', ['xai', 'kimi-coding']),
+      ...each(native, false, 'never staged'),
+    ],
+  },
+  { heading: 'Step 3: Stage', cases: [...each(staged, true, 'MIRRORED'), ...each(restagedAfterRelogin, true, 'restaged over a kept item', ['xai', 'kimi-coding']), ...each(native, false, 'NATIVE'), ...each(validated, false, 'VALIDATED')] },
   { heading: 'Step 4: Rehearse', cases: [...each(validated, true, 'VALIDATED'), ...each(staged, false, 'MIRRORED')] },
   { heading: 'Step 5: Commit', cases: [...each(owned, true, 'QLB_OWNED'), ...each(validated, false, 'VALIDATED')] },
   {
@@ -303,7 +337,10 @@ const STATUS_CHECKS: StatusCheck[] = [
     heading: 'End state: openrouter after commit',
     cases: [...branch('post-commit-openrouter', true), ...each(owned, false, 'QLB_OWNED', ['openrouter']), ...each(validated, false, 'staged VALIDATED', ['openrouter'])],
   },
-  { heading: 'End state: before commit', cases: [...branch('pre-commit', true), ...each(validated, false, 'VALIDATED'), ...each(owned, false, 'QLB_OWNED')] },
+  {
+    heading: 'End state: before commit',
+    cases: [...branch('pre-commit', true), ...each(native, true, 'stopped before stage'), ...each(staged, false, 'MIRRORED'), ...each(validated, false, 'VALIDATED'), ...each(owned, false, 'QLB_OWNED')],
+  },
 ];
 
 function doctorReport(overrides: Record<string, string>, extra: Array<{ name: string; level: string }> = []): Record<string, unknown> {
@@ -368,7 +405,7 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
 
   it('the S30 line reaches token-call-refused (exit 3) with empty stdout for every provider', () => {
     const lines = shLines(text).filter((line) => /\bqlb gate\b/.test(line));
-    assert.deepEqual(lines, ['QLB_PI_TOKEN_CALL=1 qlb gate "$p" --json >"$o" 2>"$e"; echo "exit $?"']);
+    assert.deepEqual(lines, ['QLB_PI_TOKEN_CALL=1 qlb gate "$p" --json </dev/null >"$o" 2>"$e"; echo "exit $?"']);
     const home = cliHome();
     try {
       for (const provider of DRILL_PROVIDERS) {
@@ -438,14 +475,46 @@ describe('Pi providers cutover runbook (TB-A3)', () => {
       });
     }
 
-    it('the refusal record prints the journaled intent and rollback decision', async () => {
+    it('the refusal record prints the journaled intent, and the rollback decision when one was made', async () => {
       const [scenario] = ROLLBACK_SCENARIOS.filter((s) => s.branch === 'refusal');
-      const status = await scenario!.run(fx);
       const filters = statusFilters(section('A rollback refusal'), { p: scenario!.provider });
       assert.equal(filters.length, 1);
-      const printed = JSON.parse(jq(filters[0]!, status).stdout) as Record<string, unknown>;
-      assert.equal(printed.intent, 'rollback');
-      assert.ok(printed.rollbackDecision);
+      const record = (status: Record<string, unknown>) => JSON.parse(jq(filters[0]!, status).stdout) as Record<string, unknown>;
+      const missing = record(await scenario!.run(fx));
+      assert.equal(missing.intent, 'rollback');
+      assert.ok(missing.rollbackDecision);
+
+      fx.close();
+      fx = createDrillFixture();
+      await cutOver(fx, 'xai');
+      dropQlbRestoreSources(fx, 'xai');
+      assert.match(refusal(() => fx.migration('xai').rollback()).message, /^no-restore-source: /);
+      const noSource = record(statusJson(fx.migration('xai')));
+      assert.equal(noSource.intent, 'rollback');
+      assert.equal(noSource.rollbackDecision, null);
+    });
+
+    it('the evidence-gap count reads only this provider\'s lines after T1', () => {
+      const lines = shLines(section('Step 6: Smoke')).filter((line) => line.startsWith('awk '));
+      assert.equal(lines.length, 1);
+      const home = mkdtempSync(join(tmpdir(), 'qlb-pi-runbook-gap-'));
+      try {
+        mkdirSync(join(home, '.qlb'));
+        writeFileSync(join(home, '.qlb', 'auto.log'), [
+          'pi:evidence-gap provider=xai at=1000',
+          'pi:evidence-gap provider=kimi-coding at=3000',
+          'pi:evidence-gap provider=xai at=3000',
+          'pi:evidence-gap provider=xai at=4000',
+          'other line provider=xai at=5000',
+        ].join('\n') + '\n');
+        const count = (p: string, t1: string) => spawnSync('bash', ['-c', lines[0]!], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, p, T1: t1 } }).stdout.trim();
+        assert.equal(count('xai', '2000'), '2');
+        assert.equal(count('xai', '4000'), '0');
+        assert.equal(count('kimi-coding', '2000'), '1');
+        assert.equal(count('openrouter', '0'), '0');
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
     });
 
     it('the smoke query sees the gate\'s lastServedAt advance past T1', async () => {
