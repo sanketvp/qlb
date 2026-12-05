@@ -98,10 +98,11 @@ function seed(root: string, input: Case['input']): { dbPath: string; keychain: C
   const db = new DatabaseSync(dbPath);
   try {
     db.prepare('UPDATE codex_slots SET prev_fingerprint = ?, archived_at = ? WHERE account_id = ?').run(fingerprintOf(9), input.row ? null : 2, SLOT);
-    // The model's `spent := [4, 6]`: 4 has a held send, 6 a recorded edge that leaves it.
+    // The model's `spent := [4, 6]`: 4 has a held send, 6 a lineage row. The row's other end is 2, which is
+    // never a live login, so 9 stays proven only by `prev_fingerprint`.
     db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(`codex.spend.${SLOT}.${fingerprintOf(4)}`, '1');
     db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
-      VALUES (1, 'openai-codex', ?, ?, ?, 'post', 'qlb-cli', 'post')`).run(SLOT, fingerprintOf(6), fingerprintOf(9));
+      VALUES (1, 'openai-codex', ?, ?, ?, 'post', 'qlb-cli', 'post')`).run(SLOT, fingerprintOf(6), fingerprintOf(2));
   } finally { db.close(); }
   keychain.place(SERVICE, itemBytes(input.item));
   keychain.place(`${SERVICE}:prev`, PREVIOUS);
