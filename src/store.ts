@@ -2992,8 +2992,8 @@ export class Store {
         this.setOrDeleteConfig('auto.anthropic.leftHeadroom', input.decision.leftHeadroom);
         this.setOrDeleteConfig('auto.anthropic.leftRecoveryAt', input.decision.leftRecoveryAt);
         this.setOrDeleteConfig('auto.anthropic.leftTrigger', input.decision.leftTrigger);
-        this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
       }
+      this.setOrDeleteConfig(CLAUDE_WIPED_EPISODE_KEY, null);
       const switchId = this.recordSwitch({
         ts: input.now,
         provider: 'anthropic',

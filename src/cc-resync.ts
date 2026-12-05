@@ -631,12 +631,16 @@ export async function refreshActiveLogin(
         const shared = mergeLive ? sharedCredentialFields(live) : null;
         return shared ? mergeSharedCredentialFields(working, shared) : working;
       };
+      const endWipedEpisode = (): void => {
+        try { deps.store.recordClaudeWipeEpisode({ accountId: input.accountId, wiped: false, ts: deps.now() }); } catch {}
+      };
       const restore = async (): Promise<RefreshOutcome> => {
         try {
           await configLock(async () => {
             if (await readLiveClaudeCredentials(liveOptions) !== live) throw new Error('Claude login changed before it was restored');
             await writeLiveClaudeCredentials(liveTarget(backup.credential, true), liveOptions, heldLocks);
           });
+          endWipedEpisode();
           return finish({ outcome: 'restored', working: backup.credential });
         } catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
       };
@@ -752,6 +756,7 @@ export async function refreshActiveLogin(
             } catch { warn(deps, 'Claude refresh successor live write failed'); }
           });
         } catch {}
+        if (liveWritten) endWipedEpisode();
         if (!spentUnchanged) {
           warn(deps, 'Claude refresh successor stashed: the login changed, or could not be checked, after the refresh');
           return stashSuccessor();
