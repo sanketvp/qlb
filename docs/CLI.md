@@ -136,7 +136,7 @@ Replaces a cutover window that failed with a new seven-day window, once per life
 
 `--note` is required and must not be empty. Without it, or with any other argument, the command prints `usage: qlb cutover remeasure --note "<why>" [--json]` and exits `2` before it opens the store. With `QLB_TEST_MODE=1` and no injected `launchctl`, it exits `3` with `exec-seam-required` and does not open or create the store.
 
-The command takes the retirement mutation lock, then `~/.qlb/locks/drill.lock`, and holds both until its transaction ends. Neither lock waits. While it holds `drill.lock`, a drill command refuses `drill-busy`, so no `drill-begin` can stop the agent between the readiness this command observes and its commit. It refuses with exit `3`, writes nothing and calls no `launchctl` before the readiness wait. The first refusal that applies wins:
+The command takes the retirement mutation lock, then `~/.qlb/locks/drill.lock`, and holds both until its transaction ends, up to about 3 minutes with the readiness wait. Neither lock waits. While it holds `drill.lock`, a drill command refuses `drill-busy`, so no `drill-begin` can stop the agent between the readiness this command observes and its commit. While it holds the retirement lock, `qlb retire cswap` and `qlb pi rollback` refuse `retirement-in-progress` although no retirement runs; run them again after the remeasure ends. It refuses with exit `3`, writes nothing and calls no `launchctl` before the readiness wait. The first refusal that applies wins:
 
 | Code | Cause |
 |---|---|
@@ -147,7 +147,7 @@ The command takes the retirement mutation lock, then `~/.qlb/locks/drill.lock`, 
 | `drill-active` | A drill has begun and has not ended. |
 | `retirement-journal-present` | `~/.qlb/journal/retire-cswap.json` exists, even as a broken link. |
 | `window-not-ended` | The clock is at or before `window_end`. A replacement must be recorded after the window it replaces. |
-| `replacement-used` | The current window is already generation 1. |
+| `replacement-used` | The current window is already generation 1, and it has ended. While it is open, a second remeasure gets `window-not-ended`. |
 | `last-outcome-missing` | `report.lastOutcome` does not name this lifecycle, the current generation and its `window_end`. Run `qlb report cutover` after the window ends. |
 | `last-outcome-not-fail` | The last report of this window did not end `FAIL`. |
 | `last-outcome-receipt-only` | That report failed only receipt rows, such as the doctor row. A new window would not change them. |
@@ -160,7 +160,7 @@ After those checks the command waits up to 180 seconds for the running agent to 
 - clears the receipt (`report.receiptAt`, `report.receiptHealthLogId`, `report.receiptDeferred`);
 - raises `cutover.rowFloor` to the replacement time, so no row a writer dated earlier lands in the new window.
 
-If any write fails, the transaction rolls back and the command prints the error and exits `1`. On success it prints `{"ok":true,"generation":1,"window":{"generation","start","end","extendedAt"},"replaced":{…},"agent":{…}}` (`--json`) or `cutover remeasured: generation 1 from <ISO time> to <ISO time>; window 0 replaced`, and exits `0`. There is no command that undoes a remeasure. Until the new window ends, `qlb report cutover` refuses `window-not-ended`.
+Any error exits `1` and prints the error. The replacement then either committed in full or not at all: `qlb lifecycle status --json` shows `window.generation` `1` or `0`. A failed write rolls the whole transaction back. On success it prints `{"ok":true,"generation":1,"window":{"generation","start","end","extendedAt"},"replaced":{…},"agent":{…}}` (`--json`) or `cutover remeasured: generation 1 from <ISO time> to <ISO time>; window 0 replaced`, and exits `0`. There is no command that undoes a remeasure. Until the new window ends, `qlb report cutover` refuses `window-not-ended`.
 
 ## `qlb auto`
 

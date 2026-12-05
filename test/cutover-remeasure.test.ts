@@ -436,6 +436,32 @@ describe('T4d: qlb cutover remeasure', () => {
     } finally { s.cleanup(); }
   });
 
+  it('4: every guard is read again in the transaction, so a change after readiness refuses and writes nothing', async () => {
+    const cases: Array<[string, (s: Subject) => void, string]> = [
+      ['an undo began', (s) => sql(s.dbPath, "UPDATE lifecycle SET state = 'undoing'"), 'undo-in-progress'],
+      ['the retirement fence went up', (s) => sql(s.dbPath, 'UPDATE lifecycle SET note = ?', RETIREMENT_IN_PROGRESS), RETIREMENT_IN_PROGRESS],
+      ['a drill began', (s) => sql(s.dbPath, 'UPDATE lifecycle SET drill_began_at = ?', s.launchd.wall), 'drill-active'],
+      ['a retirement journal appeared', (s) => {
+        mkdirSync(join(s.stateDir, 'journal'), { recursive: true });
+        writeFileSync(retirementJournalPath(s.stateDir), '{}');
+      }, 'retirement-journal-present'],
+      ['a rerun report passed', (s) => boundOutcome(s, { outcome: 'PASS', windowFailing: [] }), 'last-outcome-not-fail'],
+      ['a rerun report failed only receipt rows', (s) => boundOutcome(s, { windowFailing: [] }), 'last-outcome-receipt-only'],
+    ];
+    for (const [name, change, code] of cases) {
+      const s = subject();
+      try {
+        boundOutcome(s);
+        let changed = '';
+        const deps = s.deps({ beforeCommit: () => { change(s); changed = snapshot(s.dbPath); } });
+        assert.equal(await remeasure(s, deps), 3, `${name}: ${s.err.join('\n')}`);
+        assert.equal(lastJson(s).code, code, name);
+        assert.equal(snapshot(s.dbPath), changed, `${name} wrote state`);
+        assert.deepEqual(history(s), [], name);
+      } finally { s.cleanup(); }
+    }
+  });
+
   it('5 (HIGH 2): a bound FAIL whose only failing rows are receipt rows refuses last-outcome-receipt-only', async () => {
     const s = subject();
     try {

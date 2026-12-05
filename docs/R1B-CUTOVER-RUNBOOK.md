@@ -218,7 +218,7 @@ If remeasure exits `3`, it wrote nothing:
 | `last-outcome-missing` | Run step 1 again: the latest report does not belong to this window. |
 | any other code | Stop and report. The [CLI reference](CLI.md#qlb-cutover-remeasure---note-why---json) names each cause. |
 
-Exit `1` means a write failed and the transaction rolled back. Stop and report the error.
+Exit `1` means an error stopped the command. Run `qlb lifecycle status --json`: `window.generation` `1` means the replacement committed, and `0` means nothing was written. Either way, stop and report the error.
 
 Run the fire drill and the final report in the new window as the plan's §8.6 and §8.7 describe. Each report then also lists the replaced window as an `INFO` row `history:window-0`.
 
