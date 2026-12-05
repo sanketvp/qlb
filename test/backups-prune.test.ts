@@ -35,7 +35,8 @@ function fixture(withDb = true): Fixture {
   const dbPath = join(root, 'qlb.db');
   if (withDb) openStore(dbPath).close();
   const dir = join(root, 'backups');
-  mkdirSync(dir, { recursive: true });
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir);
   return { root, dbPath, dir };
 }
 
@@ -237,7 +238,7 @@ describe('qlb backups prune', () => {
     const result = applyBackupPrune(plan);
 
     assert.deepEqual(result.pruned.map((group) => group.name), [all[1]]);
-    assert.deepEqual(result.failed.map((group) => group.name), [all[0]]);
+    assert.deepEqual(result.failed.map(({ group }) => group.name), [all[0]]);
     assert.equal(existsSync(join(fx.dir, all[0])), true);
     assert.equal(existsSync(join(fx.dir, fresh)), true);
   });

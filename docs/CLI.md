@@ -72,6 +72,7 @@ Beyond the core and per-provider lines, doctor also reports provider-usage compa
 | Check | Reported when | What it tells you |
 | --- | --- | --- |
 | `usage:provider-discrepancies` | always; `N/A` when the QLB database does not exist yet | Reads the last 30 days of provider-authority records without changing them. `WARN` reports provider/QLB disagreements or malformed direct-provider percentages; when values disagree, the direct-provider value remains canonical. `PASS` means no such records are retained. |
+| `fs:backups` | always | Counts the regular files below `~/.qlb/backups` (the `backups` directory beside `qlb.db`) and their total size, without following symlinks, and says what `qlb backups prune` would remove. `WARN` (`backups-reclaimable`) when that is 64 MiB or more, about ten snapshots of a typical `qlb.db`, and names `qlb backups prune`. `INFO` when the prune cannot run, for example because `qlb.db` is missing. |
 | `fs:stray-temps` | always | Lists QLB atomic-write temporary files that are over 60 seconds old and whose owner PID is no longer running. It never reads their contents, modifies, or deletes them; `WARN` includes their paths, and also identifies any configured directory it could not inspect. It also lists, under `~/.qlb/unclaimed`, each Codex stash body over 60 seconds old that QLB wrote but did not publish. Each may be the only copy of a login, and no command reads it back, so do not delete one until that login works again. |
 | `claude:active` | always; `N/A` in recognized non-cutover phases and when no Claude slots exist, and `WARN` when lifecycle state is unavailable or unknown | During `cutting-over`, `cutover`, or `retired`, verifies without reading credentials that the active Claude login is set and names a live, unarchived slot. `FAIL` means it is unset, missing, dead, or archived; `WARN` means the active slot requires re-login; `PASS` identifies the active account and when it was set. |
 | `relogin:7d` | `cutting-over`, `cutover`, or `retired`; `N/A` in other recognized lifecycle phases and `WARN` when lifecycle state is unavailable or unknown | Checks every provider's preceding seven days of relogin events using the [S65 eligibility rule](#qlb-report-cutover). Any counted event is `FAIL`; a passing row identifies any excused event by ID and timestamp. This row's `WARN` or `FAIL` blocks S64. |
@@ -1148,6 +1149,27 @@ installed <sha> at ~/.qlb/app/<sha>
 `qlb release install` is the same command once `qlb` is on `PATH`. With a clean source tree the SHA is `git rev-parse HEAD`. A dirty tree exits `1` with `qlb release: source tree is dirty`. When git cannot name `HEAD`, pass `--sha <sha>` or the command exits `1` with `qlb release: cannot determine release SHA; pass --sha <sha>`. Usage errors (`qlb release: expected install [--sha <sha>]`) exit `2`. An integrity failure (`ReleaseIntegrityError`: incomplete tree, digest mismatch, unexpected symlink, and the same class of refusal) exits `3` with `qlb release: <message>`.
 
 The command copies the compiled tree, checks the build stamp, writes a manifest of `{ sha, digest }`, and only then swaps `current`. On POSIX systems, a fresh release installs `dist/cli.js` with mode `0755`, so a `qlb` symlink to `~/.qlb/app/current/dist/cli.js` can run it directly. Reusing an existing SHA directory requires a manifest matching the bytes just built and preserves the existing CLI permissions.
+
+After `current` points at the new release, the command runs `qlb backups prune` and prints `pruned <n> old database backups (<size>) from <dir>` when it removed any. A prune that refuses or fails is reported on stderr as `qlb release: installed, but backups were not pruned: <reason>`, and the install still exits `0`. A failed install never prunes.
+
+## `qlb backups prune`
+
+```bash
+qlb backups prune [--dry-run] [--json]
+```
+
+Deletes old copies of `qlb.db` from `~/.qlb/backups`. Only two kinds are ever pruned, each with its `-wal`, `-shm` and `-journal` files:
+
+| Kind | Files | Written by |
+|---|---|---|
+| `db-release` | `db-<ms>.sqlite` | `qlb release install`, before it installs |
+| `db-migrate` | `db-<ms>-<pid>.sqlite` | a store schema migration and a Codex account rekey |
+
+For each kind it keeps the newest 10, anything modified in the last 30 days, any snapshot whose name appears in any value in `qlb.db` (such as `codex.rekey.backupPath`), and, while a cutover lifecycle row is open, the newest snapshot taken before that row began. It deletes the rest.
+
+Everything else in the directory is left alone, because it can be the only copy of a login or something an undo needs: `pi-auth/`, `pi-replaced/`, `cswap-plist/`, `qlb-plist/`, `cswap-import-*` journals and their lock, `cswap-retired-*.tar.gz`, and any name it does not recognise. It never follows a symlink and deletes only regular files. Just before it deletes a snapshot it checks that every file is still the one it planned to delete; a file that changed is skipped and reported.
+
+`--dry-run` deletes nothing and prints `would delete …` for exactly the files a real run would delete. `--json` prints `{ ok, dryRun, dir, pruned, kept, excluded, failed }`. Exit `0` when done, `1` when a file could not be deleted, `2` for a usage error (`usage: qlb backups prune [--dry-run] [--json]`), and `3` when it refuses and deletes nothing: `backups-dir-not-directory` (the path is a symlink or a file) or `references-unknown` (`qlb.db` is missing or cannot be read, so a snapshot might be its only copy).
 
 ## `qlb pi deploy`
 
