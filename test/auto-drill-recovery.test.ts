@@ -287,6 +287,68 @@ function resetCalls(f: Fixture): void {
   f.stderr.length = 0;
 }
 
+function seedAccounts(f: Fixture, store: Store, at: number): ClaudeSlots {
+  store.setActiveLogin('anthropic', 'active', 'fixture', at - DAY);
+  const repository = SqliteClaudeSlotRepository.open(f.dbPath);
+  try {
+    for (const [accountId, slotNum] of [['active', 1], ['next', 2]] as const) {
+      repository.createSlot({ accountId, slotNum, email: null, alias: null, orgUuid: null, configJson: '{}', fingerprint: null,
+        prevFingerprint: null, threshold: null, dead: false, deadReason: null, deadAt: null, healedAt: null,
+        addedAt: at - DAY, lastActiveAt: null, source: 'fixture', archivedAt: null } satisfies ClaudeSlot);
+    }
+  } finally { repository.close(); }
+  return { listSlots: () => [{ accountId: 'active', dead: false }, { accountId: 'next', dead: false }] } as unknown as ClaudeSlots;
+}
+
+function freshReadings(store: Store, at: number): void {
+  for (const [accountId, pct] of [['active', 20], ['next', 10]] as const) {
+    store.upsertSnapshot(accountId, '5h', { usedPct: pct, fetchedAt: at - SECOND, source: 'provider-poll', confidence: 'authoritative' });
+  }
+}
+
+function realFailover(store: Store, at: number): void {
+  store.recordSwitch({ ts: at, provider: 'anthropic', fromAccount: 'active', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: false, committedAt: at });
+}
+
+/** One dry tick whose active reading is unknown for the third time in a row, so it decides a failover unless the breaker holds. */
+async function breakerHolds(store: Store, slots: ClaudeSlots, now: number): Promise<boolean> {
+  freshReadings(store, now);
+  store.setConfig('auto.anthropic.unhealthyTicks', '2');
+  store.setConfig('auto.anthropic.healthAccount', 'active');
+  store.setConfig('auto.anthropic.healthTickAt', String(now));
+  const tick = await anthropicTick({ store, slots, now: () => now, dryRun: true, activeUsageUnknown: true });
+  return tick.decision.kind === 'stay' && (tick.decision as { reason: string }).reason === 'breaker';
+}
+
+/**
+ * `qlb auto --once --inject breaker-rows anthropic` on `store`. With `pause`, it waits just before the drill decides and
+ * writes, holding an auto.lock lease of its own so the agent a concurrent drill command bootstraps can still tick.
+ */
+function injectBreakerRows(f: Fixture, store: Store, slots: ClaudeSlots, options: { pause?: () => Promise<void>; ctx?: CommandContext } = {}): Promise<number> {
+  const base = options.ctx ?? f.ctx;
+  return runAutoCommand(['--once', '--json', '--inject', 'breaker-rows', 'anthropic'], { ...base, env: { ...base.env, QLB_FAULT_INJECTION: '1' } }, {
+    ...f.deps(),
+    ...(options.pause === undefined ? {} : { acquireFlock: async () => Object.assign(async () => {}, {}) }),
+    runAuto: (runOptions, dependencies) => runAuto(runOptions, {
+      ...dependencies, listCswapProcesses: () => [],
+      makeLiveBinding: () => ({
+        store, close: () => {}, reconcile: async () => {}, poll: async () => [],
+        tick: async () => { throw new Error('the breaker drill never ticks'); },
+        breakerRowsDrill: async (...admittedUnder: unknown[]) => {
+          await options.pause?.();
+          const forwarded = admittedUnder.length === 0 ? {} : { drillAdmittedUnder: admittedUnder[0] };
+          return anthropicBreakerRowsDrill({ store, slots, now: () => f.machine.wall, ...forwarded } as Parameters<typeof anthropicBreakerRowsDrill>[0]);
+        },
+      }),
+    }),
+  });
+}
+
+function suspension(store: Store): string | null {
+  const value = store.getConfig('auto.anthropic.suspendedUntil');
+  return value === '' ? null : value;
+}
+
 describe('T2b drill commands end in an observed agent state', () => {
   it('drill-begin boots out with the exact argv, marks the drill with the service unloaded, and never bootstraps', async () => {
     const f = fresh();
@@ -412,23 +474,33 @@ describe('T2b drill commands end in an observed agent state', () => {
     } finally { f.cleanup(); }
   });
 
-  for (const before of ['', '1700000000000', null] as const) {
-    it(`test 6: abort restores the breaker suspension the drill tripped to its pre-drill value (${JSON.stringify(before)})`, async () => {
+  const inForce = String(WALL0 + 3 * 60 * MINUTE);
+  for (const [label, before, after] of [
+    ['absent', null, null], ['empty', '', null], ['expired', '1700000000000', null], ['in force', inForce, inForce],
+  ] as const) {
+    it(`test 6: abort removes the suspension the drill's breaker injection tripped and puts back only a pre-drill suspension still in force (${label})`, async () => {
       const f = fresh();
-      if (before !== null) upsertConfig(f.dbPath, 'auto.anthropic.suspendedUntil', before);
+      const store = openStore(f.dbPath);
       try {
+        const slots = seedAccounts(f, store, WALL0);
+        if (before !== null) store.setConfig('auto.anthropic.suspendedUntil', before);
         await begun(f);
-        upsertConfig(f.dbPath, 'auto.anthropic.suspendedUntil', String(WALL0 + 60 * MINUTE));
+        freshReadings(store, f.machine.wall);
+        assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
+        assert.ok(Number(suspension(store)) > f.machine.wall);
         assert.equal(await abort(f), 0, f.stderr.join('\n'));
         assert.equal(lastJson(f).aborted, true);
-        assert.equal(config(f, 'auto.anthropic.suspendedUntil'), before);
+        assert.equal(suspension(store), after);
         assert.equal(row(f).drillBeganAt, null);
         const [attempt] = attempts(f);
         assert.deepEqual({ ...attempt, endedAt: undefined }, {
-          lifecycleId: row(f).id, generation: 0, beganAt: WALL0, endedAt: undefined, outcome: 'aborted', note: 'rehearsal', factsPresent: [],
+          lifecycleId: row(f).id, generation: 0, beganAt: WALL0, endedAt: undefined, outcome: 'aborted', note: 'rehearsal', factsPresent: ['breaker-rows'],
         });
         assert.ok(typeof attempt!.endedAt === 'number' && attempt!.endedAt >= WALL0);
-      } finally { f.cleanup(); }
+      } finally {
+        store.close();
+        f.cleanup();
+      }
     });
   }
 
@@ -871,29 +943,6 @@ describe('T2b drill commands end in an observed agent state', () => {
 });
 
 describe('T2b test 27: the drill gives the breaker back its pre-drill history', () => {
-  function seedAccounts(f: Fixture, store: Store, at: number): ClaudeSlots {
-    store.setActiveLogin('anthropic', 'active', 'fixture', at - DAY);
-    const repository = SqliteClaudeSlotRepository.open(f.dbPath);
-    try {
-      for (const [accountId, slotNum] of [['active', 1], ['next', 2]] as const) {
-        repository.createSlot({ accountId, slotNum, email: null, alias: null, orgUuid: null, configJson: '{}', fingerprint: null,
-          prevFingerprint: null, threshold: null, dead: false, deadReason: null, deadAt: null, healedAt: null,
-          addedAt: at - DAY, lastActiveAt: null, source: 'fixture', archivedAt: null } satisfies ClaudeSlot);
-      }
-    } finally { repository.close(); }
-    return { listSlots: () => [{ accountId: 'active', dead: false }, { accountId: 'next', dead: false }] } as unknown as ClaudeSlots;
-  }
-
-  function freshReadings(store: Store, at: number): void {
-    for (const [accountId, pct] of [['active', 20], ['next', 10]] as const) {
-      store.upsertSnapshot(accountId, '5h', { usedPct: pct, fetchedAt: at - SECOND, source: 'provider-poll', confidence: 'authoritative' });
-    }
-  }
-
-  function realFailover(store: Store, at: number): void {
-    store.recordSwitch({ ts: at, provider: 'anthropic', fromAccount: 'active', toAccount: 'next', trigger: 'failover', outcome: 'ok', injected: false, committedAt: at });
-  }
-
   for (const finish of ['done', 'abort'] as const) {
     for (const priorResume of [WALL0 - 80 * MINUTE, null] as const) {
       it(`${finish} restores lastResumeAt (${priorResume === null ? 'absent' : 'an hour before the failovers'}) and the breaker counts the real failovers again`, async () => {
@@ -910,18 +959,7 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
 
           await f.machine.sleep(MINUTE);
           freshReadings(store, f.machine.wall);
-          const injectCtx = { ...f.ctx, env: { ...f.ctx.env, QLB_FAULT_INJECTION: '1' } };
-          assert.equal(await runAutoCommand(['--once', '--json', '--inject', 'breaker-rows', 'anthropic'], injectCtx, {
-            ...f.deps(),
-            runAuto: (options, dependencies) => runAuto(options, {
-              ...dependencies, listCswapProcesses: () => [],
-              makeLiveBinding: () => ({
-                store, close: () => {}, reconcile: async () => {}, poll: async () => [],
-                tick: async () => { throw new Error('the breaker drill never ticks'); },
-                breakerRowsDrill: async () => anthropicBreakerRowsDrill({ store, slots, now: () => f.machine.wall }),
-              }),
-            }),
-          }), 0, f.stderr.join('\n'));
+          assert.equal(await injectBreakerRows(f, store, slots), 0, f.stderr.join('\n'));
           assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), String(f.machine.wall + 60 * MINUTE));
 
           assert.equal(await runAutoCommand(['resume', 'anthropic', '--json'], f.ctx, f.deps()), 0);
@@ -940,17 +978,11 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
           assert.equal(lastJson(f).agent.state, 'ready');
 
           assert.equal(store.getConfig('auto.anthropic.lastResumeAt'), priorResume === null ? null : String(priorResume));
-          assert.equal(store.getConfig('auto.anthropic.suspendedUntil'), null);
+          assert.equal(suspension(store), null);
 
           const now = f.machine.wall + SECOND;
           realFailover(store, now - 1);
-          freshReadings(store, now);
-          store.setConfig('auto.anthropic.unhealthyTicks', '2');
-          store.setConfig('auto.anthropic.healthAccount', 'active');
-          store.setConfig('auto.anthropic.healthTickAt', String(now));
-          const tick = await anthropicTick({ store, slots, now: () => now, dryRun: true, activeUsageUnknown: true });
-          assert.equal(tick.decision.kind, 'stay');
-          assert.equal((tick.decision as { reason: string }).reason, 'breaker');
+          assert.equal(await breakerHolds(store, slots, now), true);
         } finally {
           store.close();
           f.cleanup();
@@ -958,4 +990,151 @@ describe('T2b test 27: the drill gives the breaker back its pre-drill history', 
       });
     }
   }
+});
+
+describe('T2b correction: Sol\'s four P1 sequences, driven through the seams', () => {
+  /** An auto.lock lease whose release throws and leaves the lock held, like a helper that fails to let go. */
+  function throwingAutoLockRelease(f: Fixture): AutoCommandDeps {
+    const acquire = f.machine.acquireFlock;
+    return {
+      ...f.deps(),
+      acquireFlock: async (path) => {
+        const lease = await acquire(path);
+        if (lease === null || basename(path) !== 'auto.lock') return lease;
+        return Object.assign(async () => { throw new Error('flock release failed'); }, {});
+      },
+    };
+  }
+
+  function pauseAt(): { reached: Promise<void>; pause: () => Promise<void>; release: () => void } {
+    let release!: () => void;
+    let reachedPause!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const reached = new Promise<void>((resolve) => { reachedPause = resolve; });
+    return { reached, release, pause: () => { reachedPause(); return gate; } };
+  }
+
+  it('P1: a recovery whose settle-lease release throws still bootstraps, observes the agent, and reports the release error', async () => {
+    const f = fresh();
+    f.machine.bootout = 'timeout';
+    try {
+      assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, throwingAutoLockRelease(f)), 1);
+      const out = lastJson(f);
+      assert.equal(f.machine.count('bootstrap'), 1);
+      assert.equal(out.code, 'agent-not-ready');
+      assert.equal(out.refusal, 'bootout-timeout');
+      assert.equal(out.agent.state, 'loaded-unconfirmed');
+      assert.match(out.cleanupErrors.join('\n'), /flock release failed/);
+      assert.equal(row(f).drillBeganAt, null);
+    } finally { f.cleanup(); }
+  });
+
+  it('P1b: a lease release that throws after the drill is marked keeps the drill, reports the error, and never bootstraps', async () => {
+    const f = fresh();
+    try {
+      assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, throwingAutoLockRelease(f)), 0, f.stderr.join('\n'));
+      assert.equal(lastJson(f).drillBeganAt, WALL0);
+      assert.match(f.stderr.join('\n'), /flock release failed/);
+      assert.equal(f.machine.count('bootstrap'), 0);
+      assert.equal(row(f).drillBeganAt, WALL0);
+    } finally { f.cleanup(); }
+  });
+
+  it('P2: an expired pre-drill suspension is never put back, so a genuine failover recorded during the drill still counts', async () => {
+    const f = fresh();
+    const store = openStore(f.dbPath);
+    try {
+      const slots = seedAccounts(f, store, WALL0);
+      freshReadings(store, WALL0);
+      store.setConfig('auto.anthropic.suspendedUntil', String(WALL0 - 5 * MINUTE));
+      await begun(f);
+
+      // A one-shot tick during the drill clears the expired suspension.
+      await f.machine.sleep(MINUTE);
+      freshReadings(store, f.machine.wall);
+      assert.equal((await anthropicTick({ store, slots, now: () => f.machine.wall })).decision.kind, 'stay');
+      assert.equal(suspension(store), null);
+
+      await f.machine.sleep(MINUTE);
+      realFailover(store, f.machine.wall);
+      realFailover(store, f.machine.wall + 1);
+      assert.equal(await abort(f), 0, f.stderr.join('\n'));
+      assert.equal(suspension(store), null);
+
+      // The agent's first tick after the drill, then a third genuine failover.
+      await f.machine.sleep(MINUTE);
+      freshReadings(store, f.machine.wall);
+      assert.equal((await anthropicTick({ store, slots, now: () => f.machine.wall })).decision.kind, 'stay');
+      const now = f.machine.wall + SECOND;
+      realFailover(store, now - 1);
+      assert.equal(await breakerHolds(store, slots, now), true);
+    } finally {
+      store.close();
+      f.cleanup();
+    }
+  });
+
+  it('P3: a breaker injection held at its write while abort restores writes nothing and refuses, so no synthetic suspension survives', async () => {
+    const f = fresh();
+    const store = openStore(f.dbPath);
+    try {
+      const slots = seedAccounts(f, store, WALL0);
+      await begun(f);
+      await f.machine.sleep(MINUTE);
+      freshReadings(store, f.machine.wall);
+      const held = pauseAt();
+      const injectErr: string[] = [];
+      const injection = injectBreakerRows(f, store, slots, {
+        pause: held.pause, ctx: { ...f.ctx, stdout: () => {}, stderr: (line) => injectErr.push(line) },
+      });
+      await held.reached;
+      assert.equal(await abort(f), 0, f.stderr.join('\n'));
+      assert.equal(lastJson(f).aborted, true);
+      assert.equal(lastJson(f).agent.state, 'ready');
+      held.release();
+      assert.equal(await injection, 3);
+      assert.match(injectErr.join('\n'), /refused: drill-changed/);
+      assert.equal(suspension(store), null);
+      const injected = new DatabaseSync(f.dbPath, { readOnly: true });
+      try {
+        assert.deepEqual(injected.prepare("SELECT COUNT(*) AS n FROM switch_log WHERE detail LIKE 'fault-injection:breaker-rows%'").get(), { n: 0 });
+      } finally { injected.close(); }
+    } finally {
+      store.close();
+      f.cleanup();
+    }
+  });
+
+  it('P4: a begin that lost drill.lock while it recovered never bootstraps over the drill a second begin started', async () => {
+    const f = fresh();
+    f.machine.bootout = 'timeout';
+    const held = pauseAt();
+    let gated = false;
+    f.machine.onLock = async (name) => {
+      if (name !== 'auto.lock' || gated) return;
+      gated = true;
+      await held.pause();
+    };
+    try {
+      const first = begin(f);
+      await held.reached;
+      assert.deepEqual(f.machine.calls, ['bootout']);
+      // The first begin's flock helper exits, so drill.lock is free.
+      f.machine.locks.delete(f.machine.drillLock);
+      f.machine.bootout = 'unload';
+      const secondOut: string[] = [];
+      const second: CommandContext = { ...f.ctx, stdout: (line) => secondOut.push(line), stderr: () => {} };
+      assert.equal(await runAutoCommand(['drill-begin', '--json'], second, f.deps()), 0);
+      const began = row(f).drillBeganAt;
+      assert.equal(typeof began, 'number');
+      held.release();
+      assert.equal(await first, 1);
+      const out = lastJson(f);
+      assert.equal(out.code, 'drill-changed');
+      assert.equal(out.refusal, 'bootout-timeout');
+      assert.deepEqual(out.agent, { state: 'unloaded' });
+      assert.equal(f.machine.count('bootstrap'), 0);
+      assert.equal(row(f).drillBeganAt, began);
+    } finally { f.cleanup(); }
+  });
 });
