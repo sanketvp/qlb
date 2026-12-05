@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
+import { AGENT_TICK_KEY, agentTickValue } from './auto-agent-control';
 import { anthropicBreakerRowsDrill, anthropicTick, pollAnthropic, type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult } from './auto/anthropic';
 import { injectionDetail, type BreakerRowsInjection, type UsageInjection } from './fault-injection';
 import { claudePaths } from './cc-paths';
@@ -24,6 +25,8 @@ import {
 } from './store';
 
 const INTERVAL_MS = 60_000;
+/** This process's agent ticks, so a reader can tell a new tick from one it already read. */
+let agentTicksWritten = 0;
 export const AUTO_BINDINGS = ['anthropic'] as const;
 
 export interface RunAutoOptions {
@@ -69,6 +72,7 @@ export interface AutoDependencies {
   home?: string;
   config?: QlbConfig;
   now?: () => number;
+  pid?: number;
   log?: (line: string) => void;
   assertAdmitted?: typeof assertAdmitted;
   listCswapProcesses?: () => CswapProcess[];
@@ -256,6 +260,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
   const home = dependencies.home ?? qlbHomeDir(env);
   const config = dependencies.config ?? resolveConfig({ env, home });
   const now = dependencies.now ?? Date.now;
+  const pid = dependencies.pid ?? process.pid;
   const log = dependencies.log ?? ((line: string) => console.error(line));
   const result: AutoRunResult = { ticks: 0, decisions: [], executed: [] };
 
@@ -302,6 +307,13 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     stopError ??= error;
     onTerm();
   });
+  const recordTick = (): void => {
+    const at = now();
+    binding.store.setConfig('auto.heartbeatAt', String(at));
+    if (options.once) return;
+    agentTicksWritten += 1;
+    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at));
+  };
   const signals = dependencies.signals ?? process;
   signals.on('SIGTERM', onTerm);
   try {
@@ -336,7 +348,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         } else {
           const usageInjection = options.inject?.kind === 'usage-5xx' ? options.inject : undefined;
           if (cswapAlive) {
-            binding.store.setConfig('auto.heartbeatAt', String(now()));
+            recordTick();
             result.ticks += 1;
             redactedLog(log, 'auto: stay(cswap-alive)');
           } else {
@@ -346,7 +358,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
             // This is the final point before a tick that can switch credentials.
             if (observeStop() !== undefined) break;
             const tick = await binding.tick(accounts, usageInjection);
-            binding.store.setConfig('auto.heartbeatAt', String(now()));
+            recordTick();
             result.ticks += 1;
             result.decisions = [tick.decision];
             if (tick.switchResult?.outcome === 'ok') result.executed.push(tick.switchResult.to);

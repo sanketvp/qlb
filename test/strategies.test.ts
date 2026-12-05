@@ -441,3 +441,82 @@ describe('strategy: failover', () => {
     store.close();
   });
 });
+
+describe('unknown usage ranks after known usage', () => {
+  const unknown = (): BucketReading => ({ ...reading(0), usedPct: null });
+  const pick = (snapshots: AccountSnapshot[], extra: Partial<Parameters<typeof resolveFromSnapshots>[0]> = {}) => {
+    const decision = resolveFromSnapshots({ model: 'claude-opus-5', snapshots, ...extra });
+    assert.equal(decision.ok, true);
+    return decision.ok ? decision : null;
+  };
+
+  it('picks a known 90% account over an unknown 5-hour window', () => {
+    const picked = pick([
+      anthropic('U', { '5h': unknown(), '7d': reading(10) }),
+      anthropic('K', { '5h': reading(90), '7d': reading(10) }),
+    ]);
+    assert.equal(picked?.accountId, 'K');
+    assert.equal(picked?.mode, 'all-in');
+  });
+
+  it('picks a known 0% account over an unknown 5-hour window on a score tie', () => {
+    assert.equal(pick([
+      anthropic('U', { '5h': unknown(), '7d': reading(10) }),
+      anthropic('K', { '5h': reading(0), '7d': reading(10) }),
+    ])?.accountId, 'K');
+  });
+
+  it('applies the same rule to an unknown 7-day window', () => {
+    assert.equal(pick([
+      anthropic('U', { '5h': reading(10), '7d': unknown() }),
+      anthropic('K', { '5h': reading(50), '7d': reading(90) }),
+    ])?.accountId, 'K');
+  });
+
+  it('keeps ranking by score when every account is unknown', () => {
+    const picked = pick([
+      anthropic('U1', { '5h': unknown(), '7d': reading(50) }),
+      anthropic('U2', { '5h': unknown(), '7d': reading(10) }),
+    ]);
+    assert.equal(picked?.accountId, 'U2');
+    assert.equal(picked?.score, 42);
+  });
+
+  it('falls back to an unknown account when every known account is exhausted', () => {
+    assert.equal(pick([
+      anthropic('K', { '5h': reading(100), '7d': reading(10) }),
+      anthropic('U', { '5h': unknown(), '7d': reading(10) }),
+    ])?.accountId, 'U');
+  });
+
+  it('still ranks an account with no 5-hour limit by its known windows', () => {
+    assert.equal(pick([
+      anthropic('K', { '5h': reading(0), '7d': reading(20) }),
+      anthropic('N', { '7d': reading(10) }),
+    ])?.accountId, 'N');
+  });
+
+  it('spread chooses only among known accounts', () => {
+    const snapshots = [
+      anthropic('K', { '5h': reading(10), '7d': reading(10) }),
+      anthropic('U', { '5h': unknown(), '7d': reading(5) }),
+    ];
+    for (const slot of [0, 1]) {
+      const session = sessionForSlot(slot, 2);
+      assert.equal(pick(snapshots, { strategy: 'spread', session })?.accountId, 'K');
+    }
+  });
+
+  it('failover keeps an unknown current account that still has headroom', () => {
+    const store = openStore(':memory:');
+    try {
+      store.setConfig('failover:anthropic', 'U');
+      assert.equal(pick([
+        anthropic('K', { '5h': reading(0), '7d': reading(0) }),
+        anthropic('U', { '5h': unknown(), '7d': reading(10) }),
+      ], { strategy: 'failover', store })?.accountId, 'U');
+    } finally {
+      store.close();
+    }
+  });
+});
