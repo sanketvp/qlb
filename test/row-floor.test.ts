@@ -126,23 +126,32 @@ const FLOOR_CASES: Array<[string, string | null | undefined, number, number]> = 
 
 const WRITERS: Array<[string, (store: Store, dbPath: string, ts: number) => void]> = [
   ['relogin_events', (store, _dbPath, ts) => { store.recordRelogin({ ts, provider: 'anthropic', accountId: 'slot-a', kind: 'dead', evidence: 'dead' }); }],
-  ['relogin_events', (store, _dbPath, ts) => { store.recordCodexObservation({ identity: null, lineageFp: null, by: 'qlb-watch', now: ts }); }],
+  ['relogin_events', (store, dbPath, ts) => {
+    withDb(dbPath, (db) => db.exec('DELETE FROM codex_live_observations'));
+    assert.equal(store.recordCodexObservation({ identity: null, lineageFp: null, by: 'qlb-watch', now: ts }).wipedEvent, true);
+  }],
   ['switch_log', (store, _dbPath, ts) => { store.recordSwitch({ ts, provider: 'anthropic', toAccount: 'slot-b', trigger: 'manual', outcome: 'rolled-back' }); }],
   ['health_log', (_store, dbPath, ts) => { appendHealthLog(dbPath, { ts, phase: 'cutover', overall: 'FAIL', failing: [], deadSlots: ['slot-a'] }); }],
 ];
 
 test('T4c-2: each writer stores max(ts, floor), comparing the floor as an integer and ignoring a floor that is not a safe non-negative integer', () => {
-  for (const [table, write] of WRITERS) {
-    for (const [name, floor, ts, expected] of FLOOR_CASES) {
-      const subject = fixture();
-      try {
-        if (floor !== undefined) withDb(subject.dbPath, (db) => db.prepare("INSERT INTO config (key, value) VALUES ('cutover.rowFloor', ?)").run(floor));
-        const store = openStore(subject.dbPath);
-        try { write(store, subject.dbPath, ts); } finally { store.close(); }
+  const subject = fixture();
+  const store = openStore(subject.dbPath);
+  try {
+    for (const [table, write] of WRITERS) {
+      for (const [name, floor, ts, expected] of FLOOR_CASES) {
+        withDb(subject.dbPath, (db) => {
+          db.prepare("DELETE FROM config WHERE key = 'cutover.rowFloor'").run();
+          if (floor !== undefined) db.prepare("INSERT INTO config (key, value) VALUES ('cutover.rowFloor', ?)").run(floor);
+        });
+        write(store, subject.dbPath, ts);
         const stored = withDb(subject.dbPath, (db) => db.prepare(`SELECT ts, typeof(ts) AS type FROM ${table} ORDER BY id DESC LIMIT 1`).get() as { ts: number; type: string });
         assert.deepEqual({ ts: stored.ts, type: stored.type }, { ts: expected, type: 'integer' }, `${table}: ${name}`);
-      } finally { subject.close(); }
+      }
     }
+  } finally {
+    store.close();
+    subject.close();
   }
 });
 

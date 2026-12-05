@@ -17,6 +17,7 @@ import { assertAdmittedInConnection } from './lifecycle';
 import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
 import { withClaudeSwitchLock } from './cc-locks';
 import { recordRelogin } from './relogin';
+import { ROW_FLOOR_TS_SQL } from './row-floor';
 import { isCredentialNotFound } from './credential-backends';
 import { errno } from './fsutil';
 import { KeychainReadBackoff, platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from './keychain';
@@ -808,7 +809,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
           fromFp: existing.fingerprint, toFp: input.fingerprint, cause: 'replace', by: 'qlb-cli', evidence: 'identity' });
       }
       this.db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence, user_denied_at)
-        VALUES (?, ?, ?, 'identity-replaced', NULL, 'identity', NULL)`).run(input.now, ANTHROPIC_PROVIDER, input.accountId);
+        VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, 'identity-replaced', NULL, 'identity', NULL)`).run(input.now, ANTHROPIC_PROVIDER, input.accountId);
       result = { kind: input.credentialUnchanged ? 'already-current' : 'replaced', slotNum: existing.slotNum ?? 0 };
     }
     this.db.prepare(`INSERT INTO accounts (id, provider, label, status, created_at) VALUES (?, ?, ?, 'active', ?)
@@ -856,7 +857,7 @@ export class SqliteClaudeSlotRepository implements ClaudeSlotRepository {
     recordRelogin({
       recordRelogin: (row) => {
         const result = this.db.prepare(`INSERT INTO relogin_events
-          (ts, provider, account_id, kind, detail, evidence, user_denied_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          (ts, provider, account_id, kind, detail, evidence, user_denied_at) VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, ?, ?, ?, ?)`)
           .run(row.ts ?? Date.now(), row.provider, row.accountId ?? null, row.kind,
             row.detail ?? null, row.evidence ?? null, row.userDeniedAt ?? null);
         return Number(result.lastInsertRowid);
