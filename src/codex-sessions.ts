@@ -790,9 +790,18 @@ export interface CodexPaneLaunch {
   codexHome: string;
   /** {@link codexHomeIdentity} of `codexHome` at launch; a replaced directory is another home to the files Codex holds open. */
   homeId: string;
+  /** The `qlb` process that launched the child and waits on it; the row binds only while it still runs. */
+  parentPid: number;
+  parentLstart: string;
   launchedAt: number;
   /** When the parent saw the child exit; null while it may run. */
   endedAt: number | null;
+}
+
+/** A pid and its `ps` start time as read now; null when no process has that pid. */
+export interface ObservedProcess {
+  pid: number;
+  lstart: string | null;
 }
 
 /** The device and inode of a directory, or null when it cannot be read. */
@@ -805,14 +814,33 @@ export function codexHomeIdentity(path: string): string | null {
   }
 }
 
-/** The Codex home QLB launched `process` with, or null unless the open launch row names it and that home is still the watched one. */
+/**
+ * The Codex home QLB launched `process` with, or null unless the open launch row names it, the `qlb` that launched it
+ * (`parent`, observed now) still runs, and that home is still the watched one. A child whose parent is gone is unsupervised:
+ * its row can no longer be closed, and a later process given its pid in the same `ps` second would match it.
+ */
 export function launchedHome(
   launch: CodexPaneLaunch | null,
   process: Pick<CodexProcess, 'pid' | 'lstart'>,
   watchedHome: string | null,
+  parent: ObservedProcess | null,
 ): string | null {
   if (launch === null || launch.endedAt !== null || launch.pid !== process.pid || launch.lstart !== process.lstart) return null;
+  if (parent === null || parent.pid !== launch.parentPid || parent.lstart !== launch.parentLstart) return null;
   return watchedHome !== null && launch.codexHome === watchedHome && codexHomeIdentity(watchedHome) === launch.homeId ? watchedHome : null;
+}
+
+/**
+ * The environment pane 1's Codex starts with: `env` without any variable through which Codex could take its login, home
+ * or auth endpoints from the environment instead of `auth.json`, and with `CODEX_HOME` set to `home`. Codex 0.174.0
+ * (rust-v0.174.0) prefers `CODEX_API_KEY` and then `CODEX_ACCESS_TOKEN` over the stored login (`load_auth`,
+ * codex-rs/login/src/auth/manager.rs), installs workload-identity auth from `OPENAI_*` and `SPIFFE_ENDPOINT_SOCKET`
+ * (codex-rs/login/src/auth/workload_identity.rs), reads `OPENAI_API_KEY`, and redirects its home, database, token
+ * endpoints and remote auth through `CODEX_*` variables; every `CODEX_*` and `OPENAI_*` variable is dropped.
+ */
+export function codexPaneEnv(env: NodeJS.ProcessEnv, home: string): NodeJS.ProcessEnv {
+  const kept = Object.entries(env).filter(([key]) => !/^(CODEX|OPENAI)_/.test(key) && key !== 'SPIFFE_ENDPOINT_SOCKET');
+  return { ...Object.fromEntries(kept), CODEX_HOME: home };
 }
 
 /**

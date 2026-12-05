@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { ClaudeCodeLockTimeout, type CodexAuthLockOptions } from '../cc-locks';
 import {
@@ -13,14 +13,14 @@ import {
   type L13PiGrant, type L13SessionCandidate, type L13StepResult,
 } from '../codex-l13';
 import {
-  closeL13Launch, L13StateUnreadable, readL13StatusFacts, recordL13Launch, withL13Transaction, type L13BeginStoreFacts, type L13PaneSession,
-  type L13StatusStoreFacts, type L13Stored, type L13Transaction,
+  closeL13Launch, L13StateUnreadable, readL13Launch, readL13StatusFacts, recordL13Launch, withL13Transaction, type L13BeginStoreFacts,
+  type L13PaneSession, type L13StatusStoreFacts, type L13Stored, type L13Transaction,
 } from '../codex-l13-store';
 import { codexSessionEvidence, installedCodexVersion, type CodexSessionEvidence } from '../codex-session-refusal';
 import {
-  codexHomeIdentity, holderSets, inspectCodexProcess, installedCodexBinary, launchedHome, list, processLstart, readCodexSessionBinding,
-  readCodexSwitchHistory, renewers, startTime, trustedCodexBinary, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts,
-  type CodexSessionExpectation,
+  codexHomeIdentity, codexPaneEnv, holderSets, inspectCodexProcess, installedCodexBinary, launchedHome, list, processLstart,
+  readCodexSessionBinding, readCodexSwitchHistory, renewers, startTime, trustedCodexBinary, type CodexPaneLaunch, type CodexProcess,
+  type CodexProcessFacts, type CodexSessionExpectation, type ObservedProcess,
 } from '../codex-sessions';
 import { CODEX_SWITCH_COMMAND_ENABLED, withCodexSwitchLocks } from '../codex-switch';
 import { codexSwitchJournalDir } from '../codex-switch-journal';
@@ -34,6 +34,7 @@ const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
 const MIN_LIFETIME_MS = 20 * MINUTE_MS;
 const PANE_DEADLINE_MS = 8 * DAY_MS;
+const PANE_STOP_WAIT_MS = 5_000;
 
 export interface VerifyL13Deps {
   now: () => number;
@@ -47,6 +48,8 @@ export interface VerifyL13Deps {
   withLock: <T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T>) => Promise<T>;
   /** Starts pane 1's Codex in this terminal. */
   spawnPane: (binary: string, args: readonly string[], env: NodeJS.ProcessEnv) => ChildProcess;
+  /** How long `--launch` waits for a SIGKILLed pane 1 to exit before it stops waiting and leaves the locks. */
+  paneStopWaitMs: number;
 }
 
 type Parsed =
@@ -184,15 +187,45 @@ function piGrantAtBegin(pi: PiRead, chainA: readonly string[]): L13PiGrant {
   return pi.kind === 'grant' && piSharesAttemptGrant(pi.fp, chainA, []) ? 'shares' : 'separate';
 }
 
-/** The real path of the directory holding the `auth.json` QLB watches, which Codex reads as `$CODEX_HOME/auth.json`. */
-function watchedCodexHome(ctx: CommandContext): string | null {
-  const authPath = resolveCodexAuthPath(ctx.env, ctx.config);
-  if (basename(authPath) !== 'auth.json') return null;
+/**
+ * The `auth.json` QLB watches, resolved once: the real path of its directory, which Codex reads as `$CODEX_HOME/auth.json`,
+ * that directory's identity, and the file read through that real path.
+ */
+interface WatchedHome {
+  home: string;
+  homeId: string;
+  authPath: string;
+}
+
+function resolveWatchedHome(ctx: CommandContext): WatchedHome | null {
+  const configured = resolveCodexAuthPath(ctx.env, ctx.config);
+  if (basename(configured) !== 'auth.json') return null;
+  let home: string;
   try {
-    return realpathSync.native(dirname(authPath));
+    home = realpathSync.native(dirname(configured));
   } catch {
     return null;
   }
+  const homeId = codexHomeIdentity(home);
+  return homeId === null ? null : { home, homeId, authPath: join(home, 'auth.json') };
+}
+
+function watchedCodexHome(ctx: CommandContext): string | null {
+  return resolveWatchedHome(ctx)?.home ?? null;
+}
+
+function readLaunchAt(dbPath: string): CodexPaneLaunch | null {
+  const db = openStoreConnection(dbPath, true);
+  try {
+    return readL13Launch(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** The `qlb` a launch row names as pane 1's parent, as `ps` sees its pid now. */
+async function observeParent(launch: CodexPaneLaunch | null, deps: VerifyL13Deps): Promise<ObservedProcess | null> {
+  return launch === null ? null : { pid: launch.parentPid, lstart: await deps.processLstart(launch.parentPid).catch(() => null) };
 }
 
 interface BeginOsFacts {
@@ -201,14 +234,14 @@ interface BeginOsFacts {
   processes: CodexProcess[];
   holders: Map<number, string[]>;
   facts: Map<number, CodexProcessFacts>;
+  parent: ObservedProcess | null;
 }
 
-async function readBeginOsFacts(ctx: CommandContext, deps: VerifyL13Deps, dbPath: string): Promise<BeginOsFacts> {
-  const authPath = resolveCodexAuthPath(ctx.env, ctx.config);
+async function readBeginOsFacts(ctx: CommandContext, deps: VerifyL13Deps, dbPath: string, authPath: string): Promise<BeginOsFacts> {
+  const processes = await deps.listProcesses();
   const read = await readCodexAuthStable(authPath);
   const live = read.status === 'ok' ? read.doc : null;
   const liveIdentity = live === null ? null : codexIdentity(live);
-  const processes = await deps.listProcesses();
   const history = readCodexSwitchHistory(dbPath, { journalDir: deps.journalDir });
   const identities = [...new Set([
     ...holderSets(history.rows, history.observations).flatMap((set) => set.identities),
@@ -220,7 +253,7 @@ async function readBeginOsFacts(ctx: CommandContext, deps: VerifyL13Deps, dbPath
   for (const process of processes) {
     if (liveIdentity !== null && holders.get(process.pid)?.includes(liveIdentity)) facts.set(process.pid, await deps.inspectProcess(process.pid));
   }
-  return { live, pi: readPi(ctx.config.piAuthJsonPath), processes, holders, facts };
+  return { live, pi: readPi(ctx.config.piAuthJsonPath), processes, holders, facts, parent: await observeParent(readLaunchAt(dbPath), deps) };
 }
 
 function beginSnapshot(os: BeginOsFacts, store: L13BeginStoreFacts, deps: VerifyL13Deps, expected: CodexSessionExpectation, now: number): L13BeginSnapshot {
@@ -232,7 +265,7 @@ function beginSnapshot(os: BeginOsFacts, store: L13BeginStoreFacts, deps: Verify
       holders: os.holders.get(process.pid) ?? [],
       startedAt: startTime(process.lstart),
       binding: facts === undefined ? 'unknown'
-        : readCodexSessionBinding({ ...facts, codexHome: launchedHome(store.launch, process, expected.codexHome) }, expected),
+        : readCodexSessionBinding({ ...facts, codexHome: launchedHome(store.launch, process, expected.codexHome, os.parent) }, expected),
     };
   });
   return {
@@ -310,8 +343,8 @@ function inAttemptTransaction(
   return exit;
 }
 
-function expectation(ctx: CommandContext, deps: VerifyL13Deps): CodexSessionExpectation {
-  return { codexBinary: deps.codexBinary, codexHome: watchedCodexHome(ctx) };
+function expectation(deps: VerifyL13Deps, watched: WatchedHome | null): CodexSessionExpectation {
+  return { codexBinary: deps.codexBinary, codexHome: watched?.home ?? null };
 }
 
 function refusalText(answer: L13LaunchAnswer, a: string | null): string {
@@ -326,10 +359,22 @@ interface LaunchedPane {
   exited: Promise<void>;
 }
 
-async function stopPane(child: ChildProcess, exited: Promise<void>): Promise<void> {
+/** SIGKILLs pane 1 and waits at most `waitMs` for its exit; false when it has still not exited, and QLB then stops waiting on it. */
+async function stopPane(child: ChildProcess, exited: Promise<void>, waitMs: number): Promise<boolean> {
   if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  await exited;
+  let timer: NodeJS.Timeout | undefined;
+  const stopped = await Promise.race([
+    exited.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), waitMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  if (!stopped) child.unref();
+  return stopped;
 }
+
+const stuckPane = (pid: number, waitMs: number): string => `launch-failed (pid ${pid} did not exit within ${waitMs} ms of SIGKILL)`;
 
 function refuseLaunch(ctx: CommandContext, code: string): number {
   ctx.stderr(`codex verify-l13 --launch refused: ${code}`);
@@ -343,34 +388,38 @@ function refuseLaunch(ctx: CommandContext, code: string): number {
 async function launch(ctx: CommandContext, deps: VerifyL13Deps): Promise<number> {
   const binary = trustedCodexBinary(deps.codexBinary);
   if (binary === null) return refuseLaunch(ctx, 'codex-untrusted');
-  const home = watchedCodexHome(ctx);
-  const homeId = home === null ? null : codexHomeIdentity(home);
-  if (home === null || homeId === null) return refuseLaunch(ctx, 'codex-home-unresolved');
   // Codex owns Ctrl-C in pane 1. Ignoring it from before the spawn also keeps an interrupt from stopping QLB while it holds the locks.
   const ignoreInterrupt = (): void => {};
   process.on('SIGINT', ignoreInterrupt);
   try {
-    return await launchUnderLock(ctx, deps, binary, home, homeId);
+    return await launchUnderLock(ctx, deps, binary);
   } finally {
     process.off('SIGINT', ignoreInterrupt);
   }
 }
 
-async function launchUnderLock(ctx: CommandContext, deps: VerifyL13Deps, binary: string, home: string, homeId: string): Promise<number> {
+async function launchUnderLock(ctx: CommandContext, deps: VerifyL13Deps, binary: string): Promise<number> {
   const started = await underLock<LaunchedPane>(ctx, deps, '--launch', async (dbPath, assertHeld) => {
-    const os = await readBeginOsFacts(ctx, deps, dbPath);
+    // Resolved once, under the locks: A's grant is read from this home, the child gets exactly this path, and the
+    // directory's identity is checked again just before the spawn.
+    const watched = resolveWatchedHome(ctx);
+    if (watched === null) return refuseLaunch(ctx, 'codex-home-unresolved');
+    const os = await readBeginOsFacts(ctx, deps, dbPath, watched.authPath);
     const now = deps.now();
     const answer = withL13Transaction(dbPath, deps.journalDir, assertHeld, (tx) => {
       const store = tx.beginFacts();
-      const refusal = launchRefusal(tx.stored.state, beginSnapshot(os, store, deps, expectation(ctx, deps), now));
+      const refusal = launchRefusal(tx.stored.state, beginSnapshot(os, store, deps, expectation(deps, watched), now));
       return refusal === null ? null : refusalText(refusal, store.activeLogin);
     });
     if (answer !== null) return refuseLaunch(ctx, answer);
+    const parentLstart = await deps.processLstart(process.pid).catch(() => null);
+    if (parentLstart === null) return refuseLaunch(ctx, 'launch-unverified');
     ctx.stdout(`launching pane 1: codex --no-daemon on the Codex home QLB watches. This terminal is pane 1 until Codex exits; run --begin from another terminal`);
+    if (codexHomeIdentity(watched.home) !== watched.homeId) return refuseLaunch(ctx, 'codex-home-changed');
     let child: ChildProcess;
     let exited: Promise<void>;
     try {
-      child = deps.spawnPane(binary, ['--no-daemon'], { ...ctx.env, CODEX_HOME: home });
+      child = deps.spawnPane(binary, ['--no-daemon'], codexPaneEnv(ctx.env, watched.home));
       exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
       await new Promise((resolve, reject) => {
         child.once('spawn', resolve);
@@ -384,14 +433,17 @@ async function launchUnderLock(ctx: CommandContext, deps: VerifyL13Deps, binary:
     // A pid is reused only after its parent reaps it, and Node sets exitCode or signalCode as it reaps.
     if (child.exitCode !== null || child.signalCode !== null) return refuseLaunch(ctx, 'launch-exited');
     if (lstart === null || startTime(lstart) === null) {
-      await stopPane(child, exited);
-      return refuseLaunch(ctx, 'launch-unverified');
+      const stopped = await stopPane(child, exited, deps.paneStopWaitMs);
+      return refuseLaunch(ctx, stopped ? 'launch-unverified' : stuckPane(pid, deps.paneStopWaitMs));
     }
-    const record: CodexPaneLaunch = { pid, lstart, exe: binary, codexHome: home, homeId, launchedAt: deps.now(), endedAt: null };
+    const record: CodexPaneLaunch = {
+      pid, lstart, exe: binary, codexHome: watched.home, homeId: watched.homeId, parentPid: process.pid, parentLstart,
+      launchedAt: deps.now(), endedAt: null,
+    };
     try {
       recordL13Launch(dbPath, assertHeld, record);
     } catch (error) {
-      await stopPane(child, exited);
+      if (!await stopPane(child, exited, deps.paneStopWaitMs)) refuseLaunch(ctx, stuckPane(pid, deps.paneStopWaitMs));
       throw error;
     }
     return { dbPath, launch: record, exited };
@@ -406,18 +458,20 @@ async function launchUnderLock(ctx: CommandContext, deps: VerifyL13Deps, binary:
 async function begin(restart: boolean, ctx: CommandContext, deps: VerifyL13Deps): Promise<number> {
   const verb = '--begin';
   return underLock(ctx, deps, verb, async (dbPath, assertHeld) => {
-    const os = await readBeginOsFacts(ctx, deps, dbPath);
+    const watched = resolveWatchedHome(ctx);
+    const os = await readBeginOsFacts(ctx, deps, dbPath, watched?.authPath ?? resolveCodexAuthPath(ctx.env, ctx.config));
     const now = deps.now();
     return inAttemptTransaction(ctx, deps, dbPath, assertHeld, (tx, report) => {
       const store = tx.beginFacts();
-      const expected = expectation(ctx, deps);
+      const expected = expectation(deps, watched);
       const snapshot = beginSnapshot(os, store, deps, expected, now);
       const attemptId = deps.newAttemptId();
       const step = l13Step(tx.stored.state, { kind: 'begin', attemptId, restart, snapshot, evidence: restartEvidence(tx, now) });
       const a = step.state.attempt?.id === attemptId ? step.state.attempt.aSlot : null;
       const pane = a === null ? undefined : os.processes.find((process) => os.holders.get(process.pid)?.includes(a));
       const aSession = pane === undefined ? null : {
-        pid: pane.pid, lstart: pane.lstart, exe: os.facts.get(pane.pid)?.exe ?? null, codexHome: launchedHome(store.launch, pane, expected.codexHome),
+        pid: pane.pid, lstart: pane.lstart, exe: os.facts.get(pane.pid)?.exe ?? null,
+        codexHome: launchedHome(store.launch, pane, expected.codexHome, os.parent),
       };
       const refusal = commitStep(tx, step, aSession, verb, report);
       if (refusal !== null) return refusal;
@@ -451,7 +505,8 @@ async function markMessage(ctx: CommandContext, deps: VerifyL13Deps): Promise<nu
     const attempt = seen.stored.state.attempt;
     if (attempt === null) return exitFor({ class: 'inert' }, verb, { out: ctx.stdout, err: ctx.stderr });
     const lstart = aSession === null ? null : await deps.processLstart(aSession.pid);
-    const sessionGone = aSession === null || lstart !== aSession.lstart || launchedHome(seen.launch, aSession, watchedCodexHome(ctx)) === null;
+    const parent = await observeParent(seen.launch, deps);
+    const sessionGone = aSession === null || lstart !== aSession.lstart || launchedHome(seen.launch, aSession, watchedCodexHome(ctx), parent) === null;
     const now = deps.now();
     return inAttemptTransaction(ctx, deps, dbPath, assertHeld, (tx, report) => {
       const step = l13Step(tx.stored.state, { kind: 'mark', attemptId: attempt.id, now, sessionGone, evidence: tx.evidence(attempt.beginAt) });
@@ -501,14 +556,16 @@ function nextStep(stored: L13Stored, procedure: L13Procedure | null, binding: L1
 async function paneBinding(launch: CodexPaneLaunch | null, ctx: CommandContext, deps: VerifyL13Deps): Promise<L13PaneBinding> {
   if (launch === null) return 'launch-required';
   const lstart = await deps.processLstart(launch.pid);
-  return lstart !== null && launchedHome(launch, { pid: launch.pid, lstart }, watchedCodexHome(ctx)) !== null ? 'bound' : 'gone';
+  const parent = await observeParent(launch, deps);
+  return lstart !== null && launchedHome(launch, { pid: launch.pid, lstart }, watchedCodexHome(ctx), parent) !== null ? 'bound' : 'gone';
 }
 
 function bindingLine(binding: L13PaneBinding, launch: StatusReport['launch']): string {
   if (launch === null) return 'pane binding: launch-required; start pane 1 with qlb codex verify-l13 --launch';
   return binding === 'bound'
     ? `pane binding: bound (pane 1 pid ${launch.pid}, launched ${launch.launchedAt})`
-    : `pane binding: gone (pane 1 pid ${launch.pid} exited, or its Codex home is no longer the one QLB watches); start a new pane 1 with --launch`;
+    : `pane binding: gone (pane 1 pid ${launch.pid} exited, the qlb that launched it stopped, or its Codex home is no longer the one QLB watches); `
+      + 'start a new pane 1 with --launch';
 }
 
 async function freshSessionFor(identity: string | null, grantAt: number, deps: VerifyL13Deps, dbPath: string): Promise<boolean> {
@@ -619,6 +676,7 @@ export function createCodexVerifyL13Command(overrides: Partial<VerifyL13Deps> = 
         codexBinary: installedCodexBinary(ctx.env.PATH),
         withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: ctx.env } satisfies CodexAuthLockOptions }, fn),
         spawnPane: (binary, args, env) => spawn(binary, [...args], { stdio: 'inherit', env }),
+        paneStopWaitMs: PANE_STOP_WAIT_MS,
         ...overrides,
       };
       switch (parsed.action) {

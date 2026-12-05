@@ -344,11 +344,12 @@ function parseLaunch(value: string): CodexPaneLaunch | null {
     return null;
   }
   if (raw === null || typeof raw !== 'object') return null;
-  const { pid, lstart, exe, codexHome, homeId, launchedAt, endedAt } = raw as Record<keyof CodexPaneLaunch, unknown>;
+  const { pid, lstart, exe, codexHome, homeId, parentPid, parentLstart, launchedAt, endedAt } = raw as Record<keyof CodexPaneLaunch, unknown>;
   const text = (field: unknown): field is string => typeof field === 'string' && field.length > 0;
   const count = (field: unknown): field is number => Number.isSafeInteger(field) && (field as number) > 0;
-  return count(pid) && text(lstart) && text(exe) && text(codexHome) && text(homeId) && count(launchedAt) && (endedAt === null || count(endedAt))
-    ? { pid, lstart, exe, codexHome, homeId, launchedAt, endedAt }
+  return count(pid) && text(lstart) && text(exe) && text(codexHome) && text(homeId) && count(parentPid) && text(parentLstart)
+    && count(launchedAt) && (endedAt === null || count(endedAt))
+    ? { pid, lstart, exe, codexHome, homeId, parentPid, parentLstart, launchedAt, endedAt }
     : null;
 }
 
