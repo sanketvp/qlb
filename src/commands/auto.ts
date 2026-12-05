@@ -425,12 +425,20 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
       store.close();
     }
   } finally {
-    // Removed while still held: a racer that opened this file sees its path gone and answers busy.
-    if (!began && !lockExisted) {
-      try { rmSync(lockPath, { force: true }); } catch { /* a leftover lock file only costs a file */ }
-    }
+    if (!began && !lockExisted) await removeHeldLockFile(drillLock, lockPath);
     await drillLock();
   }
+}
+
+/**
+ * Removes a lock file only while the helper confirms it still holds that very file: a lost or unconfirmed lease may
+ * mean another command holds it now. A racer that opened the file before the removal sees its path gone and answers busy.
+ */
+async function removeHeldLockFile(lease: CswapLockRelease, path: string): Promise<void> {
+  try {
+    const heldInode = await lease.confirmHeld?.();
+    if (heldInode !== undefined && heldInode === lstatSync(path).ino) rmSync(path);
+  } catch { /* a leftover lock file only costs a file */ }
 }
 
 type DrillBeginFailure = DrillRefusal | { error: unknown };
