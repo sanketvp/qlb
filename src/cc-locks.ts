@@ -121,6 +121,14 @@ export interface ClaudeLockOptions {
   touchIntervalMs?: number;
   retryMinMs?: number;
   retryJitterMs?: number;
+  /** The clock a lock waits by; tests pass one that counts only requested sleeps. */
+  clock?: LockClock;
+}
+
+/** Times a lock's wait budget (`now`, monotonic milliseconds) and makes its retry sleeps. */
+export interface LockClock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
 }
 
 export interface ClaudeLockPaths {
@@ -306,9 +314,10 @@ export function claudeLockPaths(options: ClaudeLockOptions = {}): ClaudeLockPath
   };
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const monotonicClock: LockClock = {
+  now: () => performance.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
 
 export class ProperLockfileCompromised extends Error {
   readonly code = 'proper-lockfile-compromised';
@@ -443,7 +452,8 @@ export async function withProperLockfile<T>(
   const touchIntervalMs = options.touchIntervalMs ?? TOUCH_INTERVAL_MS;
   const retryMinMs = options.retryMinMs ?? RETRY_MIN_MS;
   const retryJitterMs = options.retryJitterMs ?? RETRY_JITTER_MS;
-  const started = performance.now();
+  const clock = options.clock ?? monotonicClock;
+  const started = clock.now();
   let acquiredOwnerToken: string | undefined;
 
   await mkdir(join(lockDir, '..'), { recursive: true });
@@ -455,14 +465,14 @@ export async function withProperLockfile<T>(
         throw error;
       }
       // The normal contention/stale-lock path below owns EEXIST retries.
-      if (performance.now() - started > timeoutMs) throw new ClaudeCodeLockTimeout(lockDir);
+      if (clock.now() - started > timeoutMs) throw new ClaudeCodeLockTimeout(lockDir);
 
       try {
         const held = await stat(lockDir);
         if (Date.now() - held.mtimeMs > stalenessMs) {
           if (!await removeIfStillStale(lockDir, stalenessMs)) {
             // Match C-swap's tiny backoff after a failed stale-lock removal/takeover.
-            await sleep(50);
+            await clock.sleep(50);
           }
           continue;
         }
@@ -472,7 +482,7 @@ export async function withProperLockfile<T>(
         }
         throw statError;
       }
-      await sleep(retryMinMs + Math.random() * retryJitterMs);
+      await clock.sleep(retryMinMs + Math.random() * retryJitterMs);
       continue;
     }
 
