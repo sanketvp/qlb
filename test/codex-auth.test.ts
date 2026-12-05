@@ -292,6 +292,10 @@ describe('codex auth.json helpers', () => {
     });
     assert.equal(accessExpiry(doc), 1_700_003_600_750);
     assert.equal(needsRefresh(doc, now), false);
+    const subMillisecond = parseValid({
+      tokens: { id_token: jwt({}), access_token: jwt({ exp: 1_700_003_600.0009 }), refresh_token: 'test-refresh-token' },
+    });
+    assert.equal(accessExpiry(subMillisecond), 1_700_003_600_000);
   });
 
   it('fails closed when the access-token expiry cannot be decoded', () => {

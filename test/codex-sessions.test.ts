@@ -660,6 +660,12 @@ describe('Codex session process list and holder eras', () => {
     }
   });
 
+  it('finds the holders of a slot id without a colon', () => {
+    const rows = [row(1, A, 'codex-default', 'ok', T0)];
+    const process = [{ pid: 210, lstart: lstarts.afterFirst, host: 'codex' }];
+    assert.deepEqual(renewers('codex-default', process, rows).map(({ pid }) => pid), [210]);
+  });
+
   it('keeps the source of a single failed switch and adds its target as a possible holder', () => {
     const rows = [row(1, A, B, 'failed', T0)];
     const before = [{ pid: 202, lstart: lstarts.before, host: 'codex' }];
