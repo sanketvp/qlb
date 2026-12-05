@@ -1073,28 +1073,33 @@ export class Migration {
   }
 
   /** Every entry this migration may create, replace, rename, lock or remove. */
-  private pathFootprint(): Array<[string, 'file' | 'lock']> {
+  private pathFootprint(): Array<[string, 'file' | 'lock' | 'dir']> {
     const staging = this.stagingPath();
     const files = [this.ownerFilePath, this.ownerMapPath, staging, `${staging}.rollback`];
     const locks = [this.ownerMapLockBasis];
+    const dirs: string[] = [];
     const legacySidecar = this.legacySidecarPath();
     if (legacySidecar !== null) files.push(legacySidecar);
     if (this.kind !== 'static-key') {
       const auth = this.kind === 'pool' ? this.authJsonPath : this.poolFilePath;
       const key = this.kind === 'pool' ? 'anthropic' : this.singleGrantAuthKey();
+      const backup = piAuthBackupPath(auth, key);
       files.push(
         this.poolFilePath,
         preQlbPath(this.poolFilePath),
         sidecarPath(this.poolFilePath),
         auth,
-        piAuthBackupPath(auth, key),
+        backup,
         legacyPiAuthBackupPath(auth, key),
       );
       locks.push(auth);
+      // The backup writer creates these; `.qlb` and `backups` are QLB home directories the owner may relocate.
+      dirs.push(dirname(piAuthBackupRoot()), piAuthBackupRoot(), dirname(backup));
     }
     return [
       ...files.map((path): [string, 'file'] => [path, 'file']),
       ...locks.map((path): [string, 'lock'] => [`${path}.lock`, 'lock']),
+      ...dirs.map((path): [string, 'dir'] => [path, 'dir']),
     ];
   }
 

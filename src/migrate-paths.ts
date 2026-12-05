@@ -367,10 +367,10 @@ export function assertPlannedPathUnchanged(planned: PlannedMigratePath, conseque
 /**
  * An entry a migration may create, replace, rename, lock or remove. Absent is
  * fine. Present, it must be what QLB would put there: never a link (dangling
- * included), a directory for a lock, otherwise a regular file with one link so
+ * included), a real directory for a lock or a backup directory, otherwise a regular file with one link so
  * an in-place change cannot reach another name.
  */
-export function assertMigrateEntry(path: string, kind: 'file' | 'lock'): void {
+export function assertMigrateEntry(path: string, kind: 'file' | 'lock' | 'dir'): void {
   let metadata: nodeFs.Stats;
   try {
     metadata = nodeFs.lstatSync(path);
@@ -379,8 +379,8 @@ export function assertMigrateEntry(path: string, kind: 'file' | 'lock'): void {
     return lookupFailure(path, error);
   }
   if (metadata.isSymbolicLink()) pathError(path, 'symlinked derived entry');
-  if (kind === 'lock') {
-    if (!metadata.isDirectory()) pathError(path, 'lock entry is not a directory');
+  if (kind !== 'file') {
+    if (!metadata.isDirectory()) pathError(path, `${kind} entry is not a directory`);
     return;
   }
   if (!metadata.isFile()) pathError(path, 'entry is not a regular file');
