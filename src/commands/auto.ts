@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, rmSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 
@@ -7,7 +7,7 @@ import { projectDrillFailover, type DrillFailover, type DrillFailoverForecast } 
 
 import {
   agentClock, agentObserver, autoAgentPlistPath, autoLockPath, bootoutAutoAgent, bootstrapAndObserve, describeAgent,
-  drillLockPath, launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
+  launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
   type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
 import { ClaudeCodeLockTimeout, ClaudeSwitchLockLost, withClaudeSwitchLock } from '../cc-locks';
@@ -386,11 +386,8 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   if (args.includes('--check')) return drillBeginCheck(ctx, json, deps);
   const exec = launchctlExec(ctx.env, deps.exec);
   if (!exec) return refuse(ctx, 'drill-begin', json, 'exec-seam-required');
-  const lockPath = drillLockPath(ctx.home);
-  const lockExisted = existsSync(lockPath);
   const drillLock = await tryAcquireDrillLock(ctx.home, deps.acquireFlock);
   if (drillLock === null) return refuse(ctx, 'drill-begin', json, 'drill-busy');
-  let began = false;
   try {
     const store = openStore(ctx.config.dbPath);
     try {
@@ -407,7 +404,6 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
         marked = { thrown: error };
       }
       if ('ok' in marked && marked.ok) {
-        began = true;
         ctx.stdout(json ? JSON.stringify({ ...marked.row, failover: marked.failover }) : 'auto drill began');
         for (const error of cleanupErrors) ctx.stderr(`qlb auto drill-begin: warning: ${redactError(error, ctx.knownSecrets())}`);
         return 0;
@@ -425,20 +421,8 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
       store.close();
     }
   } finally {
-    if (!began && !lockExisted) await removeHeldLockFile(drillLock, lockPath);
     await drillLock();
   }
-}
-
-/**
- * Removes a lock file only while the helper confirms it still holds that very file: a lost or unconfirmed lease may
- * mean another command holds it now. A racer that opened the file before the removal sees its path gone and answers busy.
- */
-async function removeHeldLockFile(lease: CswapLockRelease, path: string): Promise<void> {
-  try {
-    const heldInode = await lease.confirmHeld?.();
-    if (heldInode !== undefined && heldInode === lstatSync(path).ino) rmSync(path);
-  } catch { /* a leftover lock file only costs a file */ }
 }
 
 type DrillBeginFailure = DrillRefusal | { error: unknown };

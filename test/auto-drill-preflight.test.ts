@@ -1,8 +1,8 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
@@ -530,48 +530,16 @@ describe('qlb auto drill-begin --check and forecast hardening (SAN-320)', () => 
     } finally { f.cleanup(); }
   });
 
-  it('a drill-begin refused by its precheck removes the drill.lock it created', async () => {
+  it('a refused drill-begin leaves drill.lock in place, and the next drill-begin still takes it', async () => {
     const f = fixture([{ id: 'c1' }]);
     try {
-      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock: productionTryAcquireLock });
-      assert.equal(code, 3);
+      const deps = { ...f.deps(), acquireFlock: productionTryAcquireLock };
+      assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, deps), 3);
       assert.equal(JSON.parse(f.stdout.at(-1)!).reason, 'no-comparison');
-      assert.equal(existsSync(drillLockPath(f.ctx.home)), false);
-    } finally { f.cleanup(); }
-  });
-
-  it('a drill-begin refused after the bootout removes the drill.lock it created', async () => {
-    const f = fixture();
-    try {
-      f.launchd.onBootout = () => sql(f.dbPath, "UPDATE claude_slots SET dead = 1 WHERE account_id = 'c1'");
-      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock: productionTryAcquireLock });
-      assert.equal(code, 3, f.stderr.join('\n'));
-      assert.equal(JSON.parse(f.stdout.at(-1)!).reason, 'no-candidates');
-      assert.equal(existsSync(drillLockPath(f.ctx.home)), false);
-    } finally { f.cleanup(); }
-  });
-
-  it('a refused drill-begin keeps a drill.lock that existed before it ran', async () => {
-    const f = fixture([{ id: 'c1' }]);
-    try {
-      mkdirSync(dirname(drillLockPath(f.ctx.home)), { recursive: true });
-      writeFileSync(drillLockPath(f.ctx.home), '');
-      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock: productionTryAcquireLock });
-      assert.equal(code, 3);
       assert.equal(existsSync(drillLockPath(f.ctx.home)), true);
-    } finally { f.cleanup(); }
-  });
-
-  it('a refused drill-begin keeps the drill.lock it created when its lease cannot confirm it still holds it', async () => {
-    const f = fixture([{ id: 'c1' }]);
-    try {
-      const acquireFlock = async (path: string) => {
-        writeFileSync(path, '');
-        return Object.assign(async () => {}, { confirmHeld: async () => undefined });
-      };
-      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock });
-      assert.equal(code, 3);
-      assert.equal(existsSync(drillLockPath(f.ctx.home)), true);
+      withStore(f, (store) => store.upsertSnapshot('c1', '5h', { usedPct: 10, fetchedAt: WALL0 - MINUTE, source: 'provider-poll', confidence: 'authoritative' }));
+      assert.equal(await runAutoCommand(['drill-begin', '--json'], f.ctx, deps), 0, f.stderr.join('\n'));
+      assert.notEqual(drillBeganAt(f), null);
     } finally { f.cleanup(); }
   });
 
