@@ -1210,9 +1210,10 @@ export class ClaudeSlots {
       ts: this.now(), provider: ANTHROPIC_PROVIDER, accountId, fromFp: slot.fingerprint,
       toFp: nextFingerprint, cause: transition.cause, by: transition.by ?? 'qlb-cli', evidence: transition.evidence === undefined ? 'lineage' : transition.evidence,
     } satisfies LineageAppend;
+    // Exchange writers send the Keychain copy's lineage (a stash restore sends the row head),
+    // so a Keychain lineage other than the head means the head may never have been sent.
     const existingFingerprint = existing == null ? null : credentialFingerprint(existing);
-    const unsentHead = lineage && existingFingerprint && existingFingerprint !== slot.fingerprint && existingFingerprint !== nextFingerprint
-      ? lineage.fromFp : null;
+    const unsentHead = lineage && existingFingerprint && existingFingerprint !== slot.fingerprint ? lineage.fromFp : null;
     const prevFingerprint = lineage || saveExistingAsPrevious ? slot.fingerprint : slot.prevFingerprint;
     this.invalidateCache();
     // Register before the first mutation so a backend error after a partial

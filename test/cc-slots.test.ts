@@ -315,11 +315,16 @@ describe('Claude slots (K2)', () => {
 
     assert.equal(await backend.get('qlb:anthropic:account-a:prev', 'qlb'), credential('two'));
     assert.equal(repo.getSlot('account-a')?.prevFingerprint, credentialFingerprint(credential('two')));
-    assert.deepEqual(repo.transitions.at(-1), {
+    // The Keychain was ahead of the row, so the row head is not proof of an exchange (H7).
+    assert.deepEqual(repo.transitions.slice(-2), [{
       ts: 1_000, provider: 'anthropic', accountId: 'account-a',
       fromFp: credentialFingerprint(credential('two')), toFp: credentialFingerprint(credential('three')),
       cause: 'post', by: 'qlb-cli', evidence: 'lineage',
-    });
+    }, {
+      ts: 1_000, provider: 'anthropic', accountId: 'account-a',
+      fromFp: credentialFingerprint(credential('two')), toFp: credentialFingerprint(credential('two')),
+      cause: 'keychain-ahead', by: 'qlb-cli', evidence: null,
+    }]);
   });
 
   it('compensates a create when the outer SQLite commit fails', async () => {

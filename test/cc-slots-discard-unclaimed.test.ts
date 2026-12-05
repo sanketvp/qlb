@@ -158,6 +158,14 @@ for (const storage of ['SQLite', 'memory'] as const) {
       assert.deepEqual(await fx.slots.discardUnclaimed(STASH, 'account-a'), { proof: 'spent' });
     }));
 
+    it('discards a stash whose token a stash adoption proved was sent while the slot Keychain item was missing', () => withFixture(storage, async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+      await fx.slots.stashUnclaimed('2026-10-02T00-00-00Z', credential('two'), await fx.head(), 'account-a');
+      await fx.backend.inner.delete(SLOT_ITEM, 'qlb');
+      await fx.slots.restoreUnclaimed('2026-10-02T00-00-00Z', 'account-a');
+      assert.deepEqual(await fx.slots.discardUnclaimed(STASH, 'account-a'), { proof: 'spent' });
+    }));
+
     it('discards a stash whose token Anthropic rejected, even after the owner logged in again', () => withFixture(storage, async (fx) => {
       await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
       await fx.slots.strikeDead('account-a', { reason: 'invalid_grant', struckFp: await fx.head(), ts: 1_000 });
