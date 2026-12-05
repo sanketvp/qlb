@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { createServer as createTlsServer } from 'node:tls';
+import { gzipSync } from 'node:zlib';
 
 import { codexRefreshHoldCheck } from '../src/checks/codex-refresh-hold';
 import { refreshActiveCodexLogin, type CodexActiveDeps } from '../src/codex-active';
@@ -527,6 +528,51 @@ describe('Codex refresh deadline and unanswered-refresh hold', () => {
         }
       });
     }
+
+    for (const [label, after] of [['closes the connection', (socket: Socket) => socket.end()], ['keeps it open', () => undefined]] as const) {
+      it(`a whole 200 grant followed by stray bytes is refreshed when the server then ${label}`, async () => {
+        const h = harness();
+        const server = await rawServer((socket) => {
+          socket.once('data', () => {
+            socket.write(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(GRANT)}\r\n\r\n${GRANT}stray`);
+            after(socket);
+          });
+        });
+        try {
+          assert.equal((await within(h.consume(to(server.url('http'), UNANSWERED_DEADLINE_MS)))).status, 'refreshed');
+          assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
+          assert.equal(server.connections(), 1);
+        } finally {
+          await server.close();
+          h.close();
+        }
+      });
+    }
+
+    it('a server that compresses whenever the request allows it still yields a readable grant', async () => {
+      const h = harness();
+      let posts = 0;
+      const server = createServer((request, response) => {
+        request.resume();
+        request.on('end', () => {
+          posts += 1;
+          const accepted = request.headers['accept-encoding'];
+          const gzip = accepted === undefined || /\bgzip\b/.test(accepted);
+          response.writeHead(200, { 'Content-Type': 'application/json', ...(gzip ? { 'Content-Encoding': 'gzip' } : {}) })
+            .end(gzip ? gzipSync(GRANT) : GRANT);
+        });
+      });
+      const close = track(server);
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        assert.equal((await within(h.consume(to(`http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`)))).status, 'refreshed');
+        assert.equal(h.slotDocument().tokens.refresh_token, 'fixture-refresh-a1');
+        assert.equal(posts, 1);
+      } finally {
+        await close();
+        h.close();
+      }
+    });
 
     it('a later refresh in the same process opens its own connection, so a drop after its request is spend-held', async () => {
       const h = harness();
