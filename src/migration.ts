@@ -1300,9 +1300,8 @@ export class Migration {
   }
 
   private poolNativeEntryChangedSinceStage(): boolean {
-    const row = this.store.getMigration(this.storeName);
-    const cycle = parseDetail(row?.detail_json).authBackupCycle;
-    if (asState(row?.state) === 'NATIVE' || typeof cycle !== 'string') return false;
+    const cycle = parseDetail(this.store.getMigration(this.storeName)?.detail_json).authBackupCycle;
+    if (typeof cycle !== 'string') return false;
     let backup: PiAuthBackup | null;
     try {
       backup = readPiAuthBackup(this.authJsonPath, 'anthropic');
@@ -2002,7 +2001,7 @@ export class Migration {
     } else if (!poolPlaceholder && this.poolCustomOwnerDocumentChangedDuringConversion()) {
       resumeAction = POOL_CUSTOM_OWNER_RACE;
       next = 'rollback';
-    } else if (this.kind === 'pool' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
+    } else if (this.kind === 'pool' && state !== 'NATIVE' && !poolPlaceholder && this.poolNativeEntryChangedSinceStage()) {
       resumeAction = 'stale native writer: auth.json[anthropic] is not the placeholder; roll back';
       next = 'rollback';
     } else if (poolLegacyOwner && !poolV2Owner && !(state === 'VALIDATED' && this.readOwnerFileAt(this.ownerFilePath) !== null)) {
@@ -2541,10 +2540,7 @@ export class Migration {
       if (facts.committed) this.finishHygiene();
     }
     this.assertNoOrphanOwnershipClaim();
-    const ownerPresent = this.claimPresent();
-    if (ownerPresent || this.journalState() === 'QLB_OWNED') {
-      return this.postCommitRollback();
-    }
+    if (this.pastCommitPoint()) return this.postCommitRollback();
     if (current.detail.intent === 'pre-commit-rollback') {
       return this.preCommitRollback();
     }
@@ -2560,6 +2556,10 @@ export class Migration {
       return this.status();
     }
     return this.preCommitRollback();
+  }
+
+  private pastCommitPoint(): boolean {
+    return this.claimPresent() || this.journalState() === 'QLB_OWNED';
   }
 
   /**
@@ -2592,8 +2592,8 @@ export class Migration {
     if (facts.rollbackInProgress) {
       return this.continueJournaledRollback();
     }
-    if (this.kind === 'pool') this.assertPoolAuthDirectoryForAuthState();
     this.assertNoOrphanOwnershipClaim();
+    if (this.kind === 'pool' && this.pastCommitPoint()) this.assertPoolAuthDirectoryForAuthState();
     if (this.kind === 'pool' && this.poolForwardBlocked(current, true)) throw this.poolProofUnavailable();
     // P7b8 resumes only the Anthropic pool's v2 publication window, or the
     // explicit QLB_OWNED v1-to-v2 conversion. Other ownership claims keep
