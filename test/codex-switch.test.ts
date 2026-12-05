@@ -1941,6 +1941,55 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('CodexSwitchResult.from is enumerable', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.run();
+      assert.equal({ ...result }.from, 'a:account');
+      assert.equal(JSON.parse(JSON.stringify(result)).from, 'a:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a preflight refusal reports the source re-read after the preflight', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.runWith({ readLive: async () => {
+        h.store.setActiveLogin('openai-codex', 'c:account', 'import', 1_700_000_000_000);
+        return { status: 'missing' };
+      } });
+      assert.equal(result.reason, 'codex-logged-out');
+      assert.equal(result.from, 'c:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a precondition refusal reports the source its refusal row records', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.runWith({
+        readLive: async () => {
+          h.store.setActiveLogin('openai-codex', 'c:account', 'import', 1_700_000_000_000);
+          return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 });
+        },
+        cswapProcesses: () => [{ pid: 1 }],
+      });
+      assert.equal(result.reason, 'cswap-process-alive');
+      assert.equal(result.from, 'c:account');
+      assert.equal(switchRows(h.db).at(-1)?.from_account, 'c:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('the engine re-reads the source after recovery', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.runWith({ hooks: { beforeDoctorGate: () => {
+        h.store.setActiveLogin('openai-codex', 'c:account', 'import', 1_700_000_000_000);
+        h.store.setConfig('codex.recoveryFence', 'not-json');
+      } } });
+      assert.equal(result.reason, 'switch-recovery-malformed');
+      assert.equal(result.from, 'c:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('the journal is on disk at the moment of the rename (publish spy)', async () => {
     const h = switchHarness(); const mutableFs = require('node:fs') as { renameSync: typeof renameSync }; const original = mutableFs.renameSync;
     try {
