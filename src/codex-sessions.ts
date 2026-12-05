@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { type CodexIdentity } from './codex-auth';
 import type { L13SessionBinding } from './codex-l13';
+import { installedCodexVersion } from './codex-session-refusal';
 import { readCodexSwitchJournal } from './codex-switch-journal';
 
 const execFileAsync = promisify(execFile);
@@ -695,15 +696,21 @@ export function renewers(
   });
 }
 
+/** What `lsof` and `ps` show of a process. Neither shows its Codex home. */
 export interface CodexProcessFacts {
   exe: string | null;
   args: readonly string[] | null;
+}
+
+/** A process's facts plus the Codex home QLB launched it with ({@link launchedHome}), or null. */
+export interface CodexSessionFacts extends CodexProcessFacts {
   codexHome: string | null;
 }
 
 export interface CodexSessionExpectation {
   codexBinary: string | null;
-  codexHome: string;
+  /** The watched Codex home, or null when it cannot be resolved. */
+  codexHome: string | null;
 }
 
 /** `ps` joins argv with spaces, so `--no-daemon` is proven only as the whole argument list. */
@@ -714,7 +721,7 @@ function startedNoDaemon(args: readonly string[] | null): boolean | null {
 }
 
 /** Only `codex --no-daemon` runs its own auth manager instead of attaching to the shared background server. */
-export function readCodexSessionBinding(facts: CodexProcessFacts, expected: CodexSessionExpectation): L13SessionBinding {
+export function readCodexSessionBinding(facts: CodexSessionFacts, expected: CodexSessionExpectation): L13SessionBinding {
   const checks = [
     facts.exe === null || expected.codexBinary === null ? null : facts.exe === expected.codexBinary,
     startedNoDaemon(facts.args),
@@ -742,10 +749,7 @@ async function psArgs(runPs: PsRunner, pid: number): Promise<string[] | null> {
   }
 }
 
-/**
- * argv[0], which `ps` shows, can name any path, so the program file is the `txt` entry `lsof` maps. Codex 0.174.0
- * names its home to another process only through its environment, which QLB never reads, so the home stays unread.
- */
+/** argv[0], which `ps` shows, can name any path, so the program file is the `txt` entry `lsof` maps. */
 async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | null> {
   let output: string;
   try {
@@ -764,15 +768,87 @@ async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | n
   return programs.size === 1 ? [...programs][0]! : null;
 }
 
-/** {@link inspectCodexProcess} never reads a session home, so no session can reach `bound` in this build. */
-export const CODEX_PANE_BINDING = 'unavailable-in-this-build';
-
 export async function inspectCodexProcess(
   pid: number,
   options: { runPs?: PsRunner; runLsof?: PsRunner } = {},
 ): Promise<CodexProcessFacts> {
   const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFileOf(options.runLsof ?? runPsDefault, pid)]);
-  return { exe, args, codexHome: null };
+  return { exe, args };
+}
+
+/**
+ * Pane 1 as `qlb codex verify-l13 --launch` started it. Codex 0.174.0 shows its home only in its environment, which QLB
+ * never reads, so the home is proven by QLB setting it: the parent records the child's pid from `spawn` and its start
+ * time from `ps` before it could have reaped the child, so the pair names that child and no later holder of its pid.
+ */
+export interface CodexPaneLaunch {
+  pid: number;
+  lstart: string;
+  /** The real path of the manifest-owned binary QLB ran with exactly `--no-daemon`. */
+  exe: string;
+  /** The real path QLB set as the child's `CODEX_HOME`: the directory of the `auth.json` QLB watches. */
+  codexHome: string;
+  /** {@link codexHomeIdentity} of `codexHome` at launch; a replaced directory is another home to the files Codex holds open. */
+  homeId: string;
+  /** The `qlb` process that launched the child and waits on it; the row binds only while it still runs. */
+  parentPid: number;
+  parentLstart: string;
+  launchedAt: number;
+  /** When the parent saw the child exit; null while it may run. */
+  endedAt: number | null;
+}
+
+/** A pid and its `ps` start time as read now; null when no process has that pid. */
+export interface ObservedProcess {
+  pid: number;
+  lstart: string | null;
+}
+
+/** The device and inode of a directory, or null when it cannot be read. */
+export function codexHomeIdentity(path: string): string | null {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return stat.isDirectory() ? `${stat.dev}:${stat.ino}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The Codex home QLB launched `process` with, or null unless the open launch row names it, the `qlb` that launched it
+ * (`parent`, observed now) still runs, and that home is still the watched one. A child whose parent is gone is unsupervised:
+ * its row can no longer be closed, and a later process given its pid in the same `ps` second would match it.
+ */
+export function launchedHome(
+  launch: CodexPaneLaunch | null,
+  process: Pick<CodexProcess, 'pid' | 'lstart'>,
+  watchedHome: string | null,
+  parent: ObservedProcess | null,
+): string | null {
+  if (launch === null || launch.endedAt !== null || launch.pid !== process.pid || launch.lstart !== process.lstart) return null;
+  if (parent === null || parent.pid !== launch.parentPid || parent.lstart !== launch.parentLstart) return null;
+  return watchedHome !== null && launch.codexHome === watchedHome && codexHomeIdentity(watchedHome) === launch.homeId ? watchedHome : null;
+}
+
+/**
+ * The environment pane 1's Codex starts with: `env` without any variable through which Codex could take its login, home
+ * or auth endpoints from the environment instead of `auth.json`, and with `CODEX_HOME` set to `home`. Codex 0.174.0
+ * (rust-v0.174.0) prefers `CODEX_API_KEY` and then `CODEX_ACCESS_TOKEN` over the stored login (`load_auth`,
+ * codex-rs/login/src/auth/manager.rs), installs workload-identity auth from `OPENAI_*` and `SPIFFE_ENDPOINT_SOCKET`
+ * (codex-rs/login/src/auth/workload_identity.rs), reads `OPENAI_API_KEY`, and redirects its home, database, token
+ * endpoints and remote auth through `CODEX_*` variables; every `CODEX_*` and `OPENAI_*` variable is dropped.
+ */
+export function codexPaneEnv(env: NodeJS.ProcessEnv, home: string): NodeJS.ProcessEnv {
+  const kept = Object.entries(env).filter(([key]) => !/^(CODEX|OPENAI)_/.test(key) && key !== 'SPIFFE_ENDPOINT_SOCKET');
+  return { ...Object.fromEntries(kept), CODEX_HOME: home };
+}
+
+/**
+ * `binary` when the Codex package manifest beside its `bin/` names it as the entrypoint and its path has no whitespace,
+ * else null: `ps -o args=` splits on whitespace, so a process started from such a path could never be matched.
+ */
+export function trustedCodexBinary(binary: string | null): string | null {
+  return binary !== null && !/\s/.test(binary) && installedCodexVersion(binary) !== null ? binary : null;
 }
 
 export function installedCodexBinary(path = process.env.PATH ?? ''): string | null {

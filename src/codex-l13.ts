@@ -442,16 +442,34 @@ export type L13BeginAnswer =
 
 type L13BeginAdmission = { refusal: L13BeginAnswer } | { keys: Omit<L13AttemptKeys, 'id'> };
 
+type L13GrantRefusal = 'time-invalid' | 'flag-off' | 'stop-latched' | 'a-not-live' | 'a-not-adopted' | 'watch-open' | 'fence-set';
+
+/** `--begin`'s checks, in its order, up to the window: the gate and A's live, adopted grant with no switch in flight. */
+function checkGrant(snapshot: L13BeginSnapshot): L13GrantRefusal | { a: string; liveFp: string } {
+  if (!numbersValid([snapshot, ...snapshot.sessions])) return 'time-invalid';
+  if (!snapshot.flagEnabled) return 'flag-off';
+  if (snapshot.stopLatched) return 'stop-latched';
+  const { activeLogin: a, liveFp } = snapshot;
+  if (a === null || snapshot.liveIdentity !== a) return 'a-not-live';
+  if (liveFp === null || liveFp !== snapshot.aSlotFp) return 'a-not-adopted';
+  if (snapshot.watchOpen) return 'watch-open';
+  if (snapshot.fenceSet) return 'fence-set';
+  return { a, liveFp };
+}
+
+function piRefusal(snapshot: L13BeginSnapshot): 'pi-shares-a' | 'pi-unreadable' | null {
+  if (snapshot.pi === 'shares') return 'pi-shares-a';
+  return snapshot.pi === 'unknown' ? 'pi-unreadable' : null;
+}
+
+const sortedPids = (sessions: readonly L13SessionCandidate[]): number[] => sessions.map((session) => session.pid).sort((x, y) => x - y);
+
 function admitBegin(snapshot: L13BeginSnapshot): L13BeginAdmission {
   const refuse = (code: Exclude<L13BeginRefusal, 'a-sessions-many'>): L13BeginAdmission => ({ refusal: { code } });
-  if (!numbersValid([snapshot, ...snapshot.sessions])) return refuse('time-invalid');
-  if (!snapshot.flagEnabled) return refuse('flag-off');
-  if (snapshot.stopLatched) return refuse('stop-latched');
-  const { now, activeLogin: a, liveFp, aJwtExp, aGrantAt } = snapshot;
-  if (a === null || snapshot.liveIdentity !== a) return refuse('a-not-live');
-  if (liveFp === null || liveFp !== snapshot.aSlotFp) return refuse('a-not-adopted');
-  if (snapshot.watchOpen) return refuse('watch-open');
-  if (snapshot.fenceSet) return refuse('fence-set');
+  const grant = checkGrant(snapshot);
+  if (typeof grant === 'string') return refuse(grant);
+  const { a, liveFp } = grant;
+  const { now, aJwtExp, aGrantAt } = snapshot;
   if (!(now + L13_BEGIN_WINDOW_MS.min <= aJwtExp && aJwtExp <= now + L13_BEGIN_WINDOW_MS.max)) return refuse('a-window');
   if (snapshot.aSpendHeld) return refuse('a-spend-held');
   const holdingA = snapshot.sessions.filter((session) => session.holders.includes(a));
@@ -459,11 +477,11 @@ function admitBegin(snapshot: L13BeginSnapshot): L13BeginAdmission {
   const [aSession] = onlyA;
   if (aSession === undefined) return refuse('no-a-session');
   const others = onlyA.length === 1 ? holdingA.filter((session) => session !== aSession) : holdingA;
-  if (others.length > 0) return { refusal: { code: 'a-sessions-many', pids: others.map((session) => session.pid).sort((x, y) => x - y) } };
+  if (others.length > 0) return { refusal: { code: 'a-sessions-many', pids: sortedPids(others) } };
   if (!(aSession.startedAt !== null && aGrantAt < aSession.startedAt)) return refuse('a-session-stale');
   if (aSession.binding !== 'bound') return refuse('a-session-unbound');
-  if (snapshot.pi === 'shares') return refuse('pi-shares-a');
-  if (snapshot.pi === 'unknown') return refuse('pi-unreadable');
+  const pi = piRefusal(snapshot);
+  if (pi !== null) return refuse(pi);
   return {
     keys: {
       beginAt: now, aSlot: a, aLineageFp: liveFp, aGrantAt, aJwtExp, aSessionStartedAt: aSession.startedAt, aSessionBinding: aSession.binding,
@@ -478,6 +496,31 @@ export function beginRefusal(snapshot: L13BeginSnapshot): L13BeginAnswer | null 
 }
 
 const GATE_REFUSALS: ReadonlySet<L13BeginRefusal> = new Set(['time-invalid', 'flag-off', 'stop-latched']);
+
+export type L13LaunchRefusal =
+  | L13GrantRefusal | 'already-verified' | 'finding-recorded' | 'a-window' | 'a-spend-held' | 'pi-shares-a' | 'pi-unreadable';
+
+export type L13LaunchAnswer = { code: L13LaunchRefusal } | { code: 'a-sessions-many'; pids: number[] };
+
+/**
+ * The first `--launch` refusal, or null: `--begin`'s checks on A's grant without pane 1 (not started yet) or the end of the
+ * window (pane 1 may start days before it), and no Codex process that may already hold A. Once under 10 minutes of A's
+ * token remain, the window has passed and a new Codex would refresh A, so that refuses `a-window`. An open attempt does
+ * not refuse: the start-over flow launches a fresh pane 1 and then runs `--begin --restart`.
+ */
+export function launchRefusal(state: L13State, snapshot: L13BeginSnapshot): L13LaunchAnswer | null {
+  const grant = checkGrant(snapshot);
+  if (typeof grant === 'string' && GATE_REFUSALS.has(grant)) return { code: grant };
+  if (state.verifiedAt !== null) return { code: 'already-verified' };
+  if (state.finding !== null) return { code: 'finding-recorded' };
+  if (typeof grant === 'string') return { code: grant };
+  if (snapshot.aJwtExp < snapshot.now + L13_BEGIN_WINDOW_MS.min) return { code: 'a-window' };
+  if (snapshot.aSpendHeld) return { code: 'a-spend-held' };
+  const holdingA = snapshot.sessions.filter((session) => session.holders.includes(grant.a));
+  if (holdingA.length > 0) return { code: 'a-sessions-many', pids: sortedPids(holdingA) };
+  const pi = piRefusal(snapshot);
+  return pi === null ? null : { code: pi };
+}
 
 const unchanged = (state: L13State, outcome: L13Outcome): L13StepResult => ({ state, outcome, posts: 0 });
 const changed = (state: L13State, code: L13OkCode): L13StepResult => ({ state, outcome: ok(code), posts: 0 });
