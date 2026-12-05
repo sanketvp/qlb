@@ -584,3 +584,25 @@ describe('formatWhyHuman unavailable observations', () => {
     assert.doesNotMatch(text, /xai  never probed — store snapshots only/);
   });
 });
+
+describe('explainWhy unknown usage', () => {
+  it('names the unknown window that ranked a loser after known accounts', () => {
+    const U = anthropic('U', { '5h': { ...reading(0), usedPct: null }, '7d': reading(10) });
+    const K = anthropic('K', { '5h': reading(90), '7d': reading(10) });
+    const report = explainWhy({ model: 'claude-sonnet-5', snapshots: [U, K] });
+    assert.equal(report.accountId, 'K');
+    assert.deepEqual(report.losers, [{
+      accountId: 'U',
+      reason: 'headroom',
+      detail: '5h usage unknown; ranked after accounts with known usage',
+    }]);
+  });
+
+  it('compares scores when the winner is unknown too', () => {
+    const U1 = anthropic('U1', { '5h': { ...reading(0), usedPct: null }, '7d': reading(50) });
+    const U2 = anthropic('U2', { '5h': { ...reading(0), usedPct: null }, '7d': reading(10) });
+    const report = explainWhy({ model: 'claude-sonnet-5', snapshots: [U1, U2] });
+    assert.equal(report.accountId, 'U2');
+    assert.equal(report.losers[0]?.detail, 'score 18 < 42');
+  });
+});

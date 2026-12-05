@@ -1619,7 +1619,7 @@ describe('the five_hour window of a Claude usage response', () => {
     await pollAt(f, NOW, { status: 200, body: JSON.stringify({ five_hour: { utilization: null } }) });
     const { fiveHour, auto } = current(f);
     assert.equal(fiveHour?.used, 'unknown');
-    assert.deepEqual(auto?.buckets, {});
+    assert.deepEqual(auto?.buckets, { '5h': { usedPct: null } });
   });
 
   it('does not show no limit once a later poll of the account fails', async () => {
@@ -1715,6 +1715,48 @@ describe('a Claude usage poll of a slot whose stored login is gone', () => {
       });
     }
   }
+});
+
+describe('auto anthropic ranks unknown usage after known usage', () => {
+  async function threeSlots() {
+    const f = await fixture();
+    await f.slots.createSlot({ accountId: 'third', credential: credential('third'), email: 'third@example.test', orgUuid: 'third-org', slotNum: 3, source: 'fixture' });
+    return f;
+  }
+  const seed = (f: Awaited<ReturnType<typeof fixture>>, accountId: string, bucket: string, usedPct: number | null) => {
+    f.store.upsertSnapshot(accountId, bucket, { usedPct, fetchedAt: NOW * 1000, source: 'provider-poll', confidence: 'authoritative' });
+  };
+
+  it('switches to the known 90% account, not the unknown 5-hour one', async () => {
+    const f = await threeSlots();
+    seed(f, 'active', '5h', 100);
+    seed(f, 'inactive', '5h', null);
+    seed(f, 'inactive', '7d', 0);
+    seed(f, 'third', '5h', 90);
+    seed(f, 'third', '7d', 0);
+    const result = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+    assert.equal(result.decision.kind, 'switch');
+    if (result.decision.kind === 'switch') assert.equal(result.decision.targetId, 'third');
+  });
+
+  it('still switches when the only candidate has an unknown 5-hour window', async () => {
+    const f = await fixture();
+    seed(f, 'active', '5h', 100);
+    seed(f, 'inactive', '5h', null);
+    seed(f, 'inactive', '7d', 10);
+    const result = await anthropicTick({ store: f.store, slots: f.slots, now: () => NOW * 1000, dryRun: true });
+    assert.equal(result.decision.kind, 'switch');
+    if (result.decision.kind === 'switch') assert.equal(result.decision.targetId, 'inactive');
+  });
+
+  it('projects an unknown window to the engine as unknown', async () => {
+    const f = await fixture();
+    seed(f, 'inactive', '5h', null);
+    seed(f, 'inactive', '7d', 10);
+    const inactive = freshAnthropicAccounts(f.slots.listSlots(), f.store, f.store.listUsagePolls('anthropic'), NOW, [])
+      .find((account) => account.accountId === 'inactive');
+    assert.deepEqual(inactive?.buckets, { '5h': { usedPct: null }, '7d': { usedPct: 10 } });
+  });
 });
 
 describe('a wiped live Claude login seen by the active poll (T6, S69)', () => {

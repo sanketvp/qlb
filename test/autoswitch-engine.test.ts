@@ -468,3 +468,44 @@ describe('autoswitch binding golden grid', () => {
     assert.deepEqual(actual, expected);
   });
 });
+
+describe('autoswitch engine — unknown usage ranks after known usage', () => {
+  const windows = (fiveHour: number | null | undefined, sevenDay: number | null): AutoswitchAccount['buckets'] => ({
+    ...(fiveHour === undefined ? {} : { '5h': { usedPct: fiveHour, resetAt: NOW + 60 * 60 * 1000 } }),
+    '7d': { usedPct: sevenDay, resetAt: NOW + 7 * 24 * 60 * 60 * 1000 },
+  });
+  const fleet = (active: number, two: AutoswitchAccount['buckets'], three: AutoswitchAccount['buckets']) => [
+    account('1', active),
+    { accountId: '2', slotNum: 2, buckets: two },
+    { accountId: '3', slotNum: 3, buckets: three },
+  ];
+
+  for (const [trigger, active] of [['at-limit', 100], ['proactive', 95]] as const) {
+    it(`${trigger}: picks a known account over an unknown 5-hour window`, () => {
+      assertSwitch(decideAutoswitch(input({ accounts: fleet(active, windows(null, 0), windows(70, 10)) })), '3', trigger);
+      assertSwitch(decideAutoswitch(input({ accounts: fleet(active, windows(null, 5), windows(0, 10)) })), '3', trigger);
+    });
+  }
+
+  it('at-limit: picks a known 90% account over an unknown 5-hour window', () => {
+    assertSwitch(decideAutoswitch(input({ accounts: fleet(100, windows(null, 0), windows(90, 0)) })), '3', 'at-limit');
+  });
+
+  it('applies the same rule to an unknown 7-day window', () => {
+    assertSwitch(decideAutoswitch(input({ accounts: fleet(100, windows(5, null), windows(40, 10)) })), '3', 'at-limit');
+  });
+
+  it('still switches by headroom when every candidate is unknown', () => {
+    assertSwitch(decideAutoswitch(input({ accounts: fleet(100, windows(null, 30), windows(null, 10)) })), '3', 'at-limit');
+  });
+
+  it('ranks an account with no 5-hour limit by its known windows', () => {
+    assertSwitch(decideAutoswitch(input({ accounts: fleet(100, windows(undefined, 10), windows(5, 20)) })), '2', 'at-limit');
+  });
+
+  it('keeps the unknown-active failover path', () => {
+    const accounts = [account('1', null), { accountId: '2', slotNum: 2, buckets: windows(null, 10) }];
+    assert.deepEqual(decideAutoswitch(input({ accounts, unhealthyTicks: 0 })), { kind: 'stay', reason: 'unknown', unhealthyTicks: 1 });
+    assertSwitch(decideAutoswitch(input({ accounts, unhealthyTicks: 2 })), '2', 'failover');
+  });
+});

@@ -102,6 +102,13 @@ export function scarcityDiscount(klass: BucketClass): number {
   return 0;
 }
 
+export function unknownWindows(snapshot: AccountSnapshot, requestedModel: string): string[] {
+  return relevantBuckets(snapshot, requestedModel).filter((key) => {
+    const bucket = snapshot.buckets[key];
+    return bucket !== undefined && bucket.usedPct == null && bucketClass(key, bucket.windowMin) !== 'other';
+  });
+}
+
 export function confidenceFactor(confidence: BucketReading['confidence']): number | null {
   // Routing admission is the source and freshness gate; this only excludes
   // non-authoritative confidence levels from scoring.

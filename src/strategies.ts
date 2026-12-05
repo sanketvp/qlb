@@ -6,6 +6,7 @@ import {
   hashSession,
   relevantBuckets,
   scoreAccount,
+  unknownWindows,
   type Strategy,
 } from './scoring';
 import { failoverConfigKey, roundRobinConfigKey } from './overrides';
@@ -231,14 +232,24 @@ function pickFailover(
   };
 }
 
+function knownUsageFirst(
+  snapshots: AccountSnapshot[],
+  model: string,
+  pick: (tier: AccountSnapshot[]) => StrategyPick | null,
+): StrategyPick | null {
+  const known = snapshots.filter((snapshot) => unknownWindows(snapshot, model).length === 0);
+  return pick(known) ?? pick(snapshots.filter((snapshot) => !known.includes(snapshot)));
+}
+
 function pickWithStrategy(strategy: Strategy, ctx: StrategyContext): StrategyPick | null {
   switch (strategy) {
-    case 'headroom': {
-      const picked = pickHeadroomThenAllIn(ctx.snapshots, ctx.model);
-      return picked ? { ...picked, strategy: 'headroom' } : null;
-    }
+    case 'headroom':
+      return knownUsageFirst(ctx.snapshots, ctx.model, (tier) => {
+        const picked = pickHeadroomThenAllIn(tier, ctx.model);
+        return picked ? { ...picked, strategy: 'headroom' } : null;
+      });
     case 'spread':
-      return pickSpread(ctx.snapshots, ctx.model, ctx.session);
+      return knownUsageFirst(ctx.snapshots, ctx.model, (tier) => pickSpread(tier, ctx.model, ctx.session));
     case 'round-robin':
       return pickRoundRobin(ctx.snapshots, ctx.model, ctx.store, ctx.persist !== false);
     case 'failover':
