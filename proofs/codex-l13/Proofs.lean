@@ -878,11 +878,6 @@ theorem settle_head (L : Ledger) (id : Nat) (t : Transport) (h : L.head? = some 
 theorem inv_closed {s : State} {L : Ledger} (h : Inv s L) {st : State} (none : st.attempt = none) : Inv st L :=
   ⟨h.1, fun a ha => by simp [none] at ha⟩
 
-theorem inv_kept {s : State} {L : Ledger} (h : Inv s L) {st : State} (kept : st = s ∨ st.attempt = none) : Inv st L := by
-  rcases kept with same | none
-  · exact same ▸ h
-  · exact inv_closed h none
-
 /-- An outcome for an id whose send is not the open, unanswered one leaves the invariant in place. -/
 theorem inv_settle_other {s : State} {L : Ledger} (h : Inv s L) (id : Nat) (t : Transport)
     (away : ∀ a, s.attempt = some a → a.id = id → ∀ m t', a.phase ≠ .sent m t' none) :
