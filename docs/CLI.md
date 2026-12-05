@@ -130,7 +130,7 @@ A dry run never creates a store. When the resolved store path (`QLB_DB_PATH`, `-
 
 A dry run reads the store through a read-only SQLite connection. It sees every committed change, including changes still in `qlb.db-wal`, as the live loop would. It never changes the database's rows, schema or file mode, and never discards a committed WAL frame. Like any SQLite reader, it may create `qlb.db-shm`, and an empty `qlb.db-wal`, beside the database. `qlb claude threshold` reads the store the same way.
 
-On the verified Gate 5 host, `pi-pool` is `QLB_OWNED` and this loop is the Pi auto-switcher. It runs under the per-user LaunchAgent `com.modus.qlb-auto` (`~/Library/LaunchAgents/com.modus.qlb-auto.plist`). `qlb auto install-agent` writes that plist (mode `0600`) and does not call `launchctl`. The plist runs the release CLI:
+On the verified Gate 5 host, `pi-pool` is `QLB_OWNED` and this loop is the automatic Claude switcher. It switches through the same path as `qlb switch anthropic`, so each switch moves both Claude Code's live login and the account `qlb gate anthropic` serves to Pi. It runs under the per-user LaunchAgent `com.modus.qlb-auto` (`~/Library/LaunchAgents/com.modus.qlb-auto.plist`). `qlb auto install-agent` writes that plist (mode `0600`) and does not call `launchctl`. The plist runs the release CLI:
 
 ```text
 <node> ~/.qlb/app/current/dist/cli.js auto

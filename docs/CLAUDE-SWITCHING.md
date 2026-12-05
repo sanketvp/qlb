@@ -9,9 +9,9 @@ Claude Code switching and Pi's Anthropic pool are separate owners. After Gates 5
 | `pi-pool` | `QLB_OWNED` (`ownerFile: "present"`, `detail.anthropicPoolExtension: "disabled"`, `piAtNextLaunch: "QLB works"`) | Pi, through `qlb-pi` and `qlb gate anthropic` |
 | `cswap-anthropic` | `NATIVE` | Claude Code switching. Consume is not enabled. |
 
-`qlb auto` under LaunchAgent `com.modus.qlb-auto` is the Pi pool's auto-switcher. It is not a Claude Code switcher. `com.modus.claude-pool-refresh` stays disabled so a second scheduler does not refresh or rotate Claude Code alongside the owned Pi pool.
+`qlb auto` under LaunchAgent `com.modus.qlb-auto` is the automatic Claude switcher for both Claude Code and Pi. When a tick decides to switch, it runs the same switch as `qlb switch anthropic` (`switchClaude` in `src/cc-switch.ts`). That switch replaces Claude Code's live login and sets QLB's active Anthropic login. `qlb gate anthropic` serves Pi the live login of that active account, so one switch moves Claude Code and Pi together. `com.modus.claude-pool-refresh` stays disabled so a second scheduler does not refresh or rotate the same logins.
 
-`qlb switch anthropic <account_id> [--trigger manual] [--republish] [--json]` remains the Claude Code switch. It does not write `pi-pool` and it does not require `cswap-anthropic=CONSUMED`.
+`qlb switch anthropic <account_id> [--trigger manual] [--republish] [--json]` is the manual form of that switch. It does not write `pi-pool` and it does not require `cswap-anthropic=CONSUMED`.
 
 Before it replaces the live login, the switch decides by recorded lineage whether the outgoing account's slot keeps its Keychain copy or takes the live login. When the slot's Keychain copy differs from its recorded login, the live login is that recorded login, and the lineage log records no order between the two (or both orders), the switch exits `3` with `qlb switch anthropic: refused: outgoing-lineage-unknown`. It changes neither the live login nor the slot and sends no refresh for the outgoing account. An expiring target slot may already have been refreshed before the refusal; it keeps that newer login. The switch warns with the remedy: use Claude Code once as that account so it renews its login, logging in again if it asks, then switch again or run `qlb claude add --replace <account_id>`. QLB's own refresh of that account defers in this state for the same reason, so it never sends or restores either login. Until a switch away succeeds or the slot changes, `qlb doctor` names the account in its `claude:outgoing-lineage` row with the same remedy.
 
@@ -19,7 +19,15 @@ The switch writes the live login into the outgoing slot only when it has evidenc
 
 When the target account's login expires within ten minutes, the switch refreshes it first. If Anthropic answers `invalid_grant`, the switch exits `3` with `freshen-dead` and marks the account dead. QLB never sends that refresh token again: a later switch to it exits `3` with `target-dead`, `qlb auto` stops choosing it, and `qlb doctor` fails `claude:slots` until the account is logged in again and stored with `qlb claude add --replace <account_id>`. When QLB cannot store the dead mark, it keeps the token held as rejected, `claude:refresh-hold` names the account, and the next refresh of that account stores the mark without sending the token. A crash that left the slot's Keychain item ahead of its row also blocks the mark; the token stays held, but no doctor row names the account.
 
-When the target slot's stored login is gone, the switch exits `1` with reason `target-slot-removed` and leaves the live login unchanged. It warns on stderr with the fix: log in to Claude Code as that account and run `qlb claude add --replace <account_id>`. A target slot that cannot be read for any other reason, such as a locked Keychain, a denied or cancelled access prompt, or a timeout, still exits `1` with `target-unreadable`. Either reason is recorded as a failed switch, so `qlb report cutover` AC19 counts it. `qlb claude journal resolve --forward` refuses with exit `3` and `target-slot-removed` or `target-unreadable`; for a removed slot its warning says to run `qlb claude journal resolve --back` first and to add the account again only once that resolves.
+When the target slot's stored login is gone, the reason is `target-slot-removed` and the live login is left unchanged. The switch warns on stderr with the fix: log in to Claude Code as that account and run `qlb claude add --replace <account_id>`. When the slot cannot be read for any other reason, such as a locked Keychain, a denied or cancelled access prompt, or a timeout, the reason is `target-unreadable`. The outcome depends on which read fails:
+
+| Target slot read | `target-slot-removed` | `target-unreadable` |
+| --- | --- | --- |
+| At the start of every switch, and again inside the transaction before anything is staged | `failed`, exit `1` | `failed`, exit `1` |
+| Under the locks, in a switch to the account that is already active, without `--republish` | `failed`, exit `1` | `refused`, exit `3` |
+| `qlb claude journal resolve --forward` | `refused`, exit `3` | `refused`, exit `3` |
+
+`qlb report cutover` AC19 counts a `failed` switch unless it was injected or was a republish (`--republish`, or a switch to the active account that QLB turned into one). It never counts a `refused` switch. For a removed slot, the journal resolve warning says to run `qlb claude journal resolve --back` first and to add the account again only once that resolves.
 
 ## Why consume stays off
 

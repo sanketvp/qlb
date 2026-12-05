@@ -105,6 +105,12 @@ When a check rejects a result that the provider already issued, QLB stashes that
 
 One window remains: after the provider spent the token and before QLB stored or stashed the successor, roughly one HTTP round-trip. A hard kill, a power loss, or a response that never arrives in that window loses the grant, and so does a failure of both the write and the stash. The next refresh then reports a dead grant, and the account needs a new login. [ARCHITECTURE.md](ARCHITECTURE.md#credential-ownership-and-the-fenced-refresh) lists the crash points.
 
+## One machine per account
+
+Every lock, fence and journal above coordinates processes on one machine. QLB keeps its database, slots and stored credentials per machine and has no cross-machine coordination. A Claude or Codex refresh can rotate the refresh token, so when two machines hold and refresh the same login, one spends a token the other still holds, and that machine's copy dies. Neither machine sees the other's switches either.
+
+Let QLB manage an account on at most one machine. Other machines use different accounts, or leave that account outside QLB. QLB does not detect a second machine; this rule is the only guard.
+
 ## Proxies fail closed, too
 
 The loopback proxy injects a credential per request — but only for providers whose migration journal says `QLB_OWNED` (or `RETIRED`). For anything else it returns a clear "not yet owned by QLB" error instead of silently falling back to reading native credential files. The proxy itself is loopback-only, token-authenticated, and its token is never written to the database.
