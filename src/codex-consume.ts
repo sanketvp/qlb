@@ -4,7 +4,7 @@ import { request as httpsRequest } from 'node:https';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { buffer } from 'node:stream/consumers';
-import { brotliDecompressSync, gunzipSync, inflateRawSync, inflateSync, type ZlibOptions } from 'node:zlib';
+import { brotliDecompress, gunzip, inflate, inflateRaw } from 'node:zlib';
 
 import {
   ProperLockfileCompromised,
@@ -159,26 +159,63 @@ export class CodexRefreshNotSent extends Error {
 const REFRESH_HEADERS = { accept: '*/*', 'accept-encoding': 'identity', 'accept-language': '*', 'sec-fetch-mode': 'cors', 'user-agent': 'node' };
 
 const MAX_DECODED_REFRESH_BYTES = 1024 * 1024;
+const MAX_CONTENT_CODINGS = 4;
 
-function zlibWrapped(body: Buffer): boolean {
-  return body.length >= 2 && (body[0] & 0x0f) === 8 && ((body[0] << 8) | body[1]) % 31 === 0;
-}
+type Decode = (body: Buffer, options: { maxOutputLength: number; info: true }, callback: (error: Error | null, result: Buffer) => void) => void;
 
-const DECODERS = new Map<string, (body: Buffer, options: ZlibOptions) => Buffer>([
-  ['gzip', gunzipSync],
-  ['x-gzip', gunzipSync],
-  ['deflate', (body, options) => (zlibWrapped(body) ? inflateSync : inflateRawSync)(body, options)],
-  ['br', brotliDecompressSync],
+/** `deflate` is meant to be zlib-wrapped, but servers also send raw deflate, and a raw stream can open with bytes that read as a zlib header. */
+const DECODERS = new Map<string, readonly Decode[]>([
+  ['gzip', [gunzip]],
+  ['x-gzip', [gunzip]],
+  ['deflate', [inflate, inflateRaw]],
+  ['br', [brotliDecompress]],
 ]);
 
-/** A server may compress despite `accept-encoding: identity`; an unknown coding, a corrupt stream or an oversized result throws, so the spend stays held. */
-function decodedBody(raw: Buffer, contentEncoding: string | undefined): string {
+/** zlib runs off the main thread; with `info` it returns the engine, whose `bytesWritten` is the input it consumed. */
+function decodeWhole(decode: Decode, body: Buffer, maxOutputLength: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => decode(body, { maxOutputLength, info: true }, (error, result) => {
+    if (error) return reject(error);
+    const { buffer, engine } = result as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
+    if (engine.bytesWritten === body.length) resolve(buffer);
+    else reject(new Error('Codex refresh response has bytes after its encoded body'));
+  }));
+}
+
+async function decodeLayer(decoders: readonly Decode[], body: Buffer, maxOutputLength: number): Promise<Buffer> {
+  let failure: unknown;
+  for (const decode of decoders) {
+    try {
+      return await decodeWhole(decode, body, maxOutputLength);
+    } catch (error) {
+      failure = error;
+    }
+  }
+  throw failure;
+}
+
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+/**
+ * A server may compress despite `accept-encoding: identity`. Too many layers, an unknown coding, a corrupt or
+ * trailing-byte stream, more than the size cap across all layers, or the deadline passing mid-decode throws, so the spend stays held.
+ */
+async function decodedBody(raw: Buffer, contentEncoding: string | undefined, signal: AbortSignal): Promise<string> {
   const codings = (contentEncoding ?? '').split(',').map((coding) => coding.trim().toLowerCase()).filter((coding) => coding !== '' && coding !== 'identity');
+  if (codings.length > MAX_CONTENT_CODINGS) throw new Error('Codex refresh response has too many Content-Encoding layers');
   let body = raw;
+  let budget = MAX_DECODED_REFRESH_BYTES;
   for (const coding of codings.reverse()) {
-    const decode = DECODERS.get(coding);
-    if (!decode) throw new Error('Codex refresh response has an unsupported Content-Encoding');
-    body = decode(body, { maxOutputLength: MAX_DECODED_REFRESH_BYTES });
+    const decoders = DECODERS.get(coding);
+    if (!decoders) throw new Error('Codex refresh response has an unsupported Content-Encoding');
+    body = await untilAborted(decodeLayer(decoders, body, budget), signal);
+    budget -= body.length;
   }
   return new TextDecoder().decode(body);
 }
@@ -197,8 +234,8 @@ function wholeJsonObject(body: string): boolean {
 }
 
 /** An unframed body ends at the close, and Linux reports a reset there as a clean end, so only a body that delimits itself is proven whole. */
-function wholeBody(incoming: IncomingMessage, raw: Buffer): string {
-  const body = decodedBody(raw, incoming.headers['content-encoding']);
+async function wholeBody(incoming: IncomingMessage, raw: Buffer, signal: AbortSignal): Promise<string> {
+  const body = await decodedBody(raw, incoming.headers['content-encoding'], signal);
   if (!framed(incoming.headers) && !wholeJsonObject(body)) throw new Error('Codex refresh response ended at a close without a whole body');
   return body;
 }
@@ -209,14 +246,15 @@ export async function sendCodexRefresh(request: RequestDescription, deadlineMs =
   return new Promise((resolve, reject) => {
     let connected = false;
     let response: IncomingMessage | undefined;
+    const deadline = AbortSignal.timeout(deadlineMs);
     const outgoing = (secure ? httpsRequest : httpRequest)(url, {
       method: request.method,
       headers: { ...REFRESH_HEADERS, ...request.headers },
       agent: false,
-      signal: AbortSignal.timeout(deadlineMs),
+      signal: deadline,
     }, (incoming) => {
       response = incoming;
-      buffer(incoming).then((raw) => ({ status: incoming.statusCode ?? 0, body: wholeBody(incoming, raw) })).then(resolve, reject);
+      buffer(incoming).then((raw) => wholeBody(incoming, raw, deadline)).then((body) => ({ status: incoming.statusCode ?? 0, body })).then(resolve, reject);
     });
     const fail = (error: unknown) => { if (!response?.complete) reject(connected ? error : new CodexRefreshNotSent()); };
     outgoing.once('socket', (socket) => socket.once(secure ? 'secureConnect' : 'connect', () => { connected = true; }));
