@@ -1,14 +1,15 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 
 import { exitCodeForError, parseArgs, prepareCommandArgv, runMigrate } from '../src/app';
 import { config } from '../src/config';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { MigratePathError } from '../src/migrate-paths';
 import { createSingleGrantMigration } from '../src/migration';
-import { piAuthBackupRoot } from '../src/pi-auth-backup';
+import { legacyPiAuthBackupPath, piAuthBackupPath, piAuthBackupRoot } from '../src/pi-auth-backup';
 import { openStoreConnection } from '../src/store';
 import { createDrillFixture, stageAndRehearse, type DrillFixture } from '../test-support/pi-rollback-scenarios';
 
@@ -62,11 +63,13 @@ function walk(dir: string, root: string, out: Record<string, string>): void {
 }
 
 /** Every file, link, mode, journal row, account row and Keychain item the migration could change. */
-function world(a: Aliased, store = 'pi-xai'): unknown {
+function world(a: Aliased): unknown {
   const files: Record<string, string> = {};
   walk(a.root, a.root, files);
   const backups: Record<string, string> = {};
   walk(piAuthBackupRoot(), piAuthBackupRoot(), backups);
+  const protectedFiles: Record<string, string> = {};
+  walk(dirname(config.piAuthJsonPath), dirname(config.piAuthJsonPath), protectedFiles);
   const db = openStoreConnection(a.f.dbPath, true);
   try {
     let item: string | null = null;
@@ -74,8 +77,9 @@ function world(a: Aliased, store = 'pi-xai'): unknown {
     return {
       files,
       backups,
+      protectedFiles,
       item,
-      journal: db.prepare('SELECT * FROM migrations WHERE store = ?').get(store) ?? null,
+      journal: db.prepare('SELECT * FROM migrations ORDER BY store').all(),
       accounts: db.prepare('SELECT * FROM accounts ORDER BY id').all(),
     };
   } finally {
@@ -150,5 +154,281 @@ describe('TB-C12 (P7g-4): a changed durable path identity refuses before any wri
 
     assert.equal(await cli(a.f, ['migrate', 'commit', '--provider', 'xai', '--auth-json', a.auth, '--owner-file', a.owner]), 0);
     assert.equal(a.f.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+  });
+});
+
+const fsModule = require('node:fs') as typeof import('node:fs');
+
+function protectedDir(): string {
+  return dirname(config.piAuthJsonPath);
+}
+
+function assertPathRefusal(error: Error, detail: RegExp): void {
+  assert.ok(error instanceof MigratePathError, `${error.name}: ${error.message}`);
+  assert.match(error.message, /^unsafe-migrate-path: /);
+  assert.match(error.message, detail);
+  assert.equal(exitCodeForError(error), 2);
+}
+
+/** Every directory a CLI run creates whose name ends in `.lock`, in order. */
+async function locksTaken<T>(run: () => Promise<T>, onLock: (lock: string) => void = () => {}): Promise<{ result: T; locks: string[] }> {
+  const mkdir = fsModule.mkdirSync;
+  const locks: string[] = [];
+  const spy = mock.method(fsModule, 'mkdirSync', ((path: string, options?: unknown) => {
+    const made = mkdir(path, options as never);
+    if (String(path).endsWith('.lock')) {
+      locks.push(String(path));
+      onLock(String(path));
+    }
+    return made;
+  }) as never);
+  try {
+    return { result: await run(), locks };
+  } finally {
+    spy.mock.restore();
+  }
+}
+
+type ProviderCase = { provider: 'xai' | 'anthropic' | 'openrouter'; argv: (a: Aliased, ownerDir: string) => string[] };
+
+const PROVIDER_CASES: ProviderCase[] = [
+  {
+    provider: 'xai',
+    argv: (a, ownerDir) => ['--auth-json', a.f.authJsonPath, '--owner-file', join(ownerDir, 'custom-owner.json')],
+  },
+  {
+    provider: 'anthropic',
+    argv: (a, ownerDir) => ['--pool-file', join(a.f.agentDir, 'anthropic-pool.json'), '--auth-json', a.f.authJsonPath, '--owner-file', join(ownerDir, 'custom-owner.json')],
+  },
+  {
+    provider: 'openrouter',
+    argv: (_a, ownerDir) => ['--owner-file', join(ownerDir, 'custom-owner.json')],
+  },
+];
+
+/** Every entry besides the planned primaries that the provider's migration may create, replace, rename, lock or remove. */
+function derivedEntries(provider: ProviderCase['provider'], a: Aliased, ownerDir: string): string[] {
+  const ownerMap = join(ownerDir, 'qlb-owner.json');
+  const staging = provider === 'anthropic' ? `${ownerMap}.staging` : `${ownerMap}.${provider}.staging`;
+  const entries = [ownerMap, staging, `${staging}.rollback`, `${join(ownerDir, 'auth.json')}.lock`];
+  if (provider !== 'anthropic') entries.push(join(ownerDir, `qlb-owner-${provider}.json`));
+  if (provider === 'openrouter') return entries;
+  const key = provider === 'anthropic' ? 'anthropic' : 'xai';
+  const native = provider === 'anthropic' ? join(a.f.agentDir, 'anthropic-pool.json') : a.f.authJsonPath;
+  entries.push(
+    `${native}.pre-qlb`,
+    `${native}.pre-qlb.sidecar.json`,
+    piAuthBackupPath(a.f.authJsonPath, key),
+    legacyPiAuthBackupPath(a.f.authJsonPath, key),
+    `${a.f.authJsonPath}.lock`,
+  );
+  return [...new Set(entries)];
+}
+
+describe('TB-C13 (P7g-3, P7b5-39): migration executes only the prepared path plan', () => {
+  it('24 migrate rejects symlinked owner and pool entry leaves, with or without --confirm-real-cutover', async () => {
+    const a = aliasedFixture();
+    const safeTarget = join(a.root, 'safe-target.json');
+    const protectedTarget = join(protectedDir(), 'owner-target.json');
+    writeFileSync(safeTarget, '{}\n');
+    writeFileSync(protectedTarget, '{}\n');
+    let n = 0;
+    for (const flag of ['--owner-file', '--pool-file']) {
+      for (const target of [safeTarget, protectedTarget]) {
+        for (const confirm of [false, true]) {
+          const link = join(a.root, `entry-link-${n += 1}.json`);
+          symlinkSync(target, link);
+          const before = world(a);
+          const error = await cliRefusal(a.f, [
+            'migrate', 'rollback', '--provider', 'anthropic',
+            '--pool-file', flag === '--pool-file' ? link : join(a.f.agentDir, 'anthropic-pool.json'),
+            '--owner-file', flag === '--owner-file' ? link : join(a.f.agentDir, 'custom-owner.json'),
+            '--auth-json', a.f.authJsonPath,
+            ...(confirm ? ['--confirm-real-cutover'] : []),
+          ]);
+          assertPathRefusal(error, new RegExp(`${flag}: symlinked entry path`));
+          assert.deepEqual(world(a), before, `${flag} -> ${target}, confirm=${confirm}`);
+        }
+      }
+    }
+  });
+
+  for (const { provider, argv } of PROVIDER_CASES) {
+    it(`25 migrate checks every derived ${provider} entry before mutation`, async () => {
+      const a = aliasedFixture();
+      const ownerDir = join(a.root, 'owner-dir');
+      mkdirSync(ownerDir);
+      const existing = join(protectedDir(), `existing-${provider}.json`);
+      writeFileSync(existing, 'protected\n');
+      const entries = derivedEntries(provider, a, ownerDir);
+      assert.ok(entries.length >= (provider === 'openrouter' ? 5 : 9), entries.join('\n'));
+      for (const [index, entry] of entries.entries()) {
+        for (const target of [existing, join(protectedDir(), `missing-${provider}-${index}.json`)]) {
+          rmSync(entry, { recursive: true, force: true });
+          mkdirSync(dirname(entry), { recursive: true });
+          symlinkSync(target, entry);
+          const before = world(a);
+          const error = await cliRefusal(a.f, ['migrate', 'rollback', '--provider', provider, ...argv(a, ownerDir)]);
+          assertPathRefusal(error, /symlinked derived entry/);
+          assert.ok(error.message.includes(entry), `${entry}: ${error.message}`);
+          assert.deepEqual(world(a), before, `${entry} -> ${target}`);
+          assert.equal(readlinkSync(entry), target);
+          rmSync(entry);
+        }
+      }
+      const lock = entries.find((entry) => entry.endsWith('.lock'))!;
+      writeFileSync(lock, 'not a lock\n');
+      assertPathRefusal(await cliRefusal(a.f, ['migrate', 'rollback', '--provider', provider, ...argv(a, ownerDir)]), /lock entry is not a directory/);
+      assert.equal(readFileSync(lock, 'utf8'), 'not a lock\n');
+    });
+  }
+
+  it('26 (adapted) migration writes never follow a planted temp name beside its targets', async () => {
+    // Migration now publishes through fsutil's random O_EXCL temps; the old
+    // deterministic `.<name>.<pid>.tmp` names must stay untouched.
+    const a = aliasedFixture();
+    const physicalAgent = realpathSync(a.f.agentDir);
+    const planted = ['qlb-owner.json', 'auth.json', 'qlb-owner.json.xai.staging'].map((name) => {
+      const temp = join(physicalAgent, `.${name}.${process.pid}.tmp`);
+      symlinkSync(join(protectedDir(), `planted-${name}`), temp);
+      return temp;
+    });
+    const args = ['--provider', 'xai', '--auth-json', a.auth, '--owner-file', a.owner];
+    assert.equal(await cli(a.f, ['migrate', 'stage', ...args]), 0);
+    await createSingleGrantMigration(a.f.store, platformKeychain, 'xai', join(physicalAgent, 'auth.json'), join(physicalAgent, 'qlb-owner.json'))
+      .rehearse(async () => ({ ok: true }));
+    assert.equal(await cli(a.f, ['migrate', 'commit', ...args]), 0);
+    assert.equal(await cli(a.f, ['migrate', 'rollback', ...args]), 0);
+    for (const temp of planted) assert.ok(lstatSync(temp).isSymbolicLink(), temp);
+    assert.deepEqual(readdirSync(protectedDir()).filter((name) => name.startsWith('planted-')), []);
+  });
+
+  it('27 migrate refuses hardlinked writable entries', async () => {
+    for (const name of ['auth.json', 'qlb-owner.json', 'qlb-owner-xai.json']) {
+      const a = aliasedFixture();
+      const entry = join(a.f.agentDir, name);
+      const sentinel = join(protectedDir(), `hardlink-${name}`);
+      rmSync(sentinel, { force: true });
+      writeFileSync(sentinel, existsSync(entry) ? readFileSync(entry) : '{}\n', { mode: 0o644 });
+      rmSync(entry, { force: true });
+      linkSync(sentinel, entry);
+      const before = world(a);
+      const error = await cliRefusal(a.f, ['migrate', 'rollback', '--provider', 'xai', '--auth-json', a.f.authJsonPath, '--owner-file', a.f.ownerPath]);
+      assertPathRefusal(error, /multiply-linked file/);
+      assert.deepEqual(world(a), before, name);
+      assert.equal(lstatSync(sentinel).mode & 0o777, 0o644, `${name}: mode unchanged`);
+      fx?.close();
+      fx = undefined;
+    }
+  });
+
+  it('28 migrate executes only prepared canonical paths', async () => {
+    const a = aliasedFixture();
+    const physicalAgent = realpathSync(a.f.agentDir);
+    const physicalAuth = join(physicalAgent, 'auth.json');
+    const args = ['--provider', 'xai', '--auth-json', a.auth, '--owner-file', a.owner];
+    assert.equal(await cli(a.f, ['migrate', 'stage', ...args]), 0);
+    await createSingleGrantMigration(a.f.store, platformKeychain, 'xai', physicalAuth, join(physicalAgent, 'qlb-owner.json'))
+      .rehearse(async () => ({ ok: true }));
+    assert.equal(await cli(a.f, ['migrate', 'commit', ...args]), 0);
+
+    const detail = JSON.parse(a.f.store.getMigration('pi-xai')?.detail_json ?? '{}') as Record<string, unknown>;
+    assert.equal(detail.poolFilePath, physicalAuth);
+    assert.equal(detail.ownerFilePath, join(physicalAgent, 'qlb-owner.json'));
+    const backup = JSON.parse(readFileSync(piAuthBackupPath(physicalAuth, 'xai'), 'utf8')) as { authPath?: unknown };
+    assert.equal(backup.authPath, physicalAuth);
+    assert.equal(existsSync(piAuthBackupPath(a.auth, 'xai')), false, 'nothing is hashed under the alias spelling');
+
+    assert.equal(await cli(a.f, ['migrate', 'rollback', ...args]), 0);
+    assert.notEqual(a.f.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+  });
+
+  it('32 migrate rejects unsafe journal auth keys before deriving backup names', async () => {
+    for (const key of ['../evil', 'a/b', '.', '..', 'nul\0key']) {
+      const a = aliasedFixture();
+      a.f.store.upsertMigration('pi-xai', 'VALIDATED', JSON.stringify({
+        provider: 'xai', authJsonKey: key, authBackupCycle: 'cycle-1',
+        poolFilePath: realpathSync(a.f.authJsonPath), ownerFilePath: realpathSync(a.f.ownerPath),
+      }));
+      const before = world(a);
+      for (const sub of ['rollback', 'resume']) {
+        const error = await cliRefusal(a.f, ['migrate', sub, '--provider', 'xai', '--auth-json', a.f.authJsonPath, '--owner-file', a.f.ownerPath]);
+        assertPathRefusal(error, /journal authJsonKey/);
+        assert.deepEqual(world(a), before, `${sub} ${JSON.stringify(key)}`);
+      }
+      fx?.close();
+      fx = undefined;
+    }
+  });
+
+  it('P7b5-39: a symlinked auth.json leaf locks <target>.lock and creates nothing beside the link', async () => {
+    const a = aliasedFixture();
+    const real = join(a.root, 'real');
+    mkdirSync(real);
+    const target = join(real, 'auth.json');
+    renameSync(a.f.authJsonPath, target);
+    symlinkSync(target, a.f.authJsonPath);
+    const args = ['--provider', 'xai', '--auth-json', a.f.authJsonPath, '--owner-file', a.f.ownerPath];
+
+    const staged = await locksTaken(() => cli(a.f, ['migrate', 'stage', ...args]));
+    assert.equal(staged.result, 0);
+    await createSingleGrantMigration(a.f.store, platformKeychain, 'xai', target, a.f.ownerPath).rehearse(async () => ({ ok: true }));
+    const committed = await locksTaken(() => cli(a.f, ['migrate', 'commit', ...args]));
+    assert.equal(committed.result, 0);
+    assert.equal(a.f.store.getMigration('pi-xai')?.state, 'QLB_OWNED');
+    const rolledBack = await locksTaken(() => cli(a.f, ['migrate', 'rollback', ...args]));
+    assert.equal(rolledBack.result, 0);
+
+    const locks = [...staged.locks, ...committed.locks, ...rolledBack.locks];
+    assert.ok(locks.length > 0);
+    assert.deepEqual([...new Set(locks)], [`${target}.lock`]);
+    assert.deepEqual(readdirSync(a.f.agentDir).filter((name) => name.startsWith('auth.json')), ['auth.json']);
+    assert.equal(readlinkSync(a.f.authJsonPath), target, 'the link itself is never replaced');
+    assert.equal((JSON.parse(a.f.store.getMigration('pi-xai')?.detail_json ?? '{}') as { poolFilePath?: unknown }).poolFilePath, target);
+  });
+
+  it('P7b5-39: a dangling auth.json leaf locks its missing target and creates nothing beside the link', async () => {
+    const a = aliasedFixture();
+    const real = join(a.root, 'real');
+    mkdirSync(real);
+    const target = join(real, 'auth.json');
+    const link = join(a.f.agentDir, 'auth-link.json');
+    symlinkSync(target, link);
+    const { result, locks } = await locksTaken(() => cli(a.f, [
+      'migrate', 'rollback', '--provider', 'anthropic',
+      '--pool-file', join(a.f.agentDir, 'anthropic-pool.json'), '--auth-json', link, '--owner-file', join(real, 'custom-owner.json'),
+    ]));
+    assert.equal(result, 0);
+    assert.deepEqual([...new Set(locks)], [`${target}.lock`]);
+    assert.deepEqual(readdirSync(a.f.agentDir).filter((name) => name.startsWith('auth-link')), ['auth-link.json']);
+    assert.equal(existsSync(target), false);
+  });
+
+  it('a directory swapped between admission and the first durable write refuses and writes nothing', async () => {
+    const a = aliasedFixture();
+    const ownerDir = join(a.root, 'owner-dir');
+    const elsewhere = join(a.root, 'elsewhere');
+    mkdirSync(ownerDir);
+    const authLock = `${realpathSync(a.f.authJsonPath)}.lock`;
+    let swapped = false;
+    const before = world(a);
+    const { result: error } = await locksTaken(
+      () => cliRefusal(a.f, ['migrate', 'stage', '--provider', 'xai', '--auth-json', a.f.authJsonPath, '--owner-file', join(ownerDir, 'qlb-owner.json')]),
+      (lock) => {
+        if (swapped || lock !== authLock) return;
+        swapped = true;
+        renameSync(ownerDir, `${ownerDir}.old`);
+        fsModule.mkdirSync(elsewhere);
+        symlinkSync(elsewhere, ownerDir);
+      },
+    );
+    assert.ok(swapped, 'the swap ran after admission, while stage held the lock');
+    assertPathRefusal(error, /changed during this run.*Nothing was changed/);
+    assert.deepEqual(readdirSync(elsewhere), [], 'nothing was written through the new link');
+    assert.deepEqual(readdirSync(`${ownerDir}.old`), [], 'nothing was written in the prepared directory');
+    assert.equal(a.f.store.getMigration('pi-xai'), null, 'no journal row');
+    const after = world(a) as { item: unknown; accounts: unknown };
+    assert.equal(after.item, (before as { item: unknown }).item, 'no Keychain item');
+    assert.deepEqual(after.accounts, (before as { accounts: unknown }).accounts);
   });
 });

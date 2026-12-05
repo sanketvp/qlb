@@ -783,6 +783,19 @@ describe('CLI smoke — documented commands', () => {
     ], env, safe), /dot segments/);
   });
 
+  it('migrate refuses a derived entry linked into the protected Pi directory with exit 2 (TB-C13)', () => {
+    const { env, safe, live } = migrateFixture();
+    const staging = join(safe, 'qlb-owner.json.xai.staging');
+    symlinkSync(join(live, 'auth.json'), staging);
+
+    expectUnsafeMigrate(runCli([
+      'migrate', 'rollback', '--provider', 'xai',
+      '--auth-json', join(safe, 'auth.json'), '--owner-file', join(safe, 'qlb-owner.json'),
+    ], env), /symlinked derived entry/);
+    assert.equal(readFileSync(join(live, 'auth.json'), 'utf8'), '{}\n');
+    assert.equal(existsSync(join(safe, 'auth.json.lock')), false);
+  });
+
   it('migrate refuses structural path errors before creating a store or backup', () => {
     const cases: Array<{ name: string; setup: (fixture: MigrateFixture) => string[]; detail: RegExp }> = [
       {
