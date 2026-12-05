@@ -562,6 +562,19 @@ describe('qlb auto drill-begin --check and forecast hardening (SAN-320)', () => 
     } finally { f.cleanup(); }
   });
 
+  it('a refused drill-begin keeps the drill.lock it created when its lease cannot confirm it still holds it', async () => {
+    const f = fixture([{ id: 'c1' }]);
+    try {
+      const acquireFlock = async (path: string) => {
+        writeFileSync(path, '');
+        return Object.assign(async () => {}, { confirmHeld: async () => undefined });
+      };
+      const code = await runAutoCommand(['drill-begin', '--json'], f.ctx, { ...f.deps(), acquireFlock });
+      assert.equal(code, 3);
+      assert.equal(existsSync(drillLockPath(f.ctx.home)), true);
+    } finally { f.cleanup(); }
+  });
+
   it('a target that holds at both ends of the window but changes inside it refuses target-changes', async () => {
     const f = fixture([{ id: 'c1' }, { id: 'c2', pct: 30 }]);
     try {
