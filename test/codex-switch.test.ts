@@ -1941,6 +1941,55 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('CodexSwitchResult.from is enumerable', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.run();
+      assert.equal({ ...result }.from, 'a:account');
+      assert.equal(JSON.parse(JSON.stringify(result)).from, 'a:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a preflight refusal reports the source re-read after the preflight', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.runWith({ readLive: async () => {
+        h.store.setActiveLogin('openai-codex', 'c:account', 'import', 1_700_000_000_000);
+        return { status: 'missing' };
+      } });
+      assert.equal(result.reason, 'codex-logged-out');
+      assert.equal(result.from, 'c:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a precondition refusal reports the source its refusal row records', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.runWith({
+        readLive: async () => {
+          h.store.setActiveLogin('openai-codex', 'c:account', 'import', 1_700_000_000_000);
+          return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 });
+        },
+        cswapProcesses: () => [{ pid: 1 }],
+      });
+      assert.equal(result.reason, 'cswap-process-alive');
+      assert.equal(result.from, 'c:account');
+      assert.equal(switchRows(h.db).at(-1)?.from_account, 'c:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('the engine re-reads the source after recovery', async () => {
+    const h = switchHarness();
+    try {
+      const result = await h.runWith({ hooks: { beforeDoctorGate: () => {
+        h.store.setActiveLogin('openai-codex', 'c:account', 'import', 1_700_000_000_000);
+        h.store.setConfig('codex.recoveryFence', 'not-json');
+      } } });
+      assert.equal(result.reason, 'switch-recovery-malformed');
+      assert.equal(result.from, 'c:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('the journal is on disk at the moment of the rename (publish spy)', async () => {
     const h = switchHarness(); const mutableFs = require('node:fs') as { renameSync: typeof renameSync }; const original = mutableFs.renameSync;
     try {
@@ -2063,7 +2112,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
         if (reads === 9 || reads === 11 || reads === 13) writeFileSync(h.authPath, JSON.stringify(observedDocument('a', `race-${reads}`)));
         return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 });
       } });
-      assert.deepEqual(result, { outcome: 'refused', reason: 'codex-writing' });
+      assert.deepEqual(result, { outcome: 'refused', reason: 'codex-writing', from: 'a:account' });
       assert.equal(reads, 13, 'one budget: the initial observation plus five restarts, whichever kind of change');
       assert.equal(freshens, 1);
       assert.equal(existsSync(join(h.root, 'journal', 'switch-openai-codex.json')), false);
@@ -2094,7 +2143,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     const h = switchHarness();
     try {
       h.db.exec("CREATE TEMP TRIGGER fail_switch BEFORE INSERT ON switch_log BEGIN SELECT RAISE(ABORT, 'commit failure'); END");
-      assert.deepEqual(await h.run(), { outcome: 'failed', reason: 'commit-failed', attemptId: 'switch-attempt' });
+      assert.deepEqual(await h.run(), { outcome: 'failed', reason: 'commit-failed', attemptId: 'switch-attempt', from: 'a:account' });
       assert.equal(liveIdentity(h.authPath), 'b:account');
       assert.equal(ownerState(h.root), 'released');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
@@ -2232,7 +2281,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
         const result = await h.runWith({ hooks: { afterRename: () => { verify = true; } }, readLive: async () => verify
           ? status === 'unreadable' ? { status, code: 'EIO' } : { status }
           : readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }) });
-        assert.deepEqual(result, { outcome: 'failed', reason: `verify-${status}`, attemptId: 'switch-attempt' });
+        assert.deepEqual(result, { outcome: 'failed', reason: `verify-${status}`, attemptId: 'switch-attempt', from: 'a:account' });
         assert.equal(ownerState(h.root), 'released'); assert.equal(scalarCount(h.db, 'SELECT COUNT(*) AS count FROM switch_log'), 0);
       } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
     }
@@ -2364,7 +2413,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     try {
       const authLock = codexAuthLockDir({ home: h.root });
       const result = await h.runWith({ hooks: { afterRename: () => { rmSync(authLock, { recursive: true, force: true }); mkdirSync(authLock, { recursive: true }); } } });
-      assert.deepEqual(result, { outcome: 'failed', reason: 'lock-lost-after-publish', attemptId: 'switch-attempt' });
+      assert.deepEqual(result, { outcome: 'failed', reason: 'lock-lost-after-publish', attemptId: 'switch-attempt', from: 'a:account' });
       assert.equal(ownerState(h.root), 'released');
       assert.equal(scalarCount(h.db, 'SELECT COUNT(*) AS count FROM switch_log'), 0);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
@@ -2394,7 +2443,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     try {
       const lock = codexLockPaths(h.store.dbPath, '').switch; mkdirSync(lock, { recursive: true });
       const result = await h.run();
-      assert.deepEqual(result, { outcome: 'refused', reason: 'switch-busy' });
+      assert.deepEqual(result, { outcome: 'refused', reason: 'switch-busy', from: 'a:account' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
@@ -2403,7 +2452,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     const h = switchHarness();
     try {
       h.keychain.setSync(qlbKeychainService('openai-codex', 'b:account'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(observedDocument('b', 'split-b')));
-      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'target-slot-split' });
+      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'target-slot-split', from: 'a:account' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
@@ -2534,7 +2583,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
         if (dir === join(h.root, 'journal')) { rmSync(authLock, { recursive: true, force: true }); mkdirSync(authLock, { recursive: true }); }
       };
       const result = await h.runWith({ journalOptions: { fsyncDirectory: takeOverAtJournalSync } });
-      assert.deepEqual(result, { outcome: 'refused', reason: 'lock-lost' });
+      assert.deepEqual(result, { outcome: 'refused', reason: 'lock-lost', from: 'a:account' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
       assert.equal(ownerState(h.root), 'released');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
@@ -2554,7 +2603,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
       const takeover = withCodexAuthLock({ home: h.root, timeoutMs: 2_000, retryMinMs: 1, retryJitterMs: 0 }, async () => { tookOver = true; await takeoverGate; });
       while (!tookOver) await new Promise((resolve) => setImmediate(resolve));
       pause.state.release();
-      assert.deepEqual(await switching, { outcome: 'refused', reason: 'lock-lost' });
+      assert.deepEqual(await switching, { outcome: 'refused', reason: 'lock-lost', from: 'a:account' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
       assert.equal(scalarCount(h.db, 'SELECT COUNT(*) AS count FROM switch_log'), 0);
       assert.equal(scalarCount(h.db, 'SELECT COUNT(*) AS count FROM codex_live_observations'), observations);
@@ -2571,7 +2620,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
       const age = (lock: string, ms: number) => { mkdirSync(lock, { recursive: true }); const at = new Date(Date.now() - ms); utimesSync(lock, at, at); };
       // A lock younger than five minutes still blocks.
       age(locks[0], 300_001); age(locks[1], 290_000); age(locks[2], 300_001);
-      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'switch-busy' });
+      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'switch-busy', from: 'a:account' });
       assert.equal(liveIdentity(h.authPath), 'a:account');
       for (const lock of locks) age(lock, 300_001);
       assert.equal((await h.runWith({ attempt: 'switch-attempt-2' })).outcome, 'ok');
@@ -2885,7 +2934,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       // Republish is forbidden after the rename: auth.json and slot B are untouched.
       assert.equal(readFileSync(h.authPath, 'utf8'), JSON.stringify(h.b));
       assert.deepEqual(slotFps(h, 'b:account'), { db: codexFingerprint(bHead), keychain: codexFingerprint(bHead) });
-      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'target-ancestor', message: recoveryMessage('target-ancestor') });
+      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'target-ancestor', message: recoveryMessage('target-ancestor'), from: 'a:account' });
       assert.deepEqual(await refresh(h, 'b:account'), refused('target-ancestor'));
       assert.deepEqual(switchRows(h.db), []);
       assert.deepEqual(unresolvedJournal(h), { attempt: j.attemptId, reason: 'target-ancestor', accounts: ['a:account', 'b:account'] });
@@ -2902,7 +2951,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       assert.deepEqual(fenced(await h.recover()), { state: 'fenced', reason: 'slot-split', message: recoveryMessage('slot-split'),
         accounts: ['a:account', 'b:account'] });
       assert.deepEqual(unresolvedJournal(h), { attempt: j.attemptId, reason: 'slot-split', accounts: ['a:account', 'b:account'] });
-      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'slot-split', message: recoveryMessage('slot-split') });
+      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'slot-split', message: recoveryMessage('slot-split'), from: 'a:account' });
       for (const accountId of ['a:account', 'b:account']) {
         assert.deepEqual(await refresh(h, accountId), refused('slot-split'), accountId);
       }
@@ -2980,7 +3029,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       const stillRunning = { sameProcess: async () => true };
       // Codex writes B's older lineage right after the rename: target-ancestor, unresolved.
       const returned = await h.runWith({ ...stillRunning, hooks: { afterRename: () => { codexWrites(h, h.b); } } });
-      assert.deepEqual(returned, { outcome: 'failed', reason: 'target-ancestor', message: recoveryMessage('target-ancestor'), attemptId: 'switch-attempt' });
+      assert.deepEqual(returned, { outcome: 'failed', reason: 'target-ancestor', message: recoveryMessage('target-ancestor'), attemptId: 'switch-attempt', from: 'a:account' });
       const kept = onDisk(h);
       assert.ok(kept.state === 'ok');
       assert.deepEqual({ attempt: kept.journal.attemptId, owner: kept.journal.owner, reason: kept.journal.unresolved?.reason },
@@ -3115,7 +3164,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       writeFileSync(path, '{');
       assert.deepEqual(await h.recover(), { state: 'fenced', reason: 'switch-recovery-malformed',
         message: recoveryMessage('switch-recovery-malformed'), accounts: '*' });
-      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'switch-recovery-malformed', message: recoveryMessage('switch-recovery-malformed') });
+      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'switch-recovery-malformed', message: recoveryMessage('switch-recovery-malformed'), from: 'a:account' });
       assert.equal(readFileSync(path, 'utf8'), '{');
       assert.deepEqual(switchRows(h.db), []);
       assert.equal(liveFp(h), codexFingerprint(h.a));
@@ -3204,11 +3253,11 @@ describe('reconcileCodexRecovery — C6-20', () => {
       install(h, j);
       // A live, active owner: the switch is still running.
       assert.deepEqual(await h.runWith({ sameProcess: async () => true }),
-        { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress') });
+        { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress'), from: 'a:account' });
       // A dead owner whose owner lock is still fresh: it goes stale on its own.
       mkdirSync(codexSwitchJournalOwnerLockPath({ journalDir: journalDir(h) }), { recursive: true });
       assert.deepEqual(await h.runWith({ sameProcess: async () => false, journalOptions: { ownerLockTimeoutMs: 20 } }),
-        { outcome: 'refused', reason: 'journal-owner-lock-not-yet-stale', message: inFlightMessage('journal-owner-lock-not-yet-stale') });
+        { outcome: 'refused', reason: 'journal-owner-lock-not-yet-stale', message: inFlightMessage('journal-owner-lock-not-yet-stale'), from: 'a:account' });
       assert.deepEqual(switchRows(h.db), []);
     } finally { executingCodexAttempts.clear(); close(h); }
   });
@@ -3222,7 +3271,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       install(h, j);
       const sameProcess = psReportsLstart(lstart);
       assert.deepEqual(await h.runWith({ sameProcess }),
-        { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress') });
+        { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress'), from: 'a:account' });
       const revertedAt = Date.parse(`${lstart} UTC`) + 60_000;
       h.store.recordSwitch({ ts: revertedAt, provider: 'openai-codex', fromAccount: 'a:account', toAccount: 'b:account',
         trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: revertedAt });
@@ -4007,7 +4056,7 @@ describe('Codex watch tick — C6-21', () => {
       assert.equal(watchRows(h), 1, 'the row is kept');
       assert.equal(rows(h).length, 1);
       // The fence refuses the next switch, writing no row.
-      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'slot-split', message: recoveryMessage('slot-split') });
+      assert.deepEqual(await h.run(), { outcome: 'refused', reason: 'slot-split', message: recoveryMessage('slot-split'), from: 'b:account' });
       assert.equal(rows(h).length, 1);
 
       // The user logs in to B and imports it.

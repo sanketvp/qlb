@@ -1,5 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -140,6 +142,20 @@ describe('qlb switch openai-codex command (C6-24)', () => {
     });
     assert.equal(await command.execute!(['b:account'], run.ctx), 3);
     assert.deepEqual(run.stdout, ['Codex switch a:account → b:account: refused: specific-admission-code']);
+  });
+
+  it('a lifecycle refusal keeps its admission code in the receipt', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-switch-phase-'));
+    try {
+      const run = context();
+      const ctx = { ...run.ctx, env: { QLB_TEST_MODE: '1', HOME: home, QLB_HOME: join(home, 'qlb') }, config: defaultConfig(home), home };
+      const command = createSwitchOpenAiCodexCommand({ enabled: true, processLstart: async () => 'fixture-lstart' });
+      assert.equal(await command.execute!(['b:account', '--json'], ctx), 3);
+      assert.deepEqual(JSON.parse(run.stdout[0]!), {
+        outcome: 'refused', from: null, to: 'b:account', switchId: null, reason: 'phase-pre-cutover',
+        watch: null, lockLostAfterCommit: false, oldAccountPids: [],
+      });
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it('prints safe failed and refused reasons and reports a post-commit lock loss', async () => {

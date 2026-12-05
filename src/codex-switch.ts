@@ -962,7 +962,6 @@ export async function probeCodexSwitchJournal<T = undefined>(options: CodexSwitc
 
 export type CodexSwitchResult = {
   outcome: 'ok' | 'noop' | 'failed' | 'refused' | 'reverted-by-codex';
-  /** The source recorded by the engine after recovery and under its locks. */
   from: string | null;
   reason?: string; message?: string;
   switchId?: number; attemptId?: string;
@@ -983,9 +982,7 @@ function withRecordedFrom(
   result: Omit<CodexSwitchResult, 'from'>,
   from: string | null,
 ): CodexSwitchResult {
-  // Keep this additive receipt field out of legacy structural result comparisons.
-  Object.defineProperty(result, 'from', { value: from, enumerable: false });
-  return result as CodexSwitchResult;
+  return { ...result, from };
 }
 
 const switchResult = (from: string | null, reason: string, message?: string): CodexSwitchResult =>
@@ -1710,11 +1707,10 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
   const doctorRefusal = doctorGateRefusal(deps, input, recordedFrom, lifecycleId);
   if (doctorRefusal) return doctorRefusal;
   const recovery = await reconcileCodexRecovery(deps);
-  // Recovery may have committed an earlier journal and changed the active
-  // source. All results below must report that engine-observed value.
   recordedFrom = deps.store.getCodexActiveLogin();
   if (recovery.state === 'fenced') return switchResult(recordedFrom, recovery.reason, recovery.message);
   const preflight = await preflightCodexLive(deps);
+  recordedFrom = deps.store.getCodexActiveLogin();
   if (preflight.kind === 'refused') return switchResult(recordedFrom, preflight.reason);
   const preconditions = checkCodexSwitchPreconditions(deps, input);
   if (preconditions.kind === 'refused') return switchResult(recordedFrom, preconditions.reason);
