@@ -321,6 +321,23 @@ function holdUntil(release: string): string {
 while [ ! -e "${release}" ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done`;
 }
 
+/**
+ * Runs `run` once the lock is free. A holder that has written its last marker still holds the
+ * lock until its wrapper exits, so a fail-fast `still-waiting` is retried until `timeoutMs`.
+ */
+async function onceLockFree(run: () => Promise<unknown>, timeoutMs: number): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    try {
+      await run();
+      return;
+    } catch (error) {
+      if (!(error instanceof KeychainRequestStillWaiting) || performance.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
 function boundedPoll(path: string, timeoutMs: number): void {
   const deadline = Date.now() + timeoutMs;
   while (!existsSync(path) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
@@ -421,7 +438,7 @@ defaultHelperRunner(process.argv[3], ['probe-read', 'svc-s4-death', 'a'], undefi
       assert.ok(Date.now() - began < 2_000);
       writeFileSync(release, '');
       boundedPoll(after, 15_000);
-      await defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath });
+      await onceLockFree(() => defaultHelperRunner(next, ['probe-read', 'svc-s4-death', 'a'], undefined, undefined, null, { lockfPath: s.lockfPath }), 10_000);
     } finally {
       writeFileSync(release, '');
       s.cleanup();
