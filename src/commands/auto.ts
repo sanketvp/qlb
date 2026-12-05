@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 
-import { type LaunchctlExec } from '../auto-agent-control';
+import { probeAutoService, readAgentTick, waitForAgentReady, type AgentState, type LaunchctlExec } from '../auto-agent-control';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
@@ -244,8 +244,13 @@ function receipt(result: AutoRunResult, json: boolean): string {
 
 type BootoutResult = { ok: true } | { ok: false; code: string };
 
+/** Test mode never reaches the real launchd: without an injected seam there is no exec at all. */
+function launchctlExec(ctx: CommandContext, deps: AutoCommandDeps): LaunchctlExec | undefined {
+  return deps.exec ?? (ctx.env.QLB_TEST_MODE === '1' ? undefined : execFileSync);
+}
+
 function bootoutAutoAgent(ctx: CommandContext, deps: AutoCommandDeps): BootoutResult {
-  const exec = deps.exec ?? (ctx.env.QLB_TEST_MODE === '1' ? undefined : execFileSync);
+  const exec = launchctlExec(ctx, deps);
   if (!exec) return { ok: false, code: 'exec-seam-required' };
   try {
     const uid = process.getuid?.() ?? 0;
@@ -279,6 +284,33 @@ async function autoLockIsFree(lockPath: string, deps: AutoCommandDeps): Promise<
     if (remaining <= 0) return null;
     await sleep(Math.min(1_000, remaining));
   }
+}
+
+async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommandDeps): Promise<number> {
+  if (args.length > 1 || (args.length === 1 && args[0] !== '--json')) {
+    ctx.stderr('usage: qlb auto ready [--json]');
+    return 2;
+  }
+  const exec = launchctlExec(ctx, deps);
+  if (!exec) {
+    ctx.stderr('qlb auto ready: refused: exec-seam-required');
+    return 3;
+  }
+  const since = (deps.now ?? Date.now)();
+  const agent = await waitForAgentReady(since, {
+    probe: () => probeAutoService(exec, process.getuid?.()),
+    readTick: () => readAgentTick(ctx.config.dbPath),
+    monotonicNow: deps.monotonicNow ?? (() => performance.now()),
+    sleep: deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))),
+  });
+  ctx.stdout(args[0] === '--json' ? JSON.stringify(agent) : agentText(agent));
+  return agent.state === 'ready' ? 0 : 1;
+}
+
+function agentText(agent: AgentState): string {
+  if (agent.state === 'ready') return `agent ready: pid ${agent.pid}, ticked at ${new Date(agent.tickAt).toISOString()}`;
+  if (agent.state === 'loaded-unconfirmed' && agent.pid !== null) return `agent not ready: loaded-unconfirmed (pid ${agent.pid})`;
+  return `agent not ready: ${agent.state}`;
 }
 
 async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommandDeps): Promise<number> {
@@ -336,7 +368,7 @@ async function drillBegin(ctx: CommandContext, args: string[], deps: AutoCommand
   }
 }
 
-/** `qlb auto [--once] [--dry-run] [--json]` runs the loop; `install-agent` installs its LaunchAgent. */
+/** `qlb auto [--once] [--dry-run] [--json]` runs the loop; `install-agent` installs its LaunchAgent; `ready` reports whether it runs. */
 export async function runAutoCommand(
   args: string[],
   ctx: CommandContext,
@@ -363,6 +395,10 @@ export async function runAutoCommand(
     if (inject !== null) { ctx.stderr('usage: qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic'); return 2; }
     return drillBegin(ctx, args.slice(1), deps);
   }
+  if (args[0] === 'ready') {
+    if (inject !== null) { ctx.stderr('usage: qlb auto ready [--json]'); return 2; }
+    return agentReady(ctx, args.slice(1), deps);
+  }
 
   if (args[0] === 'install-agent') {
     if (inject !== null || args.length !== 1) {
@@ -386,7 +422,7 @@ export async function runAutoCommand(
 
   const options = parse(args);
   if (!options || (inject !== null && ((inject.kind !== 'usage-5xx' && inject.kind !== 'breaker-rows') || !options.once || options.dryRun))) {
-    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json]');
+    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto ready [--json]');
     return 2;
   }
 

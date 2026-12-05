@@ -156,7 +156,22 @@ The credential-free breaker drill is `qlb auto --once --inject breaker-rows anth
 
 An active fire drill can finish with `qlb lifecycle drill-done` only after all four facts were recorded after the drill began: an injected `usage-5xx` failover, a rolled-back `qlb switch anthropic <account_id> --inject fail-step 8`, the injected `breaker-rows` refusal, and an undo hand-back plan. Record the last fact without changing credentials with `QLB_FAULT_INJECTION=1 qlb undo cswap --dry-run --record-drill`; `--record-drill` is accepted only with `--dry-run`. If any fact is missing, `drill-done` exits 3 and names the missing facts. `qlb retire cswap` rechecks this same evidence predicate before retirement.
 
-Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json]`.
+Loop flags: `[--once] [--dry-run] [--json]`. Fault injection additionally requires `QLB_FAULT_INJECTION=1` and exactly `--once --inject <usage-5xx|breaker-rows> anthropic`. `install-agent` takes no flags. The full usage line is `qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--json] | qlb auto ready [--json]`.
+
+## `qlb auto ready`
+
+Reports whether the automatic agent runs. The agent is ready when launchd's registered process for `com.modus.qlb-auto` has ticked since the command started. A `qlb auto --once` run, a `qlb auto` loop started from a terminal, or a release older than this command never makes it ready.
+
+The command reads `launchctl print gui/<uid>/com.modus.qlb-auto` and the `auto.agentTick` config key. Only the agent loop writes that key, after each tick, as `{"pid": <process id>, "at": <ms>}`; later releases may add fields. `auto --once` and `--dry-run` never write it, and `auto.heartbeatAt` is unchanged, so `qlb doctor`'s `auto:agent` row reads what it read before. The command opens the store read-only, never creates it, and needs no lifecycle admission. It polls every 2 seconds for up to 180 seconds, which covers launchd's 60-second restart throttle plus one 60-second tick.
+
+| State | Meaning | Exit |
+|---|---|---|
+| `ready` | launchd reports pid P and P wrote a tick after the command started | `0` |
+| `loaded-unconfirmed` | the service is loaded, but no tick from its pid arrived in time: its ticks fail, it is between restarts, or an older release is running | `1` |
+| `unloaded` | launchd has no `com.modus.qlb-auto` service (`launchctl print` exit 113) | `1` |
+| `probe-failed` | `launchctl print` timed out, failed another way, printed more than one top-level pid, or ran as root | `1` |
+
+When the 180 seconds run out, the command reports the last state it observed. With `--json` it prints that state as one object, `{"state":"ready","pid":<P>,"tickAt":<ms>}` or `{"state":"loaded-unconfirmed","pid":<P or null>}`, `{"state":"unloaded"}` or `{"state":"probe-failed"}`. Without it, it prints `agent ready: pid <P>, ticked at <ISO time>` or `agent not ready: <state>`. With `QLB_TEST_MODE=1` the command never calls `launchctl`: it prints `qlb auto ready: refused: exec-seam-required` to stderr and exits `3`. A usage error exits `2` (`usage: qlb auto ready [--json]`).
 
 ## `qlb auto scope anthropic`
 
