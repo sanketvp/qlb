@@ -2264,3 +2264,28 @@ describe('TB-C11: a pool command whose auth.json directory is missing refuses ex
     }
   });
 });
+
+describe('parsePoolFile lists a broken account entry as unreadable instead of dropping it', () => {
+  it('names each broken entry by index and id, with no credential value, and keeps the good ones', () => {
+    const good = { id: 'acct-good', credentials: { type: 'oauth', access: 'good-access', refresh: 'good-refresh', expires: 5 } };
+    const raw = JSON.stringify({ accounts: [
+      { id: 'acct-a' },
+      good,
+      { email: 'b@example.com', credentials: { access: 'secret-access', refresh: 7 } },
+      null,
+    ] });
+    const result = parsePoolFile(raw);
+    assert.deepEqual(result.accounts.map((account) => account.id), ['acct-good']);
+    assert.deepEqual(result.unreadable, [
+      { index: 0, id: 'acct-a' },
+      { index: 2, id: 'b@example.com' },
+      { index: 3, id: 'account-4' },
+    ]);
+    assert.equal(JSON.stringify(result.unreadable).includes('secret-access'), false);
+  });
+
+  it('returns a pool whose every entry is broken as unreadable, and still rejects an empty pool', () => {
+    assert.deepEqual(parsePoolFile(JSON.stringify({ accounts: [{ id: 'acct-a' }] })).unreadable, [{ index: 0, id: 'acct-a' }]);
+    assert.throws(() => parsePoolFile(JSON.stringify({ accounts: [] })), /no importable OAuth accounts/);
+  });
+});
