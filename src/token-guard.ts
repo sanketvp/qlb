@@ -4,6 +4,7 @@ import { basename, join, relative } from 'node:path';
 
 import { locatePi } from './pi-integration';
 import { piRpcCallAllowed } from './pi-rpc-guard';
+import { PS_DEADLINE_MS } from './process-sighting';
 
 /**
  * Interactive Pi (`process.title = "pi"`) replaces argv. On macOS, `ps comm`
@@ -40,12 +41,32 @@ export interface TokenCallGuardDeps {
   retitledProcessTitles?: readonly string[];
 }
 
-function psField(pid: number, field: 'comm' | 'ucomm' | 'command'): string | null {
+/** A `ps` that outlived its deadline: the parent is unverified, so `qlb gate` refuses with `token-call-ps-timeout`. */
+export class ParentCheckTimeout extends Error {
+  constructor() {
+    super('ps did not answer before its deadline');
+  }
+}
+
+export interface PsBinary {
+  binary: string;
+  deadlineMs: number;
+}
+
+const PS: PsBinary = { binary: '/bin/ps', deadlineMs: PS_DEADLINE_MS };
+
+function psField(pid: number, field: 'comm' | 'ucomm' | 'command', ps: PsBinary): string | null {
   const args = field === 'command'
     ? ['-ww', '-o', 'command=', '-p', String(pid)]
     : ['-o', `${field}=`, '-p', String(pid)];
-  const value = String(execFileSync('/bin/ps', args, { encoding: 'utf8' })).trim();
-  return value || null;
+  let output: string;
+  try {
+    output = execFileSync(ps.binary, args, { encoding: 'utf8', timeout: ps.deadlineMs, killSignal: 'SIGKILL' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') throw new ParentCheckTimeout();
+    throw error;
+  }
+  return output.trim() || null;
 }
 
 function commandFromProcCmdline(raw: Buffer): string | null {
@@ -62,26 +83,22 @@ function linuxParent(pid: number): ParentProcess | null {
   return { comm, command, ucomm };
 }
 
-/** macOS keeps the exec name in `ucomm` after `uv_set_process_title` overwrites argv. */
-function darwinParent(pid: number): ParentProcess | null {
-  const comm = psField(pid, 'comm');
-  const ucomm = psField(pid, 'ucomm');
-  const command = psField(pid, 'command');
-  if (!comm || !ucomm || !command) return null;
-  return { comm, command, ucomm };
+/** The parent as `ps` shows it. macOS keeps the exec name in `ucomm` after `uv_set_process_title` overwrites argv. */
+export function psParent(pid: number, ps: PsBinary = PS): ParentProcess | null {
+  const comm = psField(pid, 'comm', ps);
+  const ucomm = psField(pid, 'ucomm', ps);
+  const command = psField(pid, 'command', ps);
+  if (!comm || !command) return null;
+  if (ucomm) return { comm, command, ucomm };
+  return process.platform === 'darwin' ? null : { comm, command };
 }
 
 function parentProcess(): ParentProcess | null {
   try {
-    const pid = process.ppid;
-    if (process.platform === 'linux') return linuxParent(pid);
-    if (process.platform === 'darwin') return darwinParent(pid);
-    const comm = psField(pid, 'comm');
-    const command = psField(pid, 'command');
-    if (!comm || !command) return null;
-    const ucomm = psField(pid, 'ucomm');
-    return ucomm ? { comm, command, ucomm } : { comm, command };
-  } catch {
+    if (process.platform === 'linux') return linuxParent(process.ppid);
+    return psParent(process.ppid);
+  } catch (error) {
+    if (error instanceof ParentCheckTimeout) throw error;
     return null;
   }
 }
@@ -157,7 +174,10 @@ function retitleNames(extra: readonly string[] | undefined): string[] {
   return names;
 }
 
-/** S30's accidental-secret-disclosure guard. Any uncertainty is a refusal. */
+/**
+ * S30's accidental-secret-disclosure guard. Any uncertainty is a refusal; a `ps` past its deadline throws
+ * `ParentCheckTimeout` so the gate can name that cause.
+ */
 export function tokenCallAllowed(
   env: NodeJS.ProcessEnv = process.env,
   deps: TokenCallGuardDeps = {},

@@ -146,6 +146,8 @@ QLB unavailable for anthropic — run qlb doctor (token-call-refused)
 
 A cause that is not on the allowlist would be rewritten to `unknown`. The allowlist exists so the operator sees the real refusal.
 
+Each `ps` read in the guard's own parent check (`psParent`, `src/token-guard.ts`) has a deadline (`PS_DEADLINE_MS` in `src/process-sighting.ts`); the Pi RPC check keeps its own 2 s `EXEC_TIMEOUT_MS` and refuses as `token-call-refused`. A `psParent` read that does not answer in time is killed, and the gate refuses with exit `3`, empty stdout and the fixed cause `token-call-ps-timeout`, also on the allowlist. An unverified parent never gets a credential, and a stalled `ps` never hangs the Pi request.
+
 What counts as a verified parent, from `tokenCallAllowed` and `piRpcCallAllowed` (`src/pi-rpc-guard.ts`):
 
 - `QLB_PI_TOKEN_CALL` is exactly `1`. Any other value, including an unset variable, is a refusal.
@@ -173,7 +175,7 @@ Even after QLB owns your credentials, the original native stores for harnesses l
 | Stale backups | Never trusted: rollback re-exports QLB's *current* grants; backups are used only with a fingerprint proving they were never rotated |
 | Proxy credential access | Fails closed unless the journal says `QLB_OWNED`/`RETIRED` |
 | Two Anthropic refreshers | `pi-pool` `QLB_OWNED` and `cswap-anthropic` `NATIVE` are mutually exclusive; `qlb consume enable` and forward `qlb migrate` exit 1 with `DUAL_OWNERSHIP_REFUSED`, and `decidePiMode` enters `conflict` if both are claimed. See [One Anthropic refresher](#one-anthropic-refresher) |
-| `qlb gate` from an unverified parent | Exit `3`, stderr `token-call-refused`, empty stdout, no credential. See [Pi calls fail closed (S30)](#pi-calls-fail-closed-s30) |
+| `qlb gate` from an unverified parent | Exit `3`, stderr `token-call-refused` (or `token-call-ps-timeout` when `ps` stalls), empty stdout, no credential. See [Pi calls fail closed (S30)](#pi-calls-fail-closed-s30) |
 | Native store removal | Last step, gated on a 7-day / 20-clean-decision soak plus an explicit flag |
 | Native refresh invalidating QLB's copy (shadow-retain providers) | Structural risk of shared credentials, mitigated not eliminated; see [Native credential drift](#native-credential-drift-the-shadow-retain-tradeoff) — drift is fingerprint-detected and auto-resynced (one retry) on the next 401, surfaced proactively by `qlb doctor`, and manually triggerable via `qlb native-resync`; a fingerprint-identical (genuinely revoked) credential still requires native re-auth |
 | `native-sync` on non-member Anthropic rows | Current doctor check walks every Anthropic `accounts` row once `pi-pool` is owned and reports a missing Keychain item as unreadable. A read-only follow-up scopes `inspectOwnedNativeDrift` to owned `pi-pool` members and separates "not found" from "unreadable". No database rows or credentials are modified |
