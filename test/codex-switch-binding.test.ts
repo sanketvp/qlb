@@ -40,19 +40,20 @@ async function withStore<T>(fn: (t: ReturnType<typeof testHome>, store: Store) =
 }
 
 describe('the production Codex switch binding (CX4)', () => {
-  it('the production binding fills the process incarnation', async () => {
+  it('the production binding reads the process incarnation only when a journal needs it', async () => {
     await withStore(async (t, store) => {
       const deps = await codexSwitchBinding(t.ctx).switchDeps(store);
-      assert.equal(deps.journalOwner?.pid, process.pid);
+      assert.equal(deps.journalOwner, undefined);
       // The real `ps` start time of this process, in the form the journal's same-process check compares.
-      assert.notEqual(startTime(deps.journalOwner?.lstart ?? ''), null, JSON.stringify(deps.journalOwner));
+      const lstart = await deps.ownStartTime?.() ?? '';
+      assert.notEqual(startTime(lstart), null, lstart);
     });
   });
 
-  it('an unreadable start time is recorded as empty, as before the extraction', async () => {
+  it('the binding hands the engine the injected start-time reader', async () => {
     await withStore(async (t, store) => {
       const deps = await codexSwitchBinding(t.ctx, { ownStartTime: async () => '' }).switchDeps(store);
-      assert.deepEqual(deps.journalOwner, { pid: process.pid, lstart: '' });
+      assert.equal(await deps.ownStartTime?.(), '');
     });
   });
 
@@ -137,8 +138,8 @@ describe('the production Codex switch binding (CX4)', () => {
       for (const deps of seen) {
         assert.equal(producedByCodexSwitchBinding(deps), true);
         assert.equal(deps.flagEnabled, true);
-        assert.equal(deps.journalOwner?.pid, process.pid);
-        assert.notEqual(startTime(deps.journalOwner?.lstart ?? ''), null);
+        assert.equal(deps.journalOwner, undefined);
+        assert.notEqual(startTime(await deps.ownStartTime?.() ?? ''), null);
       }
       assert.notEqual(seen[0]!.attempt, seen[1]!.attempt);
     });
