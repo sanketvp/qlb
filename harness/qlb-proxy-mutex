@@ -28,9 +28,13 @@ def main() -> None:
     # Shares the wrapper's process group: a Ctrl-C, hangup, or group SIGTERM
     # while waiting for the lock must not kill setup or final cleanup (the wait
     # is bounded below; SIGKILL still works). Inherited by the exec'd command;
-    # long-running children restore default handling.
-    for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+    # long-running children restore default handling. The wrapper starts this
+    # helper with them blocked, so none lands before they are ignored (which
+    # discards a pending one); unblock so the exec'd command gets a clean mask.
+    group = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+    for signum in group:
         signal.signal(signum, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, group)
     try:
         timeout_s = float(os.environ.get("QLB_PROXY_LOCK_TIMEOUT_S") or "60")
     except ValueError:

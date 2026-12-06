@@ -1109,11 +1109,26 @@ print('SECOND_ACQUIRED')
     assert.equal(code, sig === 'SIGINT' ? 130 : 143, out.stderr + out.stdout);
     assert.equal(spawnSync('ls', [leases], { encoding: 'utf8' }).stdout.trim(), '', 'final cleanup must still run');
     assert.doesNotMatch(out.stderr, /cleanup failed/);
+    assert.doesNotMatch(out.stdout, /PROXY_SIGKILL/, 'the proxy stops on SIGTERM');
     if (phase === 'setup') assert.doesNotMatch(out.stdout, /ANTHROPIC_BASE_URL=/, 'an interrupted setup never starts native');
     await assertCaseQuiet(dir, port);
   });
   }
   }
+
+  it('mutex-started-with-signals-blocked-runs-its-command-unblocked', () => {
+    const dir = tmp();
+    // The wrapper starts the mutex with the group signals blocked; a command that
+    // restores default handling (as the proxy launch does) must then die on SIGTERM.
+    const command = 'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGTERM); time.sleep(0.5)';
+    const r = spawnSync('/usr/bin/python3', ['-c', `
+import signal, subprocess, sys
+signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGHUP, signal.SIGTERM))
+print(subprocess.call([${JSON.stringify(MUTEX)}, ${JSON.stringify(join(dir, 'proxy.lock'))}, '--', sys.executable, '-c', ${JSON.stringify(command)}]))
+`], { encoding: 'utf8', timeout: SLOW_START_MS });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), '-15', r.stderr);
+  });
 
   it('mutex-wait-is-bounded', async () => {
     const dir = tmp();
