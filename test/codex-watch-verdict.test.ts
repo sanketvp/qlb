@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -99,14 +99,15 @@ function close(h: Harness): void {
 }
 
 /** Commit a real A→B switch, skipping its foreground checks, and return its durable watch. */
-async function committedWatch(h: Harness, trigger = 'manual', list: () => Promise<CodexProcess[]> = async () => []): Promise<CodexWatch> {
+async function committedWatch(h: Harness, trigger = 'manual', list: () => Promise<CodexProcess[]> = async () => [],
+  overrides: Partial<CodexSwitchDeps> = {}): Promise<CodexWatch> {
   if (trigger !== 'manual') {
     // An automatic switch needs the S15 receipt and an open Stage 2 run (KTD17).
     h.store.setConfig('codex.l13VerifiedAt', '1');
     h.store.appendCodexStageEvent({ kind: 'stage-start', now: NOW - 1_000, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 2,
       detail: { allow: [], frozenStatus: 'pass' } });
   }
-  const result = await switchCodex(h.deps({ list, sleep: async () => { throw new Error('skip foreground checks'); } }), { target: 'b:account', trigger });
+  const result = await switchCodex(h.deps({ list, sleep: async () => { throw new Error('skip foreground checks'); }, ...overrides }), { target: 'b:account', trigger });
   assert.equal(result.outcome, 'ok');
   const row = h.db.prepare(`SELECT w.switch_id, w.outgoing, w.target, w.until, s.trigger, json_extract(s.steps_json, '$.attempt') AS attempt,
     s.published_at, s.open_sessions_json FROM codex_watch w JOIN switch_log s ON s.id = w.switch_id`).get() as {
@@ -882,6 +883,26 @@ describe('Codex watch verdicts (SAN-340, Sol P1): a watch judges only the auth.j
       await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, otherHome(h));
       assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
       assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+    } finally { close(h); }
+  });
+
+  it('a CODEX_HOME removed and recreated at the same path is another file: no revert, active_login unchanged', async () => {
+    const h = harness();
+    try {
+      const home = join(h.root, 'codex-home');
+      mkdirSync(home);
+      const authPath = join(home, 'auth.json');
+      writeFileSync(authPath, JSON.stringify(h.a));
+      const inHome: Partial<CodexSwitchDeps> = { authPath, readLive: () => readCodexAuthStableWithStat(authPath, { delayMs: 0 }), list: async () => [holderOfA] };
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA], inHome);
+      renameSync(home, join(h.root, 'codex-home-removed'));
+      mkdirSync(home);
+      writeFileSync(authPath, JSON.stringify(login('a', 'a-prime')));
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until - 1_000, inHome);
+      assert.equal(verdictOf(h, watch.switchId), null);
       assert.deepEqual(watchWrittenRows(h), []);
       assert.deepEqual(activeLogin(h), loginBefore);
     } finally { close(h); }
