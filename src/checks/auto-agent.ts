@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { AGENT_TICK_KEY, agentTickBuild, AUTO_HEARTBEAT_FUTURE_SKEW_MS } from '../auto-agent-control';
+import { AGENT_TICK_KEY, agentTickBuild, AUTO_AGENT_SERVICE, AUTO_HEARTBEAT_FUTURE_SKEW_MS } from '../auto-agent-control';
 import { qlbHomeDir } from '../home';
 import { currentReleaseSha, releaseAppDir } from '../release';
 import { openStoreConnection, readConfig } from '../store';
@@ -12,7 +12,8 @@ import { isLifecycleState, type LifecyclePhaseResult } from './lifecycle-phase';
 export default check('auto:agent');
 
 export const AUTO_HEARTBEAT_MAX_AGE_MS = 5 * 60 * 1_000;
-export const AUTO_AGENT_KICKSTART = 'launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto';
+const SAFE_RESTART = `stop it with launchctl kill SIGTERM ${AUTO_AGENT_SERVICE}, wait until launchctl print shows no pid, `
+  + 'then bootout, bootstrap and qlb auto ready ("Install a build", docs/CODEX-GO-LIVE-RUNBOOK.md)';
 
 /**
  * With a release installed, the agent's last tick must be recent and name that release's compiled modules.
@@ -31,14 +32,13 @@ function buildCheck(rawTick: string | null, appDir: string, now: number): Health
     return unknown('the installed release has no dist directory', 'reinstall it: qlb release install');
   }
   const record = agentTickBuild(rawTick);
-  const restart = `restart it: ${AUTO_AGENT_KICKSTART}`;
-  if (record?.build == null) return unknown('its last tick records no build', restart);
-  if (now - record.at > AUTO_HEARTBEAT_MAX_AGE_MS) return unknown('its last tick is older than 5 minutes', restart);
+  if (record?.build == null) return unknown('its last tick records no build', SAFE_RESTART);
+  if (now - record.at > AUTO_HEARTBEAT_MAX_AGE_MS) return unknown('its last tick is older than 5 minutes', SAFE_RESTART);
   if (record.build.dist === expected) return null;
   return {
     name: 'auto:agent', level: 'FAIL', code: 'stale-build',
     message: `automatic agent pid ${record.pid} runs build ${record.build.sha ?? 'unknown'} from ${record.build.dist}, `
-      + `not installed release ${installed}; ${restart}`,
+      + `not installed release ${installed}; ${SAFE_RESTART}`,
     detail: { pid: record.pid, build: record.build, installed },
   };
 }

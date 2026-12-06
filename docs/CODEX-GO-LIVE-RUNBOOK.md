@@ -50,7 +50,7 @@ Run the steps from a clean checkout of `main`. The first line of `qlb codex stag
 3. Stop the agent with `launchctl kill SIGTERM`. The agent finishes the tick in flight, starts no other tick, and exits 0. A Codex refresh still in flight is cut 45 seconds after the SIGTERM (`CODEX_EXIT_CUT_MS`), and its token stays held. launchd does not restart a clean exit, because the plist sets `KeepAlive` `SuccessfulExit` to `false`.
 4. Wait until `launchctl print` shows no `pid =` line. Allow up to 10 minutes. Do not send SIGKILL: launchd restarts a killed job from the old build while the job is loaded. If the agent still runs after 10 minutes, go on to step 5. `bootout` unloads the job first, so nothing restarts it, and launchd kills it after `ExitTimeOut` (60 seconds).
 5. Unload the job with `launchctl bootout`.
-6. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Note the sha. It ends with a hint to run `launchctl kickstart -k`. Do not run it. Step 7 starts the agent on the new build.
+6. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Note the sha. It then lists the short form of these steps. Step 7 starts the agent on the new build.
 7. Wait until `launchctl print` fails, because `bootout` can return before the job is gone. Then load the job with `launchctl bootstrap`. The plist runs `~/.qlb/app/current`, so it needs no change.
 8. Run `qlb auto ready` again. Check that it prints a pid other than the one from step 2.
 9. Run `qlb codex stage report`. Check that its first line names the sha from step 6 and the flag this build sets, for example `codex stage report (build <sha>, flag off, phase cutting-over)`.
@@ -74,7 +74,7 @@ qlb doctor
 
 If `auto:agent` FAILs with code `stale-build`, an agent from another build is still running. Go back to step 3. Doctor prints it as:
 
-`[FAIL] auto:agent: automatic agent pid <pid> runs build <sha> from <dist>, not installed release <release>; restart it: launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto`
+`[FAIL] auto:agent: automatic agent pid <pid> runs build <sha> from <dist>, not installed release <release>; stop it with launchctl kill SIGTERM gui/$(id -u)/com.modus.qlb-auto, wait until launchctl print shows no pid, then bootout, bootstrap and qlb auto ready ("Install a build", docs/CODEX-GO-LIVE-RUNBOOK.md)`
 
 If it FAILs with code `build-unknown` and says `the installed release has no dist directory`, the install is incomplete, and waiting does not fix it. Run the steps again from step 1. Any other `build-unknown` means no recent tick names a build. Run `qlb auto ready` again, then `qlb doctor`. If it repeats, go back to step 3.
 

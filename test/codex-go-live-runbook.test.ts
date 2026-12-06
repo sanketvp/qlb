@@ -8,9 +8,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { AutoAdmissionRefused, runAuto, type LiveBinding } from '../src/auto';
-import { agentTickValue, autoAgentPlistPath, describeAgent, probeAutoService, type ServiceProbe } from '../src/auto-agent-control';
+import { agentTickValue, AUTO_AGENT_SERVICE, autoAgentPlistPath, describeAgent, probeAutoService, type ServiceProbe } from '../src/auto-agent-control';
 import { productionCodexTickBinding } from '../src/auto/openai-codex';
-import { AUTO_AGENT_KICKSTART, autoAgentCheck } from '../src/checks/auto-agent';
+import { autoAgentCheck } from '../src/checks/auto-agent';
 import { codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
 import type { LifecyclePhaseResult } from '../src/checks/lifecycle-phase';
 import { addCodexAccount, productionCodexAddDeps } from '../src/codex-add';
@@ -808,8 +808,7 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
   it('Install a build stops the agent before it installs and ends on auto:agent', () => {
     const install = section(text, 'Install a build');
     const shell = shellLines(install);
-    const label = /gui\/\$\(id -u\)\/([\w.-]+)$/.exec(AUTO_AGENT_KICKSTART)![1]!;
-    const service = `gui/$(id -u)/${label}`;
+    const service = AUTO_AGENT_SERVICE;
     const plist = autoAgentPlistPath({}, '~');
     const at = (line: string): number => {
       assert.equal(shell.filter((candidate) => candidate === line).length, 1, `Install a build needs exactly one: ${line}`);

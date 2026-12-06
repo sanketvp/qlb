@@ -1039,7 +1039,7 @@ describe('release install (AC45)', () => {
   });
 
   it('reminds the operator to stop and reload the automatic agent safely so it runs the installed release (CX20, SAN-364)', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'qlb-release-kickstart-'));
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-restart-'));
     const sourceDir = sourceBuild(root, 'kick-sha');
     const output: string[] = [];
     const ctx: CommandContext = {
