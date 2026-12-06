@@ -1,17 +1,17 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { after, describe, it } from 'node:test';
 
 import { codexIdentity, type CodexAuthDocument } from '../src/codex-auth';
 import { derivePiCodexIdentity } from '../src/pi-codex-observe';
 import {
-  ACCOUNT_A, ACCOUNT_B, PLACEHOLDER, SLOT_A, USER, accessToken, piCodexFixture, piEntry, removeFixture, writePiAuth,
+  ACCOUNT_A, ACCOUNT_B, PLACEHOLDER, SLOT_A, USER, accessToken, piCodexFixture, piEntry, writePiAuth,
 } from '../test-support/pi-codex-fixtures';
 
 describe('derivePiCodexIdentity (plan §3.1)', () => {
   const f = piCodexFixture();
-  after(() => removeFixture(f));
+  after(() => rmSync(f.root, { recursive: true, force: true }));
 
   function derive(entry: unknown): ReturnType<typeof derivePiCodexIdentity> {
     writePiAuth(f, entry);

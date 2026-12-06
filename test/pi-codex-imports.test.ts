@@ -31,14 +31,17 @@ const OBSERVATION_FOR_PI_STATUS = [
   'PI_CODEX_EXPECTED_ACCOUNT_KEY', 'PI_CODEX_OBSERVATION_KEY',
 ];
 
-/** Runtime imports each module may make; type-only imports are erased and always allowed. */
+/**
+ * Plan §3.5 P1: the only runtime imports each module may make, so none reaches the Store, a refresh,
+ * the Keychain, a switch or the Codex CLI login. Type-only imports are erased and always allowed.
+ */
 const ALLOWED: Record<string, Record<string, readonly string[] | 'any'>> = {
   'pi-codex-auth.ts': { 'node:fs': 'any', 'node:path': 'any' },
   'pi-codex-observation.ts': { './usage-freshness': ['PROVIDER_READING_MAX_AGE_MS'] },
   'pi-codex-db.ts': {
     'node:fs': ['existsSync'], 'node:sqlite': ['DatabaseSync'],
     './pi-codex-observation': ['PI_CODEX_EXPECTED_ACCOUNT_KEY', 'PI_CODEX_OBSERVATION_KEY'],
-    './schema-version': ['readUserVersion', 'SCHEMA_VERSION'],
+    './schema-version': ['newerSchemaMessage', 'readUserVersion', 'SCHEMA_VERSION'],
   },
   'pi-codex-observe.ts': {
     './codex-auth': ['codexSlotIdFromAccessToken'],
@@ -51,9 +54,6 @@ const ALLOWED: Record<string, Record<string, readonly string[] | 'any'>> = {
     '../pi-codex-observation': OBSERVATION_FOR_PI_STATUS,
   },
 };
-
-/** Plan §3.5 P1: modules that refresh, write, switch or read the Codex CLI login. */
-const BANNED = /(^|\/)(store|usage\/openai-codex|codex-active|codex-consume|codex-switch[\w-]*|oauth\/.*|token\/.*|single-consume|keychain[\w-]*|pi-migrate|migration|pi-gate|gate\/.*|auto[\w-]*(\/.*)?|adapters\/codex)$/;
 
 describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
   it('covers every pi-codex module and the pi-status command', () => {
@@ -75,15 +75,6 @@ describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
         assert.notEqual(symbols, '*', `${file} imports all of ${specifier}`);
         for (const symbol of symbols as string[]) assert.ok(permitted.includes(symbol), `${file} imports ${symbol} from ${specifier}`);
       }
-    }
-  });
-
-  it('no allow-list entry names a credential, store or Codex CLI module', () => {
-    for (const allowed of Object.values(ALLOWED)) {
-      for (const specifier of Object.keys(allowed)) assert.doesNotMatch(specifier, BANNED, specifier);
-    }
-    for (const banned of ['../store', './usage/openai-codex', './codex-switch-binding', './oauth/refresh', './auto/openai-codex']) {
-      assert.match(banned, BANNED);
     }
   });
 

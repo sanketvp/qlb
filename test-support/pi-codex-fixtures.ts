@@ -14,6 +14,7 @@ export const PREFIX_A = 'user-fix…:aaaaaaaa…';
 export const PREFIX_B = 'user-fix…:bbbbbbbb…';
 export const EMAIL = 'owner@example.test';
 export const REFRESH_MARKER = 'refresh-marker-never-printed';
+export const PLACEHOLDER = { type: 'oauth', access: 'qlb-managed', refresh: '', expires: 1_900_000_000_000 };
 
 export function accessToken(accountId: string | undefined): string {
   const auth = { chatgpt_user_id: USER, ...(accountId === undefined ? {} : { chatgpt_account_id: accountId }) };
@@ -22,38 +23,27 @@ export function accessToken(accountId: string | undefined): string {
 }
 
 export function piEntry(accountId: string | undefined, stored?: string): Record<string, unknown> {
-  return {
-    type: 'oauth',
-    access: accessToken(accountId),
-    refresh: REFRESH_MARKER,
-    expires: 1_900_000_000_000,
-    ...(stored === undefined ? {} : { accountId: stored }),
-  };
+  const entry = { type: 'oauth', access: accessToken(accountId), refresh: REFRESH_MARKER, expires: 1_900_000_000_000 };
+  return stored === undefined ? entry : { ...entry, accountId: stored };
 }
 
-export const PLACEHOLDER = { type: 'oauth', access: 'qlb-managed', refresh: '', expires: 1_900_000_000_000 };
-
-export interface PiCodexFixture {
-  root: string;
-  home: string;
-  piPath: string;
-  dbPath: string;
-  out: string[];
-  err: string[];
-}
-
-export function piCodexFixture(): PiCodexFixture {
+export function piCodexFixture() {
   const root = mkdtempSync(join(tmpdir(), 'qlb-pi-codex-'));
   const home = join(root, 'home');
-  const piPath = join(home, '.pi', 'agent', 'auth.json');
-  const dbPath = join(root, 'qlb', 'qlb.db');
-  mkdirSync(dirname(piPath), { recursive: true });
-  mkdirSync(dirname(dbPath), { recursive: true });
-  return { root, home, piPath, dbPath, out: [], err: [] };
+  const fixture = { root, home, piPath: join(home, '.pi', 'agent', 'auth.json'), dbPath: join(root, 'qlb', 'qlb.db'), out: [] as string[], err: [] as string[] };
+  mkdirSync(dirname(fixture.piPath), { recursive: true });
+  mkdirSync(dirname(fixture.dbPath), { recursive: true });
+  return fixture;
 }
+export type PiCodexFixture = ReturnType<typeof piCodexFixture>;
 
-export function removeFixture(f: PiCodexFixture): void {
-  rmSync(f.root, { recursive: true, force: true });
+export async function inFixture(fn: (f: PiCodexFixture) => unknown): Promise<void> {
+  const f = piCodexFixture();
+  try {
+    await fn(f);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
 }
 
 /** Writes Pi's auth.json with this `openai-codex` entry, or with no entry when it is undefined. */
@@ -68,12 +58,9 @@ export function seedDb(f: PiCodexFixture, slots: string[] = [], config: Record<s
   try {
     for (const slot of slots) {
       const [user, account] = slot.split(':');
-      db.prepare(`INSERT INTO codex_slots (account_id, chatgpt_user_id, chatgpt_account_id, added_at)
-        VALUES (?, ?, ?, 1)`).run(slot, user, account);
+      db.prepare('INSERT INTO codex_slots (account_id, chatgpt_user_id, chatgpt_account_id, added_at) VALUES (?, ?, ?, 1)').run(slot, user, account);
     }
-    for (const [key, value] of Object.entries(config)) {
-      db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(key, value);
-    }
+    for (const [key, value] of Object.entries(config)) db.prepare('INSERT INTO config (key, value) VALUES (?, ?)').run(key, value);
   } finally {
     db.close();
   }

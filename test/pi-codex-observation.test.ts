@@ -34,7 +34,8 @@ describe('parsePiCodexObservation (plan §3.3)', () => {
       row(SLOT_A, { status: 'fine' }),
       row(SLOT_A, { slotId: 7 }),
       row(SLOT_A, { observedAtMs: 'soon' }),
-      row(SLOT_A, { lastAttemptAtMs: Number.NaN }),
+      row(SLOT_A, { lastAttemptAtMs: '900' }),
+      row(SLOT_A, { nextEligibleAtMs: 1.5 }),
       row(SLOT_A, { managedSlot: 'yes' }),
       row(SLOT_A, { lastOk: { slotId: SLOT_A, fetchedAtMs: 950, readings: [{ ...READING, usedPct: 'x' }] } }),
       row(SLOT_A, { lastOk: { slotId: SLOT_A, fetchedAtMs: 950, readings: [{ ...READING, confidence: 'estimated' }] } }),
@@ -50,30 +51,16 @@ describe('parsePiCodexObservation (plan §3.3)', () => {
 
 describe('the two match functions (plan §3.3, r4 A1)', () => {
   it('configuredMatchLive compares the expected account with the live slot only', () => {
-    const cells: Array<[string | null, string | null, string]> = [
-      [null, null, 'unset'], [null, SLOT_A, 'unset'], [null, SLOT_B, 'unset'],
-      [SLOT_A, null, 'unknown'], [SLOT_A, SLOT_A, 'match'], [SLOT_A, SLOT_B, 'mismatch'],
-    ];
-    for (const [expected, live, result] of cells) {
-      assert.equal(configuredMatchLive(expected, live), result, `${expected} ${live}`);
-    }
+    const live = [null, SLOT_A, SLOT_B];
+    assert.deepEqual(live.map((slot) => configuredMatchLive(null, slot)), ['unset', 'unset', 'unset']);
+    assert.deepEqual(live.map((slot) => configuredMatchLive(SLOT_A, slot)), ['unknown', 'match', 'mismatch']);
   });
 
   it('configuredMatchObserved compares the expected account with the last observation', () => {
-    const observations = {
-      absent: null, A: observed(SLOT_A), B: observed(SLOT_B), 'slotId null': observed(null),
-      malformed: parsePiCodexObservation('{'),
-    };
-    const expectations: Record<string, Record<keyof typeof observations, string>> = {
-      unset: { absent: 'unset', A: 'unset', B: 'unset', 'slotId null': 'unset', malformed: 'unset' },
-      A: { absent: 'unknown', A: 'match', B: 'mismatch', 'slotId null': 'unknown', malformed: 'unknown' },
-    };
-    for (const [expectedName, row] of Object.entries(expectations)) {
-      const expected = expectedName === 'unset' ? null : SLOT_A;
-      for (const [name, observation] of Object.entries(observations)) {
-        assert.equal(configuredMatchObserved(expected, observation), row[name as keyof typeof observations], `${expectedName} ${name}`);
-      }
-    }
+    // absent, observed A, observed B, observed with a null slot, malformed
+    const observations = [null, observed(SLOT_A), observed(SLOT_B), observed(null), parsePiCodexObservation('{')];
+    assert.deepEqual(observations.map((o) => configuredMatchObserved(null, o)), ['unset', 'unset', 'unset', 'unset', 'unset']);
+    assert.deepEqual(observations.map((o) => configuredMatchObserved(SLOT_A, o)), ['unknown', 'match', 'mismatch', 'unknown', 'unknown']);
   });
 });
 

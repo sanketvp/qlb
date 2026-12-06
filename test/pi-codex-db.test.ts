@@ -5,32 +5,23 @@ import { describe, it } from 'node:test';
 
 import { openPiCodexDbReadOnly, writePiCodexKey } from '../src/pi-codex-db';
 import { openStoreConnection } from '../src/store';
-import { piCodexFixture, removeFixture, seedDb, type PiCodexFixture } from '../test-support/pi-codex-fixtures';
-
-function withDb(fn: (f: PiCodexFixture) => void): void {
-  const f = piCodexFixture();
-  try {
-    fn(f);
-  } finally {
-    removeFixture(f);
-  }
-}
+import { inFixture, seedDb, type PiCodexFixture } from '../test-support/pi-codex-fixtures';
 
 function configRows(f: PiCodexFixture): Array<{ key: string; value: string }> {
   const db = openStoreConnection(f.dbPath, true);
   try {
-    return db.prepare('SELECT key, value FROM config ORDER BY key').all() as Array<{ key: string; value: string }>;
+    return (db.prepare('SELECT key, value FROM config ORDER BY key').all() as Array<{ key: string; value: string }>)
+      .map(({ key, value }) => ({ key, value }));
   } finally {
     db.close();
   }
 }
 
 describe('pi-codex-db (plan §3.4)', () => {
-  it('the read-only open cannot write', () => withDb((f) => {
+  it('the read-only open cannot write', () => inFixture((f) => {
     seedDb(f);
     const opened = openPiCodexDbReadOnly(f.dbPath);
-    assert.equal(opened.kind, 'open');
-    if (opened.kind !== 'open') return;
+    assert.ok(opened.kind === 'open');
     try {
       assert.throws(() => opened.db.prepare("INSERT INTO config (key, value) VALUES ('x', 'y')").run(), /readonly/i);
     } finally {
@@ -38,13 +29,13 @@ describe('pi-codex-db (plan §3.4)', () => {
     }
   }));
 
-  it('a missing database is missing and is not created', () => withDb((f) => {
+  it('a missing database is missing and is not created', () => inFixture((f) => {
     assert.deepEqual(openPiCodexDbReadOnly(f.dbPath), { kind: 'missing' });
     assert.deepEqual(writePiCodexKey(f.dbPath, 'pi.codex.expectedAccount', 'a'), { kind: 'missing' });
     assert.equal(existsSync(f.dbPath), false);
   }));
 
-  it('refuses a schema that is not current, and a database missing a needed table', () => withDb((f) => {
+  it('refuses a schema that is not current, and a database missing a needed table', () => inFixture((f) => {
     seedDb(f);
     const db = openStoreConnection(f.dbPath);
     db.exec('PRAGMA user_version = 5');
@@ -60,7 +51,7 @@ describe('pi-codex-db (plan §3.4)', () => {
     assert.equal(openPiCodexDbReadOnly(f.dbPath).kind, 'refused');
   }));
 
-  it('the writer upserts only its own two keys', () => withDb((f) => {
+  it('the writer upserts only its own two keys', () => inFixture((f) => {
     seedDb(f, [], { other: 'kept' });
     const before = configRows(f);
     assert.deepEqual(writePiCodexKey(f.dbPath, 'pi.codex.expectedAccount', 'a'), { kind: 'written' });
