@@ -19,6 +19,7 @@ import {
   processLstart,
   readCodexSwitchHistory,
   renewers,
+  startTime,
   stillTheSameProcess,
   type CodexProcess,
 } from './codex-sessions';
@@ -1676,8 +1677,8 @@ export interface CodexOldAccountSession {
 }
 
 function identitiesHeldAt(process: CodexProcess, sets: ReturnType<typeof holderSets>): string[] {
-  const startedAt = Date.parse(`${process.lstart} UTC`);
-  const applicable = Number.isFinite(startedAt)
+  const startedAt = startTime(process.lstart);
+  const applicable = startedAt !== null
     ? sets.filter((set) => (set.startsAt === null || startedAt >= set.startsAt)
       && (set.endsAt === null || startedAt < set.endsAt))
     : sets;

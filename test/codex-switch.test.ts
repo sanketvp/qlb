@@ -117,7 +117,7 @@ function recordFreshenHolder(h: ReturnType<typeof freshenHarness>, pid = 742): C
     ts: 1, provider: 'openai-codex', fromAccount: 'old:account', toAccount: h.target,
     trigger: 'manual', outcome: 'failed',
   });
-  return { pid, lstart: 'Fri Oct 24 12:00:00 2026', host: 'codex' };
+  return { pid, lstart: 'Sat Oct 24 12:00:00 2026', host: 'codex' };
 }
 
 function insertSlot(db: DatabaseSync, accountId: string, options: { dead?: boolean; pendingAdopt?: boolean } = {}): void {
@@ -435,9 +435,9 @@ function journalFixture(root: string, overrides: Partial<CodexSwitchJournal> = {
     v: 2, attemptId: 'attempt-1', from: 'from:account', to: 'to:account',
     target: { identity: { chatgpt_user_id: 'target', account_id: 'account' }, fingerprint: 'fp-target' },
     adoptingTarget: [], trigger: 'manual', decision: null,
-    openSessions: [{ pid: 4101, lstart: 'Tue Oct 28 10:00:00 2026', host: 'codex' }],
+    openSessions: [{ pid: 4101, lstart: 'Wed Oct 28 10:00:00 2026', host: 'codex' }],
     outgoing: { sha256: 'sha256-file:outgoing', inode: 42 }, publishedAt: 1_700_000_000_000,
-    owner: { pid: 4101, lstart: 'Tue Oct 28 10:00:00 2026', state: 'active' },
+    owner: { pid: 4101, lstart: 'Wed Oct 28 10:00:00 2026', state: 'active' },
     ...overrides,
   };
 }
@@ -1765,7 +1765,7 @@ describe('Codex switch journal v2', () => {
   it('a released journal owned by a live process is resumable', async () => {
     const h = journalHarness();
     try {
-      writeCodexSwitchJournal(journalFixture(h.root, { owner: { pid: 4101, lstart: 'Tue Oct 28 10:00:00 2026', state: 'released' } }), h.options);
+      writeCodexSwitchJournal(journalFixture(h.root, { owner: { pid: 4101, lstart: 'Wed Oct 28 10:00:00 2026', state: 'released' } }), h.options);
       assert.equal((await probeCodexSwitchJournal({ ...h.options, sameProcess: async () => true })).state, 'orphaned');
       assert.equal(await releaseCodexSwitchJournal('attempt-1', h.options), true);
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
@@ -2168,7 +2168,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     const h = switchHarness();
     try {
       const aPrime = observedDocument('a', 'switch-a-prime');
-      const holder = { pid: 4411, lstart: 'Tue Oct 28 10:00:00 2026', host: 'codex' };
+      const holder = { pid: 4411, lstart: 'Wed Oct 28 10:00:00 2026', host: 'codex' };
       const beforeB = h.slots.readSlot('b:account').document;
       const result = await h.runWith({ list: async () => [holder], hooks: { afterRename: () => { writeFileSync(h.authPath, JSON.stringify(aPrime)); } } });
       assert.equal(result.outcome, 'reverted-by-codex');
@@ -2854,7 +2854,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
   });
 
   it('a recorded holder that exits before recovery still counts as aliveBefore and writes no soft relogin row', async () => {
-    const holder: CodexProcess = { pid: 44, lstart: 'Tue Oct 28 10:00:00 2026', host: 'codex' };
+    const holder: CodexProcess = { pid: 44, lstart: 'Wed Oct 28 10:00:00 2026', host: 'codex' };
     const recover = async (openSessions: CodexProcess[]) => {
       const h = switchHarness();
       try {
@@ -3256,7 +3256,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
     const h = switchHarness();
     try {
       const j = recoveryJournal(h);
-      j.owner = { pid: 4101, lstart: 'Tue Oct 28 10:00:00 2026', state: 'active' };
+      j.owner = { pid: 4101, lstart: 'Wed Oct 28 10:00:00 2026', state: 'active' };
       install(h, j);
       // A live, active owner: the switch is still running.
       assert.deepEqual(await h.runWith({ sameProcess: async () => true }),
@@ -3272,7 +3272,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
   it('one sameProcess seam drives journal and session checks', async () => {
     const h = switchHarness();
     try {
-      const lstart = 'Tue Oct 28 10:00:00 2026';
+      const lstart = 'Wed Oct 28 10:00:00 2026';
       const j = recoveryJournal(h);
       j.owner = { pid: 4101, lstart, state: 'active' };
       install(h, j);
@@ -3348,7 +3348,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
   });
 
   it('a config-fence re-check counts a holder recorded on the fence\'s switch row as aliveBefore (C6-20 r1)', async () => {
-    const holder: CodexProcess = { pid: 44, lstart: 'Tue Oct 28 10:00:00 2026', host: 'codex' };
+    const holder: CodexProcess = { pid: 44, lstart: 'Wed Oct 28 10:00:00 2026', host: 'codex' };
     const recover = async (openSessions: CodexProcess[]) => {
       const h = switchHarness();
       try {
@@ -4915,6 +4915,18 @@ describe('Codex old-account sessions — C6-23', () => {
       h.store.recordSwitch({ ts: switchedAt, provider: 'openai-codex', fromAccount: old, toAccount: current,
         trigger: 'manual', outcome: 'ok', publishedAt: switchedAt });
       assert.deepEqual(await find(h, [{ pid: 4403, lstart: 'Mon Nov 13 13:00:00 2023', host: 'Orca' }]), []);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a session whose lstart names an impossible date is reported as ambiguous', async () => {
+    const h = fixture();
+    try {
+      h.store.recordSwitch({ ts: switchedAt, provider: 'openai-codex', fromAccount: old, toAccount: current,
+        trigger: 'manual', outcome: 'ok', publishedAt: switchedAt });
+      for (const lstart of ['Thu Nov 31 13:00:00 2023', 'Mon Nov 13 24:00:00 2023']) {
+        assert.deepEqual(await find(h, [{ pid: 4404, lstart, host: 'Orca' }]),
+          [{ pid: 4404, host: 'Orca', identities: [old, current], ambiguous: true }], lstart);
+      }
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 });

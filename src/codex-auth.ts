@@ -138,7 +138,8 @@ export function parseCodexAuth(text: string): CodexAuthParseResult {
   };
 }
 
-function isWhitespaceFreeId(value: unknown): value is string {
+/** A Codex id part or slot id: non-empty and free of whitespace. */
+export function isWhitespaceFreeId(value: unknown): value is string {
   return typeof value === 'string' && /^\S+$/.test(value);
 }
 
@@ -199,7 +200,8 @@ export function needsRefresh(doc: CodexAuthDocument, now: number): boolean {
   return codexNextRefreshAt(doc, now) <= now;
 }
 
-function parseIsoTimestamp(text: string): number | null {
+/** Epoch ms of an ISO 8601 UTC-offset timestamp naming a date and time that exist, else null. */
+export function parseIsoTimestamp(text: string): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.exec(text);
   if (!match) return null;
   const [year, month, day, hour, minute, second] = match.slice(1).map(Number);

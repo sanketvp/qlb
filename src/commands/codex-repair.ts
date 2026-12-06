@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 
 import { ClaudeCodeLockTimeout } from '../cc-locks';
-import { codexFingerprint, codexIdentity, readCodexAuthStable, type CodexAuthStableResult } from '../codex-auth';
+import { codexFingerprint, codexIdentity, isWhitespaceFreeId, readCodexAuthStable, type CodexAuthStableResult } from '../codex-auth';
 import { withCodexSlotLocks } from '../codex-consume';
 import {
   classifyCodexSlotItem,
@@ -33,7 +33,7 @@ function parse(args: string[]): Parsed | null {
     return args.length === 2 && args[1] === '--json' ? { mode: 'check', json: true } : null;
   }
   const [slotId] = args;
-  return args.length === 1 && slotId && !slotId.startsWith('-') ? { mode: 'repair', slotId } : null;
+  return args.length === 1 && isWhitespaceFreeId(slotId) && !slotId.startsWith('-') ? { mode: 'repair', slotId } : null;
 }
 
 const SUPERSEDED = 'the live Codex login is an older login of this account that QLB already replaced or sent; log in to Codex again (codex login)';

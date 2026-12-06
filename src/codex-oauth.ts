@@ -3,6 +3,8 @@
 // :1783-1785; oauth/client.rs:14-18, :89-130; codex-api/src/rate_limits.rs:68-80,
 // :104-115, :171-177. The L14 usage response shape remains unverified.
 
+import { parseIsoTimestamp } from './codex-auth';
+
 export const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 export const CODEX_REFRESH_URL = 'https://auth.openai.com/oauth/token';
 export const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
@@ -262,11 +264,7 @@ function parseResetAt(value: unknown): number | undefined {
     // Unix seconds. Preserve already-millisecond epoch values for tolerance.
     return numberValue > 1_000_000_000_000 ? numberValue : numberValue * 1000;
   }
-  if (typeof value === 'string') {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  }
-  return undefined;
+  return typeof value === 'string' ? parseIsoTimestamp(value) ?? undefined : undefined;
 }
 
 /** Where a usage bucket was found: the body itself or one of its rate-limit objects. */

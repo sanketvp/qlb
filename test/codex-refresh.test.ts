@@ -4,9 +4,22 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import command from '../src/commands/codex-refresh';
+import command, { runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { defaultConfig } from '../src/config';
 import type { CommandContext } from '../src/registry';
+
+describe('qlb codex refresh slot id', () => {
+  it('a slot id containing whitespace exits 2 before the active-slot guard or the consume', async () => {
+    for (const accountId of [' a:b', 'a:b ', 'a: b', 'a:\tb']) {
+      const errors: string[] = [];
+      const unused = (): never => { throw new Error('dependency used'); };
+      assert.equal(await runCodexRefreshCommand([accountId, '--force'], {
+        getConfig: unused, consume: unused, isActive: unused, write: unused, error: (line) => errors.push(line),
+      }), 2, JSON.stringify(accountId));
+      assert.deepEqual(errors, ['usage: qlb codex refresh <slot-id> --force [--c9] [--json]']);
+    }
+  });
+});
 
 describe('qlb codex refresh command entry — CR0', () => {
   it('the production command keeps the store open until the locked consume finishes', async () => {

@@ -327,6 +327,74 @@ export function isInsideProtectedRoot(resolved: ResolvedMigratePath, root: Prote
   }
 }
 
+/** A file path a mutating migrate run executes: the validated spelling it was given and where that resolved. */
+export type PlannedMigratePath = ResolvedMigratePath & {
+  flag: string;
+  supplied: string;
+  entryLeaf: boolean;
+};
+
+/** Resolved once before the store opens; the migration reads, writes and locks only these physical paths. */
+export type MigratePathPlan = {
+  owner: PlannedMigratePath;
+  /** `auth.json` beside the owner map; its lock guards the owner map. */
+  ownerMapAuth: PlannedMigratePath;
+  /** The pool file (anthropic) or auth.json (single-grant); static-key has none. */
+  native?: PlannedMigratePath;
+  /** Pi's auth.json for the anthropic pool. */
+  auth?: PlannedMigratePath;
+};
+
+export function planMigratePath(
+  supplied: string,
+  options: { flag: string; entryLeaf?: boolean; fs?: MigratePathFs; platform?: string },
+): PlannedMigratePath {
+  const { flag, entryLeaf = false } = options;
+  return { ...resolveMigratePath(supplied, { ...options, kind: 'file', entryLeaf }), flag, supplied, entryLeaf };
+}
+
+/**
+ * Re-resolve a planned path. A different physical path means a directory or
+ * link changed after preparation; this detects that, it cannot prevent it.
+ */
+export function assertPlannedPathUnchanged(planned: PlannedMigratePath, consequence: string): void {
+  const now = planMigratePath(planned.supplied, { flag: planned.flag, entryLeaf: planned.entryLeaf }).physical;
+  if (now !== planned.physical) {
+    pathError(planned.flag, `now resolves to ${now}, not the prepared ${planned.physical}; a directory or link changed during this run. ${consequence}`);
+  }
+}
+
+/**
+ * An entry a migration may create, replace, rename, lock or remove. Absent is
+ * fine. Present, it must be what QLB would put there: never a link (dangling
+ * included), a real directory for a lock or a backup directory, otherwise a regular file with one link so
+ * an in-place change cannot reach another name.
+ */
+export function assertMigrateEntry(path: string, kind: 'file' | 'lock' | 'dir'): void {
+  let metadata: nodeFs.Stats;
+  try {
+    metadata = nodeFs.lstatSync(path);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return;
+    return lookupFailure(path, error);
+  }
+  if (metadata.isSymbolicLink()) pathError(path, 'symlinked derived entry');
+  if (kind !== 'file') {
+    if (!metadata.isDirectory()) pathError(path, `${kind} entry is not a directory`);
+    return;
+  }
+  if (!metadata.isFile()) pathError(path, 'entry is not a regular file');
+  if (metadata.nlink > 1) pathError(path, 'multiply-linked file');
+}
+
+/** A value interpolated into a file name must stay one name. */
+export function assertFileNameComponent(value: string, flag: string): void {
+  assertWellFormed(value, flag);
+  if (value.length === 0 || value === '.' || value === '..' || value.includes('/') || value.includes('\0')) {
+    pathError(flag, `${JSON.stringify(value)} is not a single file name`);
+  }
+}
+
 /** Migration path protection intentionally supports only POSIX filesystem semantics. */
 export function assertSupportedPlatform(platform = process.platform): void {
   if (platform === 'win32') pathError('platform', 'Windows is not supported for migrate path validation');

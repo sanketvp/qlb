@@ -46,11 +46,8 @@ function document(expiresAt: number | null, access = 'fixture-access-a'): CodexA
 }
 
 function process(pid: number, offsetMs: number): CodexProcess {
-  return {
-    pid,
-    lstart: new Date(NOW + offsetMs).toUTCString().replace('GMT', '').trim(),
-    host: 'codex',
-  };
+  const [weekday, day, month, year, time] = new Date(NOW + offsetMs).toUTCString().replace(',', '').split(' ');
+  return { pid, lstart: `${weekday} ${month} ${Number(day)} ${time} ${year}`, host: 'codex' };
 }
 
 function harness(list: () => Promise<CodexProcess[]>) {
