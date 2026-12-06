@@ -53,18 +53,23 @@ export function codexLockPaths(dbPath: string, id: string): CodexLockPaths {
 
 export interface CodexSwitchLockOptions {
   timeoutMs?: number;
+  /** Once aborted, no lock is taken: the wait ends with `LockWaitAborted`. */
+  signal?: AbortSignal;
 }
 
 async function withCodexOwnerTokenLock<T>(
   lockPath: string,
   fn: (held: HeldProperLockfile) => Promise<T> | T,
   timeoutMs: number,
+  signal: AbortSignal | undefined,
 ): Promise<T> {
   let compromised: ProperLockfileCompromised | undefined;
   const result = await withProperLockfile(lockPath, {
     timeoutMs,
+    signal,
     stalenessMs: CODEX_SWITCH_LOCK_STALE_MS,
     onCompromised: (error) => { compromised ??= error; },
+    takeOverDeadOwner: true,
   }, (properLock) => fn(properLock));
   if (compromised) throw compromised;
   return result;
@@ -74,9 +79,9 @@ async function withCodexOwnerTokenLock<T>(
 export async function withCodexSwitchLock<T>(
   dbPath: string,
   fn: (held: HeldProperLockfile) => Promise<T> | T,
-  { timeoutMs = 10_000 }: CodexSwitchLockOptions = {},
+  { timeoutMs = 10_000, signal }: CodexSwitchLockOptions = {},
 ): Promise<T> {
-  return withCodexOwnerTokenLock(codexLockPaths(dbPath, '').switch, fn, timeoutMs);
+  return withCodexOwnerTokenLock(codexLockPaths(dbPath, '').switch, fn, timeoutMs, signal);
 }
 
 /** Hold a Codex slot's consume lock, then the shared switch lock (I4). */
@@ -84,11 +89,11 @@ export async function withCodexConsumeThenSwitchLocks<T>(
   dbPath: string,
   id: string,
   fn: (heldConsume: HeldProperLockfile, heldSwitch: HeldProperLockfile) => Promise<T> | T,
-  { timeoutMs = 10_000 }: CodexSwitchLockOptions = {},
+  { timeoutMs = 10_000, signal }: CodexSwitchLockOptions = {},
 ): Promise<T> {
   const paths = codexLockPaths(dbPath, id);
   return withCodexOwnerTokenLock(paths.consume, (heldConsume) =>
-    withCodexOwnerTokenLock(paths.switch, (heldSwitch) => fn(heldConsume, heldSwitch), timeoutMs), timeoutMs);
+    withCodexOwnerTokenLock(paths.switch, (heldSwitch) => fn(heldConsume, heldSwitch), timeoutMs, signal), timeoutMs, signal);
 }
 
 export async function withCodexSlotLocks<T>(
@@ -96,14 +101,14 @@ export async function withCodexSlotLocks<T>(
   id: string,
   authLock: CodexAuthLockOptions,
   fn: (assertHeld: () => void) => Promise<T> | T,
-  { timeoutMs }: CodexSwitchLockOptions = {},
+  { timeoutMs, signal }: CodexSwitchLockOptions = {},
 ): Promise<T> {
   return withCodexConsumeThenSwitchLocks(dbPath, id, (heldConsume, heldSwitch) =>
-    withCodexAuthLock({ ...authLock, ...(timeoutMs === undefined ? {} : { timeoutMs }) }, (heldAuth) => fn(() => {
+    withCodexAuthLock({ ...authLock, ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal === undefined ? {} : { signal }) }, (heldAuth) => fn(() => {
       heldConsume.assertNotCompromised();
       heldSwitch.assertNotCompromised();
       heldAuth.assertNotCompromised();
-    })), { timeoutMs });
+    })), { timeoutMs, signal });
 }
 
 type SqlStore = Pick<Store, 'dbPath'>;
@@ -241,13 +246,17 @@ async function wholeBody(incoming: IncomingMessage, raw: Buffer, signal: AbortSi
   return body;
 }
 
-export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
+/**
+ * POST one refresh. It ends at `deadlineMs`, or earlier when `cut` aborts. Ended before the connection opened, it throws
+ * `CodexRefreshNotSent`; ended after, the token may be spent and the caller keeps its spend held.
+ */
+export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS, cut?: AbortSignal): Promise<CodexRefreshResponse> {
   const url = new URL(request.url);
   const secure = url.protocol === 'https:';
   return new Promise((resolve, reject) => {
     let connected = false;
     let response: IncomingMessage | undefined;
-    const deadline = AbortSignal.timeout(deadlineMs);
+    const deadline = cut ? AbortSignal.any([AbortSignal.timeout(deadlineMs), cut]) : AbortSignal.timeout(deadlineMs);
     const outgoing = (secure ? httpsRequest : httpRequest)(url, {
       method: request.method,
       headers: { ...REFRESH_HEADERS, ...request.headers },
@@ -325,6 +334,11 @@ export interface CodexConsumeOptions {
    * build stamp, `CODEX_SWITCH_COMMAND_ENABLED` and the open lifecycle row.
    */
   stopRules?: Partial<Pick<CodexStopContext, 'buildStamp' | 'flagEnabled' | 'lifecycleId' | 'autoLog'>>;
+  /**
+   * True once the caller's exit cut is due. After it no persistence step starts: an answer already received is dropped
+   * and its spend stays held, so its token is never sent again. A step under way (the slot transaction) finishes.
+   */
+  exitDue?: () => boolean;
 }
 
 interface CurrentSlot {
@@ -830,6 +844,8 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
     emit(options, { kind: 'transient', accountId: options.accountId, fromFingerprint: current.fingerprint }, now);
     return { status: 'transient' };
   }
+  // An answer that comes once the exit cut is due, a refusal included, is dropped with nothing written: its spend stays held.
+  if (options.exitDue?.()) return { status: 'spend-held' };
   const classified = classifyRefreshResponse(response.status, response.body);
   if (classified.kind !== 'ok') {
     // Only a 4xx refusal proves the token unspent: a 303, a 5xx (a gateway timeout among them) or an unusable 2xx may follow a rotation.
@@ -861,11 +877,17 @@ async function consumeCodexSlotLocked(options: CodexConsumeOptions): Promise<Cod
   issuedSuccessor = successor;
   const successorFp = codexFingerprint(successor);
   if (successorFp === current.fingerprint) releaseSpend(options, current.fingerprint);
+  // The fresh read can block past the exit cut, so it is checked again after it. A token the answer kept is not held.
+  const droppedAtExit = (): CodexConsumeResult | undefined => options.exitDue?.()
+    ? { status: successorFp === current.fingerprint ? 'transient' : 'spend-held' }
+    : undefined;
   let latest: CurrentSlot;
   try { latest = options.slots.readSlot(options.accountId, { fresh: true }); } catch (error) {
-    return stashSuccessor(options, successor, current.fingerprint, successorFp, now,
+    return droppedAtExit() ?? stashSuccessor(options, successor, current.fingerprint, successorFp, now,
       isCredentialNotFound(error) ? 'consume-gate-slot-removed' : 'consume-gate-store-unreadable');
   }
+  const dropped = droppedAtExit();
+  if (dropped) return dropped;
   if (!holdsAttempt(latest, current.document)) {
     return stashSuccessor(options, successor, current.fingerprint, successorFp, now, 'consume-gate-cas-conflict');
   }

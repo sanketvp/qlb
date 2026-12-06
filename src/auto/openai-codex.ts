@@ -3,9 +3,12 @@
 import { CodexProcessCheckFailed, accessFingerprint, activeCodexRenewers, classifyActiveCodexExpiry, isDueForRefresh, refreshActiveCodexLogin, type CodexActiveDeps, type CodexActiveInput, type CodexActiveOutcome } from '../codex-active';
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import { reconcileCodexRecovery, runDueCodexWatches, type CodexSwitchDeps } from '../codex-switch';
+import { codexSwitchBinding, type CodexEngineCancel } from '../codex-switch-binding';
+import { appendAutoLog } from '../codex-stop';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
+import type { CommandContext } from '../registry';
 import { failedProviderAttemptAfterReadings, isProviderAuthoritativeReading } from '../routing-authority';
-import type { Store, UsagePollRow } from '../store';
+import { openStore, type CodexStageLog, type Store, type UsagePollRow } from '../store';
 import { probeCodexUsage, type CodexUsageProbeDeps, type CodexUsageProbeResult } from '../usage/openai-codex';
 import type { BucketReading } from '../types';
 
@@ -135,7 +138,7 @@ function shouldStopAfterRefresh(outcome: CodexActiveOutcome): boolean {
  * Poll the active Codex login. The usage adapter deliberately returns metadata
  * only; this module persists just its parsed primary/secondary readings.
  */
-export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPollResult> {
+export async function pollOpenAiCodex(deps: CodexAutoDeps, stop?: AbortSignal): Promise<CodexAutoPollResult> {
   const store = deps.active.store;
   const accountId = store.getCodexActiveLogin();
   if (accountId === null) return { accountId: null, readings: {}, activeCredentialExpired: false, idleHoldSinceMs: null };
@@ -269,6 +272,8 @@ export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPol
   heldSinceMs = undefined;
   let refresh: CodexActiveOutcome | undefined;
   if (isDueForRefresh(live.doc, nowMs, 'scheduled')) {
+    // An agent that is stopping sends no refresh it might not live to persist.
+    if (stop?.aborted) return base(expiry.state === 'expired');
     const trigger = expiry.state === 'near-expiry' || expiry.state === 'expired' ? 'proactive-expiry' : 'scheduled';
     refresh = await (deps.refreshActive ?? refreshActiveCodexLogin)(deps.active, { trigger });
     const afterRefresh = await stillOwns();
@@ -289,6 +294,7 @@ export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPol
   const usage = await (deps.probeUsage ?? probeCodexUsage)({ auth: live.doc, authPath: deps.active.authPath });
   // A 401 is authoritative even when a passive rollout snapshot has windows.
   if (usage.status === 401) {
+    if (stop?.aborted) return base(false, null, refresh, false);
     refresh = await (deps.refreshActive ?? refreshActiveCodexLogin)(deps.active, {
       trigger: 'unauthorized', accessFp: accessFingerprint(live.doc),
     });
@@ -333,9 +339,97 @@ export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPol
   return base(false, null, refresh, false);
 }
 
-/** C8 maintenance ordering: settle recovery, consume due watches, then poll. */
-export async function codexAutoTick(deps: CodexAutoDeps): Promise<CodexAutoPollResult> {
+/** What one `qlb auto` loop pass tells the Codex tick. */
+export interface CodexTickInput {
+  /** A C-swap process is alive, or the check failed. */
+  cswapAlive: boolean;
+  /** `stop`: the agent is stopping (SIGTERM or a lost lease); `exit`: a refresh in flight must end now. */
+  cancel: CodexEngineCancel;
+}
+
+/** No step, lock wait or refresh starts once a tick has run this long; a refresh already sent ends by its own deadline or the exit cut. */
+export const CODEX_TICK_BUDGET_MS = 30_000;
+
+export type CodexPollGate = 'poll' | 'cswap-alive' | 'no-stage-start';
+
+/**
+ * Whether the usage poll and active refresh may follow reconcile and due watches: never with C-swap
+ * alive (D29), and only once a stage has started (D11). An unreadable stage log counts as none.
+ */
+export function codexPollGate(cswapAlive: boolean, log: CodexStageLog): CodexPollGate {
+  if (cswapAlive) return 'cswap-alive';
+  return log.status === 'readable' && log.events.some((event) => event.kind === 'stage-start') ? 'poll' : 'no-stage-start';
+}
+
+export type CodexTickReport =
+  | { scope: 'full'; poll: CodexAutoPollResult }
+  | { scope: 'maintenance'; reason: Exclude<CodexPollGate, 'poll'> }
+  | { scope: 'stopped'; reason: 'stopping' | 'budget' };
+
+const BUDGET = 'budget';
+
+function stopped(stop: AbortSignal): CodexTickReport {
+  return { scope: 'stopped', reason: stop.reason === BUDGET ? 'budget' : 'stopping' };
+}
+
+/** C8 ordering: settle recovery, consume due watches, then poll when the gate admits it. `stop` is checked before each step. */
+export async function codexAutoTick(
+  deps: CodexAutoDeps,
+  input: { cswapAlive: boolean; stop: AbortSignal; readStageLog: () => CodexStageLog },
+): Promise<CodexTickReport> {
+  const { stop } = input;
+  if (stop.aborted) return stopped(stop);
   await (deps.reconcileRecovery ?? reconcileCodexRecovery)(deps.switch);
+  if (stop.aborted) return stopped(stop);
   await (deps.runDueWatches ?? runDueCodexWatches)(deps.switch, deps.now());
-  return pollOpenAiCodex(deps);
+  const gate = codexPollGate(input.cswapAlive, input.readStageLog());
+  if (gate !== 'poll') return { scope: 'maintenance', reason: gate };
+  if (stop.aborted) return stopped(stop);
+  return { scope: 'full', poll: await pollOpenAiCodex(deps, stop) };
+}
+
+/** The engine deps one tick runs on: the switch engine's and the active refresh's, in one set. */
+export type CodexTickEngineDeps = CodexSwitchDeps & CodexAutoDeps['active'];
+
+export interface CodexTickBinding {
+  tick(input: CodexTickInput): Promise<CodexTickReport>;
+  close(): void;
+}
+
+export interface CodexTickBindingOptions {
+  now: () => number;
+  flagEnabled: boolean;
+  /** Test-only: engine deps with their complete test topology. Production takes them from `codexSwitchBinding`. */
+  makeEngineDeps?: (store: Store, cancel: CodexEngineCancel) => Promise<CodexTickEngineDeps>;
+  /** Test-only step seams. */
+  steps?: Partial<Pick<CodexAutoDeps, 'reconcileRecovery' | 'runDueWatches' | 'probeUsage' | 'refreshActive' | 'activeRenewers'>>;
+  /** Test-only; defaults to `CODEX_TICK_BUDGET_MS`. */
+  budgetMs?: number;
+}
+
+/**
+ * The `qlb auto` Codex binding: its own store connection, one set of engine deps per tick, and the engine's lines in `auto.log`.
+ * Each tick stops at the caller's stop or at its budget, whichever comes first.
+ */
+export function productionCodexTickBinding(ctx: Pick<CommandContext, 'env' | 'config'>, options: CodexTickBindingOptions): CodexTickBinding {
+  const store = openStore(ctx.config.dbPath);
+  // A log line that cannot be written must not fail the refresh that wrote it.
+  const autoLog = (line: string): void => { try { appendAutoLog(store, line); } catch { /* diagnostic only */ } };
+  const engineDeps = options.makeEngineDeps
+    ?? codexSwitchBinding(ctx, { enabled: options.flagEnabled, now: options.now, autoLog }).switchDeps;
+  return {
+    close: () => store.close(),
+    tick: async ({ cswapAlive, cancel }) => {
+      const budget = new AbortController();
+      const timer = setTimeout(() => budget.abort(BUDGET), options.budgetMs ?? CODEX_TICK_BUDGET_MS);
+      try {
+        const stop = AbortSignal.any([cancel.stop, budget.signal]);
+        const deps = await engineDeps(store, { stop, exit: cancel.exit, exitDue: cancel.exitDue });
+        return await codexAutoTick({ ...options.steps, switch: deps, active: deps, now: options.now },
+          { cswapAlive, stop, readStageLog: () => store.readCodexStageLog() });
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
 }

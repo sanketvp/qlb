@@ -223,7 +223,7 @@ describe('qlb codex stage report', () => {
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   });
 
-  it('with today\'s code the auto-tick, decide-and-switch and receipt-writer preconditions fail, and so does the receipt', () => {
+  it('with today\'s code the auto tick is wired, the decide-and-switch and receipt-writer preconditions fail, and so does the receipt', () => {
     const f = fixture();
     try {
       finish(f);
@@ -231,7 +231,7 @@ describe('qlb codex stage report', () => {
       assert.deepEqual(Object.keys(pre), ['lifecycle-cutover', 'codex-first-switch-pass', 'l13-receipt', 'auto-tick-wired', 'decide-and-switch-tick', 'l13-receipt-writer']);
       assert.deepEqual([pre['lifecycle-cutover'].status, pre['lifecycle-cutover'].gates], ['pass', [1, 2]]);
       assert.deepEqual([pre['l13-receipt'].status, pre['l13-receipt'].gates], ['fail', [1, 2]]);
-      assert.deepEqual([pre['auto-tick-wired'].status, pre['auto-tick-wired'].gates], ['fail', [1, 2]]);
+      assert.deepEqual([pre['auto-tick-wired'].status, pre['auto-tick-wired'].gates], ['pass', [1, 2]]);
       assert.deepEqual([pre['decide-and-switch-tick'].status, pre['decide-and-switch-tick'].gates], ['fail', [2]]);
       assert.deepEqual([pre['l13-receipt-writer'].status, pre['l13-receipt-writer'].gates], ['fail', []]);
       assert.deepEqual(pre['codex-first-switch-pass'].gates, [1, 2]);

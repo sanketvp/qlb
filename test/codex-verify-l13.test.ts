@@ -27,6 +27,7 @@ import { runCodexAddCommand } from '../src/commands/codex-add';
 import { createCodexVerifyL13Command, l13Procedure, type VerifyL13Deps } from '../src/commands/codex-verify-l13';
 import { defaultConfig } from '../src/config';
 import { platformKeychain } from '../src/keychain';
+import type { PidProbe } from '../src/process-sighting';
 import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
 
@@ -306,6 +307,8 @@ function codexDoc(user: string, account: string, times: DocTimes = {}): CodexAut
 
 /** A `ps` lookup that failed for a reason other than an absent pid, such as a fork that hit its process limit. */
 const psFailure = (): Error => Object.assign(new Error('ps: fork: Resource temporarily unavailable'), { code: 'EAGAIN' });
+/** `ps -p` exits 1 for a pid it is refused, too, not only for an absent one (Kimi P1 on #616). */
+const psRefused = (): Error => Object.assign(new Error('ps: permission denied'), { code: 1 });
 
 function lstartOf(ms: number): string {
   const [weekday, day, month, year, time] = new Date(ms).toUTCString().replace(',', '').split(' ');
@@ -394,6 +397,8 @@ function rig(at = T): Rig {
     if (known === undefined) throw Object.assign(new Error('ps: no such process'), { code: 1 });
     return `${answer ?? 'S'}    ${known.lstart}\n`;
   };
+  // Signal 0 in the same pretend process table: a pid is absent once neither list holds it.
+  const probePid: PidProbe = (pid) => [...panes, ...supervisors].some((process) => process.pid === pid) ? 'present' : 'absent';
   const setLaunch = (row: CodexPaneLaunch | null): void => {
     if (row === null) sql("DELETE FROM config WHERE key = 'codex.l13Launch'");
     else recordL13Launch(config.dbPath, () => {}, row);
@@ -425,7 +430,7 @@ function rig(at = T): Rig {
       newAttemptId: () => ids.shift() ?? randomBytes(16).toString('hex'),
       journalDir,
       listProcesses: async () => panes,
-      sightProcess: (pid) => sightProcess(pid, { runPs }),
+      sightProcess: (pid) => sightProcess(pid, { runPs, probePid }),
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
@@ -834,21 +839,23 @@ describe('CX7 qlb codex verify-l13 --mark-message', () => {
   }
 
   for (const [who, pid, code] of [['the qlb that launched pane 1', QLB_PARENT, 'supervisor-unreadable'], ['pane 1', PANE, 'pane-unreadable']] as const) {
-    it(`--mark-message refuses ${code}, keeps the attempt open and closes nothing when ps cannot read ${who}`, async () => withRig(async (r) => {
-      await begunAndSwitched(r);
-      r.ps.set(pid, psFailure());
-      r.clock.now = T + 31 * MIN;
-      const before = r.l13Keys();
-      r.out.length = 0;
-      assert.equal(await r.run(['--mark-message']), 3);
-      assert.match(stderrOf(r), new RegExp(`--mark-message refused: ${code}$`));
-      assert.deepEqual(r.out, [], 'no PROOF-GAP');
-      assert.deepEqual(r.l13Keys(), before);
-      assert.equal((await statusJson(r)).binding, 'unknown');
-      r.ps.delete(pid);
-      assert.equal(await r.run(['--mark-message']), 0, `${stderrOf(r)} (a retry once ps answers marks the message)`);
-      assert.equal(r.config('codex.l13.state'), 'message-marked');
-    }));
+    for (const [how, failure] of [['fails', psFailure], ['exits 1 while signal 0 still finds the pid', psRefused]] as const) {
+      it(`--mark-message refuses ${code}, keeps the attempt open and closes nothing when ps ${how} for ${who}`, async () => withRig(async (r) => {
+        await begunAndSwitched(r);
+        r.ps.set(pid, failure());
+        r.clock.now = T + 31 * MIN;
+        const before = r.l13Keys();
+        r.out.length = 0;
+        assert.equal(await r.run(['--mark-message']), 3);
+        assert.match(stderrOf(r), new RegExp(`--mark-message refused: ${code}$`));
+        assert.deepEqual(r.out, [], 'no PROOF-GAP');
+        assert.deepEqual(r.l13Keys(), before);
+        assert.equal((await statusJson(r)).binding, 'unknown');
+        r.ps.delete(pid);
+        assert.equal(await r.run(['--mark-message']), 0, `${stderrOf(r)} (a retry once ps answers marks the message)`);
+        assert.equal(r.config('codex.l13.state'), 'message-marked');
+      }));
+    }
   }
 
   it('--mark-message with a present NULL recovery fence row and pane 1 gone refuses switch-in-flight and keeps the attempt', async () => withRig(async (r) => {

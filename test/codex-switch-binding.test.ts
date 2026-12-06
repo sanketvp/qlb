@@ -97,6 +97,29 @@ describe('the production Codex switch binding (CX4)', () => {
     });
   });
 
+  it('a caller cannot override the attempt or journal directory of the deps or the binding', async () => {
+    await withStore(async (t, store) => {
+      const binding = codexSwitchBinding(t.ctx);
+      const deps = await binding.switchDeps(store);
+      const { attempt, journalDir } = deps;
+      assert.throws(() => { (deps as { attempt: string }).attempt = 'forged-attempt'; }, TypeError);
+      assert.throws(() => { (deps as { journalDir?: string }).journalDir = join(t.home, 'forged'); }, TypeError);
+      assert.throws(() => { (binding as { journalDir: string }).journalDir = join(t.home, 'forged'); }, TypeError);
+      assert.throws(() => { (binding as { switchDeps: unknown }).switchDeps = async () => deps; }, TypeError);
+      assert.deepEqual([deps.attempt, deps.journalDir, binding.journalDir], [attempt, journalDir, journalDir]);
+    });
+  });
+
+  it('the binding carries the caller\'s auto log, so no caller copies its deps to add one', async () => {
+    await withStore(async (t, store) => {
+      const lines: string[] = [];
+      const deps = await codexSwitchBinding(t.ctx, { autoLog: (line) => lines.push(line) }).switchDeps(store);
+      deps.autoLog?.('codex:fixture');
+      assert.deepEqual(lines, ['codex:fixture']);
+      assert.equal((await codexSwitchBinding(t.ctx).switchDeps(store)).autoLog, undefined);
+    });
+  });
+
   it('the switch command switches with deps the production binding built, one fresh set per run', async () => {
     await withStore(async (t, store) => {
       const seen: CodexSwitchDeps[] = [];
@@ -169,5 +192,14 @@ describe('the production Codex switch binding (CX4)', () => {
     const consumers = ['src/commands/switch-openai-codex.ts', 'src/commands/codex-latch.ts', 'src/commands/codex-verify-l13.ts', 'src/auto/openai-codex.ts'];
     const raw = /\b(codexSwitchJournalDir|withCodexSwitchLocks?\(\s*\{|withCodexAuthLock|authLockOptions\s*:|CodexSlots|platformKeychain|processLstart|randomUUID|sendCodexRefresh|listCswapProcesses|stillTheSameProcess)/;
     for (const file of consumers) assert.equal(raw.exec(source(file))?.[0], undefined, `${file} builds a switch dependency itself`);
+
+    // A copy of the binding's deps never replaces the attempt or the journal directory it minted.
+    const override = /\.\.\.\s*[\w.]*(?:deps|Deps|engine|Engine)\s*,[^}]*\b(?:attempt|journalDir)\s*[:,}]/;
+    for (const copy of ['{ ...deps, store, attempt: next }', '{ ...deps, attempt }', '{ ...engine, journalDir: dir }', '{ ...this.switchDeps, journalDir }']) {
+      assert.equal(override.test(copy), true, copy);
+    }
+    assert.equal(override.test('{ ...deps.journalOptions, journalDir: deps.journalDir }'), false);
+    const overriders = files.filter((file) => file !== 'src/codex-switch-binding.ts' && override.test(source(file)));
+    assert.deepEqual(overriders, []);
   });
 });

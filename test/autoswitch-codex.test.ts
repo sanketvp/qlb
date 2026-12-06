@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { decideAutoswitch, type AutoswitchAccount } from '../src/autoswitch';
-import { codexAutoTick, type CodexAutoDeps } from '../src/auto/openai-codex';
+import { codexAutoTick, type CodexAutoDeps, type CodexAutoPollResult } from '../src/auto/openai-codex';
 import { CodexProcessCheckFailed, type CodexActiveDeps, type CodexActiveInput, type CodexActiveOutcome } from '../src/codex-active';
 import type { CodexAuthDocument } from '../src/codex-auth';
 import type { CodexSwitchDeps } from '../src/codex-switch';
 import { bucketClass } from '../src/scoring';
-import { openStore } from '../src/store';
+import { openStore, type CodexStageLog } from '../src/store';
 
 const NOW = 1_700_000_000_000;
 function accounts(activeUsed: number | null): AutoswitchAccount[] {
@@ -107,6 +107,16 @@ function document(expiresAt: number, lastRefresh = NOW, account = 'account-a'): 
   };
 }
 
+const STAGE_STARTED: CodexStageLog = { status: 'readable', events: [{ id: 1, kind: 'stage-start', recordedAt: NOW, lifecycleId: 1,
+  buildStamp: null, flagEnabled: true, stage: 1, evidence: null, throughId: null, reason: null, detail: null }] };
+
+/** One tick after a stage start: reconcile, due watches, then the poll. */
+async function fullTick(deps: CodexAutoDeps): Promise<CodexAutoPollResult> {
+  const report = await codexAutoTick(deps, { cswapAlive: false, stop: new AbortController().signal, readStageLog: () => STAGE_STARTED });
+  if (report.scope !== 'full') throw new Error(`expected a full tick, got ${report.scope}`);
+  return report.poll;
+}
+
 function autoHarness(overrides: Partial<CodexAutoDeps> = {}) {
   const records: Array<{ accountId: string; result: { status: string; readings?: Record<string, unknown>; http429?: boolean; retryAfterS?: number } }> = [];
   const snapshots: Record<string, Record<string, unknown>> = { 'user-a:account-a': {} };
@@ -176,7 +186,7 @@ describe('C8 Codex poll and refresh', () => {
       }),
     });
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.deepEqual(Object.keys(result.readings).sort(), ['primary', 'secondary']);
     assert.equal(result.readings.primary.usedPct, 12);
@@ -195,7 +205,7 @@ describe('C8 Codex poll and refresh', () => {
       }),
     });
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.deepEqual(result.readings, {});
     assert.equal(h.records.at(-1)?.result.readings, undefined);
@@ -215,7 +225,7 @@ describe('C8 Codex poll and refresh', () => {
     };
     h.polls['user-a:account-a'] = { nextDueAt: Math.floor(NOW / 1000) + 60, pollIntervalS: 60 };
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.deepEqual(result.readings, {});
   });
@@ -230,7 +240,7 @@ describe('C8 Codex poll and refresh', () => {
     });
     h.setLiveDocument(document(NOW + 3 * 60_000));
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.deepEqual(calls, [{ trigger: 'proactive-expiry' }]);
   });
@@ -245,7 +255,7 @@ describe('C8 Codex poll and refresh', () => {
     });
     h.setLiveDocument(document(NOW - 1_000));
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.equal(result.activeCredentialExpired, true);
     assert.equal(result.idleHoldSinceMs, NOW);
@@ -264,7 +274,7 @@ describe('C8 Codex poll and refresh', () => {
       },
     });
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.trigger, 'unauthorized');
@@ -286,7 +296,7 @@ describe('C8 Codex poll and refresh', () => {
       });
       h.polls['user-a:account-a'] = { pollIntervalS: 600, heldUntil: lease };
 
-      await codexAutoTick(h.deps);
+      await fullTick(h.deps);
 
       assert.equal(refreshes, 1);
       assert.equal(h.polls['user-a:account-a']?.heldUntil, NOW / 1_000 + 600);
@@ -301,7 +311,7 @@ describe('C8 Codex poll and refresh', () => {
     });
     h.setLiveDocument(document(NOW + 3 * 60_000));
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.equal(result.refresh?.status, 'codex-won');
     assert.equal(h.records.at(-1)?.result.status, 'codex-won');
@@ -326,10 +336,10 @@ describe('C8 Codex poll and refresh', () => {
     h.setLiveDocument(document(NOW + 3 * 60 * 60_000));
     h.polls['user-a:account-a'] = { pollIntervalS: 600 };
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
     for (let minute = 1; minute < 10; minute += 1) {
       h.setNow(NOW + minute * 60_000);
-      await codexAutoTick(h.deps);
+      await fullTick(h.deps);
     }
 
     assert.equal(h.polls['user-a:account-a']?.heldUntil, NOW / 1_000 + 600);
@@ -337,7 +347,7 @@ describe('C8 Codex poll and refresh', () => {
     assert.equal(refreshes, 1);
 
     h.setNow(NOW + 10 * 60_000);
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(probes, 2);
     assert.equal(refreshes, 1);
@@ -354,13 +364,13 @@ describe('C8 Codex poll and refresh', () => {
     h.setLiveDocument(document(NOW + 3 * 60_000));
     h.polls['user-a:account-a'] = { pollIntervalS: 600 };
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
     h.setNow(NOW + 60_000);
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
     assert.equal(h.polls['user-a:account-a']?.heldUntil, NOW / 1_000 + 660);
 
     h.setNow(NOW + 660_000);
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
     assert.equal(h.polls['user-a:account-a']?.heldUntil, NOW / 1_000 + 1_260);
     assert.equal(refreshes, 3);
   });
@@ -372,7 +382,7 @@ describe('C8 Codex poll and refresh', () => {
       runDueWatches: async (_deps, now) => { calls.push(`watches:${now}`); },
     });
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.deepEqual(calls, ['reconcile', `watches:${NOW}`]);
   });
@@ -386,7 +396,7 @@ describe('C8 Codex poll and refresh', () => {
     });
     h.setLiveDocument(document(NOW + 3 * 60_000));
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(h.records.length, 0);
   });
@@ -399,7 +409,7 @@ describe('C8 Codex poll and refresh', () => {
       },
     });
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(h.records.length, 0);
   });
@@ -414,7 +424,7 @@ describe('C8 Codex poll and refresh', () => {
       },
     });
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(calls[0]?.trigger, 'unauthorized');
     assert.notEqual(h.records.at(-1)?.result.status, 'ok');
@@ -434,7 +444,7 @@ describe('C8 Codex poll and refresh', () => {
       });
       h.setLiveDocument(document(NOW + 3 * 60_000));
 
-      await codexAutoTick(h.deps);
+      await fullTick(h.deps);
 
       assert.equal(probes, 0);
       if (outcome.status === 'held') assert.ok((h.polls['user-a:account-a']?.heldUntil ?? 0) > NOW / 1000);
@@ -448,7 +458,7 @@ describe('C8 Codex poll and refresh', () => {
     h.configs['auto.openai-codex.idleHoldSince'] = JSON.stringify({ accountId: 'user-a:account-a', sinceMs: NOW - 1_000 });
     h.setLiveDocument(document(NOW - 1));
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.equal(h.records.length, 0);
     assert.equal(result.activeCredentialExpired, true);
@@ -462,10 +472,10 @@ describe('C8 Codex poll and refresh', () => {
       probeUsage: async () => { probes += 1; return { status: 200, source: 'wham', keys: [] }; },
     });
     h.setLiveDocument(document(NOW - 1));
-    const first = await codexAutoTick(h.deps);
+    const first = await fullTick(h.deps);
     const records = h.records.length;
 
-    const second = await codexAutoTick(h.deps);
+    const second = await fullTick(h.deps);
 
     assert.equal(probes, 0);
     assert.equal(h.records.length, records);
@@ -483,7 +493,7 @@ describe('C8 Codex poll and refresh', () => {
     h.polls['user-a:account-a'] = { nextDueAt: NOW / 1_000 + 60, pollIntervalS: 300 };
     h.setLiveDocument(document(NOW + 3 * 60_000));
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.deepEqual(calls, [{ trigger: 'proactive-expiry' }]);
     assert.equal(probes, 0);
@@ -498,7 +508,7 @@ describe('C8 Codex poll and refresh', () => {
     });
     h.setLiveDocument(document(NOW - 1));
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(h.records.length, 0);
     assert.equal(h.configs['auto.openai-codex.idleHoldSince'], undefined);
@@ -511,7 +521,7 @@ describe('C8 Codex poll and refresh', () => {
       return { status: 'ok', doc: document(NOW + 10 * 60_000), sha256: 'fixture', inode: 1 };
     };
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(h.records.length, 0);
     assert.equal(h.configs['auto.openai-codex.idleHoldSince'], undefined);
@@ -523,7 +533,7 @@ describe('C8 Codex poll and refresh', () => {
     legacy.configs['auto.openai-codex.idleHoldSince'] = String(since);
     legacy.setLiveDocument(document(NOW - 1));
 
-    const legacyResult = await codexAutoTick(legacy.deps);
+    const legacyResult = await fullTick(legacy.deps);
 
     assert.equal(legacyResult.idleHoldSinceMs, since);
     assert.deepEqual(JSON.parse(legacy.configs['auto.openai-codex.idleHoldSince'] ?? '{}'), { accountId: 'user-a:account-a', sinceMs: since });
@@ -532,7 +542,7 @@ describe('C8 Codex poll and refresh', () => {
     garbage.configs['auto.openai-codex.idleHoldSince'] = 'not-json';
     garbage.setLiveDocument(document(NOW - 1));
 
-    const garbageResult = await codexAutoTick(garbage.deps);
+    const garbageResult = await fullTick(garbage.deps);
 
     assert.equal(garbageResult.idleHoldSinceMs, NOW);
   });
@@ -540,10 +550,10 @@ describe('C8 Codex poll and refresh', () => {
   it('retains the idle hold start across ticks until the engine cap expires', async () => {
     const h = autoHarness({ activeRenewers: async () => [{ pid: 1 }] });
     h.setLiveDocument(document(NOW - 1));
-    const first = await codexAutoTick(h.deps);
+    const first = await fullTick(h.deps);
     h.polls['user-a:account-a'] = {};
     h.setNow(NOW + 31 * 60_000);
-    const second = await codexAutoTick(h.deps);
+    const second = await fullTick(h.deps);
 
     assert.equal(second.idleHoldSinceMs, first.idleHoldSinceMs);
     const decision = decideAutoswitch({
@@ -559,7 +569,7 @@ describe('C8 Codex poll and refresh', () => {
     const h = autoHarness({ probeUsage: async () => { probes += 1; return { status: 200, source: 'wham', keys: [] }; } });
     h.polls['user-a:account-a'] = { nextDueAt: NOW / 1000 + 60, pollIntervalS: 300 };
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(probes, 0);
   });
@@ -567,7 +577,7 @@ describe('C8 Codex poll and refresh', () => {
   it('records a 429 with Retry-After as a rate limit and schedules its backoff', async () => {
     const h = autoHarness({ probeUsage: async () => ({ status: 429, source: 'unknown', keys: [], retryAfterS: 120 }) });
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
 
     assert.equal(h.records.at(-1)?.result.status, 'http-429');
     assert.equal(h.records.at(-1)?.result.http429, true);
@@ -583,7 +593,7 @@ describe('C8 Codex poll and refresh', () => {
       }),
     });
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.equal(result.readings.primary, undefined);
     assert.equal(h.records.at(-1)?.result.status, 'http-429');
@@ -599,9 +609,9 @@ describe('C8 Codex poll and refresh', () => {
     };
     h.polls['user-a:account-a'] = { nextDueAt: NOW / 1000, pollIntervalS: 60 };
 
-    await codexAutoTick(h.deps);
+    await fullTick(h.deps);
     h.setNow(NOW + 60_000);
-    const duringBackoff = await codexAutoTick(h.deps);
+    const duringBackoff = await fullTick(h.deps);
 
     assert.deepEqual(duringBackoff.readings, {});
   });
@@ -612,7 +622,7 @@ describe('C8 Codex poll and refresh', () => {
     h.setActiveId('user-a:account-b');
     h.setLiveDocument(document(NOW - 1, NOW, 'account-b'));
 
-    const result = await codexAutoTick(h.deps);
+    const result = await fullTick(h.deps);
 
     assert.equal(result.activeCredentialExpired, true);
     assert.equal(result.idleHoldSinceMs, NOW);

@@ -1,6 +1,6 @@
 /**
  * The one production binding of the Codex switch engine (CX4). `qlb switch openai-codex`,
- * `qlb codex latch`, `qlb codex verify-l13` and the auto tick (CX12) take the engine deps,
+ * `qlb codex latch`, `qlb codex verify-l13` and the `qlb auto` Codex tick take the engine deps,
  * the switch and auth locks, the journal directory and the flag from here, so they agree on
  * every one of them.
  */
@@ -8,8 +8,9 @@
 import { randomUUID } from 'node:crypto';
 
 import type { CodexAuthLockOptions } from './cc-locks';
+import type { CodexActiveDeps } from './codex-active';
 import { readCodexAuthStableWithStat } from './codex-auth';
-import { sendCodexRefresh } from './codex-consume';
+import { CODEX_REFRESH_DEADLINE_MS, sendCodexRefresh } from './codex-consume';
 import { list as listCodexSessions, processLstart, stillTheSameProcess } from './codex-sessions';
 import { CodexSlots } from './codex-slots';
 import { readBuildStamp } from './codex-stop';
@@ -28,6 +29,24 @@ export interface CodexSwitchBindingOptions {
   now?: () => number;
   randomUUID?: () => string;
   processLstart?: typeof processLstart;
+  /** Where the engine's stop and refresh lines go. Unset, the stop sweep appends its lines to `auto.log` beside the store and the active refresh writes none. */
+  autoLog?: (line: string) => void;
+}
+
+/** One set of engine deps: the switch engine's and the active refresh's, frozen so no caller can replace a field. */
+export type CodexProductionDeps = Readonly<CodexSwitchDeps & CodexActiveDeps & { store: Store }>;
+
+/** How a caller that may be stopped ends its Codex work. */
+export interface CodexEngineCancel {
+  /** Aborted when the caller is stopping: no lock is waited for, and no refresh is sent, after it. */
+  stop: AbortSignal;
+  /** Aborted when a refresh already sent must end so the locks are released before the process is killed. */
+  exit: AbortSignal;
+  /**
+   * True once the exit cut is due, by the clock: a synchronous step keeps the cut's timer from aborting `exit`, so a
+   * check between two such steps reads this. No persistence step starts once it is true.
+   */
+  exitDue: () => boolean;
 }
 
 export interface CodexSwitchBinding {
@@ -37,8 +56,8 @@ export interface CodexSwitchBinding {
   readonly authLockOptions: CodexAuthLockOptions;
   /** The Codex switch and auth locks, in the order every switch takes them. */
   readonly withLocks: <T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T> | T) => Promise<T>;
-  /** The engine deps for one `switchCodex` call: a fresh attempt id and this process's incarnation. */
-  readonly switchDeps: (store: Store) => Promise<CodexSwitchDeps>;
+  /** The engine deps for one `switchCodex` call or one auto tick: a fresh attempt id and this process's incarnation. */
+  readonly switchDeps: (store: Store, cancel?: CodexEngineCancel) => Promise<CodexProductionDeps>;
 }
 
 const produced = new WeakSet<object>();
@@ -63,11 +82,11 @@ export function codexSwitchBinding(
   const authLockOptions: CodexAuthLockOptions = { env: ctx.env };
   const withLocks = mark(<T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T> | T): Promise<T> =>
     withCodexSwitchLocks({ dbPath, authLockOptions }, fn));
-  const switchDeps = async (store: Store): Promise<CodexSwitchDeps> => {
+  const switchDeps = async (store: Store, cancel?: CodexEngineCancel): Promise<CodexProductionDeps> => {
     const authPath = resolveCodexAuthPath(ctx.env, ctx.config);
     // Captured before the engine can write a journal, so recovery can tell this process from a recycled pid.
     const lstart = await (options.processLstart ?? processLstart)(process.pid) ?? '';
-    return mark({
+    return Object.freeze(mark({
       store,
       readLive: () => readCodexAuthStableWithStat(authPath),
       cswapProcesses: listCswapProcesses,
@@ -77,10 +96,12 @@ export function codexSwitchBinding(
       slots: new CodexSlots({ keychain: platformKeychain }),
       keychain: platformKeychain,
       authPath,
-      authLockOptions,
+      authLockOptions: cancel ? { ...authLockOptions, signal: cancel.stop } : authLockOptions,
       list: listCodexSessions,
       sameProcess: stillTheSameProcess,
-      transport: sendCodexRefresh,
+      transport: cancel ? (request) => sendCodexRefresh(request, CODEX_REFRESH_DEADLINE_MS, cancel.exit) : sendCodexRefresh,
+      stop: cancel?.stop,
+      exitDue: cancel?.exitDue,
       journalDir,
       admitted: (trigger) => {
         const admission = assertAdmitted(store, trigger === 'manual' ? 'switch:manual' : 'switch:auto');
@@ -91,7 +112,8 @@ export function codexSwitchBinding(
       // Lifecycle id 0 is the synthetic pre-cutover row: no lifecycle.
       lifecycleId: () => phase(store).id || null,
       journalOwner: { pid: process.pid, lstart },
-    } satisfies CodexSwitchDeps);
+      autoLog: options.autoLog,
+    } satisfies CodexSwitchDeps & CodexActiveDeps));
   };
-  return mark({ flagEnabled, now, journalDir, authLockOptions, withLocks, switchDeps });
+  return Object.freeze(mark({ flagEnabled, now, journalDir, authLockOptions, withLocks, switchDeps }));
 }

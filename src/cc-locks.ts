@@ -11,11 +11,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { mkdir, readdir, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { basename, dirname, join } from 'node:path';
 import { checkedWrites } from './checked-writes';
 import { qlbHomeDir } from './home';
+import { provenLiveness, sightProcess } from './process-sighting';
 
 /** Claude Code's `proper-lockfile` stale interval for OAuth-refresh locks. */
 export const CREDENTIALS_STALENESS_MS = 60_000;
@@ -43,6 +44,15 @@ export class ClaudeCodeLockTimeout extends Error {
   constructor(lockDir: string) {
     super(`Could not acquire ${basename(lockDir)} — Claude Code appears to be refreshing credentials. Retry in a few seconds.`);
     this.name = 'ClaudeCodeLockTimeout';
+  }
+}
+
+/** The caller gave up its wait for a lock: its `signal` was aborted. It holds nothing. */
+export class LockWaitAborted extends ClaudeCodeLockTimeout {
+  constructor(lockDir: string) {
+    super(lockDir);
+    this.message = `Stopped waiting for ${basename(lockDir)}.`;
+    this.name = 'LockWaitAborted';
   }
 }
 
@@ -123,6 +133,14 @@ export interface ClaudeLockOptions {
   retryJitterMs?: number;
   /** The clock a lock waits by; tests pass one that counts only requested sleeps. */
   clock?: LockClock;
+  /** Once aborted, the lock is not taken: the wait ends with `LockWaitAborted`. */
+  signal?: AbortSignal;
+  /**
+   * With `onCompromised`: the holder records its start time in its owner token, and a lock whose every owner is provably
+   * gone (signal 0 finds no such pid, or `ps` cleanly shows that pid started later) is taken at once rather than once
+   * it is stale.
+   */
+  takeOverDeadOwner?: boolean;
 }
 
 /** Times a lock's wait budget (`now`, monotonic milliseconds) and makes its retry sleeps. */
@@ -262,6 +280,8 @@ export interface CodexAuthLockOptions {
   touchIntervalMs?: number;
   retryMinMs?: number;
   retryJitterMs?: number;
+  /** Once aborted, the lock is not taken: the wait ends with `LockWaitAborted`. */
+  signal?: AbortSignal;
 }
 
 /** QLB-owned, inter-process lock location for the one live Codex credential. */
@@ -349,10 +369,40 @@ function sameLockIdentity(left: LockIdentity, right: LockIdentity): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-const QLB_OWNER_TOKEN = /^\.qlb-owner-\d+-[0-9a-f]+$/;
+const QLB_OWNER_TOKEN = /^\.qlb-owner-(\d+)-[0-9a-f]+$/;
 
 function newOwnerToken(): string {
   return `.qlb-owner-${process.pid}-${randomBytes(16).toString('hex')}`;
+}
+
+let ownStart: Promise<string> | undefined;
+
+/**
+ * This process's `ps` start time, read once. '' when `ps` cannot tell: its tokens then name it by pid alone, and are
+ * taken over only once signal 0 finds that pid gone.
+ */
+function ownStartTime(): Promise<string> {
+  ownStart ??= sightProcess(process.pid).then((sighting) => sighting.state === 'running' ? sighting.lstart : '');
+  return ownStart;
+}
+
+/**
+ * The owner tokens of `lockDir` when it holds nothing else and each names a process that is provably gone
+ * (`provenLiveness`): signal 0 finds no such pid, or `ps` cleanly shows that pid held by a process that started later
+ * than the token records. Null otherwise, including when `ps` fails or a token records no start time while its pid exists.
+ */
+async function goneOwnerTokens(lockDir: string): Promise<string[] | null> {
+  let entries: string[];
+  try { entries = await readdir(lockDir); } catch { return null; }
+  if (entries.length === 0) return null;
+  for (const entry of entries) {
+    const pid = Number(QLB_OWNER_TOKEN.exec(entry)?.[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    let recorded: string;
+    try { recorded = (await readFile(join(lockDir, entry), 'utf8')).trim().replace(/\s+/g, ' '); } catch { return null; }
+    if (await provenLiveness({ pid, lstart: recorded }) !== 'dead') return null;
+  }
+  return entries;
 }
 
 /** Remove only QLB ownership tokens; any other entry leaves the directory intact. */
@@ -395,6 +445,31 @@ async function releaseHeldLock(lockDir: string, ownerToken?: string): Promise<vo
  * remains an intentional upstream limitation.
  */
 async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise<boolean> {
+  return underTakeover(lockDir, async () => {
+    const held = await stat(lockDir);
+    if (Date.now() - held.mtimeMs <= stalenessMs) return false;
+    if (!await removeQlBOwnerTokens(lockDir)) return false;
+    await rmdir(lockDir);
+    return true;
+  });
+}
+
+/**
+ * Remove a lock whose owners are gone, under the same takeover directory, re-checking there. Only the tokens judged
+ * gone are removed, so a lock another contender took over and recreated in the meantime is left alone.
+ */
+async function removeIfOwnersGone(lockDir: string): Promise<boolean> {
+  return underTakeover(lockDir, async () => {
+    const gone = await goneOwnerTokens(lockDir);
+    if (gone === null) return false;
+    for (const token of gone) await unlink(join(lockDir, token));
+    await rmdir(lockDir);
+    return true;
+  });
+}
+
+/** Run `claim` while holding `lockDir`'s takeover directory; false when another contender holds it or `claim` throws. */
+async function underTakeover(lockDir: string, claim: () => Promise<boolean>): Promise<boolean> {
   const takeoverDir = `${lockDir}${TAKEOVER_SUFFIX}`;
   try {
     await mkdir(takeoverDir);
@@ -410,11 +485,7 @@ async function removeIfStillStale(lockDir: string, stalenessMs: number): Promise
   }
 
   try {
-    const held = await stat(lockDir);
-    if (Date.now() - held.mtimeMs <= stalenessMs) return false;
-    if (!await removeQlBOwnerTokens(lockDir)) return false;
-    await rmdir(lockDir);
-    return true;
+    return await claim();
   } catch {
     return false;
   } finally {
@@ -455,9 +526,12 @@ export async function withProperLockfile<T>(
   const clock = options.clock ?? monotonicClock;
   const started = clock.now();
   let acquiredOwnerToken: string | undefined;
+  const takeOverDeadOwner = options.takeOverDeadOwner === true && options.onCompromised !== undefined;
+  const ownerRecord = takeOverDeadOwner ? await ownStartTime() : '';
 
   await mkdir(join(lockDir, '..'), { recursive: true });
   for (;;) {
+    if (options.signal?.aborted) throw new LockWaitAborted(lockDir);
     try {
       await mkdir(lockDir);
     } catch (error: unknown) {
@@ -476,6 +550,10 @@ export async function withProperLockfile<T>(
           }
           continue;
         }
+        if (takeOverDeadOwner && await goneOwnerTokens(lockDir) !== null) {
+          if (!await removeIfOwnersGone(lockDir)) await clock.sleep(50);
+          continue;
+        }
       } catch (statError: unknown) {
         if (statError && typeof statError === 'object' && (statError as NodeJS.ErrnoException).code === 'ENOENT') {
           continue; // Holder released between mkdir and stat; retry immediately.
@@ -489,7 +567,7 @@ export async function withProperLockfile<T>(
     if (options.onCompromised) {
       const ownerToken = newOwnerToken();
       try {
-        await writeFile(join(lockDir, ownerToken), '', { flag: 'wx', mode: 0o600 });
+        await writeFile(join(lockDir, ownerToken), ownerRecord, { flag: 'wx', mode: 0o600 });
         const entries = await readdir(lockDir);
         if (entries.some((entry) => QLB_OWNER_TOKEN.test(entry) && entry !== ownerToken)) {
           // mkdir can be taken over before a stalled holder writes its token. Do
@@ -607,7 +685,9 @@ export async function withCodexAuthLock<T>(
     touchIntervalMs: options.touchIntervalMs,
     retryMinMs: options.retryMinMs,
     retryJitterMs: options.retryJitterMs,
+    signal: options.signal,
     onCompromised: () => { failClosed(); },
+    takeOverDeadOwner: true,
   }, (properLock) => fn({
     assertNotCompromised: () => {
       if (compromised) throw compromised;

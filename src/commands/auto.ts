@@ -2,7 +2,7 @@ import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkd
 import type { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 
-import { anthropicModelScope, AutoAdmissionRefused, operatorAnthropicModelScope, readOnlyStore, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
+import { anthropicModelScope, AUTO_EXIT_TIMEOUT_S, AutoAdmissionRefused, operatorAnthropicModelScope, readOnlyStore, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 import { projectDrillFailover, type DrillFailover, type DrillFailoverForecast } from '../auto/anthropic';
 
 import {
@@ -188,7 +188,7 @@ export function renderAutoLaunchAgent(nodePath: string, home: string, cliPath: s
   <key>ThrottleInterval</key>
   <integer>60</integer>
   <key>ExitTimeOut</key>
-  <integer>60</integer>
+  <integer>${AUTO_EXIT_TIMEOUT_S}</integer>
   <key>StandardOutPath</key>
   <string>${xmlText(logPath)}</string>
   <key>StandardErrorPath</key>

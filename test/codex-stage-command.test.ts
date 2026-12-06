@@ -535,11 +535,13 @@ describe('codex stage admission, codes and prerequisites', () => {
     assert.equal(autoTick?.present, (AUTO_BINDINGS as readonly string[]).includes(PROVIDER));
   });
 
-  it('with today\'s code a Stage 1 start is refused on the missing prerequisites', async () => {
+  it('with today\'s code a Stage 1 start passes the prerequisites and a Stage 2 start is refused on decide-and-switch-tick', async () => {
     const h = home();
     await withStore(h, async (store) => {
-      const result = await codexStageStart(store, { stage: 1, allow: [] }, deps(h, { prerequisites: CODEX_STAGE_PREREQUISITES }));
-      assert.deepEqual(result, { ok: false, reason: 'precondition-failing', detail: ['auto-tick-wired'] });
+      const two = await codexStageStart(store, { stage: 2, allow: [] }, deps(h, { prerequisites: CODEX_STAGE_PREREQUISITES }));
+      assert.deepEqual(two, { ok: false, reason: 'precondition-failing', detail: ['decide-and-switch-tick'] });
+      const one = await codexStageStart(store, { stage: 1, allow: [] }, deps(h, { prerequisites: CODEX_STAGE_PREREQUISITES }));
+      assert.equal(one.ok, true, JSON.stringify(one));
     });
   });
 });

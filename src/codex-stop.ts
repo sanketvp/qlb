@@ -204,7 +204,8 @@ export function readCodexStageInputFrom(db: DatabaseSync): StageInput | null {
   };
 }
 
-function appendAutoLog(store: Pick<Store, 'dbPath'>, line: string): void {
+/** Appends one line to `auto.log` beside the store. */
+export function appendAutoLog(store: Pick<Store, 'dbPath'>, line: string): void {
   const directory = dirname(store.dbPath);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   appendFileSync(join(directory, 'auto.log'), `${line}\n`, { mode: 0o600 });

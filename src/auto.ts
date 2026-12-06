@@ -8,12 +8,14 @@ import {
   anthropicBreakerRowsDrill, anthropicTick, pollAnthropic,
   type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult, type BreakerRowsDrillResult,
 } from './auto/anthropic';
+import { productionCodexTickBinding, type CodexTickBinding, type CodexTickReport } from './auto/openai-codex';
 import { injectionDetail, type BreakerRowsInjection, type UsageInjection } from './fault-injection';
 import { claudePaths } from './cc-paths';
 import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
 import { claudeSwitchJournalPath } from './cc-switch-journal';
 import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
+import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { readBuildStamp } from './codex-stop';
 import { makeProductionSwitchDeps, sendClaudeRequest } from './commands/switch-anthropic';
@@ -30,9 +32,13 @@ import {
 } from './store';
 
 const INTERVAL_MS = 60_000;
+/** launchd's `ExitTimeOut` for the agent: SIGTERM, then SIGKILL this many seconds later. */
+export const AUTO_EXIT_TIMEOUT_S = 60;
+/** After SIGTERM, a Codex refresh still in flight is cut here, leaving 15 s to release its locks before the SIGKILL. */
+export const CODEX_EXIT_CUT_MS = AUTO_EXIT_TIMEOUT_S * 1_000 - 15_000;
 /** This process's agent ticks, so a reader can tell a new tick from one it already read. */
 let agentTicksWritten = 0;
-export const AUTO_BINDINGS = ['anthropic'] as const;
+export const AUTO_BINDINGS = ['anthropic', 'openai-codex'] as const;
 
 export interface RunAutoOptions {
   once?: boolean;
@@ -92,6 +98,12 @@ export interface AutoDependencies {
   stopIf?: () => Error | undefined;
   /** The compiled modules this agent runs; defaults to this module's directory. */
   buildDir?: string;
+  /** Defaults to `CODEX_SWITCH_COMMAND_ENABLED`; a test-only override, as `createCodexStageCommand` takes. */
+  codexFlagEnabled?: boolean;
+  /** Built at the first Codex tick, and only while the Codex flag is on. */
+  makeCodexBinding?: () => Promise<CodexTickBinding> | CodexTickBinding;
+  /** Test-only; defaults to `CODEX_EXIT_CUT_MS`. */
+  codexExitAfterMs?: number;
 }
 
 /** Read once at start, so a later `release install` swapping `current` cannot change what this agent reports. */
@@ -115,6 +127,14 @@ function decisionText(result: AnthropicTickResult): string {
     ? `; login expired: ${result.loginExpired.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ')}; ${CLAUDE_RELOGIN_STEP} <id>`
     : '';
   return `${tickDecisionText(result)}${expired}`;
+}
+
+function codexReportText(report: CodexTickReport): string {
+  switch (report.scope) {
+    case 'full': return report.poll.refresh ? `codex(full,refresh=${report.poll.refresh.status})` : 'codex(full)';
+    case 'maintenance': return `codex(maintenance,${report.reason})`;
+    case 'stopped': return `codex(stopped,${report.reason})`;
+  }
 }
 
 function tickDecisionText({ decision, switchResult }: AnthropicTickResult): string {
@@ -278,7 +298,11 @@ function productionDryBinding(config: QlbConfig, now: () => number): DryBinding 
   };
 }
 
-/** Runs the single Anthropic binding. Per-tick failures are intentionally logged and retried. */
+/**
+ * Runs the Anthropic binding and, while the Codex flag is on, starts the Codex tick after it. The Codex tick runs on its own:
+ * the Anthropic passes keep their interval whatever it does, and a pass that finds one still running starts none. Per-tick
+ * failures are logged and retried; a Codex failure never reaches the Anthropic tick.
+ */
 export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDependencies = {}): Promise<AutoRunResult> {
   if (options.inject !== undefined && (!options.once || options.dryRun)) {
     throw new AutoAdmissionRefused('fault-injection-requires-live-once');
@@ -290,6 +314,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
   const pid = dependencies.pid ?? process.pid;
   const log = dependencies.log ?? ((line: string) => console.error(line));
   const result: AutoRunResult = { ticks: 0, decisions: [], executed: [] };
+  const codexFlagEnabled = dependencies.codexFlagEnabled ?? CODEX_SWITCH_COMMAND_ENABLED;
 
   if (options.dryRun) {
     const binding = await (dependencies.makeDryBinding?.() ?? productionDryBinding(config, now));
@@ -303,18 +328,35 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
       result.ticks = 1;
       result.decisions.push(tick.decision);
       redactedLog(log, `auto: ${decisionText(tick)}`);
+      if (codexFlagEnabled) redactedLog(log, 'auto: codex skipped (dry-run)');
       return result;
     } finally { binding.close(); }
   }
 
   const build = loadedBuild(dependencies.buildDir ?? __dirname);
   const binding = await (dependencies.makeLiveBinding?.() ?? productionLiveBinding({ env, home, config, now, log }));
+  // A fault-injection run is an Anthropic drill: it does no Codex work.
+  const codexTickEnabled = codexFlagEnabled && options.inject === undefined;
+  const codexStop = new AbortController();
+  const codexExit = new AbortController();
+  let codexExitTimer: ReturnType<typeof setTimeout> | undefined;
+  let codexExitAt: number | undefined;
+  // By the clock as well: a synchronous step keeps the cut's timer from running, and a check after it must still see the cut.
+  const codexExitDue = (): boolean => codexExit.signal.aborted || (codexExitAt !== undefined && performance.now() >= codexExitAt);
   let stopping = false;
   let sleepTimer: ReturnType<typeof setTimeout> | undefined;
   let wakeSleep: (() => void) | undefined;
   const clearSleep = dependencies.clearTimeout ?? globalThis.clearTimeout;
   const onTerm = (): void => {
     stopping = true;
+    if (codexTickEnabled && codexExitTimer === undefined) {
+      codexStop.abort('stopping');
+      // Real time, whatever the loop's sleep uses: the cut must come before launchd's SIGKILL. The timer keeps the
+      // process alive while a tick still runs; `finally` clears it once the tick has ended.
+      const cutMs = dependencies.codexExitAfterMs ?? CODEX_EXIT_CUT_MS;
+      codexExitAt = performance.now() + cutMs;
+      codexExitTimer = globalThis.setTimeout(() => codexExit.abort('exit'), cutMs);
+    }
     if (sleepTimer !== undefined) {
       clearSleep(sleepTimer);
       sleepTimer = undefined;
@@ -342,6 +384,25 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     agentTicksWritten += 1;
     binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build));
   };
+  let codex: CodexTickBinding | undefined;
+  let codexInFlight: Promise<void> | undefined;
+  const runCodexTick = async (cswapAlive: boolean): Promise<void> => {
+    try {
+      codex ??= await (dependencies.makeCodexBinding?.()
+        ?? productionCodexTickBinding({ env, config }, { now, flagEnabled: codexFlagEnabled }));
+      const report = await codex.tick({ cswapAlive, cancel: { stop: codexStop.signal, exit: codexExit.signal, exitDue: codexExitDue } });
+      redactedLog(log, `auto: ${codexReportText(report)}`);
+    } catch (error) {
+      redactedLog(log, `auto: codex tick error: ${redactError(error, [])}`);
+    }
+  };
+  const startCodexTick = (cswapAlive: boolean): void => {
+    if (codexInFlight !== undefined) {
+      redactedLog(log, 'auto: codex skipped (previous tick still running)');
+      return;
+    }
+    codexInFlight = runCodexTick(cswapAlive).finally(() => { codexInFlight = undefined; });
+  };
   const signals = dependencies.signals ?? process;
   signals.on('SIGTERM', onTerm);
   try {
@@ -349,6 +410,8 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     await Promise.resolve();
     do {
       if (observeStop() !== undefined) break;
+      // Until the check below runs, a C-swap process counts as alive.
+      let cswapAlive = true;
       try {
         const admission = (dependencies.assertAdmitted ?? assertAdmitted)(binding.store as Store, 'switch:auto');
         if (!admission.ok) throw new AutoAdmissionRefused(admission.code ?? 'not-admitted');
@@ -359,7 +422,6 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         if (breakerRowsDrill && existsSync(claudeSwitchJournalPath({ home, env }))) {
           throw new AutoAdmissionRefused('claude-switch-journal-present');
         }
-        let cswapAlive = false;
         try { cswapAlive = resolveCswapCheck(dependencies.listCswapProcesses, env)().length > 0; } catch { cswapAlive = true; }
         if (breakerRowsDrill) {
           // This branch is deliberately before C-swap reconciliation, polling,
@@ -399,6 +461,9 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         if (isInstanceOf(error, AutoAdmissionRefused)) throw error;
         redactedLog(log, `auto: tick error: ${redactError(error, [])}`);
       }
+      if (codexTickEnabled && observeStop() === undefined && !stopping) startCodexTick(cswapAlive);
+      // A single pass has no next pass to keep on time.
+      if (options.once) await codexInFlight;
       if (options.once || stopping) break;
       await new Promise<void>((resolve) => {
         wakeSleep = resolve;
@@ -412,7 +477,18 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     if (stopError !== undefined) throw stopError;
     return result;
   } finally {
+    // Leaving for any reason stops the Codex tick at its next check; its store closes only once it has ended. SIGTERM
+    // stays handled until then, so a second one still arms the exit cut rather than killing a tick that holds locks.
+    codexStop.abort('stopping');
+    await codexInFlight;
     signals.removeListener('SIGTERM', onTerm);
-    binding.close();
+    globalThis.clearTimeout(codexExitTimer);
+    try {
+      codex?.close();
+    } catch (error) {
+      redactedLog(log, `auto: codex close error: ${redactError(error, [])}`);
+    } finally {
+      binding.close();
+    }
   }
 }

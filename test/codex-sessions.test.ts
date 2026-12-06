@@ -1105,11 +1105,18 @@ describe('sightProcess', () => {
     }
   });
 
-  it('reads a zombie, which ps still shows with its start time, and an absent pid as exited', async () => {
+  it('reads a zombie, which ps still shows with its start time, as exited', async () => {
     for (const stat of ['Z', 'Z+', 'Zs']) {
       assert.deepEqual(await sightProcess(4242, { runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'exited' }, stat);
     }
-    assert.deepEqual(await sightProcess(4242, { runPs: fakePs(failed(1)) }), { state: 'exited' }, 'ps -p exits 1 exactly when the pid is absent');
+  });
+
+  it('reads ps exiting 1 as exited only when signal 0 finds no such pid: ps also exits 1 when it is refused (Kimi P1 on #616)', async () => {
+    const refused = Object.assign(new Error('ps: permission denied'), { code: 1 });
+    const gone = spawnSync(process.execPath, ['--version']).pid;
+    assert.deepEqual(await sightProcess(gone, { runPs: fakePs(refused) }), { state: 'exited' }, 'a reaped child');
+    assert.deepEqual(await sightProcess(process.pid, { runPs: fakePs(refused) }), { state: 'unknown' }, 'this running process');
+    assert.deepEqual(await sightProcess(2 ** 31, { runPs: fakePs(refused) }), { state: 'unknown' }, 'a pid signal 0 cannot check');
   });
 
   it('reads a failed lookup or output it cannot parse as unknown', async () => {

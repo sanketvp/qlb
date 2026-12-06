@@ -454,7 +454,7 @@ Preconditions:
   PASS lifecycle-cutover (stage 1, 2): phase=cutover
   FAIL codex-first-switch-pass (stage 1, 2): WARN receipt-overdue
   FAIL l13-receipt (stage 1, 2): absent
-  FAIL auto-tick-wired (stage 1, 2): not built
+  PASS auto-tick-wired (stage 1, 2): present
   FAIL decide-and-switch-tick (stage 2): not built
   FAIL l13-receipt-writer (informational): not built
 Latch: armed
