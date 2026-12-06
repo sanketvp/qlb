@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -74,19 +74,16 @@ describe('a stalled ps cannot hang its caller', () => {
     assert.deepEqual(stderr, ['token-call-ps-timeout']);
   });
 
-  it('the proxy starts with an unknown lstart instead of waiting on ps', async () => {
+  it('the proxy refuses to start instead of waiting on ps or publishing an unverifiable owner', async () => {
     const store = openStore(join(mkdtempSync(join(tmpdir(), 'qlb-ps-stall-proxy-')), 'qlb.db'));
-    const proxy = new LoopbackProxy({
-      store,
-      infoPath: join(mkdtempSync(join(tmpdir(), 'qlb-ps-stall-info-')), 'proxy.json'),
-      noIdle: true,
-      getCredentialForAccount: async () => 'upstream-secret',
-    });
+    const infoPath = join(mkdtempSync(join(tmpdir(), 'qlb-ps-stall-info-')), 'proxy.json');
+    const proxy = new LoopbackProxy({ store, infoPath, noIdle: true, getCredentialForAccount: async () => 'upstream-secret' });
     const started = performance.now();
     try {
-      const info = await withStalledPsOnPath(() => proxy.start());
-      assert.equal(info.lstart, '');
+      await assert.rejects(withStalledPsOnPath(() => proxy.start()), /proxy start time unknown/);
       assert.ok(elapsedMs(started) < 10_000, `took ${Math.round(elapsedMs(started))} ms`);
+      assert.equal(existsSync(infoPath), false);
+      assert.throws(() => proxy.address());
     } finally {
       await proxy.stop();
       store.close();

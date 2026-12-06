@@ -18,15 +18,19 @@ def qlb_home() -> str:
     return os.environ.get("QLB_HOME") or os.path.join(os.path.expanduser("~"), ".qlb")
 
 
+PS_TIMEOUT_S = 5  # a stalled ps reads as not live, so no token is printed
+
+
 def process_lstart(pid: int) -> str:
     try:
         out = subprocess.check_output(
             ["ps", "-p", str(pid), "-o", "lstart="],
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=PS_TIMEOUT_S,
         )
         return out.strip()
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return ""
 
 

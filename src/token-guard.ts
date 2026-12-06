@@ -59,8 +59,14 @@ function psField(pid: number, field: 'comm' | 'ucomm' | 'command', ps: PsBinary)
   const args = field === 'command'
     ? ['-ww', '-o', 'command=', '-p', String(pid)]
     : ['-o', `${field}=`, '-p', String(pid)];
-  const value = String(execFileSync(ps.binary, args, { encoding: 'utf8' })).trim();
-  return value || null;
+  let output: string;
+  try {
+    output = execFileSync(ps.binary, args, { encoding: 'utf8', timeout: ps.deadlineMs, killSignal: 'SIGKILL' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ETIMEDOUT') throw new ParentCheckTimeout();
+    throw error;
+  }
+  return output.trim() || null;
 }
 
 function commandFromProcCmdline(raw: Buffer): string | null {
@@ -168,7 +174,10 @@ function retitleNames(extra: readonly string[] | undefined): string[] {
   return names;
 }
 
-/** S30's accidental-secret-disclosure guard. Any uncertainty is a refusal. */
+/**
+ * S30's accidental-secret-disclosure guard. Any uncertainty is a refusal; a `ps` past its deadline throws
+ * `ParentCheckTimeout` so the gate can name that cause.
+ */
 export function tokenCallAllowed(
   env: NodeJS.ProcessEnv = process.env,
   deps: TokenCallGuardDeps = {},

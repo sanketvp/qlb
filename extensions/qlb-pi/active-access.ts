@@ -137,6 +137,7 @@ const FIXED_CAUSE_CODES = new Set([
   "locks-held",
   "active-login-stale",
   "token-call-refused",
+  "token-call-ps-timeout",
   "unknown-provider",
   "lifecycle-unreadable",
   "lifecycle-refused",

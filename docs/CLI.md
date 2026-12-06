@@ -1375,7 +1375,7 @@ $ QLB_PI_TOKEN_CALL=1 qlb gate anthropic --json --no-refresh
 token-call-refused
 ```
 
-`qlb-pi` maps that stderr line through the fixed cause list in `extensions/qlb-pi/active-access.ts`, so Pi shows `QLB unavailable for anthropic — run qlb doctor (token-call-refused)` instead of a raw parent-process dump. The cause list is data: `token-call-refused` is one of the codes safe to display.
+`qlb-pi` maps that stderr line through the fixed cause list in `extensions/qlb-pi/active-access.ts`, so Pi shows `QLB unavailable for anthropic — run qlb doctor (token-call-refused)` instead of a raw parent-process dump. The cause list is data: `token-call-refused` is one of the codes safe to display. When a `ps` read of the parent passes its deadline, the gate exits `3` with stderr `token-call-ps-timeout` and empty stdout instead.
 
 For a provider a v2 owner entry claims, other than OpenRouter, the gate also requires QLB's placeholder in Pi's `auth.json`. It refuses with exit `1` and one of these codes:
 
