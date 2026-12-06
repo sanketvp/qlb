@@ -3,10 +3,10 @@ import { join } from 'node:path';
 import { claudePaths } from '../cc-paths';
 import { claudeSwitchJournalPath, probeClaudeSwitchJournalOwner, readClaudeSwitchJournal, type ClaudeSwitchJournalOptions } from '../cc-switch-journal';
 import { SqliteClaudeSlotRepository } from '../cc-slots';
-import { stillTheSameProcess } from '../codex-sessions';
 import { classifyCswapImportJournals, probeCswapImportLock, type CswapImportJournalStatus } from '../cswap-import';
 import { qlbHomeDir } from '../home';
 import { platformKeychain } from '../keychain';
+import { provenLiveness } from '../process-sighting';
 import { openStoreConnection } from '../store';
 import { check } from './_check';
 import { isClaudeSwitchJournalCommitted } from './claude-switch-journal';
@@ -56,12 +56,22 @@ export async function journalInProgressCheck(dbPath: string, phase: string, opti
     const paths = claudePaths();
     return { configPath: paths.globalConfigPath, keychainService: paths.keychainService };
   })();
-  let switchHeld = false;
+  // What to report of an open Claude switch journal: held while its owner lock is fresh or its owner provably runs, and a
+  // warning while `ps` can show neither that its owner runs nor that it is gone.
+  let switchLine: string | null = null;
+  let ownerUnknown = false;
   try {
     const switchRead = readClaudeSwitchJournal(journal);
-    switchHeld = switchRead.state === 'ok' && switchRead.journal.committed === undefined && switchRead.journal.closed === null && !isClaudeSwitchJournalCommitted(dbPath, switchRead.journal.attemptId) && (
-      probeClaudeSwitchJournalOwner(journal) === 'held' || await stillTheSameProcess(switchRead.journal.owner)
-    );
+    if (switchRead.state === 'ok' && switchRead.journal.committed === undefined && switchRead.journal.closed === null
+      && !isClaudeSwitchJournalCommitted(dbPath, switchRead.journal.attemptId)) {
+      const path = claudeSwitchJournalPath(journal);
+      const owner = probeClaudeSwitchJournalOwner(journal) === 'held' ? 'alive' : await provenLiveness(switchRead.journal.owner);
+      ownerUnknown = owner === 'unknown';
+      if (owner === 'alive') switchLine = `Claude switch journal ${path} is held`;
+      if (ownerUnknown) {
+        switchLine = `Claude switch journal ${path} may be in progress: QLB cannot tell whether process ${switchRead.journal.owner.pid}, which wrote it, still runs`;
+      }
+    }
   } catch {
     return { name: 'journal:in-progress', level: 'FAIL', message: 'Claude switch journal cannot be inspected' };
   }
@@ -70,11 +80,11 @@ export async function journalInProgressCheck(dbPath: string, phase: string, opti
   try {
     const held = probeCswapImportLock(imports).held;
     const journals = classifyCswapImportJournals(imports);
-    if (!switchHeld && !held) return { name: 'journal:in-progress', level: 'PASS', message: 'no journal in progress' };
+    if (switchLine === null && !held) return { name: 'journal:in-progress', level: 'PASS', message: 'no journal in progress' };
     const active: string[] = [];
-    if (switchHeld) active.push(`Claude switch journal ${claudeSwitchJournalPath(journal)} is held`);
+    if (switchLine !== null) active.push(switchLine);
     if (held) active.push(`C-swap import lock is fresh; phases=${phases(journals)}`);
-    return { name: 'journal:in-progress', level: 'INFO', message: active.join('; ') };
+    return { name: 'journal:in-progress', level: ownerUnknown ? 'WARN' : 'INFO', message: active.join('; ') };
   } finally {
     imports.repository.close();
   }

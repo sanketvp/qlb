@@ -6,7 +6,7 @@ import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { sendCodexRefresh } from '../src/codex-consume';
-import { list as listCodexSessions, startTime, stillTheSameProcess } from '../src/codex-sessions';
+import { list as listCodexSessions, provenLiveness, startTime } from '../src/codex-sessions';
 import { readBuildStamp } from '../src/codex-stop';
 import { CODEX_SWITCH_COMMAND_ENABLED, type CodexSwitchDeps, type CodexSwitchResult } from '../src/codex-switch';
 import { codexSwitchBinding, producedByCodexSwitchBinding } from '../src/codex-switch-binding';
@@ -51,7 +51,7 @@ describe('the production Codex switch binding (CX4)', () => {
 
   it('an unreadable start time is recorded as empty, as before the extraction', async () => {
     await withStore(async (t, store) => {
-      const deps = await codexSwitchBinding(t.ctx, { processLstart: async () => null }).switchDeps(store);
+      const deps = await codexSwitchBinding(t.ctx, { ownStartTime: async () => '' }).switchDeps(store);
       assert.deepEqual(deps.journalOwner, { pid: process.pid, lstart: '' });
     });
   });
@@ -84,7 +84,7 @@ describe('the production Codex switch binding (CX4)', () => {
       assert.equal(codexSwitchBinding(t.ctx, { enabled: true }).flagEnabled, true);
       assert.equal(deps.buildStamp, readBuildStamp());
       assert.equal(deps.list, listCodexSessions);
-      assert.equal(deps.sameProcess, stillTheSameProcess);
+      assert.equal(deps.liveness, provenLiveness);
       assert.equal(deps.transport, sendCodexRefresh);
       assert.equal(deps.cswapProcesses, listCswapProcesses);
       // Lifecycle id 0 is the synthetic pre-cutover row: no lifecycle.
@@ -190,7 +190,7 @@ describe('the production Codex switch binding (CX4)', () => {
 
     // The binding's consumers take the engine deps, the locks and the journal directory only from it.
     const consumers = ['src/commands/switch-openai-codex.ts', 'src/commands/codex-latch.ts', 'src/commands/codex-verify-l13.ts', 'src/auto/openai-codex.ts'];
-    const raw = /\b(codexSwitchJournalDir|withCodexSwitchLocks?\(\s*\{|withCodexAuthLock|authLockOptions\s*:|CodexSlots|platformKeychain|processLstart|randomUUID|sendCodexRefresh|listCswapProcesses|stillTheSameProcess)/;
+    const raw = /\b(codexSwitchJournalDir|withCodexSwitchLocks?\(\s*\{|withCodexAuthLock|authLockOptions\s*:|CodexSlots|platformKeychain|ownStartTime|randomUUID|sendCodexRefresh|listCswapProcesses|provenLiveness)/;
     for (const file of consumers) assert.equal(raw.exec(source(file))?.[0], undefined, `${file} builds a switch dependency itself`);
 
     // A copy of the binding's deps never replaces the attempt or the journal directory it minted.

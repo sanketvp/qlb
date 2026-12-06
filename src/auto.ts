@@ -16,7 +16,7 @@ import { claudeSwitchJournalPath } from './cc-switch-journal';
 import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
 import { CODEX_SWITCH_COMMAND_ENABLED } from './codex-flag';
-import { processLstart, stillTheSameProcess } from './codex-sessions';
+import { ownStartTime, provenLiveness } from './process-sighting';
 import { readBuildStamp } from './codex-stop';
 import { makeProductionSwitchDeps, sendClaudeRequest } from './commands/switch-anthropic';
 import { resolveConfig, type QlbConfig } from './config';
@@ -178,13 +178,13 @@ export async function productionRequest(description: HttpRequestDescription): Pr
   return { status: response.status, body: await response.text(), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
 
-export function autoReconcileStillTheSameProcess(
-  ownLstart: string | null,
-  realStillTheSameProcess: NonNullable<import('./cc-switch').ClaudeSwitchDeps['stillTheSameProcess']>,
-): NonNullable<import('./cc-switch').ClaudeSwitchDeps['stillTheSameProcess']> {
-  return async (owner) => owner.pid === process.pid && ownLstart !== null && owner.lstart.replace(/\s+/g, ' ') === ownLstart
-    ? false
-    : realStillTheSameProcess(owner);
+export function autoReconcileOwnerLiveness(
+  ownLstart: string,
+  realOwnerLiveness: NonNullable<import('./cc-switch').ClaudeSwitchDeps['ownerLiveness']>,
+): NonNullable<import('./cc-switch').ClaudeSwitchDeps['ownerLiveness']> {
+  return async (owner) => owner.pid === process.pid && owner.lstart.replace(/\s+/g, ' ') === ownLstart
+    ? 'dead'
+    : realOwnerLiveness(owner);
 }
 
 function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'home' | 'config' | 'now' | 'log'>>): LiveBinding {
@@ -227,9 +227,8 @@ function productionLiveBinding(deps: Required<Pick<AutoDependencies, 'env' | 'ho
         stdout: () => {}, stderr: warn, env: deps.env, config: deps.config, loadConfig: () => deps.config,
         home: deps.home, registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
       }, store, warn, 'qlb-auto');
-      const ownLstart = await processLstart(process.pid);
-      const realStillTheSameProcess = resources.deps.stillTheSameProcess ?? stillTheSameProcess;
-      resources.deps.stillTheSameProcess = autoReconcileStillTheSameProcess(ownLstart, realStillTheSameProcess);
+      const realOwnerLiveness = resources.deps.ownerLiveness ?? provenLiveness;
+      resources.deps.ownerLiveness = autoReconcileOwnerLiveness(await ownStartTime(), realOwnerLiveness);
       try { await reconcileClaudeSwitch(resources.deps); } finally { resources.close?.(); }
     },
     poll: (inject) => {

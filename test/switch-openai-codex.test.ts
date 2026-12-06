@@ -149,7 +149,7 @@ describe('qlb switch openai-codex command (C6-24)', () => {
     try {
       const run = context();
       const ctx = { ...run.ctx, env: { QLB_TEST_MODE: '1', HOME: home, QLB_HOME: join(home, 'qlb') }, config: defaultConfig(home), home };
-      const command = createSwitchOpenAiCodexCommand({ enabled: true, processLstart: async () => 'fixture-lstart' });
+      const command = createSwitchOpenAiCodexCommand({ enabled: true, ownStartTime: async () => 'fixture-lstart' });
       assert.equal(await command.execute!(['b:account', '--json'], ctx), 3);
       assert.deepEqual(JSON.parse(run.stdout[0]!), {
         outcome: 'refused', from: null, to: 'b:account', switchId: null, reason: 'phase-pre-cutover',

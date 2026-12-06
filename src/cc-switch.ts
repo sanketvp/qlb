@@ -55,7 +55,7 @@ import type { CswapProcess } from './cswap-processes';
 import { atomicWriteText } from './fsutil';
 import { injectionDetail } from './fault-injection';
 import { isSuccessor, lineageOrder } from './lineage-log';
-import { processLstart, stillTheSameProcess } from './codex-sessions';
+import { ownStartTime, provenLiveness, type ProcessLiveness } from './process-sighting';
 import { recordRelogin } from './relogin';
 import { CLAUDE_RELOGIN_FALLBACK, claudeReloginStep } from './claude-login-expiry';
 import { CLAUDE_WIPED_EPISODE_KEY, type Store } from './store';
@@ -105,7 +105,7 @@ export interface ClaudeSwitchDeps {
     remove: typeof deleteClaudeSwitchJournal;
   };
   probeOwner?: (options: { journalDir?: string; home?: string; env?: NodeJS.ProcessEnv }) => 'held' | 'free';
-  stillTheSameProcess?: (owner: { pid: number; lstart: string }) => Promise<boolean>;
+  ownerLiveness?: (owner: { pid: number; lstart: string }) => Promise<ProcessLiveness>;
   stashTimestamp?: () => string;
   hooks?: { afterStep4?: () => void | Promise<void>; afterStep5?: () => void | Promise<void>; beforeStep7?: () => void | Promise<void>; afterStep7?: () => void | Promise<void>; afterStep8?: () => void | Promise<void>; beforeStep9?: () => void | Promise<void> };
   crashAt?: (checkpoint: 'before-step-6' | 'after-journal' | 'after-stage' | 'before-step-7-write' | 'after-step-7' | 'after-step-8' | 'after-commit') => void;
@@ -540,7 +540,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
   }
   if (before.state === 'ok') {
     const probe = (deps.probeOwner ?? probeClaudeSwitchJournalOwner)({ journalDir: deps.journalDir, home: deps.home, env: deps.env });
-    const same = probe === 'held' ? true : await (deps.stillTheSameProcess ?? stillTheSameProcess)(before.journal.owner);
+    const same = probe === 'held' || await (deps.ownerLiveness ?? provenLiveness)(before.journal.owner) === 'alive';
     const finished = before.journal.committed !== undefined || before.journal.closed !== null || deps.store.findCommittedSwitchByAttempt('anthropic', before.journal.attemptId) !== null;
     if (!same && !finished) return refusal(deps, input, attempt, activeAccount(deps), 'switch-journal-present');
   }
@@ -598,16 +598,25 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           let transactionInput = input;
           let republishSlotHead = false;
           let verifiedPredecessor: string | null = null;
+          const readSelfSlot = async (): Promise<string | ClaudeSwitchResult> => {
+            try { return (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) {
+              const reason = targetReadFailure(deps, input.to, error);
+              return reason === 'target-slot-removed' ? failed(deps, input, attempt, from, reason) : refusal(deps, input, attempt, from, reason);
+            }
+          };
+          if (input.republish) {
+            // Step 5 adopts an own-rotated live login with ifCurrent null,
+            // which would re-create a slot removed while this run waited.
+            const slotRead = await readSelfSlot();
+            if (typeof slotRead !== 'string') return slotRead;
+          }
           if (!input.republish && from === input.to) {
             let liveHead: string | null = null;
             try { liveHead = await readLiveClaudeCredentials(live); } catch (error) {
               if (!isCredentialNotFound(error)) return refusal(deps, input, attempt, from, 'live-credential-unreadable');
             }
-            let slotHead: string;
-            try { slotHead = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) {
-              const reason = targetReadFailure(deps, input.to, error);
-              return reason === 'target-slot-removed' ? failed(deps, input, attempt, from, reason) : refusal(deps, input, attempt, from, reason);
-            }
+            const slotHead = await readSelfSlot();
+            if (typeof slotHead !== 'string') return slotHead;
             if (liveHead && slotHead && !sameAccountCredential(slotHead, liveHead)) {
               // Only this run's own freshen record proves live is older than
               // the slot head. prevFingerprint is not used: it hashes only the
@@ -720,7 +729,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           if (!parseCredentialBlob(targetCredential)?.oauth || targetOauth === null) return failed(deps, transactionInput, attempt, from, 'target-invalid', undefined, state, 6, undefined, classified.kind);
           const timestamp = (deps.stashTimestamp ?? (() => defaultStashTimestamp(deps.now())))();
           const stagedBlobService = stagedRollbackService(timestamp);
-          const owner = deps.journalOwner ?? { pid: process.pid, lstart: await processLstart(process.pid) ?? '' };
+          const owner = deps.journalOwner ?? { pid: process.pid, lstart: await ownStartTime() };
           try {
             ownerHeld.assertHeld();
             journalCreate({ v: 1, provider: 'anthropic', attemptId: attempt, from, to: transactionInput.to, trigger: transactionInput.trigger, by: deps.by, republish: transactionInput.republish === true, injected: switchWasInjected(deps, transactionInput), detail: transactionInput.detail ?? (transactionInput.republish ? 'republish' : null), decision: transactionInput.decision ?? noDecision(), outgoingKind: classified.kind, bindingJson: transactionInput.bindingJson ?? null, step: 6, stagedBlobService, stagedAccount: 'qlb', stagedWritten: false, keychainService: paths.keychainService, configPath: paths.globalConfigPath, configText: null, configWrittenHash: null, fromOauthAccount: null, credentialsWrittenHash: null, credentialsWriteStarted: false, credentialsWritten: false, configWriteStarted: false, configWritten: false, closed: null, startedAt: deps.now(), owner }, options);

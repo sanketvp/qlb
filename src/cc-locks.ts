@@ -16,7 +16,7 @@ import { performance } from 'node:perf_hooks';
 import { basename, dirname, join } from 'node:path';
 import { checkedWrites } from './checked-writes';
 import { qlbHomeDir } from './home';
-import { provenLiveness, sightProcess } from './process-sighting';
+import { ownStartTime, provenLiveness } from './process-sighting';
 
 /** Claude Code's `proper-lockfile` stale interval for OAuth-refresh locks. */
 export const CREDENTIALS_STALENESS_MS = 60_000;
@@ -373,17 +373,6 @@ const QLB_OWNER_TOKEN = /^\.qlb-owner-(\d+)-[0-9a-f]+$/;
 
 function newOwnerToken(): string {
   return `.qlb-owner-${process.pid}-${randomBytes(16).toString('hex')}`;
-}
-
-let ownStart: Promise<string> | undefined;
-
-/**
- * This process's `ps` start time, read once. '' when `ps` cannot tell: its tokens then name it by pid alone, and are
- * taken over only once signal 0 finds that pid gone.
- */
-function ownStartTime(): Promise<string> {
-  ownStart ??= sightProcess(process.pid).then((sighting) => sighting.state === 'running' ? sighting.lstart : '');
-  return ownStart;
 }
 
 /**

@@ -134,7 +134,7 @@ describe('Claude switch lock ownership (L1)', () => {
     await successor!.release();
 
     // Once the stopped process is gone, the existing crash recovery rolls the part-way switch back.
-    await reconcileClaudeSwitch({ ...subject.deps, stillTheSameProcess: async () => false });
+    await reconcileClaudeSwitch({ ...subject.deps, ownerLiveness: async () => 'dead' });
     assert.equal(await subject.live(), subject.outgoing);
     assert.equal(existsSync(subject.journalPath), false);
     assert.equal(subject.rows.at(-1)?.detail, 'crash-reconcile');
@@ -183,7 +183,7 @@ describe('Claude switch lock ownership (L1)', () => {
     const recovery = reconcileClaudeSwitch({
       ...subject.deps,
       // The second ownership check runs under the switch lock; take it over there.
-      stillTheSameProcess: async () => { calls += 1; if (calls === 2) successor = await takeOverSwitchLock(subject.home); return false; },
+      ownerLiveness: async () => { calls += 1; if (calls === 2) successor = await takeOverSwitchLock(subject.home); return 'dead'; },
     });
 
     await recovery;
@@ -339,7 +339,7 @@ describe('Claude switch lock ownership (L1)', () => {
 
     const result = await resolveClaudeSwitchJournal({
       ...subject.deps,
-      stillTheSameProcess: async () => { calls += 1; if (calls === 2) successor = await takeOverSwitchLock(subject.home); return false; },
+      ownerLiveness: async () => { calls += 1; if (calls === 2) successor = await takeOverSwitchLock(subject.home); return 'dead'; },
     }, 'back');
 
     assert.deepEqual(result, { outcome: 'refused', reason: 'lock-timeout' });

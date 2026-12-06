@@ -30,7 +30,6 @@ import {
   type CodexPaneLaunch,
   readCodexSwitchHistory,
   renewers,
-  stillTheSameProcess,
   type CodexProcess,
   type CodexSessionFacts,
   type CodexSwitchLogRow,
@@ -540,28 +539,6 @@ describe('Codex session process list and holder eras', () => {
     assert.deepEqual(calls[0].args, ['-axo', 'pid=,lstart=,comm=']);
     assert.equal(calls[0].env.LC_ALL, 'C');
     assert.equal(calls[0].env.TZ, 'UTC');
-  });
-
-  it('uses the lstart fingerprint to reject a recycled pid', async () => {
-    const recorded: CodexProcess = { pid: 4411, lstart: lstarts.before, host: 'codex' };
-    assert.equal(await stillTheSameProcess(recorded, { runPs: async () => lstarts.before }), true);
-    assert.equal(await stillTheSameProcess(recorded, { runPs: async () => lstarts.afterThird }), false);
-  });
-
-  it('treats only ps exit 1 as a gone process and surfaces other ps failures', async () => {
-    const recorded: CodexProcess = { pid: 4411, lstart: lstarts.before, host: 'codex' };
-    await assert.doesNotReject(async () => {
-      const gone = await stillTheSameProcess(recorded, {
-        runPs: async () => { throw Object.assign(new Error('process missing'), { code: 1 }); },
-      });
-      assert.equal(gone, false);
-    });
-    await assert.rejects(
-      stillTheSameProcess(recorded, {
-        runPs: async () => { throw Object.assign(new Error('ps unavailable'), { code: 'EACCES' }); },
-      }),
-      /ps unavailable/,
-    );
   });
 
   describe('provenLiveness', () => {

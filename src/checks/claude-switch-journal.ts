@@ -7,7 +7,7 @@ import {
   type ClaudeSwitchJournal,
   type ClaudeSwitchJournalOptions,
 } from '../cc-switch-journal';
-import { stillTheSameProcess } from '../codex-sessions';
+import { provenLiveness, type ProcessLiveness } from '../process-sighting';
 import { redactError } from '../redact';
 import { openStoreConnection } from '../store';
 import { isLifecycleState, LIFECYCLE_STATES } from './lifecycle-phase';
@@ -22,7 +22,7 @@ const APPLICABLE_PHASES = new Set<string>(LIFECYCLE_STATES.filter((phase) => (
 
 export interface ClaudeSwitchJournalCheckOptions {
   journal?: ClaudeSwitchJournalOptions;
-  ownerIsLive?: (owner: ClaudeSwitchJournal['owner']) => Promise<boolean>;
+  ownerLiveness?: (owner: ClaudeSwitchJournal['owner']) => Promise<ProcessLiveness>;
 }
 
 function journalOptions(options: ClaudeSwitchJournalCheckOptions): ClaudeSwitchJournalOptions {
@@ -75,6 +75,7 @@ export async function claudeSwitchJournalCheck(
   if (read.state === 'absent') return { name: 'claude:switch-journal', level: 'PASS', message: 'no Claude switch journal' };
   if (read.state === 'malformed') return { name: 'claude:switch-journal', level: 'FAIL', message: 'malformed' };
 
+  let owner: ProcessLiveness;
   try {
     if (!validateClaudeSwitchJournalIdentity(read.journal, claudeSlotInventory(dbPath))) {
       return { name: 'claude:switch-journal', level: 'FAIL', message: 'invalid journal' };
@@ -82,17 +83,20 @@ export async function claudeSwitchJournalCheck(
     if (read.journal.committed !== undefined || read.journal.closed !== null || isClaudeSwitchJournalCommitted(dbPath, read.journal.attemptId)) {
       return { name: 'claude:switch-journal', level: 'PASS', message: 'finished' };
     }
-    const ownerIsLive = options.ownerIsLive ?? stillTheSameProcess;
-    if (probeClaudeSwitchJournalOwner(journal) === 'held' || await ownerIsLive(read.journal.owner)) {
-      return { name: 'claude:switch-journal', level: 'PASS', message: 'in progress' };
-    }
+    if (probeClaudeSwitchJournalOwner(journal) === 'held') return { name: 'claude:switch-journal', level: 'PASS', message: 'in progress' };
+    owner = await (options.ownerLiveness ?? provenLiveness)(read.journal.owner);
   } catch (error) {
     return { name: 'claude:switch-journal', level: 'FAIL', message: `unable to inspect Claude switch journal: ${redactError(error, [])}` };
   }
 
+  if (owner === 'alive') return { name: 'claude:switch-journal', level: 'PASS', message: 'in progress' };
+  // Unfinished either way, so both block the S64 gate; only a provably gone owner can be resolved.
+  const next = owner === 'dead'
+    ? 'run qlb claude journal resolve --forward or qlb claude journal resolve --back'
+    : `QLB cannot tell whether process ${read.journal.owner.pid}, which wrote it, still runs, so it is left alone`;
   return {
     name: 'claude:switch-journal',
     level: 'FAIL',
-    message: `unfinished Claude switch journal ${path}: attemptId=${read.journal.attemptId} step=${read.journal.step} from=${read.journal.from} to=${read.journal.to}; run qlb claude journal resolve --forward or qlb claude journal resolve --back`,
+    message: `unfinished Claude switch journal ${path}: attemptId=${read.journal.attemptId} step=${read.journal.step} from=${read.journal.from} to=${read.journal.to}; ${next}`,
   };
 }
