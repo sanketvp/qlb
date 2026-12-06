@@ -370,7 +370,7 @@ describe('Codex switch commit primitive', () => {
         { ...(commitDb(store).prepare('SELECT provider, from_account, to_account, trigger, outcome, steps_json, open_sessions_json, published_at, committed_at, detail FROM switch_log').get() as object) },
         {
           provider: 'openai-codex', from_account: 'from:account', to_account: 'to:account', trigger: 'proactive', outcome: 'ok',
-          steps_json: '{"attempt":"attempt-1","via":"switch","publishedFp":"sha256:published-to"}', open_sessions_json: '[{"pid":44}]',
+          steps_json: '{"attempt":"attempt-1","via":"switch","publishedFp":"sha256:published-to","lifecycle":"none"}', open_sessions_json: '[{"pid":44}]',
           published_at: 900, committed_at: 1_000, detail: 'verified',
         },
       );
@@ -512,7 +512,7 @@ describe('Codex switch commit primitive', () => {
       assert.deepEqual(store.findCommittedSwitchByAttempt('openai-codex', 'attempt-1'), {
         id, ts: 1_000, provider: 'openai-codex', fromAccount: 'from:account', toAccount: 'to:account',
         trigger: 'proactive', outcome: 'ok', detail: 'verified',
-        stepsJson: '{"attempt":"attempt-1","via":"switch","publishedFp":"sha256:published-to"}', openSessionsJson: '[{"pid":44}]',
+        stepsJson: '{"attempt":"attempt-1","via":"switch","publishedFp":"sha256:published-to","lifecycle":"none"}', openSessionsJson: '[{"pid":44}]',
         publishedAt: 900, committedAt: 1_000,
       });
       assert.equal(store.findCommittedSwitchByAttempt('openai-codex', 'missing'), null);
