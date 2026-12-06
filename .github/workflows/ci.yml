@@ -70,6 +70,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # A leg takes 15-19 min. A stuck test file is killed by the watchdog in
+    # test-support/runtime-guard.ts; this ends a hang outside any test file.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

@@ -2,6 +2,8 @@ import * as childProcess from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { after, afterEach, beforeEach } from 'node:test';
+import { Worker } from 'node:worker_threads';
 
 const PROVIDER_HOME_OVERRIDES = [
   'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR', 'PI_CODING_AGENT_DIR', 'HERMES_HOME',
@@ -100,3 +102,45 @@ const isOptedInKeychainSuite = process.env.QLB_REAL_KEYCHAIN_TESTS === '1'
 if (!isOptedInKeychainSuite) {
   pinHome(isolatedRoot());
 }
+
+/**
+ * How long a test file may go without a test starting or finishing (SAN-360): 5x the 60 s the slowest tests can
+ * legitimately take (measured 2026-12-06: 44 s locally, 36 s in CI). QLB_TEST_WATCHDOG_MS overrides it.
+ */
+const WATCHDOG_DEFAULT_MS = 300_000;
+
+function watchdogLimitMs(): number {
+  const value = process.env.QLB_TEST_WATCHDOG_MS;
+  if (value === undefined) return WATCHDOG_DEFAULT_MS;
+  const ms = Number(value);
+  if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error(`QLB_TEST_WATCHDOG_MS=${value} is not a positive whole number of milliseconds`);
+  return ms;
+}
+
+/** Kills this test file, naming what was running, when it stops making progress; see hang-watchdog.ts. */
+function watchForHangs(file: string): void {
+  const watchdog = new Worker(join(__dirname, 'hang-watchdog.js'), { workerData: { file, limitMs: watchdogLimitMs(), pid: process.pid } });
+  watchdog.unref();
+  const running: string[] = [];
+  let idle = 'loading the file';
+  const report = (): void => watchdog.postMessage(running.length > 0 ? `running ${running.map((name) => `"${name}"`).join(', ')}` : idle);
+  beforeEach((t) => {
+    running.push(t.fullName);
+    report();
+  });
+  afterEach((t) => {
+    const at = running.indexOf(t.fullName);
+    if (at >= 0) running.splice(at, 1);
+    idle = `after "${t.fullName}"`;
+    report();
+  });
+  after(() => {
+    idle = 'exiting after the last test';
+    report();
+  });
+}
+
+// Only a file `node --test` runs is watched: child scripts a test starts inherit NODE_TEST_CONTEXT and load this
+// guard too, and in a plain `node` run the hooks would start node:test's own output.
+const testFile = require.main?.filename;
+if (process.env.NODE_TEST_CONTEXT && testFile?.endsWith('.test.js')) watchForHangs(testFile);
