@@ -1068,6 +1068,53 @@ print('SECOND_ACQUIRED')
   });
   }
 
+  // A group signal that lands while a mutex helper's interpreter is still starting,
+  // before the helper ignores INT/HUP/TERM. A sitecustomize stalls that start so the
+  // signal always lands inside the window.
+  for (const phase of ['setup', 'final-cleanup'] as const) {
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  it(`wrapper-group-${sig}-while-${phase}-helper-starts`, async () => {
+    const dir = tmp();
+    const leases = join(dir, 'proxy-leases');
+    mkdirSync(leases, { recursive: true });
+    const port = await freePort();
+    const fake = writeFakeClaude(dir);
+    const site = join(dir, 'site');
+    mkdirSync(site);
+    writeFileSync(join(site, 'sitecustomize.py'), [
+      'import os, sys, time',
+      'if os.path.basename(sys.argv[0]) == "qlb-proxy-mutex" and os.environ["SLOW_HELPER_FLAG"] in sys.argv:',
+      '    with open(os.environ["SLOW_HELPER_MARKER"], "a") as f:',
+      '        f.write(str(os.getpid()) + "\\n")',
+      '    time.sleep(3)',
+      '',
+    ].join('\n'));
+    const starting = join(dir, 'helper-starting');
+    const gate = join(dir, 'exit-gate');
+    const env = envFor(dir, port, fake, {
+      PYTHONPATH: site,
+      SLOW_HELPER_FLAG: phase === 'setup' ? '--qlb-critical-section' : '--qlb-final-shutdown',
+      SLOW_HELPER_MARKER: starting,
+    });
+    // Own process group, like a terminal foreground job, so the whole group can be signalled.
+    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit-on-file', gate], { env, detached: true });
+    const out = collect(w);
+    if (phase === 'final-cleanup') {
+      await waitFor(() => out.stdout.includes('ANTHROPIC_BASE_URL='), SLOW_START_MS, 'child');
+      writeFileSync(gate, 'go'); // native exits 0; final cleanup then starts its helper
+    }
+    await waitFor(() => existsSync(starting), SLOW_START_MS, `${phase} helper starting`);
+    process.kill(-w.pid!, sig);
+    const code = await waitExit(w, SLOW_START_MS);
+    assert.equal(code, sig === 'SIGINT' ? 130 : 143, out.stderr + out.stdout);
+    assert.equal(spawnSync('ls', [leases], { encoding: 'utf8' }).stdout.trim(), '', 'final cleanup must still run');
+    assert.doesNotMatch(out.stderr, /cleanup failed/);
+    if (phase === 'setup') assert.doesNotMatch(out.stdout, /ANTHROPIC_BASE_URL=/, 'an interrupted setup never starts native');
+    await assertCaseQuiet(dir, port);
+  });
+  }
+  }
+
   it('mutex-wait-is-bounded', async () => {
     const dir = tmp();
     const lock = join(dir, 'proxy.lock');
