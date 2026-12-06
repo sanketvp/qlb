@@ -13,7 +13,7 @@ jobs:
       # elan release binary for linux x86_64, pinned by tag and by the
       # sha256 of its release tarball (matches the digest GitHub lists).
       ELAN_VERSION: v4.4.0
-      ELAN_SHA256: 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
+      ELAN_SHA256: 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e3
     steps:
       - uses: actions/checkout@v4
       - name: Read the pinned Lean toolchain
