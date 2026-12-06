@@ -1,3 +1,4 @@
+import { CLAUDE_RELOGIN_FALLBACK } from '../claude-login-expiry';
 import { openStoreConnection } from '../store';
 import { isLifecycleState, LIFECYCLE_STATES } from './lifecycle-phase';
 import { check, guardCheck } from './_check';
@@ -18,7 +19,7 @@ const SLOT_APPLICABLE_PHASES = new Set<string>(LIFECYCLE_STATES.filter((phase) =
   phase === 'cutting-over' || phase === 'cutover' || phase === 'retired'
 )));
 
-export const CLAUDE_RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
+export const CLAUDE_RELOGIN = `log in to Claude Code as each account and run qlb claude add --replace <id>; ${CLAUDE_RELOGIN_FALLBACK}`;
 
 export interface DeadClaudeSlot {
   accountId: string;

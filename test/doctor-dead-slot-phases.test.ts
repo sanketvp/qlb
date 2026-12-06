@@ -15,7 +15,7 @@ import { openStore } from '../src/store';
 
 const NOW = Date.UTC(2026, 0, 1);
 const DEAD = 'zq-struck';
-const RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
+const RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command';
 const APPLICABLE = new Set(['cutting-over', 'cutover', 'retired']);
 
 function store(state: string | null, slots: Array<{ id: string; dead: number; archivedAt?: number }>): string {

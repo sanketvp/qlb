@@ -952,7 +952,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
 
   describe('forward with the target slot item gone', () => {
     const TARGET_SERVICE = qlbKeychainService('anthropic', 'b');
-    const FIX = 'Claude slot b: its stored login was removed. Run `qlb claude journal resolve --back`; once it resolves, log in to Claude Code as this account and run `qlb claude add --replace b`';
+    const FIX = 'Claude slot b: its stored login was removed. Run `qlb claude journal resolve --back`; once it resolves, log in to Claude Code as this account and run `qlb claude add --replace b`; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command';
 
     async function forwardSubject(scenario: SlotItemScenario, patch: (subject: Subject) => Partial<ClaudeSwitchJournal> = () => ({})) {
       const slot = scenario.make(TARGET_SERVICE);

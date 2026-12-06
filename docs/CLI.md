@@ -182,7 +182,7 @@ On the verified Gate 5 host, `pi-pool` is `QLB_OWNED` and this loop is the autom
 
 `RunAtLoad` is true. `KeepAlive` restarts the loop unless it exited successfully (`SuccessfulExit` false), with `ThrottleInterval` 60. Stdout and stderr both append to `~/.qlb/auto.log`, which gains one `auto: slot-dead(<account id>,<reason>)` line when a Claude slot dies. Install `qlb release install` before `install-agent`, because the plist points at `~/.qlb/app/current`. A second live loop exits `3` with `qlb auto: auto-already-running`. `install-agent` prints `installed <plist path>` and exits `0`; a usage error exits `2` (`usage: qlb auto install-agent`) and a write failure exits `1`.
 
-`qlb auto` skips an inactive Claude account whose stored login date (`refreshTokenExpiresAt`) has passed when no refresh for that account succeeded after the date (a refresh succeeded when QLB wrote a `post` row in `lineage_log`). That login has probably expired. A date within seven days, a missing date, or a slot it cannot read does not exclude the account. When the tick skips one or more accounts, its `auto.log` line adds `; login expired: <id> (<date>), ...; log in to Claude Code as that account, then qlb claude add --replace <id>`, and the loop stays put when no other account qualifies. A live tick also stores the list in `auto.anthropic.loginExpired`. Until that account's stored refresh token changes, `qlb status` and `qlb why` show the account with the error `login expired <date>; log in to Claude Code as that account, then qlb claude add --replace <id>`. A new login, or a refresh that issues a new refresh token, clears the error. `qlb auto --dry-run` reads no credential: it skips the accounts the last live tick recorded, again only while their refresh token is unchanged. The active account is not checked, and auto never switches away from it because of its date.
+`qlb auto` skips an inactive Claude account whose stored login date (`refreshTokenExpiresAt`) has passed when no refresh for that account succeeded after the date (a refresh succeeded when QLB wrote a `post` row in `lineage_log`). That login has probably expired. A date within seven days, a missing date, or a slot it cannot read does not exclude the account. When the tick skips one or more accounts, its `auto.log` line adds `; login expired: <id> (<date>), ...; log in to Claude Code as that account, then qlb claude add --replace <id>; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command`, and the loop stays put when no other account qualifies. A live tick also stores the list in `auto.anthropic.loginExpired`. Until that account's stored refresh token changes, `qlb status` and `qlb why` show the account with the error `login expired <date>; log in to Claude Code as that account, then qlb claude add --replace <id>; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command`. A new login, or a refresh that issues a new refresh token, clears the error. `qlb auto --dry-run` reads no credential: it skips the accounts the last live tick recorded, again only while their refresh token is unchanged. The active account is not checked, and auto never switches away from it because of its date.
 
 Automatic switching and parking use only fresh, direct provider quota readings. Cached, imported, stale, or advisory rows remain available for display but cannot create a quota verdict; when the active provider measurement is unavailable or a transient usage poll fails, the loop holds rather than switching on a synthetic exhaustion result.
 
@@ -1211,6 +1211,34 @@ There is a known double-renewal hazard in this state: QLB can renew a grant
 that Claude Code also holds. So the owner should resolve the journal promptly.
 Recovery is supervised by the owner. Don't delete or move the journal, the
 staged blob or any credential by hand.
+
+## `qlb claude add`
+
+Usage: `qlb claude add [--replace <id>] [--alias <a>]`.
+
+Stores Claude Code's live login as a QLB slot. Without `--replace` it adds a new account. With `--replace <id>` it replaces the stored login of account `<id>`, which is how you re-login a dead or expiring account: log in to Claude Code as that account, then run `qlb claude add --replace <id>`. You don't need to pause `qlb auto` first.
+
+`qlb auto` can switch Claude Code to another account between your sign-in and the command. The switch saves the login it overwrites as an unclaimed stash, and `add --replace <id>` then refuses with `replace target belongs to a different identity` and writes nothing. When QLB can prove a stash belongs to `<id>`, by the same rules `qlb claude restore-unclaimed` uses, the refusal names the exact command:
+
+```console
+qlb claude add: refused: replace target belongs to a different identity
+qlb claude add: qlb auto switched accounts after you signed in; your new login was saved. Restore it with: qlb claude restore-unclaimed <stash> <id>
+```
+
+When no stash is proven, it says `Claude Code is logged in as another account` and points at `qlb doctor`, whose `claude:unclaimed` row names any restore command. QLB never restores the stash itself. Every re-login instruction QLB prints (doctor rows, switch warnings, `qlb status`) ends with the same fallback: if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command.
+
+Exit codes: `0` added, replaced or already current, `2` usage, `3` refused.
+
+## `qlb claude restore-unclaimed`
+
+Usage: `qlb claude restore-unclaimed <stash> <slot>`.
+
+Writes an unclaimed Claude stash into slot `<slot>` and deletes the stash. It refuses, and changes nothing, unless the stash is tagged for no other account and one of these holds:
+
+- the stash was issued from the slot's current login (its consumed lineage matches the slot);
+- a switch tagged the stash with this account, it was saved after the account's last stored login, its refresh token is unused, and the slot is dead.
+
+The second case is the `qlb auto` race in [`qlb claude add`](#qlb-claude-add): the stash holds the login you signed in with. Restore a dead slot's stash only while Claude Code is not logged in as that account, because QLB refreshes the restored token. A refusal for `unclaimed lineage mismatch` names [`qlb claude discard-unclaimed`](#qlb-claude-discard-unclaimed) for the same stash. Exit codes: `0` restored (a warning says when stash cleanup is pending), `2` usage, `3` refused or failed.
 
 ## `qlb claude discard-unclaimed`
 

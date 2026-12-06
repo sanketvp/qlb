@@ -2,6 +2,10 @@
 
 Claude Code switching and Pi's Anthropic pool are separate owners. After Gates 5, 6, and 7, both are live and each keeps its own journal.
 
+## Re-login while qlb auto runs
+
+To re-login an account, log in to Claude Code as that account, then run `qlb claude add --replace <account_id>`. You don't need to pause `qlb auto`. If a `qlb auto` tick switches Claude Code to another account in between, the switch saves the login it overwrites as an unclaimed stash tagged with your account, and `add --replace` refuses without writing anything. When QLB can prove the stash is yours (the slot is dead and the stash holds an unused login saved after the account's last stored login), the refusal names `qlb claude restore-unclaimed <stash> <account_id>`; run it. Otherwise run `qlb doctor`: its `claude:unclaimed` row names any restore command. Every re-login instruction QLB prints ends with this fallback. See [`qlb claude add`](CLI.md#qlb-claude-add).
+
 ## Two journals
 
 | Store | Verified state | Who it serves |
@@ -19,7 +23,7 @@ The switch writes the live login into the outgoing slot only when it has evidenc
 
 When the target account's login expires within ten minutes, the switch refreshes it first. If Anthropic answers `invalid_grant`, the switch exits `3` with `freshen-dead` and marks the account dead. QLB never sends that refresh token again: a later switch to it exits `3` with `target-dead`, `qlb auto` stops choosing it, and `qlb doctor` fails `claude:slots` until the account is logged in again and stored with `qlb claude add --replace <account_id>`. When QLB cannot store the dead mark, it keeps the token held as rejected, `claude:refresh-hold` names the account, and the next refresh of that account stores the mark without sending the token. A crash that left the slot's Keychain item ahead of its row also blocks the mark; the token stays held, but no doctor row names the account.
 
-A switch to an account whose stored login date (`refreshTokenExpiresAt`) has passed exits `3` with `target-login-expired` if no refresh for that account succeeded after the date. It sends no refresh and warns on stderr: `qlb switch anthropic: warning: Claude slot <id>: its stored login expired <date> with no refresh after it; log in to Claude Code as that account, then qlb claude add --replace <id>`. No flag overrides this refusal; storing a new login lifts it. `qlb auto` skips such accounts too (see `qlb auto` in [CLI.md](CLI.md)). A date within seven days still switches.
+A switch to an account whose stored login date (`refreshTokenExpiresAt`) has passed exits `3` with `target-login-expired` if no refresh for that account succeeded after the date. It sends no refresh and warns on stderr: `qlb switch anthropic: warning: Claude slot <id>: its stored login expired <date> with no refresh after it; log in to Claude Code as that account, then qlb claude add --replace <id>; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command`. No flag overrides this refusal; storing a new login lifts it. `qlb auto` skips such accounts too (see `qlb auto` in [CLI.md](CLI.md)). A date within seven days still switches.
 
 When the target slot's stored login is gone, the reason is `target-slot-removed` and the live login is left unchanged. The switch warns on stderr with the fix: log in to Claude Code as that account and run `qlb claude add --replace <account_id>`. When the slot cannot be read for any other reason, such as a locked Keychain, a denied or cancelled access prompt, or a timeout, the reason is `target-unreadable`. The outcome depends on which read fails:
 

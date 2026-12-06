@@ -1,7 +1,7 @@
 // Read-only Anthropic usage projection shared by auto, status, and doctor.
 
 import { DatabaseSync } from 'node:sqlite';
-import { CLAUDE_LOGIN_EXPIRED_KEY, CLAUDE_RELOGIN_STEP, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from './claude-login-expiry';
+import { CLAUDE_LOGIN_EXPIRED_KEY, claudeReloginStep, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from './claude-login-expiry';
 import { redactSecrets } from './redact';
 import { currentProviderObservation, failedProviderAttemptAfterReadings, PROVIDER_READING_MAX_AGE_MS } from './routing-authority';
 import type { AccountSnapshot, BucketReading, Confidence } from './types';
@@ -223,7 +223,7 @@ export function anthropicStoreSnapshots(
         );
       }
       if (slot.loginExpiredAt !== undefined) {
-        const error = `login expired ${slot.loginExpiredAt}; ${CLAUDE_RELOGIN_STEP} ${slot.accountId}`;
+        const error = `login expired ${slot.loginExpiredAt}; ${claudeReloginStep(slot.accountId)}`;
         return statusSnapshot(slot, { accountId: slot.accountId, provider: 'anthropic', label, buckets: {}, error }, row, nowS);
       }
       const stored = store.getAllSnapshots(slot.accountId);

@@ -8,7 +8,12 @@
 export const LATEST_CLAUDE_REFRESH_SQL = `SELECT MAX(ts) AS ts FROM lineage_log
   WHERE provider = 'anthropic' AND account_id = ? AND cause = 'post'`;
 
-export const CLAUDE_RELOGIN_STEP = 'log in to Claude Code as that account, then qlb claude add --replace';
+/** qlb auto can switch the live login away between the owner's sign-in and add --replace; the switch stashes the new login (SAN-343). */
+export const CLAUDE_RELOGIN_FALLBACK = 'if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command';
+
+export function claudeReloginStep(accountId: string): string {
+  return `log in to Claude Code as that account, then qlb claude add --replace ${accountId}; ${CLAUDE_RELOGIN_FALLBACK}`;
+}
 
 /** Config key where `qlb auto` records the inactive logins it excluded, for status and why. */
 export const CLAUDE_LOGIN_EXPIRED_KEY = 'auto.anthropic.loginExpired';

@@ -41,7 +41,7 @@ describe('qlb doctor claude:outgoing-lineage', () => {
     const row = claudeOutgoingLineageCheck(fx.dbPath, 'cutover');
     assert.equal(row.level, 'WARN');
     assert.match(row.message, /: acct-a, acct-b;/);
-    assert.match(row.message, /qlb claude add --replace acct-a; qlb claude add --replace acct-b$/);
+    assert.match(row.message, /qlb claude add --replace acct-a; qlb claude add --replace acct-b; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command$/);
     assert.doesNotMatch(row.message, /acct-c/);
   });
 
@@ -109,7 +109,7 @@ describe('qlb doctor claude:outgoing-identity', () => {
     assert.equal(row.level, 'WARN');
     assert.match(row.message, /: acct-a, acct-b;/);
     assert.match(row.message, /wait until the Claude profile lookup works, then switch again/);
-    assert.match(row.message, /qlb claude add --replace acct-a; qlb claude add --replace acct-b$/);
+    assert.match(row.message, /qlb claude add --replace acct-a; qlb claude add --replace acct-b; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command$/);
     assert.doesNotMatch(row.message, /acct-c/);
     assert.doesNotMatch(claudeOutgoingLineageCheck(fx.dbPath, 'cutover').message, /acct-a|acct-b/);
   });

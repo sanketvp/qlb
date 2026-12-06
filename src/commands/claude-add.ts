@@ -1,10 +1,11 @@
 import { join } from 'node:path';
 
-import { addClaudeLogin, type ClaudeAddInput, type ClaudeAddResult } from '../cc-add';
+import { addClaudeLogin, ClaudeReplaceIdentityMismatch, type ClaudeAddInput, type ClaudeAddResult } from '../cc-add';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../cc-slots';
 import { claudePaths } from '../cc-paths';
 import { withClaudeConfigLock, withClaudeCredentialLocks } from '../cc-locks';
 import { readClaudeConfig, readLiveClaudeCredentials } from '../cc-credentials';
+import { CLAUDE_RELOGIN_FALLBACK } from '../claude-login-expiry';
 import { qlbHomeDir } from '../home';
 import { platformKeychain } from '../keychain';
 import { assertAdmitted } from '../lifecycle';
@@ -150,6 +151,11 @@ export async function runClaudeAddCommand(
         ? error.message
         : 'could not add active Claude login';
     ctx.stderr(`qlb claude add: refused: ${message}`);
+    if (error instanceof ClaudeReplaceIdentityMismatch) {
+      ctx.stderr(error.restorableStashId === null
+        ? `qlb claude add: Claude Code is logged in as another account; ${CLAUDE_RELOGIN_FALLBACK}`
+        : `qlb claude add: qlb auto switched accounts after you signed in; your new login was saved. Restore it with: qlb claude restore-unclaimed ${error.restorableStashId} ${parsed.replace}`);
+    }
     return 3;
   }
 }

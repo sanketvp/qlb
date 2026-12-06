@@ -1059,6 +1059,11 @@ export const CLAUDE_SLOT_WRITES = [
   'stashUnclaimed', 'sweepUnclaimed', 'adoptStashedSuccessor', 'adoptIdentityStash',
 ] as const satisfies readonly (keyof ClaudeSlots)[];
 
+const deadSlotAcceptsIdentity = async (slot: ClaudeSlot): Promise<boolean> => slot.dead === true;
+
+/** restore-unclaimed refusing a stash it could read; any other error is a failed read. */
+class StashRestoreRefused extends Error {}
+
 /**
  * Slot/keychain coordinator. Every effect is injectable: tests use an
  * in-memory credential backend, in-memory repository, clock, and temp files.
@@ -1511,7 +1516,26 @@ export class ClaudeSlots {
 
   /** Restores an S36 record issued from the destination account's lineage, or an unused one proven to be its own once the slot is dead. */
   async restoreUnclaimed(timestamp: string, accountId: string): Promise<RestoreUnclaimedResult> {
-    return this.switchLock(() => this.restoreStash(timestamp, accountId, async (slot) => slot.dead === true));
+    return this.switchLock(() => this.restoreStash(timestamp, accountId, deadSlotAcceptsIdentity));
+  }
+
+  /** Read-only: the newest indexed stash that restoreUnclaimed would accept for this account now, or null when none is proven. */
+  async restorableUnclaimedStash(accountId: string): Promise<string | null> {
+    try {
+      assertSlotId(accountId);
+      const entries = (await listStashes(this.indexRoot(), ANTHROPIC_PROVIDER))
+        .filter((entry) => (entry.accountId == null || entry.accountId === accountId) && isReadableUnclaimedStashId(entry.stashId))
+        .sort((a, b) => b.createdAt - a.createdAt || b.stashId.localeCompare(a.stashId));
+      for (const entry of entries) {
+        try {
+          await this.restoreEvidence(entry, await this.readUnclaimed(entry.stashId), accountId, deadSlotAcceptsIdentity);
+          return entry.stashId;
+        } catch (error) {
+          if (!(error instanceof StashRestoreRefused)) throw error;
+        }
+      }
+    } catch { /* a failed read leaves the newest login unknown */ }
+    return null;
   }
 
   async discardUnclaimed(stashId: string, accountId: string): Promise<{ proof: DiscardUnclaimedProof }> {
@@ -1619,19 +1643,8 @@ export class ClaudeSlots {
       await this.options.repository.withWriteTransaction(async (onRollback) => {
         const entry = (await this.recoverUnclaimedEntries()).find((candidate) => candidate.stashId === timestamp);
         const record = await this.readUnclaimed(timestamp);
-        if (record.accountId != null && record.accountId !== accountId) {
-          throw new Error('unclaimed stash belongs to a different account');
-        }
-        if (entry?.accountId != null && entry.accountId !== accountId) {
-          throw new Error('unclaimed stash belongs to a different account');
-        }
-        const slot = this.options.repository.getSlot(accountId);
-        if (!slot) throw new Error('Claude slot not found');
-        const successor = Boolean(record.consumedFp) && record.consumedFp === slot.fingerprint;
-        if (!successor && (!entry || !this.unusedIdentityStash(record, entry.createdAt, accountId) || !await acceptsIdentity(slot))) {
-          throw new Error('unclaimed lineage mismatch');
-        }
-        await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence: successor ? 'lineage' : 'identity' }, onRollback);
+        const evidence = await this.restoreEvidence(entry, record, accountId, acceptsIdentity);
+        await this.writeSlotUnlocked(accountId, record.credential, { cause: 'stash-adopt', evidence }, onRollback);
       });
       try {
         // The safety copy is only disposable after its slot metadata commit.
@@ -1645,6 +1658,26 @@ export class ClaudeSlots {
         return { cleanupPending: true };
       }
     });
+  }
+
+  /** The evidence a restore of this stash into this account rests on; throws the refusal otherwise. */
+  private async restoreEvidence(
+    entry: UnclaimedIndexEntry | undefined,
+    record: UnclaimedRecord,
+    accountId: string,
+    acceptsIdentity: (slot: ClaudeSlot) => Promise<boolean>,
+  ): Promise<'lineage' | 'identity'> {
+    if (record.accountId != null && record.accountId !== accountId) {
+      throw new StashRestoreRefused('unclaimed stash belongs to a different account');
+    }
+    if (entry?.accountId != null && entry.accountId !== accountId) {
+      throw new StashRestoreRefused('unclaimed stash belongs to a different account');
+    }
+    const slot = this.options.repository.getSlot(accountId);
+    if (!slot) throw new StashRestoreRefused('Claude slot not found');
+    if (record.consumedFp && record.consumedFp === slot.fingerprint) return 'lineage';
+    if (entry && this.unusedIdentityStash(record, entry.createdAt, accountId) && await acceptsIdentity(slot)) return 'identity';
+    throw new StashRestoreRefused('unclaimed lineage mismatch');
   }
 
   private async recoverUnclaimedEntries(): Promise<UnclaimedIndexEntry[]> {

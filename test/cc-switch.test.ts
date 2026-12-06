@@ -1551,7 +1551,7 @@ describe('a Claude switch to a slot whose stored login is gone', () => {
       registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
     });
     assert.equal(exit, 1);
-    assert.deepEqual(stderr, ['qlb switch anthropic: warning: Claude slot account-b: its stored login was removed. Log in to Claude Code as this account and run `qlb claude add --replace account-b`']);
+    assert.deepEqual(stderr, ['qlb switch anthropic: warning: Claude slot account-b: its stored login was removed. Log in to Claude Code as this account and run `qlb claude add --replace account-b`; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command']);
     assert.deepEqual(stdout, ['switched anthropic: account-a → account-b (failed)']);
   });
 

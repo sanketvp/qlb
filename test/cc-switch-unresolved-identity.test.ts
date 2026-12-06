@@ -112,7 +112,7 @@ describe('qlb switch never adopts a live Claude login it cannot attribute to the
       assert.equal(run.tokenPosts, 0);
       const warning = run.warnings.find((line) => line.includes(OUTGOING)) ?? '';
       assert.match(warning, /Wait until the Claude profile lookup works, then switch again/);
-      assert.ok(warning.endsWith(`run \`qlb claude add --replace ${OUTGOING}\``), warning);
+      assert.ok(warning.endsWith(`run \`qlb claude add --replace ${OUTGOING}\`; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command`), warning);
       assert.doesNotMatch(warning, /renews its login/);
     });
   }

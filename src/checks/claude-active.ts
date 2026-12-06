@@ -1,4 +1,5 @@
 import { openStoreConnection } from '../store';
+import { claudeReloginStep } from '../claude-login-expiry';
 import { check, guardCheck } from './_check';
 import type { HealthCheck } from './claude-slots';
 import { isLifecycleState } from './lifecycle-phase';
@@ -50,7 +51,7 @@ export function claudeActiveCheck(dbPath: string, phase: string): HealthCheck {
         return { name: 'claude:active', level: 'FAIL', message: 'active Claude login names a dead or archived slot' };
       }
       if (RELOGIN_STATUSES.has(active.lastStatus ?? '')) {
-        return { name: 'claude:active', level: 'WARN', message: `active Claude login requires re-login: ${active.lastStatus}` };
+        return { name: 'claude:active', level: 'WARN', message: `active Claude login requires re-login: ${active.lastStatus}; ${claudeReloginStep(active.accountId)}` };
       }
       const since = new Date(active.since).toISOString();
       return { name: 'claude:active', level: 'PASS', message: `active: ${active.email ?? active.accountId} since ${since}` };

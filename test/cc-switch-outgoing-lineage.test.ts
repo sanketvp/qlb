@@ -335,7 +335,7 @@ describe('qlb switch adopts the outgoing live login by lineage, not by expiry (S
     });
     assert.equal(run.last.reason, 'outgoing-identity-unknown');
     assert.equal(run.doctorBeforeReplace?.level, 'WARN');
-    assert.match(run.doctorBeforeReplace?.message ?? '', new RegExp(`qlb claude add --replace ${OUTGOING}$`));
+    assert.match(run.doctorBeforeReplace?.message ?? '', new RegExp(`qlb claude add --replace ${OUTGOING}; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command$`));
     assert.equal(run.doctorAfter?.level, 'PASS');
   });
 
