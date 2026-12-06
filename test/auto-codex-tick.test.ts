@@ -735,6 +735,30 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     } finally { h.close(); }
   });
 
+  it('an engine line that cannot be written to auto.log does not fail the refresh', async () => {
+    const h = codexHome();
+    try {
+      h.stageStart(1);
+      mkdirSync(join(dirname(h.config.dbPath), 'auto.log'));
+      const binding = productionCodexTickBinding(h.ctx, {
+        now: () => NOW, flagEnabled: true,
+        steps: {
+          reconcileRecovery: async () => ({ state: 'clear' }),
+          runDueWatches: async () => {},
+          probeUsage: async () => ({ status: 401, source: 'unknown', keys: [] }),
+          refreshActive: async (deps) => {
+            deps.autoLog?.('codex:unpersisted-token provider=openai-codex');
+            return { status: 'refused', reason: 'codex-stop-latched' };
+          },
+        },
+      });
+      try {
+        const report = await binding.tick({ cswapAlive: false, stopRequested: () => false });
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : 'not-full', { status: 'refused', reason: 'codex-stop-latched' });
+      } finally { binding.close(); }
+    } finally { h.close(); }
+  });
+
   it('a stop seen while the engine deps are built runs no step', async () => {
     const h = codexHome();
     let stop = false;
