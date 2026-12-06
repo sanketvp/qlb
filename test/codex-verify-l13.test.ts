@@ -33,7 +33,7 @@ import { openStore, openStoreConnection } from '../src/store';
 
 const NOW = 1_700_000_000_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
-const RECEIPT_MESSAGE = 'automatic Codex switching stays off until qlb codex verify-l13 --complete records the C9 receipt (X2 step 4b)';
+const RECEIPT_MESSAGE = 'automatic Codex switching stays off: this build cannot record the C9 receipt (D33 none); manual switching needs no receipt';
 const DARK = { name: 'codex:first-switch', level: 'INFO', message: 'Codex switching is off (dark); no first-switch receipt needed yet' };
 
 function fixture(state: LifecycleState, cutoverAt: number | null = null): { home: string; dbPath: string } {
