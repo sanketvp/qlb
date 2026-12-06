@@ -25,9 +25,10 @@ import {
 import { codexSwitchBinding } from '../codex-switch-binding';
 import { resolveCodexAuthPath } from '../config';
 import { assertAdmitted } from '../lifecycle';
+import { readPiCredentialStable } from '../pi-codex-auth';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openReadOnlyStore, openStore, openStoreConnection } from '../store';
-import { fingerprintPiCredential, piSharesAttemptGrant, readPiCredentialStable } from './codex-pi-sharing';
+import { fingerprintPiCredential, piSharesAttemptGrant } from './codex-pi-sharing';
 
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * MINUTE_MS;
