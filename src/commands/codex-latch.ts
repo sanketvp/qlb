@@ -13,19 +13,18 @@
 
 import { ClaudeCodeLockTimeout } from '../cc-locks';
 import { decideLatchClear, deriveLatch, type LatchView } from '../codex-stage';
-import { readBuildStamp, sweepCodexStops, toStageLog } from '../codex-stop';
+import { sweepCodexStops, toStageLog } from '../codex-stop';
 import {
-  CODEX_SWITCH_COMMAND_ENABLED,
   codexRecoveryFenceState,
   reconcileCodexRecovery,
   runDueCodexWatches,
   withCodexSwitchLocks,
   type CodexSwitchDeps,
 } from '../codex-switch';
+import { codexSwitchBinding } from '../codex-switch-binding';
 import { assertAdmitted } from '../lifecycle';
 import { openStore, openStoreConnection, type Store } from '../store';
 import type { CommandContext, CommandDefinition } from '../registry';
-import { defaultSwitchDeps } from './switch-openai-codex';
 
 export interface CodexLatchDeps {
   store: Store;
@@ -223,11 +222,16 @@ export interface CodexLatchCommandOverrides {
   makeDeps?: (ctx: CommandContext) => Promise<CodexLatchDeps>;
 }
 
-async function productionDeps(ctx: CommandContext): Promise<CodexLatchDeps> {
+export async function productionCodexLatchDeps(ctx: CommandContext): Promise<CodexLatchDeps> {
   const store = openStore(ctx.config.dbPath);
-  // The auth lock resolves from the command's env, as the journal directory and the stage markers' locks do.
-  const switchDeps = { ...defaultSwitchDeps(ctx, store, {}), authLockOptions: { env: ctx.env } };
-  return { store, switchDeps, buildStamp: readBuildStamp(), flagEnabled: CODEX_SWITCH_COMMAND_ENABLED };
+  try {
+    const binding = codexSwitchBinding(ctx);
+    const switchDeps = await binding.switchDeps(store);
+    return { store, switchDeps, buildStamp: switchDeps.buildStamp ?? null, flagEnabled: binding.flagEnabled };
+  } catch (error) {
+    store.close();
+    throw error;
+  }
 }
 
 export function createCodexLatchCommand(overrides: CodexLatchCommandOverrides = {}): CommandDefinition {
@@ -239,7 +243,7 @@ export function createCodexLatchCommand(overrides: CodexLatchCommandOverrides = 
         ctx.stderr(USAGE);
         return 2;
       }
-      const deps = await (overrides.makeDeps ?? productionDeps)(ctx);
+      const deps = await (overrides.makeDeps ?? productionCodexLatchDeps)(ctx);
       try {
         let outcome: CodexLatchOutcome;
         try {

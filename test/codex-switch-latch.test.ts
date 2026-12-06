@@ -13,7 +13,8 @@ import { CODEX_NAMED_REFUSALS } from '../src/codex-refusals';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { CODEX_SWITCH_COMMAND_ENABLED, runDueCodexWatches, switchCodex, type CodexSwitchDeps, type CodexSwitchResult, type CodexWatch } from '../src/codex-switch';
 import { codexSwitchJournalPath, readCodexSwitchJournal, writeCodexSwitchJournal } from '../src/codex-switch-journal';
-import { createSwitchOpenAiCodexCommand, defaultSwitchDeps } from '../src/commands/switch-openai-codex';
+import { codexSwitchBinding } from '../src/codex-switch-binding';
+import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
 import { readBuildStamp } from '../src/codex-stop';
 import { defaultConfig } from '../src/config';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
@@ -396,15 +397,42 @@ describe('Codex switch latch check (U7)', () => {
       'the latch state is unknown (unreadable-row); see qlb codex stage report');
   });
 
-  it('the production deps carry the command flag, the build stamp and the lifecycle id', () => {
+  it('the production deps carry the command flag, the build stamp and the lifecycle id', async () => {
     const h = harness();
     try {
-      const deps = defaultSwitchDeps(context().ctx, h.store, { enabled: true });
+      const deps = await codexSwitchBinding(context().ctx, { enabled: true }).switchDeps(h.store);
       assert.equal(deps.flagEnabled, true);
-      assert.equal(defaultSwitchDeps(context().ctx, h.store, {}).flagEnabled, CODEX_SWITCH_COMMAND_ENABLED);
+      assert.equal((await codexSwitchBinding(context().ctx).switchDeps(h.store)).flagEnabled, CODEX_SWITCH_COMMAND_ENABLED);
       assert.equal(deps.buildStamp, readBuildStamp());
       const id = (h.db.prepare('SELECT id FROM lifecycle').get() as { id: number }).id;
       assert.equal(deps.lifecycleId?.(), id);
+    } finally { close(h); }
+  });
+
+  it('two manual switches through the command record the two attempt ids the production binding minted', async () => {
+    const h = harness();
+    try {
+      stageStart(h, 1);
+      const minted: string[] = [];
+      // The command builds its deps through the production binding; the engine runs on the
+      // harness topology (auth file, Keychain, no live process scan) with the binding's attempt and owner.
+      const command = createSwitchOpenAiCodexCommand({
+        enabled: true,
+        openStore: () => openStore(h.store.dbPath),
+        switchCodex: (deps, input) => {
+          minted.push(deps.attempt);
+          return switchCodex(h.deps({ store: deps.store, attempt: deps.attempt, journalOwner: deps.journalOwner }), input);
+        },
+      });
+      assert.equal(await command.execute!(['b:account'], context().ctx), 0);
+      const watch = watchOf(h);
+      await runDueCodexWatches(h.deps({ now: () => watch.until + 1 }), watch.until + 1);
+      assert.equal(await command.execute!(['a:account'], context().ctx), 0);
+      const recorded = (h.db.prepare("SELECT json_extract(steps_json, '$.attempt') AS attempt FROM switch_log WHERE provider = 'openai-codex' AND outcome = 'ok' ORDER BY id")
+        .all() as { attempt: string }[]).map((row) => row.attempt);
+      assert.equal(minted.length, 2);
+      assert.notEqual(minted[0], minted[1]);
+      assert.deepEqual(recorded, minted);
     } finally { close(h); }
   });
 
