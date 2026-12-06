@@ -622,6 +622,8 @@ private def reportScenarios : List ReportCase := [
       pre := [(.health, REPLACED_AT + MINUTE)], writes := List.replicate COVERAGE_MIN (.auto, REPLACED_AT + 4 * HOUR) },
   { dated "T4b a relogin dated before generation 1's start does not count" 1 ended with
       floor := 0, writes := (.relogin, REPLACED_AT - 1) :: good REPLACED_AT COVERAGE_MIN },
+  { dated "P6 an extension during the report's doctor: the stale finalize writes nothing" 0
+      [.toEnd 1, e (.report true false), report, resume] with writes := good CUTOVER_AT (COVERAGE_MIN - 1) },
   { dated "P6 a remeasure during the report's doctor: the stale finalize writes nothing" 0
       (ended ++ [adv HOUR, e (.report true false), remeasure, resume]) with
       writes := (.relogin, CUTOVER_AT + HOUR) :: good CUTOVER_AT COVERAGE_MIN }
