@@ -113,6 +113,63 @@ describe('a Codex refresh lock whose holder is gone is taken at once (Kimi P1 on
     assert.equal(most, 1);
   });
 
+  describe('a holder is gone only when signal 0 finds no such pid, or ps cleanly shows a later start (Kimi P1 on #616 at 63eae3b)', () => {
+    /** A `ps` that runs `script`, alone on the PATH of a contender process that tries to take the auth lock. */
+    async function contend(script: string, timeoutMs: number): Promise<string> {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      const child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'codex-lock-contender.js'), root, String(timeoutMs)], {
+        env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, PATH: bin }, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+      const code = await new Promise((resolve) => child.once('close', resolve));
+      assert.equal(code, 0, stderr);
+      return stdout.trim();
+    }
+
+    const REFUSED = "echo 'ps: permission denied' >&2; exit 1";
+    const LATER = "echo 'Tue Jan  2 00:00:00 2024'";
+
+    for (const [name, script] of [['refused (status 1, on stderr)', REFUSED], ['status 1 alone', 'exit 1']] as const) {
+      it(`keeps a running holder's lock when its ps lookup fails with ${name}`, async () => {
+        strand(paths.auth, process.pid, await ownLstart());
+        const [token] = readdirSync(paths.auth);
+        assert.equal(await contend(script, 1_500), 'waited');
+        assert.deepEqual(readdirSync(paths.auth), [token]);
+      });
+    }
+
+    for (const [name, script] of [['refused', REFUSED], ['status 2', 'exit 2'], ['output it cannot read', 'echo garbage']] as const) {
+      it(`takes a lock whose holder signal 0 finds gone at once, even when ps answers ${name}`, async () => {
+        strand(paths.auth, await exitedPid(), LONG_AGO);
+        assert.equal(await contend(script, 5_000), 'acquired');
+        assert.equal(existsSync(paths.auth), false);
+      });
+    }
+
+    it('takes a running pid\'s lock when ps cleanly shows it started later than the token records', async () => {
+      strand(paths.auth, process.pid, LONG_AGO);
+      assert.equal(await contend(LATER, 5_000), 'acquired');
+    });
+
+    for (const [name, script] of [
+      ['prints output it cannot read', 'echo garbage'],
+      ['fails with status 2', 'exit 2'],
+      ['shows a later start but also writes to stderr', `${LATER}; echo 'ps: warning' >&2`],
+    ] as const) {
+      it(`keeps a running pid's lock when ps ${name}`, async () => {
+        strand(paths.auth, process.pid, LONG_AGO);
+        const [token] = readdirSync(paths.auth);
+        assert.equal(await contend(script, 1_500), 'waited');
+        assert.deepEqual(readdirSync(paths.auth), [token]);
+      });
+    }
+  });
+
   it('records the holder\'s pid and start time in its owner token', async () => {
     const lstart = await ownLstart();
     await withCodexSwitchLock(dbPath, () => {

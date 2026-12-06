@@ -16,7 +16,7 @@ import { performance } from 'node:perf_hooks';
 import { basename, dirname, join } from 'node:path';
 import { checkedWrites } from './checked-writes';
 import { qlbHomeDir } from './home';
-import { sightProcess } from './process-sighting';
+import { provenLiveness, sightProcess } from './process-sighting';
 
 /** Claude Code's `proper-lockfile` stale interval for OAuth-refresh locks. */
 export const CREDENTIALS_STALENESS_MS = 60_000;
@@ -136,8 +136,9 @@ export interface ClaudeLockOptions {
   /** Once aborted, the lock is not taken: the wait ends with `LockWaitAborted`. */
   signal?: AbortSignal;
   /**
-   * With `onCompromised`: the holder records its start time in its owner token, and a lock whose every owner is gone
-   * (no such pid, or that pid started at another time) is taken at once rather than once it is stale.
+   * With `onCompromised`: the holder records its start time in its owner token, and a lock whose every owner is provably
+   * gone (signal 0 finds no such pid, or `ps` cleanly shows that pid started later) is taken at once rather than once
+   * it is stale.
    */
   takeOverDeadOwner?: boolean;
 }
@@ -378,7 +379,7 @@ let ownStart: Promise<string> | undefined;
 
 /**
  * This process's `ps` start time, read once. '' when `ps` cannot tell: its tokens then name it by pid alone, and are
- * taken over only once that pid is gone.
+ * taken over only once signal 0 finds that pid gone.
  */
 function ownStartTime(): Promise<string> {
   ownStart ??= sightProcess(process.pid).then((sighting) => sighting.state === 'running' ? sighting.lstart : '');
@@ -386,9 +387,9 @@ function ownStartTime(): Promise<string> {
 }
 
 /**
- * The owner tokens of `lockDir` when it holds nothing else and each names a process that is gone: `ps` shows no such
- * pid (or a zombie), or shows that pid started at another time than the token records. Null otherwise, including when
- * `ps` cannot tell or a token records no start time while its pid runs.
+ * The owner tokens of `lockDir` when it holds nothing else and each names a process that is provably gone
+ * (`provenLiveness`): signal 0 finds no such pid, or `ps` cleanly shows that pid held by a process that started later
+ * than the token records. Null otherwise, including when `ps` fails or a token records no start time while its pid exists.
  */
 async function goneOwnerTokens(lockDir: string): Promise<string[] | null> {
   let entries: string[];
@@ -399,9 +400,7 @@ async function goneOwnerTokens(lockDir: string): Promise<string[] | null> {
     if (!Number.isSafeInteger(pid) || pid <= 0) return null;
     let recorded: string;
     try { recorded = (await readFile(join(lockDir, entry), 'utf8')).trim().replace(/\s+/g, ' '); } catch { return null; }
-    const sighting = await sightProcess(pid);
-    const gone = sighting.state === 'exited' || (sighting.state === 'running' && recorded !== '' && sighting.lstart !== recorded);
-    if (!gone) return null;
+    if (await provenLiveness({ pid, lstart: recorded }) !== 'dead') return null;
   }
   return entries;
 }

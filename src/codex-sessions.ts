@@ -7,7 +7,9 @@ import { installedCodexVersion } from './codex-session-refusal';
 import { readCodexSwitchJournal } from './codex-switch-journal';
 import { PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsRunner, type PsRunnerOptions } from './process-sighting';
 
-export { PS_DEADLINE_MS, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsOptions, type PsRunner } from './process-sighting';
+export {
+  PS_DEADLINE_MS, provenLiveness, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsOptions, type PsRunner,
+} from './process-sighting';
 
 export interface CodexProcess {
   pid: number;
@@ -320,29 +322,6 @@ export type Liveness = 'alive' | 'exited' | 'unknown';
 export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness {
   if (sighting.state !== 'running') return sighting.state;
   return sighting.lstart === lstart ? 'alive' : 'exited';
-}
-
-type ProcessLiveness = 'alive' | 'dead' | 'unknown';
-
-export async function provenLiveness(
-  recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
-  options: CodexSessionsOptions = {},
-): Promise<ProcessLiveness> {
-  try {
-    process.kill(recorded.pid, 0);
-  } catch (error) {
-    const { code } = error as NodeJS.ErrnoException;
-    if (code === 'ESRCH') return 'dead';
-    if (code !== 'EPERM') return 'unknown';
-  }
-  let lstart: string | null;
-  try { lstart = await processLstart(recorded.pid, options); } catch { return 'unknown'; }
-  const holder = startTime(lstart ?? '');
-  const owner = startTime(recorded.lstart);
-  if (holder === null || owner === null) return 'unknown';
-  if (holder === owner) return 'alive';
-  // A pid is reused only after its holder ended, so the next holder started later.
-  return owner < holder && holder <= Date.now() ? 'dead' : 'unknown';
 }
 
 function notPublished(row: CodexSwitchLogRow): boolean {
