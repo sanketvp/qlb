@@ -99,18 +99,25 @@ export async function strays(pid: number, runPs = runPsDefault): Promise<Sighted
   return found;
 }
 
-/** SIGKILLs each target `ps` still shows with its recorded start time, so a pid reused since the table is spared. */
-export async function killVerified(targets: Sighted[], sight = sightProcess): Promise<Sighted[]> {
-  const killed: Sighted[] = [];
+/** The targets `ps` still shows with their recorded start time, so a pid reused since the table is never signalled. */
+export async function stillRunning(targets: Sighted[], sight = sightProcess): Promise<Sighted[]> {
+  const running: Sighted[] = [];
   for (const target of targets) {
     const now = await sight(target.pid);
-    if (now.state !== 'running' || now.lstart !== target.lstart) continue;
-    try {
-      process.kill(target.pid, 'SIGKILL');
-      killed.push(target);
-    } catch { /* already exited */ }
+    if (now.state === 'running' && now.lstart === target.lstart) running.push(target);
   }
-  return killed;
+  return running;
+}
+
+/**
+ * SIGKILLs the targets, then the test file `pid`, with no await between them: a child that dies first could otherwise
+ * let the file's test finish and pass before its own kill.
+ */
+function killAll(targets: Sighted[], pid: number): void {
+  for (const target of targets) {
+    try { process.kill(target.pid, 'SIGKILL'); } catch { /* already exited */ }
+  }
+  process.kill(pid, 'SIGKILL');
 }
 
 if (!isMainThread) {
@@ -127,6 +134,6 @@ if (!isMainThread) {
     firing = true;
     // writeSync: the main thread forwards a worker's process.stderr, and it is the thread that is stuck.
     writeSync(2, `\ntest watchdog: ${file} made no progress for ${limitMs / 1000} s while ${doing}; killing it and its child processes\n`);
-    void strays(pid).then((targets) => killVerified(targets)).finally(() => process.kill(pid, 'SIGKILL'));
+    void strays(pid).then(stillRunning).then((targets) => killAll(targets, pid), () => killAll([], pid));
   }, Math.min(1000, limitMs / 4));
 }

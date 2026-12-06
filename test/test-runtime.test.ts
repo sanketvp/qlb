@@ -1,13 +1,12 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
 import { closeSync, copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { sightProcess, startTime } from '../src/process-sighting';
-import { descendantsIn, killVerified, outputHolders, parsePs, type Sighted } from '../test-support/hang-watchdog';
+import { descendantsIn, outputHolders, parsePs, stillRunning, type Sighted } from '../test-support/hang-watchdog';
 
 const ROOT = join(__dirname, '..', '..');
 const GUARD = join(__dirname, '..', 'test-support', 'runtime-guard.js');
@@ -280,11 +279,8 @@ test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readF
       assert.equal(seen.state, 'running');
       const { lstart } = seen as { lstart: string };
       const listedAsChild = (start: string): Sighted[] => descendantsIn(parsePs(`${pid} ${process.pid} ${start}\n`), process.pid);
-      assert.deepEqual(await killVerified(listedAsChild(lstartAt(startTime(lstart)! - 60_000))), []);
-      assert.equal(isAlive(pid), true, 'the process a stale row named was killed');
-      const exited = once(sibling, 'exit');
-      assert.deepEqual(await killVerified(listedAsChild(lstart)), [{ pid, lstart }]);
-      await exited;
+      assert.deepEqual(await stillRunning(listedAsChild(lstartAt(startTime(lstart)! - 60_000))), []);
+      assert.deepEqual(await stillRunning(listedAsChild(lstart)), [{ pid, lstart }]);
     } finally {
       sibling.kill('SIGKILL');
     }
