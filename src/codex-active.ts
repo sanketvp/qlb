@@ -4,13 +4,14 @@ import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint,
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, LockWaitAborted, ProperLockfileCompromised } from './cc-locks';
 import { CodexRefreshNotSent, consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
 import { holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
-import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, stashUnclaimedAndClearActive, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
+import { CODEX_RUN_SEAL, CodexLiveChanged, assertCodexRunSealed, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, stashUnclaimedAndClearActive, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
 
 const NEAR_EXPIRY_MS = 5 * 60_000;
 
 /** Dependencies for the active Codex renewer. All external effects are injected. */
 export type CodexActiveDeps = Pick<CodexSwitchDeps,
   'store' | 'readLive' | 'cswapProcesses' | 'now' | 'attempt' | 'authLockOptions' | 'buildStamp' | 'flagEnabled' | 'lifecycleId'
+  | typeof CODEX_RUN_SEAL
 > & {
   dbPath: string;
   slots: NonNullable<CodexSwitchDeps['slots']>;
@@ -403,6 +404,7 @@ function processCheckFailure(deps: CodexActiveDeps): { status: 'refused'; reason
 
 /** Refreshes a due active login after completing the locked live reconciliation. */
 export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: CodexActiveInput): Promise<CodexActiveOutcome> {
+  assertCodexRunSealed(deps);
   try {
     if (deps.cswapProcesses().length > 0) return { status: 'refused', reason: 'cswap-process-alive' };
   } catch {
