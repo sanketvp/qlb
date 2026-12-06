@@ -15,27 +15,30 @@ export const AUTO_HEARTBEAT_MAX_AGE_MS = 5 * 60 * 1_000;
 export const AUTO_AGENT_KICKSTART = 'launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto';
 
 /**
- * With a release installed, the agent's last tick must name that release's compiled modules. Matching the
- * real path, not the sha alone, keeps a dev checkout at the installed commit from passing as the release.
+ * With a release installed, the agent's last tick must be recent and name that release's compiled modules.
+ * Matching the real path, not the sha alone, keeps a dev checkout at the installed commit from passing as the
+ * release; requiring a recent tick keeps a `--once` heartbeat over a dead loop's last tick from passing.
  */
-function buildCheck(rawTick: string | null, appDir: string): HealthCheck | null {
+function buildCheck(rawTick: string | null, appDir: string, now: number): HealthCheck | null {
   const installed = currentReleaseSha(appDir);
   if (installed === null) return null;
-  const record = agentTickBuild(rawTick);
-  let expected: string | null = null;
-  try { expected = realpathSync(join(appDir, installed, 'dist')); } catch { /* reported below */ }
-  if (record?.build == null || expected === null) {
-    const reason = expected === null ? 'the installed release has no dist directory' : 'its last tick records no build';
-    return {
-      name: 'auto:agent', level: 'FAIL', code: 'build-unknown',
-      message: `cannot match the automatic agent to installed release ${installed}: ${reason}; restart it: ${AUTO_AGENT_KICKSTART}`,
-    };
+  const unknown = (reason: string, fix: string): HealthCheck => ({
+    name: 'auto:agent', level: 'FAIL', code: 'build-unknown',
+    message: `cannot match the automatic agent to installed release ${installed}: ${reason}; ${fix}`,
+  });
+  let expected: string;
+  try { expected = realpathSync(join(appDir, installed, 'dist')); } catch {
+    return unknown('the installed release has no dist directory', 'reinstall it: qlb release install');
   }
+  const record = agentTickBuild(rawTick);
+  const restart = `restart it: ${AUTO_AGENT_KICKSTART}`;
+  if (record?.build == null) return unknown('its last tick records no build', restart);
+  if (now - record.at > AUTO_HEARTBEAT_MAX_AGE_MS) return unknown('its last tick is older than 5 minutes', restart);
   if (record.build.dist === expected) return null;
   return {
     name: 'auto:agent', level: 'FAIL', code: 'stale-build',
     message: `automatic agent pid ${record.pid} runs build ${record.build.sha ?? 'unknown'} from ${record.build.dist}, `
-      + `not installed release ${installed}; restart it: ${AUTO_AGENT_KICKSTART}`,
+      + `not installed release ${installed}; ${restart}`,
     detail: { pid: record.pid, build: record.build, installed },
   };
 }
@@ -81,7 +84,7 @@ export function autoAgentCheck(
           detail: { heartbeatAt },
         };
       }
-      const build = buildCheck(readConfig(db, AGENT_TICK_KEY), appDir ?? releaseAppDir(process.env, qlbHomeDir()));
+      const build = buildCheck(readConfig(db, AGENT_TICK_KEY), appDir ?? releaseAppDir(process.env, qlbHomeDir()), now);
       if (build !== null) return build;
       return { name: 'auto:agent', level: 'PASS', message: 'automatic agent heartbeat is current', detail: { heartbeatAt } };
     } finally {

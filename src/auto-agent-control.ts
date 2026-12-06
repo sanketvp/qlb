@@ -74,11 +74,11 @@ function parseAgentBuild(value: unknown): AgentBuild | null {
   return (sha === null || typeof sha === 'string') && typeof dist === 'string' && dist !== '' ? { sha, dist } : null;
 }
 
-/** The pid a tick record names and its build, which is null for a record from an agent that predates build identity. */
-export function agentTickBuild(raw: string | null): { pid: number; build: AgentBuild | null } | null {
+/** A tick record with its build, which is null for a record from an agent that predates build identity. */
+export function agentTickBuild(raw: string | null): (AgentTick & { build: AgentBuild | null }) | null {
   const tick = parseAgentTick(raw);
   if (tick === null) return null;
-  return { pid: tick.pid, build: parseAgentBuild((JSON.parse(raw!) as { build?: unknown }).build) };
+  return { ...tick, build: parseAgentBuild((JSON.parse(raw!) as { build?: unknown }).build) };
 }
 
 /** Only a write after `before` was read can change the record, and one process never repeats a seq. */
