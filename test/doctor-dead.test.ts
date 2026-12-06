@@ -105,7 +105,7 @@ describe('A7 doctor health primitives', () => {
         VALUES ('anthropic', 'live', ?, 0)
         ON CONFLICT(provider, account_id) DO UPDATE SET last_status = excluded.last_status`, status);
       assert.deepEqual(claudeActiveCheck(dbPath, 'cutover'), {
-        name: 'claude:active', level: 'WARN', message: `active Claude login requires re-login: ${status}`,
+        name: 'claude:active', level: 'WARN', message: `active Claude login requires re-login: ${status}; log in to Claude Code as that account, then qlb claude add --replace live; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command`,
       });
     }
 

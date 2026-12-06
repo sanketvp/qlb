@@ -1,7 +1,7 @@
 import { claudeSpendHold, type ClaudeSpendHold, type ConfigRow } from '../cc-slots';
 import { openStoreConnection } from '../store';
 import { check, guardCheck } from './_check';
-import type { HealthCheck } from './claude-slots';
+import { CLAUDE_RELOGIN, type HealthCheck } from './claude-slots';
 import { isLifecycleState } from './lifecycle-phase';
 
 export default check('claude:refresh-hold');
@@ -30,7 +30,7 @@ export function claudeRefreshHoldCheck(dbPath: string, phase: string): HealthChe
         const alsoHeld = held.length > 0 ? `; also held: ${held.join(', ')}` : '';
         return {
           name: NAME, level: 'FAIL',
-          message: `Claude refresh spend record unreadable: ${unreadable.join(', ')}; QLB sends no refresh token for these accounts; log in to each again and run qlb claude add --replace <id>${alsoHeld}`,
+          message: `Claude refresh spend record unreadable: ${unreadable.join(', ')}; QLB sends no refresh token for these accounts; ${CLAUDE_RELOGIN}${alsoHeld}`,
         };
       }
       if (held.length === 0) return { name: NAME, level: 'PASS', message: 'no Claude refresh token is held' };

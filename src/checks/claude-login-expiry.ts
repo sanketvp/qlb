@@ -84,11 +84,12 @@ export function claudeLoginExpiryCheck(
     const expiring = of('expiring');
     const notReported = of('not-reported');
     const message = [
-      expired.length > 0 && `stored Claude login expired: ${dated(expired)}; ${CLAUDE_RELOGIN}`,
+      expired.length > 0 && `stored Claude login expired: ${dated(expired)}`,
       refreshed.length > 0 && `stored Claude sign-in date passed but a refresh succeeded after it: ${refreshed.map((item) => `${item.accountId} (${item.expiresAt}, refreshed ${item.refreshedAt})`).join(', ')}`,
       unreadable.length > 0 && `Claude credential unreadable for slot ${ids(unreadable)}`,
-      removed.length > 0 && `Claude credential removed for slot ${ids(removed)}; ${CLAUDE_RELOGIN}`,
-      expiring.length > 0 && `stored Claude login expires within 7 days: ${dated(expiring)}; ${CLAUDE_RELOGIN}`,
+      removed.length > 0 && `Claude credential removed for slot ${ids(removed)}`,
+      expiring.length > 0 && `stored Claude login expires within 7 days: ${dated(expiring)}`,
+      expired.length + removed.length + expiring.length > 0 && CLAUDE_RELOGIN,
     ].filter((item): item is string => Boolean(item)).join('; ');
     if (message !== '') {
       return { name: 'claude:login-expiry', level: expired.length > 0 ? 'FAIL' : 'WARN', message: `${message}${deadDetail}` };

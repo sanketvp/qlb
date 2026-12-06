@@ -627,7 +627,7 @@ describe('AC41 writer sweep', () => {
     await sweepRow('row 11 doctor claude:unpersisted-token: text/JSON and failing_json (redaction proof)', async () => {
       const artifacts = await runDoctorUnpersistedToken();
       assert.equal(artifacts.level, 'FAIL');
-      assert.match(artifacts.message ?? '', /^unpersisted Claude token evidence without later recovery: ac41-failure-pad .*; re-login affected slot\(s\)$/);
+      assert.match(artifacts.message ?? '', /^unpersisted Claude token evidence without later recovery: ac41-failure-pad .*; re-login affected slot\(s\): log in to Claude Code as each account and run qlb claude add --replace <id>; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command$/);
       assert.equal(artifacts.historyHasRow, true);
       assertDoctorClean(artifacts, 'claude:unpersisted-token');
     });

@@ -57,7 +57,7 @@ import { injectionDetail } from './fault-injection';
 import { isSuccessor, lineageOrder } from './lineage-log';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
 import { recordRelogin } from './relogin';
-import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
+import { CLAUDE_RELOGIN_FALLBACK, claudeReloginStep } from './claude-login-expiry';
 import { CLAUDE_WIPED_EPISODE_KEY, type Store } from './store';
 
 export type ClaudeSwitchPreconditionReason =
@@ -190,7 +190,7 @@ export function checkClaudeSwitchPreconditions(deps: ClaudeSwitchDeps, input: Sw
 function warn(deps: ClaudeSwitchDeps, message: string): void { try { deps.warn?.(message); } catch { /* diagnostics are never transaction effects */ } }
 function targetReadFailure(deps: ClaudeSwitchDeps, accountId: string, error: unknown): 'target-slot-removed' | 'target-unreadable' {
   if (!isCredentialNotFound(error)) return 'target-unreadable';
-  warn(deps, `Claude slot ${accountId}: its stored login was removed. Log in to Claude Code as this account and run \`qlb claude add --replace ${accountId}\``);
+  warn(deps, `Claude slot ${accountId}: its stored login was removed. Log in to Claude Code as this account and run \`qlb claude add --replace ${accountId}\`; ${CLAUDE_RELOGIN_FALLBACK}`);
   return 'target-slot-removed';
 }
 type SlotRead = { readable: true; credential: string | null } | { readable: false };
@@ -245,7 +245,7 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   if (!input.republish && active !== input.to) {
     const expiredAt = expiredClaudeLogin(targetCredential, deps.now(), () => deps.store.latestClaudeRefreshAt(input.to));
     if (expiredAt !== null) {
-      warn(deps, `Claude slot ${input.to}: its stored login expired ${expiredAt} with no refresh after it; ${CLAUDE_RELOGIN_STEP} ${input.to}`);
+      warn(deps, `Claude slot ${input.to}: its stored login expired ${expiredAt} with no refresh after it; ${claudeReloginStep(input.to)}`);
       return { kind: 'refused', reason: 'target-login-expired' };
     }
   }
@@ -682,11 +682,11 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             if (!outgoingRead.readable) return failed(deps, transactionInput, attempt, from, 'outgoing-backup-failed', undefined, state, 5, undefined, classified.kind);
             const adoption = outgoingAdoption(deps.store, outgoingSlot, outgoingRead.credential, outgoingLive, classified.kind);
             if (adoption === 'unordered') {
-              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Use Claude Code once so it renews its login, logging in again if it asks, then switch again or run \`qlb claude add --replace ${from}\``);
+              warn(deps, `Claude slot ${from}: no recorded lineage orders its Keychain copy against the live login, so neither was changed. Use Claude Code once so it renews its login, logging in again if it asks, then switch again or run \`qlb claude add --replace ${from}\`; ${CLAUDE_RELOGIN_FALLBACK}`);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-lineage-unknown');
             }
             if (adoption === 'unattributed') {
-              warn(deps, `Claude slot ${from}: QLB could not confirm that the live Claude login belongs to this account, so neither was changed. Wait until the Claude profile lookup works, then switch again, or log in to Claude Code as this account and run \`qlb claude add --replace ${from}\``);
+              warn(deps, `Claude slot ${from}: QLB could not confirm that the live Claude login belongs to this account, so neither was changed. Wait until the Claude profile lookup works, then switch again, or log in to Claude Code as this account and run \`qlb claude add --replace ${from}\`; ${CLAUDE_RELOGIN_FALLBACK}`);
               return refusal(deps, transactionInput, attempt, from, 'outgoing-identity-unknown');
             }
             if (adoption === 'adopt') {

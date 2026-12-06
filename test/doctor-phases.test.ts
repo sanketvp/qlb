@@ -100,7 +100,7 @@ function keychain(...entries: Array<[string, string]>): MockKeychain {
 }
 
 describe('claude:login-expiry doctor check', () => {
-  const RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>';
+  const RELOGIN = 'log in to Claude Code as each account and run qlb claude add --replace <id>; if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command';
 
   it('fails a passed stored date, checks only live slots, and never exposes credentials', () => {
     const dbPath = fixture();
@@ -172,7 +172,7 @@ describe('claude:login-expiry doctor check', () => {
       ['expiring', credentialWithRefreshTokenExpiry(NOW + 7 * 24 * 60 * 60 * 1_000)],
     ), NOW), {
       name: 'claude:login-expiry', level: 'FAIL',
-      message: `stored Claude login expired: expired (2025-12-31T23:59:59Z); ${RELOGIN}; stored Claude sign-in date passed but a refresh succeeded after it: refreshed (2025-12-31T22:00:00Z, refreshed 2025-12-31T23:00:00Z); Claude credential removed for slot removed; ${RELOGIN}; stored Claude login expires within 7 days: expiring (2026-01-08T00:00:00Z); ${RELOGIN}`,
+      message: `stored Claude login expired: expired (2025-12-31T23:59:59Z); stored Claude sign-in date passed but a refresh succeeded after it: refreshed (2025-12-31T22:00:00Z, refreshed 2025-12-31T23:00:00Z); Claude credential removed for slot removed; stored Claude login expires within 7 days: expiring (2026-01-08T00:00:00Z); ${RELOGIN}`,
     });
   });
 

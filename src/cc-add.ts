@@ -21,6 +21,14 @@ export interface ClaudeAddResult extends ClaudeAddEffectsResult {
   accountId: string;
 }
 
+/** `--replace` named an account other than the live login's; carries the stash restore-unclaimed would accept for it, if any. */
+export class ClaudeReplaceIdentityMismatch extends Error {
+  constructor(readonly restorableStashId: string | null) {
+    super('replace target belongs to a different identity');
+    this.name = 'ClaudeReplaceIdentityMismatch';
+  }
+}
+
 type ClaudeIdentity = {
   accountId: string;
   email: string | null;
@@ -75,7 +83,7 @@ export async function addClaudeLogin(input: ClaudeAddInput): Promise<ClaudeAddRe
   const existing = matching?.archivedAt == null ? matching : null;
 
   if (input.replace && input.replace !== identity.accountId) {
-    throw new Error('replace target belongs to a different identity');
+    throw new ClaudeReplaceIdentityMismatch(await input.slots.restorableUnclaimedStash(input.replace));
   }
   if (existing && !input.replace) {
     throw new Error(`Claude slot already exists for ${identity.accountId}`);

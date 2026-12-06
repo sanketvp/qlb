@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 
 import { openStoreConnection } from '../store';
 import { check, guardCheck } from './_check';
-import type { HealthCheck } from './claude-slots';
+import { CLAUDE_RELOGIN, type HealthCheck } from './claude-slots';
 import { isLifecycleState } from './lifecycle-phase';
 
 export default check('claude:unpersisted-token');
@@ -80,7 +80,7 @@ export function claudeUnpersistedTokenCheck(
       const slots = [...unresolved].sort();
       return {
         name: 'claude:unpersisted-token', level: 'FAIL',
-        message: `unpersisted Claude token evidence without later recovery: ${slots.join(', ')}${autoLogUnreadable ? '; auto.log unreadable' : ''}; re-login affected slot(s)`,
+        message: `unpersisted Claude token evidence without later recovery: ${slots.join(', ')}${autoLogUnreadable ? '; auto.log unreadable' : ''}; re-login affected slot(s): ${CLAUDE_RELOGIN}`,
       };
     } finally {
       db.close();

@@ -10,7 +10,7 @@ import {
 } from './auto/anthropic';
 import { injectionDetail, type BreakerRowsInjection, type UsageInjection } from './fault-injection';
 import { claudePaths } from './cc-paths';
-import { CLAUDE_RELOGIN_STEP } from './claude-login-expiry';
+import { claudeReloginStep } from './claude-login-expiry';
 import { claudeSwitchJournalPath } from './cc-switch-journal';
 import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
@@ -112,7 +112,7 @@ function redactedLog(log: (line: string) => void, line: string): void {
 
 function decisionText(result: AnthropicTickResult): string {
   const expired = result.loginExpired?.length
-    ? `; login expired: ${result.loginExpired.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ')}; ${CLAUDE_RELOGIN_STEP} <id>`
+    ? `; login expired: ${result.loginExpired.map((item) => `${item.accountId} (${item.expiresAt})`).join(', ')}; ${claudeReloginStep('<id>')}`
     : '';
   return `${tickDecisionText(result)}${expired}`;
 }

@@ -21,6 +21,7 @@ import {
 } from './anthropic-oauth';
 import { CLAUDE_LOCKED_POST_TIMEOUT_MS, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, withClaudeConsumeLock, withClaudeSwitchLock, type HeldClaudeSwitchLock } from './cc-locks';
 import { CLAUDE_SLOT_WRITES, ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ClaudeSpendStart, type ReadClaudeSlot } from './cc-slots';
+import { CLAUDE_RELOGIN_FALLBACK } from './claude-login-expiry';
 import { isCredentialNotFound } from './credential-backends';
 
 export interface RefreshHttpResponse {
@@ -115,7 +116,7 @@ async function strikeIfDead(deps: ConsumeGateDeps, accountId: string, result: Co
     await switchLock((held) => strikeRejectedLineage(fencedSlots(deps.slots, held), accountId, strike,
       async () => (await deps.slots.readSlot(accountId, { fresh: true })).credential));
   } catch {
-    warnSafely(deps, `Claude slot ${accountId} could not be marked dead; log in to that account again and run qlb claude add --replace ${accountId}`);
+    warnSafely(deps, `Claude slot ${accountId} could not be marked dead; log in to that account again and run qlb claude add --replace ${accountId}; ${CLAUDE_RELOGIN_FALLBACK}`);
   }
   return result;
 }

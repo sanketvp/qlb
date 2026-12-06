@@ -1,4 +1,5 @@
 import { openStoreConnection } from '../store';
+import { CLAUDE_RELOGIN_FALLBACK } from '../claude-login-expiry';
 import { check, guardCheck } from './_check';
 import type { HealthCheck } from './claude-slots';
 import { isLifecycleState } from './lifecycle-phase';
@@ -43,7 +44,7 @@ export function outgoingRefusalCheck(
 }
 
 export function replaceCommands(accounts: string[]): string {
-  return accounts.map((id) => `qlb claude add --replace ${id}`).join('; ');
+  return `${accounts.map((id) => `qlb claude add --replace ${id}`).join('; ')}; ${CLAUDE_RELOGIN_FALLBACK}`;
 }
 
 export function claudeOutgoingLineageCheck(dbPath: string, phase: string): HealthCheck {

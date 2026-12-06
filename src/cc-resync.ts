@@ -54,6 +54,7 @@ import { externalLoginCheck, isSuccessor, lineageOrder, recordTransition, type H
 import { listReloginEvents, recordRelogin } from './relogin';
 import { reloginDetailValue } from './relogin-fields';
 import type { Store } from './store';
+import { CLAUDE_RELOGIN_FALLBACK } from './claude-login-expiry';
 
 export type ActiveFetchSentinel =
   | 'token-expired'
@@ -614,7 +615,7 @@ export async function refreshActiveLogin(
       }
       const deferred = (reason: Extract<RefreshInputDecision, { kind: 'defer' }>['reason']): RefreshOutcome => {
         if (reason === 'live-unattributed-newer' && deps.verdicts.warnOnce(input.accountId, input.email, reason)) {
-          warn(deps, `Claude refresh for account ${input.accountId} deferred: nothing QLB has recorded orders the live login after the slot, so QLB sends neither and changes neither. Use Claude Code once so it renews its login, logging in again if it asks; or log in to Claude Code again and run \`qlb claude add --replace ${input.accountId}\``);
+          warn(deps, `Claude refresh for account ${input.accountId} deferred: nothing QLB has recorded orders the live login after the slot, so QLB sends neither and changes neither. Use Claude Code once so it renews its login, logging in again if it asks; or log in to Claude Code again and run \`qlb claude add --replace ${input.accountId}\`; ${CLAUDE_RELOGIN_FALLBACK}`);
         }
         return finish({ outcome: 'deferred', deferReason: reason });
       };
