@@ -601,20 +601,16 @@ def intercepted(argv: list[str]) -> int:
     cleanup_rc = 1
     try:
         try:
-            result = subprocess.run(
-                [mutex, lock, "--", sys.executable, script, "--qlb-critical-section"],
-                env=env,
-                check=False,
-            )
+            setup_rc = run_helper([mutex, lock, "--", sys.executable, script, "--qlb-critical-section"], env)
         except OSError as err:
             sys.stderr.write(f"qlb wrapper: mutex failed: {err}\n")
             return 1
-        if result.returncode == 0:
+        if setup_rc == 0:
             code = run_native()
         elif received:
             code = 128 + received[-1]
         else:
-            code = result.returncode if result.returncode > 0 else 1
+            code = setup_rc if setup_rc > 0 else 1
     finally:
         # Always run once the critical section was attempted: releases this
         # wrapper's lease (and the proxy if last) on every exit path.
@@ -625,11 +621,7 @@ def intercepted(argv: list[str]) -> int:
         shut_env["QLB_PROXY_INFO_PATH"] = info_path
         shut_env["QLB_PROXY_PORT"] = str(port)
         try:
-            cleanup_rc = subprocess.run(
-                [mutex, lock, "--", sys.executable, script, "--qlb-final-shutdown"],
-                env=shut_env,
-                check=False,
-            ).returncode
+            cleanup_rc = run_helper([mutex, lock, "--", sys.executable, script, "--qlb-final-shutdown"], shut_env)
         except OSError as err:
             sys.stderr.write(f"qlb wrapper: final mutex failed: {err}\n")
     if cleanup_rc != 0:
@@ -644,6 +636,19 @@ def intercepted(argv: list[str]) -> int:
 
 
 GROUP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+
+
+def run_helper(argv: list[str], env: dict[str, str]) -> int:
+    # The helper inherits the blocked mask through fork and exec, so a group
+    # signal that lands while its interpreter starts stays pending until
+    # qlb-proxy-mutex ignores it. This process unblocks right after the spawn,
+    # so its own handler still records the signal.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, GROUP_SIGNALS)
+    try:
+        helper = subprocess.Popen(argv, env=env)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    return helper.wait()
 
 
 def ignore_terminal_signals() -> None:
