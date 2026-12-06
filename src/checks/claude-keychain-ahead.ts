@@ -45,6 +45,10 @@ export function claudeKeychainAheadCheck(dbPath: string, keychain: Pick<Keychain
           if (!isCredentialNotFound(error)) unreadable.push(slot.accountId);
           continue;
         }
+        if (item === '') {
+          unreadable.push(slot.accountId);
+          continue;
+        }
         const spend = claudeKeychainAhead(lineage, slot, item, (key) => config.get(key) as ConfigRow);
         if (spend !== null) ahead.push({ accountId: slot.accountId, spend });
       }
