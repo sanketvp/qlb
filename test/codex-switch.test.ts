@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
 
-import { attributeForPhase, checkCodexSwitchPreconditions, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
+import { attributeForPhase, checkCodexSwitchPreconditions, codexAuthFileIdentity, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
 import { type CodexSwitchJournal, codexSwitchJournalOwnerLockPath, codexSwitchJournalPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/codex-consume';
@@ -25,6 +25,9 @@ import { assertAdmitted, beginCutover, type LifecycleOperation } from '../src/li
 import { openStore, type Store } from '../src/store';
 import { withL13Transaction } from '../src/codex-l13-store';
 import { decideL13Receipt, type L13Attempt, type L13Evidence, type L13SwitchRow } from '../src/codex-l13';
+
+/** SAN-340: the auth.json identity an ok row records for its watch, for a harness whose live file is <root>/auth.json. */
+const watchedOf = (h: { root: string }): string | null => codexAuthFileIdentity(join(h.root, 'auth.json'));
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'qlb-codex-switch-'));
@@ -2751,11 +2754,13 @@ describe('reconcileCodexRecovery — C6-20', () => {
   };
   const refused = (reason: string) => ({ code: 3, posts: 0, writes: 0, errors: [recoveryMessage(reason)] });
   /** CX3: an ok row records the grant that landed (by default the journaled one); every other row records null. */
+  /** CX3: an ok row records the grant that landed and (SAN-340) the auth.json its watch judges. */
   const viaJournal = (j: CodexSwitchJournal, outcome: string, detail: string | null, publishedAt: number | null = j.publishedAt,
-    landed: string | null = outcome === 'ok' ? j.target.fingerprint : null) => ({
+    landed: string | null = outcome === 'ok' ? j.target.fingerprint : null, watchedAuth: string | null = null) => ({
     from_account: j.from, to_account: j.to, trigger: j.trigger, outcome, detail, published_at: publishedAt,
     steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: landed,
-      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}) }),
+      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}),
+      ...(watchedAuth === null ? {} : { watchedAuth }), lifecycle: 'none' }),
   });
 
   it('kill before the rename ⇒ recovery records failed not-published and holderSets open no era for B', async () => {
@@ -2786,7 +2791,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       install(h, j);
       assert.deepEqual(await h.recover(), { state: 'clear' });
       assert.equal(switchRows(h.db).length, 1);
-      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null));
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, j.watchedAuth ?? null));
       assert.deepEqual(activeLogin(h), { account_id: 'b:account', set_by: 'journal' });
       assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM codex_watch WHERE outgoing = 'a:account' AND target = 'b:account'"), 1);
       assert.equal(onDisk(h).state, 'absent');
@@ -2859,7 +2864,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
         assert.deepEqual(await h.recover(), { state: 'clear' }, crash);
         assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM lineage_log WHERE cause = 'adopt' AND account_id = 'b:account'"), 1, crash);
         // CX3: the row names B′, the grant that landed, and marks it an adopted rewrite.
-        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime)), crash);
+        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime), j.watchedAuth ?? null), crash);
         assert.deepEqual(slotFps(h, 'b:account'), { db: codexFingerprint(bPrime), keychain: codexFingerprint(bPrime) }, crash);
         assert.equal((activeLogin(h) as { account_id: string }).account_id, 'b:account', crash);
         assert.equal(onDisk(h).state, 'absent', crash);
@@ -3204,7 +3209,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       writeFileSync(h.authPath, JSON.stringify(h.b));
       assert.deepEqual(await Promise.all([h.recover(), h.recover()]), [{ state: 'clear' }, { state: 'clear' }]);
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, ...(j.watchedAuth ? { watchedAuth: j.watchedAuth } : {}), lifecycle: 'none' }) }]);
       assert.equal(onDisk(h).state, 'absent');
     } finally { close(h); }
   });
@@ -3221,7 +3226,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       finishCodexSwitchAttempt(successor.attemptId);
       assert.deepEqual(result, { state: 'clear' });
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, ...(j.watchedAuth ? { watchedAuth: j.watchedAuth } : {}), lifecycle: 'none' }) }]);
       assert.deepEqual(onDisk(h), { state: 'ok', journal: successor });
     } finally { close(h); }
   });
@@ -3360,7 +3365,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       assert.deepEqual(await h.recover(), { state: 'clear' });
       // Both were resolved by the one call: the journal as ok, then the fence (live = B's head ⇒ ok).
       assert.deepEqual(switchRows(h.db).slice(-2).map(({ outcome, steps_json }) => ({ outcome, steps_json })), [
-        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint }) },
+        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, ...(j.watchedAuth ? { watchedAuth: j.watchedAuth } : {}), lifecycle: 'none' }) },
         { outcome: 'ok', steps_json: JSON.stringify({ attempt: fence.attempt, via: 'fence' }) }]);
       assert.equal(onDisk(h).state, 'absent');
       assert.equal(h.store.hasConfig('codex.recoveryFence'), false);
@@ -3772,7 +3777,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       codexWrites(h, h.b);
       assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
       assert.deepEqual(await h.recover(), { state: 'clear' });
-      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null));
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, j.watchedAuth ?? null));
       assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
     } finally { close(h); }
   });
@@ -4368,24 +4373,24 @@ describe('Codex watch tick — C6-21', () => {
     }
   });
 
-  it('a later publishing row whose steps_json is not JSON supersedes the watch instead of failing the tick', async () => {
+  it('a later commit whose steps_json is not JSON supersedes the watch instead of failing the tick', async () => {
     const h = switchHarness();
     try {
       const watch = await committedWatch(h);
       h.store.recordSwitch({ ts: watch.publishedAt + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-        outcome: 'ok', stepsJson: 'not json', publishedAt: watch.publishedAt + 1 });
+        outcome: 'ok', stepsJson: 'not json', publishedAt: watch.publishedAt + 1, committedAt: watch.publishedAt + 1 });
       assert.equal((h.db.prepare('SELECT steps_json FROM switch_log ORDER BY id DESC LIMIT 1').get() as { steps_json: string }).steps_json, 'not json');
       assert.deepEqual(await tick(h, watch, 30_000), { state: 'stopped', reason: 'superseded' });
     } finally { close(h); }
   });
 
-  it('a later publishing row whose steps_json is JSON but not an object supersedes the watch instead of failing the tick (C6-21 r2)', async () => {
+  it('a later commit whose steps_json is JSON but not an object supersedes the watch instead of failing the tick (C6-21 r2)', async () => {
     for (const stepsJson of ['null', '1', '"text"', '[]']) {
       const h = switchHarness();
       try {
         const watch = await committedWatch(h);
         h.store.recordSwitch({ ts: watch.publishedAt + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-          outcome: 'ok', stepsJson, publishedAt: watch.publishedAt + 1 });
+          outcome: 'ok', stepsJson, publishedAt: watch.publishedAt + 1, committedAt: watch.publishedAt + 1 });
         assert.deepEqual(await tick(h, watch, 30_000), { state: 'stopped', reason: 'superseded' }, stepsJson);
       } finally { close(h); }
     }
@@ -4595,7 +4600,7 @@ describe('Codex watch tick — C6-21', () => {
               clock += ms;
               if (terminal === 'superseded' && clock === 1_700_000_001_000) {
                 h.store.recordSwitch({ ts: clock, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-                  outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock });
+                  outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock, committedAt: clock });
               }
             },
           });
@@ -4694,7 +4699,7 @@ describe('Codex watch tick — C6-21', () => {
           clock += ms;
           if (clock === 1_700_000_001_000) {
             h.store.recordSwitch({ ts: clock, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-              outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock });
+              outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock, committedAt: clock });
           }
         } });
         assert.equal(result.outcome, 'ok');
@@ -4856,7 +4861,8 @@ describe('Codex watch tick — C6-21', () => {
         const row = h.db.prepare('SELECT published_at FROM switch_log ORDER BY id DESC LIMIT 1').get() as { published_at: number };
         const due = (h.db.prepare('SELECT next_at FROM codex_watch').get() as { next_at: number }).next_at;
         h.store.recordSwitch({ ts: row.published_at + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-          outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: row.published_at + 1 });
+          outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: row.published_at + 1,
+          committedAt: row.published_at + 1 });
         const before = switchRows(h.db);
         await runDueCodexWatches(h.deps({ authPath: h.authPath, dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'), keychain: h.keychain,
           slots: h.slots as never, list: async () => [], readLive: () => readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }),
@@ -5255,7 +5261,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.equal(liveFp(h), fp);
       assert.equal(h.slots.readSlot('b:account').fingerprint, fp);
       // The row holds the fingerprint and nothing else new: no token.
-      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, watchedAuth: watchedOf(h), lifecycle: 'none' }]);
     } finally { close(h); }
   });
 
@@ -5292,7 +5298,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.deepEqual({ live: liveFp(h), db: h.store.getCodexSlot('b:account')?.fingerprint, keychain: h.slots.readSlot('b:account').fingerprint },
         { live: fp, db: fp, keychain: fp });
       assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp, adoptedExternal: true }]);
-      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true, watchedAuth: watchedOf(h), lifecycle: 'none' }]);
     } finally { close(h); }
   });
 

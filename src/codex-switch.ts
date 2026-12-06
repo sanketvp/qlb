@@ -1,5 +1,5 @@
-import { statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, isMalformedCodexSlot, writeCodexAuthAtomic, type CodexAuthDocument, type CodexAuthStableWithStatResult, type CodexIdentity } from './codex-auth';
 import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
@@ -76,7 +76,7 @@ export interface CodexSwitchDeps {
   store: Pick<Store, 'getCodexActiveLogin' | 'getCodexSlot' | 'getConfig' | 'hasConfig' | 'recordSwitch'
     | 'recordCodexObservation' | 'setActiveLogin' | 'commitCodexSwitch' | 'findCommittedSwitchByAttempt'
     | 'setRecoveryFence' | 'clearRecoveryFence' | 'commitFenceResolution'
-    | 'codexPublishingRowsAfter' | 'codexWatchSupersededByCommit' | 'commitCodexWatchRevert' | 'commitCodexWatchStop'
+    | 'codexWatchPublicationsAfter' | 'codexWatchSupersededByCommit' | 'codexWatchedAuthFile' | 'commitCodexWatchRevert' | 'commitCodexWatchStop'
     | 'listDueCodexWatches' | 'advanceCodexWatch' | 'endCodexWatch' | 'hasCodexWatch' | 'findCodexWatchCompletion'
     | 'readCodexWatchDurableResult'> & CodexStopContext['store'] & CodexAttributionStore;
   readLive: () => Promise<CodexAuthStableWithStatResult>;
@@ -1273,6 +1273,8 @@ export async function reconcileCodexRecoveryLocked(
       trigger: journal.trigger, outcome, attempt: journal.attemptId, via: 'journal', openSessionsJson: openSessionsJson(deps, journal.openSessions),
       publishedAt: detail === 'not-published' ? null : journal.publishedAt,
       published: outcome === 'ok' ? landedTarget(slots, journal, live) : null, committedAt: deps.now(), detail,
+      // The file the switch published, from its journal; a recovering process in another home never substitutes its own.
+      watchedAuth: journal.watchedAuth ?? null,
       outgoing: journal.from, target: journal.to,
       observation: live ? { identity: liveIdentity, lineageFp: codexFingerprint(live) } : { identity: null, lineageFp: null },
       decision: { leftHeadroom: journal.decision?.leftHeadroom ?? null, leftRecoveryAt: journal.decision?.leftRecoveryAtMs ?? null,
@@ -1415,6 +1417,8 @@ export interface CodexWatch {
 
 export type CodexWatchTickResult =
   | { state: 'quiet' }
+  /** This process's auth.json is not the one the switch published, or that file is unknown: nothing was judged and the row stays. */
+  | { state: 'other-auth-file' }
   /** A recovery fence is set: the watch keeps its row until the fence resolves or the watch goes overdue. */
   | { state: 'fenced' }
   | { state: 'reverted' }
@@ -1438,6 +1442,23 @@ function endUnobservedOverdueWatch(deps: CodexSwitchDeps, watch: CodexWatch, ass
   return { state: 'inconclusive' };
 }
 
+/**
+ * Which file a publication to `authPath` writes: the final path resolved as the publisher resolves it (a final-path
+ * symlink is followed), named by its directory's device and inode and the file's real path. Null when it cannot be
+ * resolved, which no watch accepts.
+ */
+export function codexAuthFileIdentity(authPath: string | undefined): string | null {
+  if (!authPath) return null;
+  try {
+    const target = publishTarget(authPath);
+    const directory = dirname(target);
+    const stat = statSync(directory, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${join(realpathSync(directory), basename(target))}`;
+  } catch {
+    return null;
+  }
+}
+
 /** One locked, phase-safe observation of a committed switch's live Codex file. */
 export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): Promise<CodexWatchTickResult> {
   const startedAtOrAfterUntil = deps.now() >= watch.until;
@@ -1449,23 +1470,19 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
   const keychain = deps.keychain;
   const list = deps.list;
   /**
-   * The generation guard (§3) with this watch's own fence resolution told apart: the row
-   * commitFenceResolution writes for this switch carries its attempt and via 'fence'
-   * (attempts are unique per switch). Latest row wins; an unparseable row supersedes.
+   * The generation guard (§3), read as the overdue ending reads it: this watch's own fence resolution reports its
+   * effect; a later ok switch away from the target in its lifecycle supersedes it; any other later publication may
+   * be QLB's own write to the live file, so the watch ends inconclusive and attributes nothing.
    */
   const settledByRows = (): CodexWatchTickResult | undefined => {
-    const latest = deps.store.codexPublishingRowsAfter(watch.switchId).at(-1);
-    if (!latest) return undefined;
-    let steps: { attempt?: unknown; via?: unknown } | null = {};
-    try { steps = latest.stepsJson ? JSON.parse(latest.stepsJson) as typeof steps : {}; } catch { /* not a fence resolution */ }
-    // Valid JSON that is not an object is no fence resolution either.
-    if (typeof steps !== 'object' || steps === null || steps.via !== 'fence' || steps.attempt !== watch.attempt) {
-      return { state: 'stopped', reason: 'superseded' };
-    }
-    if (latest.outcome === 'reverted-by-codex') return { state: 'reverted' };
+    const publications = deps.store.codexWatchPublicationsAfter(watch.switchId, watch.attempt);
+    const own = publications.ownFence;
+    if (own?.outcome === 'reverted-by-codex') return { state: 'reverted' };
+    if (own && own.outcome !== 'ok') return { state: 'stopped', reason: own.detail ?? own.outcome };
     // An ok resolution before until leaves the watch open: keep observing the live file.
-    if (latest.outcome === 'ok') return deps.store.hasCodexWatch(watch.switchId) ? undefined : { state: 'quiet' };
-    return { state: 'stopped', reason: latest.detail ?? latest.outcome };
+    if (own && !deps.store.hasCodexWatch(watch.switchId)) return { state: 'quiet' };
+    if (deps.store.codexWatchSupersededByCommit(watch.switchId, watch.target)) return { state: 'stopped', reason: 'superseded' };
+    return publications.other ? { state: 'inconclusive' } : undefined;
   };
   const observe = async (assertHeld: () => void): Promise<CodexWatchTickResult> => {
     await deps.hooks?.afterWatchLock?.();
@@ -1483,11 +1500,17 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
       return { state: 'stopped', reason: ownFence ? 'unresolved' : 'fenced' };
     }
     // A fence this recovery resolved already wrote its effect row: report it, never attribute again.
-    // A later switch's orphaned journal it committed supersedes the watch.
+    // A later switch's orphaned journal it committed supersedes the watch or ends it inconclusive.
     const after = settledByRows();
     if (after) return after;
     // A caller that loaded the same watch already consumed it (its stop row is unpublished, so the rows miss it).
     if (!deps.store.hasCodexWatch(watch.switchId)) return { state: 'stopped', reason: 'superseded' };
+    // A watch judges only the auth.json its switch published. Another CODEX_HOME's file, or an unknown one, is no
+    // evidence: nothing is written, and the row waits for a run in its own home or ends inconclusive once overdue.
+    const watchedAuth = deps.store.codexWatchedAuthFile(watch.switchId);
+    if (watchedAuth === null || watchedAuth !== codexAuthFileIdentity(deps.authPath)) {
+      return overdue ? { state: 'inconclusive' } : { state: 'other-auth-file' };
+    }
     const observed = await deps.readLive();
     if (observed.status === 'missing') return { state: 'stopped', reason: 'logged-out' };
     if (observed.status === 'unstable' || observed.status === 'unreadable') {
@@ -1613,6 +1636,7 @@ export function codexWatchVerdict(tick: CodexWatchTickResult, observedAtOrAfterU
       return observedAtOrAfterUntil ? 'confirmed' : null;
     case 'fenced':
     case 'unresolved':
+    case 'other-auth-file':
       return null;
     case 'reverted':
       return 'reverted';
@@ -1859,6 +1883,9 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
               target: { identity: codexIdentityParts(targetIdentity), fingerprint: codexFingerprint(target.document) }, adoptingTarget: [], trigger: input.trigger,
               decision, openSessions: sessions, outgoing: { sha256: outgoing.sha256, inode: outgoing.inode }, publishedAt,
               owner: { ...owner, state: 'active' } };
+            // The file this publication writes, recorded before it is written, so its watch is bound to it whoever commits.
+            const watchedAuth = codexAuthFileIdentity(deps.authPath);
+            if (watchedAuth !== null) journal.watchedAuth = watchedAuth;
             if (!journal.from) throw new Error('Codex switch outgoing identity is required');
             recordedFrom = journal.from;
             writeCodexSwitchJournal(journal, options); journalExists = true;
@@ -1958,6 +1985,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                   // I11: a not-landed row is the Q1 marker, so it never carries a publish time.
                   publishedAt: detail === 'not-published' ? null : publishedAt,
                   published: outcome === 'ok' ? landedTarget(deps.slots!, journal, liveDocument) : null, committedAt: now, detail,
+                  watchedAuth: journal.watchedAuth ?? null,
                   outgoing: journal.from, target: input.target,
                   // The observation describes the document actually read: a not-landed
                   // row keeps C6-18's outgoing observation, and a wiped read is null/null

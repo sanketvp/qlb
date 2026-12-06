@@ -21,6 +21,8 @@ export interface CodexSwitchJournal {
   publishedAt: number;
   owner: { pid: number; lstart: string; state: 'active' | 'released' };
   unresolved?: { reason: string; involvedAccounts: string[] | '*'; since: number };
+  /** The auth.json this publication writes (`codexAuthFileIdentity`); absent on journals written before it existed. */
+  watchedAuth?: string;
 }
 
 export type CodexSwitchJournalRead = SwitchJournalRead<CodexSwitchJournal>;
@@ -83,7 +85,9 @@ function parseCodexSwitchJournal(value: unknown): CodexSwitchJournal | null {
     openSessions: value.openSessions.map(({ pid, lstart, host }) => ({ pid, lstart, host })),
     outgoing: { sha256: value.outgoing.sha256, inode: value.outgoing.inode as number }, publishedAt: value.publishedAt,
     owner: { pid: value.owner.pid as number, lstart: value.owner.lstart, state: value.owner.state },
-    ...(unresolved === undefined ? {} : { unresolved }) };
+    ...(unresolved === undefined ? {} : { unresolved }),
+    // A missing or malformed identity binds the watch to no file, which fails closed.
+    ...(nonEmptyString(value.watchedAuth) ? { watchedAuth: value.watchedAuth } : {}) };
 }
 
 const store = switchJournalStore<'openai-codex', CodexSwitchJournal, CodexSwitchJournalOptions>({
