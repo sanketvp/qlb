@@ -23,14 +23,12 @@ import {
   retirementJournalPath, transition,
 } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
-import { recordRelogin } from '../src/relogin';
 import { raiseRowFloorInConnection } from '../src/row-floor';
 import { openStore, type Store } from '../src/store';
-import { FAIL_STEP_8_STEPS } from '../test-support/drill-facts';
+import { byTable, storedRows, writeModelRow, type ModelRow, type RowKind } from '../test-support/cutover-window-rows';
 import { freshDrillReadings, seedDrillFailoverReady } from '../test-support/drill-failover';
 
 type Json = Record<string, any>;
-type RowKind = 'usage-5xx' | 'fail-step-8' | 'breaker-rows' | 'auto' | 'bad' | 'relogin' | 'health';
 type ModelEvent =
   | { e: 'advance'; ms: number }
   | { e: 'write'; kind: RowKind; n: number; captured: number }
@@ -50,7 +48,6 @@ type Out = {
   missing: string[]; aborted: boolean | null;
 };
 type RowIds = { switchLog: number; healthLog: number; reloginEvents: number };
-type ModelRow = { table: 'switch_log' | 'health_log' | 'relogin_events'; id: number; ts: number };
 type Attempt = { generation: number | null; beganAt: number | null; endedAt: number; outcome: string; factsPresent: string[] };
 type Capture = { kind: RowKind; captured: number };
 type Final = {
@@ -283,23 +280,7 @@ class Replay {
   }
 
   write(kind: RowKind, captured: number): void {
-    if (kind === 'health') {
-      appendHealthLog(this.dbPath, { ts: captured, phase: 'cutover', overall: 'PASS', failing: [], deadSlots: [] });
-      return;
-    }
-    inStore(this.dbPath, (store) => {
-      if (kind === 'relogin') {
-        recordRelogin(store, { ts: captured, provider: 'anthropic', accountId: 'claude-a', kind: 'external-login' });
-        return;
-      }
-      const base = { ts: captured, provider: 'anthropic', toAccount: 'next' };
-      if (kind === 'auto') store.recordSwitch({ ...base, fromAccount: 'active', trigger: 'proactive', outcome: 'ok', injected: false });
-      else if (kind === 'bad') store.recordSwitch({ ...base, fromAccount: 'active', trigger: 'manual', outcome: 'rolled-back', injected: false });
-      else if (kind === 'usage-5xx') store.recordSwitch({ ...base, trigger: 'failover', outcome: 'ok', injected: true, detail: 'fault-injection:usage-5xx' });
-      else if (kind === 'fail-step-8') {
-        store.recordSwitch({ ...base, trigger: 'manual', outcome: 'rolled-back', injected: true, detail: 'fault-injection:fail-step-8', error: 'injected', stepsJson: JSON.stringify(FAIL_STEP_8_STEPS) });
-      } else store.recordSwitch({ ...base, trigger: 'failover', outcome: 'refused', injected: true, detail: 'fault-injection:breaker-rows', error: 'breaker' });
-    });
+    writeModelRow(this.dbPath, kind, captured);
   }
 
   async start(kind: string, run: (out: string[], err: string[], reached: () => void, gate: Promise<void>) => Promise<number>, hold: boolean): Promise<Running> {
@@ -523,16 +504,6 @@ class Replay {
       };
     } finally { store.close(); }
   }
-}
-
-function storedRows(dbPath: string): ModelRow[] {
-  return readOnly(dbPath, (db) => (['switch_log', 'health_log', 'relogin_events'] as const).flatMap((table) =>
-    (db.prepare(`SELECT id, ts FROM ${table} ORDER BY id`).all() as Array<{ id: number; ts: number }>).map(({ id, ts }) => ({ table, id, ts }))));
-}
-
-function byTable(rows: ModelRow[]): ModelRow[] {
-  const order = ['switch_log', 'health_log', 'relogin_events'];
-  return [...rows].sort((a, b) => order.indexOf(a.table) - order.indexOf(b.table) || a.id - b.id);
 }
 
 function lastJson(out: string[]): Json | null {
