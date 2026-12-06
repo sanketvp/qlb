@@ -25,6 +25,7 @@ fi
 tmp_fixture="$(mktemp)"
 test_home="$(mktemp -d)"
 trap 'rm -f "$tmp_fixture"; rm -rf "$test_home"' EXIT
+drifted=()
 
 for model in "${models[@]}"; do
   proofs="$root/proofs/$model"
@@ -42,11 +43,16 @@ for model in "${models[@]}"; do
     fi
     lake exe gen "$tmp_fixture"
   )
-  cmp -s "$tmp_fixture" "$fixture" || {
-    echo "Committed $model fixture differs from the Lean generator output" >&2
-    exit 1
-  }
+  if ! cmp -s "$tmp_fixture" "$fixture"; then
+    echo "FIXTURE DRIFT: test/fixtures/$model-model-cases.json differs from the output of lake exe gen in proofs/$model" >&2
+    { diff "$fixture" "$tmp_fixture" || true; } | head -n 20 | cut -c 1-200 >&2 || true
+    drifted+=("test/fixtures/$model-model-cases.json")
+  fi
 done
+if [ "${#drifted[@]}" -gt 0 ]; then
+  echo "Regenerate and commit: ${drifted[*]}" >&2
+  exit 1
+fi
 
 cd "$root"
 npm run build
