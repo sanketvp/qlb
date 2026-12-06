@@ -1636,7 +1636,6 @@ describe('Codex target freshen — C6-12b', () => {
 
 describe('Codex target freshen admission — CX19', () => {
   const at = 1_700_000_000_000;
-  /** B within ten minutes of expiry, so the switch's freshen spends B's grant; counts the POSTs it sends. */
   const nearExpiryTarget = (h: ReturnType<typeof switchHarness>) => {
     const soon = { ...h.b, tokens: { ...h.b.tokens, access_token: freshenJwt({ exp: Math.floor((at + 6 * 60_000) / 1_000) }) } };
     h.keychain.setSync(qlbKeychainService('openai-codex', 'b:account'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(soon));
@@ -1646,7 +1645,6 @@ describe('Codex target freshen admission — CX19', () => {
       posts += 1;
       return { status: 200, body: JSON.stringify({ refresh_token: `cx19-post-${posts}`, access_token: freshenJwt({ exp: Math.floor((at + 60 * 60_000) / 1_000) }) }) };
     };
-    // Consume records the new head in its own transaction; the slot write is the Keychain's alone.
     const slots = { ...h.slots, writeSlot: (id: string, document: CodexAuthDocument) => {
       h.keychain.setSync(qlbKeychainService('openai-codex', id), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(document));
     } } as never;
@@ -1656,7 +1654,6 @@ describe('Codex target freshen admission — CX19', () => {
     h.store.appendCodexStageEvent({ kind: 'stage-close', now, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 2, detail: { frozenStatus: 'not-yet' } });
   };
   const liveAccount = (h: ReturnType<typeof switchHarness>) => codexIdentity(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument);
-  /** An automatic switch whose pre-freshen check passes; Stage 2 closes before its freshen takes the locks. */
   const autoSwitchClosedBeforeFreshen = async (h: ReturnType<typeof switchHarness>) => {
     openStage2(h.store);
     h.store.setConfig('codex.l13VerifiedAt', String(at - 2_000));
@@ -1689,7 +1686,6 @@ describe('Codex target freshen admission — CX19', () => {
   it('a manual switch\'s freshen ignores stage state', async () => {
     const h = switchHarness();
     try {
-      // Automatic switching is off: Stage 2 ran and closed not-yet.
       openStage2(h.store);
       closeStage2(h, at - 500);
       const target = nearExpiryTarget(h);
@@ -4914,7 +4910,6 @@ describe('Codex watch tick — C6-21', () => {
       assert.deepEqual(await tick(h, watch, 30_000, { admitted, readLive }), { state: 'stopped', reason: 'not-admitted' });
       assert.deepEqual(seen, ['manual', 'auto']);
       assert.deepEqual({ rows: rows(h), reads }, before, 'stopped before any read, with no switch_log row');
-      // The tick ends its own watch, under its lock (CX19).
       assert.equal(watchRows(h), 0);
       assert.equal(h.store.listCodexWatchVerdicts().find((row) => row.switchId === watch.switchId)?.verdict, 'not-admitted');
     } finally { close(h); }

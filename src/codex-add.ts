@@ -24,7 +24,6 @@ const PROVIDER = 'openai-codex';
  */
 export const CODEX_FILE_CREDENTIAL_STORE_CONFIG = 'cli_auth_credentials_store = "file"\n';
 
-/** Longer than a freshen's POST can hold the switch lock, so a finished interactive login is not dropped. */
 export const CODEX_ADD_SWITCH_LOCK_WAIT_MS = 2 * CODEX_REFRESH_DEADLINE_MS;
 
 export class CodexAddError extends Error {
@@ -68,7 +67,6 @@ export interface CodexAddDeps {
   installCleanup: (cleanup: () => Promise<void>) => () => void;
   /** Test seam for the short SQLite transaction. */
   withDb: <T>(store: SqlStore, fn: (db: DatabaseSync) => T) => T;
-  /** Holds the Codex switch lock, outside the auth lock, around the slot/Keychain read-decide-write. */
   withSwitchLock: <T>(fn: (assertHeld: () => void) => Promise<T> | T) => Promise<T>;
   /** Holds the Codex auth lock around the slot/Keychain read-decide-write. */
   withAuthLock: <T>(options: CodexAuthLockOptions, fn: (held: HeldCodexAuthLock) => Promise<T> | T) => Promise<T>;
@@ -329,11 +327,6 @@ export async function addCodexAccount(input: CodexAddInput, deps: CodexAddDeps):
       throw new CodexAddError('native Codex auth.json changed during isolated login', 3);
     }
     if (cleaning) throw new CodexAddError('codex login interrupted');
-    // The isolated login deliberately runs outside these non-reentrant locks.
-    // Once its native-file checks pass, lock order is Codex switch → auth →
-    // SQLite / Keychain: auth so replacement cannot race import-active's
-    // re-validation, and switch (CX19) so the identity-replaced row, a stop,
-    // never lands between a switch's or freshen's admission check and its commit.
     return deps.withSwitchLock((assertSwitchHeld) => deps.withAuthLock({ home: input.home, env: deps.env }, (held) =>
       persist(doc, input, deps, () => { assertSwitchHeld(); held.assertNotCompromised(); }),
     ));

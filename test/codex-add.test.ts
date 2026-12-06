@@ -265,12 +265,10 @@ describe('codex add', () => {
     try {
       writeFileSync(nativeAuthPath, '{}', { mode: 0o600 });
       await addCodexAccount({ home, nativeAuthPath }, depsFor(document('switch-lock-original')));
-      // A target freshen holds consume → switch for its whole POST (not the auth lock).
       let entered!: () => void;
       const holding = new Promise<void>((resolve) => { entered = resolve; });
       const freshen = withCodexConsumeThenSwitchLocks(store.dbPath, slotId, async () => { entered(); await posting; });
       await holding;
-      // The lock wait is timed on performance.now: advance it past a POST at its deadline while the freshen still holds the lock.
       const realNow = performance.now.bind(performance);
       let elapsed = 0;
       t.mock.method(performance, 'now', () => realNow() + elapsed);
@@ -280,7 +278,6 @@ describe('codex add', () => {
       const waitingForSwitchLock = new Promise<void>((resolve) => { waiting = resolve; });
       replaceDeps.withSwitchLock = (fn) => { const wait = productionSwitchLock(fn); waiting(); return wait; };
       const replacing = addCodexAccount({ home, nativeAuthPath, replace: slotId }, replaceDeps);
-      // The wait's start is read when it begins, so the clock moves only once the add is waiting.
       await waitingForSwitchLock;
       elapsed = CODEX_REFRESH_DEADLINE_MS + 5_000;
       await new Promise((resolve) => setTimeout(resolve, 700));

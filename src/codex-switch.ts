@@ -119,6 +119,7 @@ export interface CodexSwitchDeps {
     afterPost?: () => void | Promise<void>;
     /** Test-only seam after CAS and journalling, immediately before QLB renames the target. */
     beforeRename?: () => void | Promise<void>;
+    beforeJournal?: () => void | Promise<void>;
     afterRename?: () => void | Promise<void>;
     beforeVerify?: () => void | Promise<void>;
     beforeFreshenLock?: () => void | Promise<void>;
@@ -830,6 +831,13 @@ function freshenDeps(deps: CodexSwitchDeps): {
  * Freshens an inactive switch target only when its near expiry is not held by
  * a Codex session. The consume lock is acquired before the shared switch lock.
  */
+function automaticSwitchStageRefusal(deps: CodexSwitchDeps, trigger: string): AdmissionRefusal | null {
+  if (trigger === 'manual') return null;
+  const admission = admitCodexAction({ log: toStageLog(deps.store.readCodexStageLog()),
+    flagEnabled: deps.flagEnabled ?? CODEX_SWITCH_COMMAND_ENABLED, action: { kind: 'switch', trigger } });
+  return admission.admitted ? null : admission.refusal;
+}
+
 export async function freshenCodexTarget(
   deps: CodexSwitchDeps,
   { target, now, trigger, lifecycleId }: { target: string; now: number; trigger: string; lifecycleId?: number | null },
@@ -885,14 +893,8 @@ export async function freshenCodexTarget(
       if (typeof snapshot === 'string') return { kind: 'refused', reason: `target-freshen-${snapshot}` };
       // Another process may have refreshed it while this call waited for the locks.
       if (!spendHeld() && expiresAfter(snapshot, now + 10 * 60_000)) return { kind: 'go' };
-      // CX19: a stage change since an automatic switch's pre-freshen check refuses before the POST. Stage markers
-      // take the switch lock held here, so none can land between this check and the POST. A manual switch is
-      // admitted at any stage, and consume checks the latch for every trigger.
-      if (trigger !== 'manual') {
-        const admission = admitCodexAction({ log: toStageLog(deps.store.readCodexStageLog()),
-          flagEnabled: deps.flagEnabled ?? CODEX_SWITCH_COMMAND_ENABLED, action: { kind: 'switch', trigger } });
-        if (!admission.admitted) return { kind: 'not-admitted', refusal: admission.refusal };
-      }
+      const stageRefusal = automaticSwitchStageRefusal(deps, trigger);
+      if (stageRefusal) return { kind: 'not-admitted', refusal: stageRefusal };
       lockedSnapshot = snapshot;
 
       outcome = await consumeCodexSlot({
@@ -1057,9 +1059,7 @@ function openStageRun(events: CodexStageEvent[]): CodexStageEvent | null {
  * so a repeat in the run is not recorded twice but a restarted run stops anew.
  * The switch is then refused as latched. A check that could not evaluate
  * refuses this switch without recording a stop. No other doctor check runs
- * here: `relogin:7d` would stop a Codex stage on Anthropic evidence. The checks
- * run before the lock; the stop is recorded under the switch's locks, so it
- * never lands between another switch's last admission check and its commit.
+ * here: `relogin:7d` would stop a Codex stage on Anthropic evidence.
  */
 async function doctorGateRefusal(deps: CodexSwitchDeps, input: SwitchCodexInput, from: string | null, lifecycleId: number | null): Promise<CodexSwitchResult | null> {
   const log = deps.store.readCodexStageLog();
@@ -1422,14 +1422,13 @@ export type CodexWatchTickResult =
   | { state: 'unresolved'; reason: string }
   | { state: 'inconclusive' };
 
-/**
- * One locked, phase-safe observation of a committed switch's live Codex file. A tick that ends its watch writes
- * the verdict before it releases the switch lock, so no switch can pass its admission check in between (CX19).
- */
+/** One locked, phase-safe observation of a committed switch's live Codex file. */
 export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): Promise<CodexWatchTickResult> {
   const startedAtOrAfterUntil = deps.now() >= watch.until;
   const admitted = await deps.admitted?.(watch.trigger) ?? { ok: true };
+  if (!deps.dbPath) throw new Error('Codex switch lock requires dbPath');
   if (!deps.slots || !deps.keychain || !deps.list || !deps.journalDir) throw new Error('Codex watch dependencies are required');
+  const dbPath = deps.dbPath;
   const slots = deps.slots;
   const keychain = deps.keychain;
   const list = deps.list;
@@ -1553,13 +1552,26 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
     // Missing and wiped returned above; failed/ok are post/recovery effects only.
     throw new Error(`Codex watch cannot apply the ${effect.outcome} effect`);
   };
-  return withCodexSwitchLocks(deps, async (assertHeld) => {
-    const tick: CodexWatchTickResult = admitted.ok ? await observe(assertHeld) : { state: 'stopped', reason: 'not-admitted' };
-    const verdict = codexWatchVerdict(tick, startedAtOrAfterUntil);
-    if (verdict !== null) {
-      assertHeld(); deps.store.endCodexWatch({ switchId: watch.switchId, verdict, now: deps.now() });
+  const end = (verdict: CodexWatchVerdict, detail?: { error: string }): void =>
+    deps.store.endCodexWatch({ switchId: watch.switchId, verdict, now: deps.now(), ...(detail ? { detail } : {}) });
+  return withCodexSwitchLock(dbPath, async (switchLock): Promise<CodexWatchTickResult> => {
+    if (!admitted.ok) {
+      switchLock.assertNotCompromised(); end('not-admitted');
+      return { state: 'stopped', reason: 'not-admitted' };
     }
-    return tick;
+    try {
+      return await withCodexAuthLock(deps.authLockOptions, async (authLock) => {
+        const assertHeld = (): void => { switchLock.assertNotCompromised(); authLock.assertNotCompromised(); };
+        const tick = await observe(assertHeld);
+        const verdict = codexWatchVerdict(tick, startedAtOrAfterUntil);
+        if (verdict !== null) { assertHeld(); end(verdict); }
+        return tick;
+      });
+    } catch (error) {
+      if (!(error instanceof ClaudeCodeLockTimeout) || deps.now() < watch.until + CODEX_WATCH_OVERDUE_MS) throw error;
+      switchLock.assertNotCompromised(); end('inconclusive', { error: error.message });
+      return { state: 'inconclusive' };
+    }
   });
 }
 
@@ -1643,7 +1655,6 @@ async function foregroundCodexWatchChecks(deps: CodexSwitchDeps, result: CodexSw
       throw error;
     }
     if (tick.state === 'reverted') return withRecordedFrom({ ...result, outcome: 'reverted-by-codex', watch: { state: 'stopped', reason: 'reverted-by-codex' } }, result.from);
-    // The tick has ended the watch, as it does for C8's durable consumer.
     if (tick.state === 'stopped' || tick.state === 'inconclusive') {
       return withRecordedFrom({ ...result, watch: { state: 'stopped', reason: tick.state === 'stopped' ? tick.reason : 'inconclusive' } }, result.from);
     }
@@ -1665,9 +1676,7 @@ async function runDueCodexWatchTicks(deps: CodexSwitchDeps, now: number): Promis
     // An overdue watch is ended by the tick itself, after one final observation.
     try { await codexWatchTick(deps, watch); }
     catch (error) {
-      // An overdue watch that cannot be observed ends inconclusive rather than failing every later pass. It takes the
-      // switch lock alone, since the auth lock may be what the tick could not get; a timeout leaves it for the next pass.
-      if (!deps.dbPath || deps.now() < watch.until + CODEX_WATCH_OVERDUE_MS) throw error;
+      if (error instanceof ClaudeCodeLockTimeout || !deps.dbPath || deps.now() < watch.until + CODEX_WATCH_OVERDUE_MS) throw error;
       await withCodexSwitchLock(deps.dbPath, (held) => {
         held.assertNotCompromised();
         deps.store.endCodexWatch({ switchId: watch.switchId, verdict: 'inconclusive', now: deps.now(),
@@ -1771,10 +1780,8 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
     await deps.hooks?.beforeFreshenLock?.();
     const freshen = await freshenCodexTarget(deps, { target: input.target, now: deps.now(), trigger: input.trigger, lifecycleId });
     if (freshen.kind === 'not-admitted') {
-      // The pre-switch refresh found a stop or stage change committed after the check above: report it like that check, unpersisted.
       const refused = stopRulesRefusal(deps, input, deps.store.getCodexActiveLogin(), lifecycleId);
       if (refused) return refused;
-      // Nothing refuses now: the refresh's own check failed to run (a busy database, say), so it refused fail-closed.
       const result = switchResult(deps.store.getCodexActiveLogin(), freshen.refusal);
       if (freshen.refusal === 'codex-stop-latched') result.latch = { state: 'unknown', reason: 'latch-check-failed' };
       return result;
@@ -1828,8 +1835,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
           const owner = deps.journalOwner ?? { pid: process.pid, lstart: await processLstart(process.pid) ?? '' };
           return withCodexSwitchJournalOwner(options, async (held) => {
             assertHeld(); held.assertHeld();
-            // The last admission decision (CX19), immediately before the journal: a stop or stage change written
-            // since the check above refuses here, unpersisted, and nothing is journaled or published.
+            await deps.hooks?.beforeJournal?.();
             const refusedAtJournal = stopRulesRefusal(deps, input, deps.store.getCodexActiveLogin(), lifecycleId);
             if (refusedAtJournal) return { result: refusedAtJournal };
             const publishedAt = deps.now();

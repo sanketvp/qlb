@@ -106,6 +106,10 @@ function stageStart(h: Harness, stage: 1 | 2, at: number = NOW - 1_000): void {
     detail: stage === 2 ? { allow: [], frozenStatus: 'pass' } : { allow: [] } });
 }
 
+function recordInvalidL13Receipt(h: Harness): void {
+  h.store.setConfig('codex.l13VerifiedAt', 'not-a-receipt');
+}
+
 const events = (h: Harness): CodexStageEvent[] => h.store.readCodexStageLog().events;
 const latchSets = (h: Harness): CodexStageEvent[] => events(h).filter((event) => event.kind === 'latch-set');
 const switchRows = (h: Harness): number => (h.db.prepare("SELECT COUNT(*) AS n FROM switch_log WHERE provider = 'openai-codex'").get() as { n: number }).n;
@@ -506,7 +510,6 @@ describe('Codex switch latch check (U7)', () => {
         h.store.endCodexWatch(input);
       } } }) as Store;
       let queued: Promise<CodexSwitchResult> | undefined;
-      // The tick at until finds the login file unreadable. While it holds the lock, a switch back to A queues behind it.
       await runDueCodexWatches(h.deps({ store, now: () => watch.until, readLive: async () => ({ status: 'unreadable', code: 'EACCES' }) as never,
         hooks: { afterWatchLock: () => { queued = switchCodex(h.deps(), { target: 'a:account', trigger: 'manual' }); } } }), watch.until);
       const result = await queued!;
@@ -526,12 +529,10 @@ describe('Codex switch latch check (U7)', () => {
       let releaseFirst!: () => void;
       const renaming = new Promise<void>((resolve) => { releaseFirst = resolve; });
       let paused = false;
-      // The first switch has passed every admission check and holds switch → auth, journaled, about to rename.
       const first = switchCodex(h.deps({ hooks: { beforeRename: async () => { paused = true; await renaming; } } }), { target: 'b:account', trigger: 'manual' });
       try {
         while (!paused) await new Promise((resolve) => setImmediate(resolve));
-        // A WARN off the run's allow-list (an invalid C9 receipt) is what the second switch's doctor gate finds.
-        h.store.setConfig('codex.l13VerifiedAt', 'not-a-receipt');
+        recordInvalidL13Receipt(h);
         let gated = false;
         const second = switchCodex(h.deps({ hooks: { beforeDoctorGate: () => { gated = true; } } }), { target: 'b:account', trigger: 'manual' });
         while (!gated) await new Promise((resolve) => setImmediate(resolve));
@@ -554,13 +555,10 @@ describe('Codex switch latch check (U7)', () => {
     try {
       stageStart(h, 1);
       const before = live(h);
-      // Under the switch lock the switch lists sessions three times: twice to observe the live login,
-      // then the snapshot it journals, just before its CAS read. The stop lands at that snapshot.
-      let lists = 0;
       let relogin = 0;
-      const list = async () => { lists += 1; if (lists === 3) relogin = wiped(h, NOW + 5); return []; };
       let renamed = false;
-      const result = await switchCodex(h.deps({ list, hooks: { beforeRename: () => { renamed = true; } } }), { target: 'b:account', trigger: 'manual' });
+      const result = await switchCodex(h.deps({ hooks: { beforeJournal: () => { relogin = wiped(h, NOW + 5); }, beforeRename: () => { renamed = true; } } }),
+        { target: 'b:account', trigger: 'manual' });
       assert.ok(relogin > 0, 'the stop landed under the lock');
       assert.equal(result.outcome, 'refused', JSON.stringify(result));
       assert.equal(result.reason, 'codex-stop-latched');
@@ -578,18 +576,14 @@ describe('Codex switch latch check (U7)', () => {
       stageStart(h, 2);
       h.store.setConfig('codex.l13VerifiedAt', String(NOW - 2_000));
       const before = live(h);
-      let lists = 0;
-      // A Stage 2 close that lands at the journalled session snapshot (see above) ends automatic switching.
-      const list = async () => {
-        lists += 1;
-        if (lists === 3) {
-          h.store.appendCodexStageEvent({ kind: 'stage-close', now: NOW + 5, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true,
-            stage: 2, detail: { frozenStatus: 'not-yet' } });
-        }
-        return [];
+      let closed = false;
+      const closeStage2 = () => {
+        h.store.appendCodexStageEvent({ kind: 'stage-close', now: NOW + 5, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true,
+          stage: 2, detail: { frozenStatus: 'not-yet' } });
+        closed = true;
       };
-      const result = await switchCodex(h.deps({ list }), { target: 'b:account', trigger: 'auto' });
-      assert.equal(lists, 3);
+      const result = await switchCodex(h.deps({ hooks: { beforeJournal: closeStage2 } }), { target: 'b:account', trigger: 'auto' });
+      assert.ok(closed);
       assert.equal(result.outcome, 'refused', JSON.stringify(result));
       assert.equal(result.reason, 'codex-auto-outside-stage-2');
       assert.equal(switchRows(h), 0);

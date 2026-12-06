@@ -99,7 +99,6 @@ describe('qlb-auto refresh lineage', () => {
       const h = harness();
       try {
         h.store.setActiveLogin('openai-codex', 'user-z:account-z', 'import', NOW);
-        // An automatic switch's refresh is admitted only in an open Stage 2 run with the flag on (CX19).
         h.store.appendCodexStageEvent({ kind: 'stage-start', now: NOW - 1_000, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 2,
           detail: { allow: [], frozenStatus: 'pass' } });
         const deps = {
