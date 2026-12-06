@@ -72,6 +72,7 @@ import { cswapProcessesCheck } from './checks/cswap-processes';
 import type { CswapAgentStatus } from './cswap-agent';
 import type { CswapProcess } from './cswap-processes';
 import { claudeActiveCheck } from './checks/claude-active';
+import { claudeKeychainAheadCheck } from './checks/claude-keychain-ahead';
 import { claudeLoginExpiryCheck } from './checks/claude-login-expiry';
 import { claudeOauthClientCheck } from './checks/claude-oauth-client';
 import { claudeSlotHeads, claudeSlotsCheck, deadClaudeSlots } from './checks/claude-slots';
@@ -667,6 +668,27 @@ function redactStuckMigrationDetail(row: { store: string; state: string; detail_
   };
 }
 
+/** A Keychain read can prompt, so checks that read the same item share one read per doctor run. */
+function readEachItemOnce(keychain: Pick<KeychainBackend, 'getSync'>): Pick<KeychainBackend, 'getSync'> {
+  const reads = new Map<string, { value: string } | { error: unknown }>();
+  return {
+    getSync(service, account) {
+      const key = `${service}\0${account}`;
+      let read = reads.get(key);
+      if (!read) {
+        try {
+          read = { value: keychain.getSync(service, account) };
+        } catch (error) {
+          read = { error };
+        }
+        reads.set(key, read);
+      }
+      if ('error' in read) throw read.error;
+      return read.value;
+    },
+  };
+}
+
 export async function doctorQlb(
   config: QlbConfig,
   options: {
@@ -932,6 +954,7 @@ export async function doctorQlb(
   }
 
   const phase = lifecycle.phase;
+  const claudeSlotItems = readEachItemOnce(keychain);
   checks.push(await claudeSwitchJournalCheck(config.dbPath, phase));
   checks.push(await journalInProgressCheck(config.dbPath, phase));
   checks.push(journalOrphanedCheck(config.dbPath, phase));
@@ -982,9 +1005,10 @@ export async function doctorQlb(
     claudeActiveCheck(config.dbPath, phase),
     claudeLoginExpiryCheck(
       config.dbPath,
-      keychain,
+      claudeSlotItems,
       options.now?.() ?? Date.now(),
     ),
+    claudeKeychainAheadCheck(config.dbPath, claudeSlotItems),
     claudeSlotsCheck(config.dbPath, phase),
     codexSlotsCheck(config.dbPath, phase),
     codexRefreshHoldCheck(config.dbPath, phase),
