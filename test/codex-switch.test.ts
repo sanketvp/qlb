@@ -4907,14 +4907,16 @@ describe('Codex watch tick — C6-21', () => {
       };
       let reads = 0;
       const readLive = () => { reads += 1; return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }); };
-      const before = { rows: rows(h), watches: watchRows(h) };
-      assert.deepEqual(await tick(h, watch, 30_000, { admitted, readLive }), { state: 'stopped', reason: 'not-admitted' });
-      assert.deepEqual(seen, ['auto']);
-      assert.equal(reads, 0, 'stopped before any lock or read');
-      assert.deepEqual({ rows: rows(h), watches: watchRows(h) }, before);
       // The same state admits a manual switch's watch.
       assert.deepEqual(await tick(h, { ...watch, trigger: 'manual' }, 30_000, { admitted, readLive }), { state: 'quiet' });
-      assert.deepEqual(seen, ['auto', 'manual']);
+      assert.deepEqual(seen, ['manual']);
+      const before = { rows: rows(h), reads };
+      assert.deepEqual(await tick(h, watch, 30_000, { admitted, readLive }), { state: 'stopped', reason: 'not-admitted' });
+      assert.deepEqual(seen, ['manual', 'auto']);
+      assert.deepEqual({ rows: rows(h), reads }, before, 'stopped before any read, with no switch_log row');
+      // The tick ends its own watch, under its lock (CX19).
+      assert.equal(watchRows(h), 0);
+      assert.equal(h.store.listCodexWatchVerdicts().find((row) => row.switchId === watch.switchId)?.verdict, 'not-admitted');
     } finally { close(h); }
   });
 });

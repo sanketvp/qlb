@@ -10,7 +10,7 @@ import { describe, it, type TestContext } from 'node:test';
 
 import { addCodexAccount, CodexAddError, productionCodexAddDeps, type CodexAddDeps } from '../src/codex-add';
 import { runCodexAddCommand } from '../src/commands/codex-add';
-import { CodexAuthLockCompromised, withCodexAuthLock } from '../src/cc-locks';
+import { CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock } from '../src/cc-locks';
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
 import { CODEX_REFRESH_DEADLINE_MS, withCodexConsumeThenSwitchLocks } from '../src/codex-consume';
 import { LinuxEncryptedFileBackend } from '../src/credential-backends';
@@ -57,6 +57,7 @@ function fixture(doc = document()) {
     readAuth: async () => ({ status: 'ok', doc }),
     installCleanup: (handler) => { cleanup = handler; return () => { cleanup = undefined; }; },
     withDb: (_store, fn) => fn((store as unknown as { db: DatabaseSync }).db),
+    withSwitchLock: async (fn) => fn(() => undefined),
     withAuthLock: async (_options, fn) => fn({ assertNotCompromised: () => undefined }),
   };
   return { store, keychain, calls, deps, fireCleanup: () => cleanup?.(), setHash: (fn: () => string) => { deps.hashFile = fn; }, hashCalls: () => hashCalls };
@@ -443,6 +444,27 @@ describe('codex add', () => {
       assert.notEqual(
         codexFingerprint(JSON.parse(f.keychain.getSync(`${service}:prev`, QLB_KEYCHAIN_ACCOUNT))),
         codexFingerprint(replacement),
+      );
+    } finally { f.store.close(); }
+  });
+
+  it('a lost switch lock that cannot safely restore the predecessor asks for a retry', async () => {
+    const f = fixture(document('lost-switch-original'));
+    try {
+      await addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth' }, f.deps);
+      const service = qlbKeychainService('openai-codex', 'fixture-user:fixture-account');
+      let assertions = 0;
+      f.deps.withSwitchLock = async (fn) => fn(() => {
+        assertions += 1;
+        if (assertions < 4) return;
+        f.keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(document('lost-switch-newer')));
+        throw new ProperLockfileCompromised('/fixture-switch-lock');
+      });
+      f.deps.readAuth = async () => ({ status: 'ok', doc: document('lost-switch-replacement') });
+
+      await assert.rejects(
+        addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth', replace: 'fixture-user:fixture-account' }, f.deps),
+        (error: unknown) => error instanceof CodexAddError && error.exitCode === 3 && /safely preserve predecessor/.test(error.message),
       );
     } finally { f.store.close(); }
   });

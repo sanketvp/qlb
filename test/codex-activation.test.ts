@@ -47,6 +47,7 @@ function addDeps(store: ReturnType<typeof openStore>, keychain: MockKeychain, do
     hashFile: () => 'native-auth-unchanged', login: async () => 0,
     readAuth: async () => ({ status: 'ok', doc }), installCleanup: () => () => undefined,
     withDb: (_store, fn) => fn((store as unknown as { db: DatabaseSync }).db),
+    withSwitchLock: async (fn) => fn(() => undefined),
     withAuthLock: async (_options, fn) => fn({ assertNotCompromised: () => undefined }),
   };
 }

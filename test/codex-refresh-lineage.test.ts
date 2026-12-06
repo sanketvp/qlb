@@ -99,9 +99,12 @@ describe('qlb-auto refresh lineage', () => {
       const h = harness();
       try {
         h.store.setActiveLogin('openai-codex', 'user-z:account-z', 'import', NOW);
+        // An automatic switch's refresh is admitted only in an open Stage 2 run with the flag on (CX19).
+        h.store.appendCodexStageEvent({ kind: 'stage-start', now: NOW - 1_000, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 2,
+          detail: { allow: [], frozenStatus: 'pass' } });
         const deps = {
           store: h.store, dbPath: h.store.dbPath, journalDir: h.journalDir, slots: h.slots,
-          list: async () => [], transport: granted('fixture-access-a2'), now: () => NOW,
+          list: async () => [], transport: granted('fixture-access-a2'), now: () => NOW, flagEnabled: true,
         } as unknown as CodexSwitchDeps;
         assert.deepEqual(await freshenCodexTarget(deps, { target: A, now: NOW, trigger }), { kind: 'go' });
         assert.deepEqual(h.lineage(), [{ cause: 'post', by }]);

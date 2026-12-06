@@ -4,8 +4,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { CodexAuthLockCompromised, withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } from './cc-locks';
+import { CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock, type CodexAuthLockOptions, type HeldCodexAuthLock } from './cc-locks';
 import { codexFingerprint, parseCodexAuth, readCodexAuthStable, type CodexAuthDocument, type CodexAuthStableResult } from './codex-auth';
+import { CODEX_REFRESH_DEADLINE_MS, withCodexSwitchLock } from './codex-consume';
 import { isCredentialNotFound } from './credential-backends';
 import { codexSlotRepairHint } from './codex-repair';
 import { planImportActiveCodex } from './codex-slots';
@@ -22,6 +23,9 @@ const PROVIDER = 'openai-codex';
  * `codex-rs/cli/src/cli_login.rs:129-130,148-149,192`.
  */
 export const CODEX_FILE_CREDENTIAL_STORE_CONFIG = 'cli_auth_credentials_store = "file"\n';
+
+/** Longer than a freshen's POST can hold the switch lock, so a finished interactive login is not dropped. */
+export const CODEX_ADD_SWITCH_LOCK_WAIT_MS = 2 * CODEX_REFRESH_DEADLINE_MS;
 
 export class CodexAddError extends Error {
   constructor(message: string, readonly exitCode: 1 | 3 = 1, readonly retryable = false) {
@@ -64,6 +68,8 @@ export interface CodexAddDeps {
   installCleanup: (cleanup: () => Promise<void>) => () => void;
   /** Test seam for the short SQLite transaction. */
   withDb: <T>(store: SqlStore, fn: (db: DatabaseSync) => T) => T;
+  /** Holds the Codex switch lock, outside the auth lock, around the slot/Keychain read-decide-write. */
+  withSwitchLock: <T>(fn: (assertHeld: () => void) => Promise<T> | T) => Promise<T>;
   /** Holds the Codex auth lock around the slot/Keychain read-decide-write. */
   withAuthLock: <T>(options: CodexAuthLockOptions, fn: (held: HeldCodexAuthLock) => Promise<T> | T) => Promise<T>;
 }
@@ -121,7 +127,7 @@ function persist(
   doc: CodexAuthDocument,
   input: CodexAddInput,
   deps: CodexAddDeps,
-  assertAuthLockHeld: () => void,
+  assertLocksHeld: () => void,
 ): CodexAddResult {
   const identity = plan(doc);
   const fingerprint = codexFingerprint(doc);
@@ -136,7 +142,7 @@ function persist(
   let exists = false;
 
   return withDb(deps.store, (db) => {
-      assertAuthLockHeld();
+      assertLocksHeld();
       db.exec('BEGIN IMMEDIATE');
       try {
         const existing = db.prepare('SELECT fingerprint FROM codex_slots WHERE account_id = ?')
@@ -186,15 +192,15 @@ function persist(
         if (existing?.fingerprint) {
           writtenPrevious = priorCredential!;
           wrotePrevious = true;
-          assertAuthLockHeld();
+          assertLocksHeld();
           deps.keychain.setSync(`${service}:prev`, QLB_KEYCHAIN_ACCOUNT, writtenPrevious);
         }
         writtenCredential = JSON.stringify(doc);
         wroteCredential = true;
-        assertAuthLockHeld();
+        assertLocksHeld();
         deps.keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, writtenCredential);
 
-        assertAuthLockHeld();
+        assertLocksHeld();
         db.prepare(`INSERT INTO codex_slots (
           account_id, chatgpt_user_id, chatgpt_account_id, fingerprint, prev_fingerprint,
           last_refresh, dead, pending_adopt, added_at, last_active_at, source, healed_at
@@ -209,14 +215,14 @@ function persist(
           pending_adopt = 0, archived_at = NULL`).run(
           identity.slotId, identity.chatgptUserId, identity.accountId, fingerprint, doc.last_refresh ?? null, now,
         );
-        assertAuthLockHeld();
+        assertLocksHeld();
         ensureCodexSlotAccount(db, identity.slotId, now);
-        assertAuthLockHeld();
+        assertLocksHeld();
         db.prepare(`INSERT INTO lineage_log (ts, provider, account_id, from_fp, to_fp, cause, by, evidence)
           VALUES (?, ?, ?, ?, ?, ?, 'qlb-cli', ?)`)
           .run(now, PROVIDER, identity.slotId, existing?.fingerprint ?? null, fingerprint, exists ? 'replace' : 'add', exists ? 'replace' : 'add');
         if (exists) {
-          assertAuthLockHeld();
+          assertLocksHeld();
           db.prepare(`INSERT INTO relogin_events (ts, provider, account_id, kind, detail, evidence)
             VALUES (${ROW_FLOOR_TS_SQL}, ?, ?, 'identity-replaced', NULL, 'identity')`)
             .run(now, PROVIDER, identity.slotId);
@@ -228,7 +234,7 @@ function persist(
             keychain: deps.keychain as KeychainBackend,
           });
         }
-        assertAuthLockHeld();
+        assertLocksHeld();
         db.exec('COMMIT');
         return { slotId: identity.slotId, added: !exists, rekey: summary };
       } catch (error) {
@@ -243,7 +249,7 @@ function persist(
           compensationSafe = restoreCredentialIfUnchanged(deps.keychain, `${service}:prev`, priorPrevious, writtenPrevious!) && compensationSafe;
         }
         try { db.exec('ROLLBACK'); } catch { /* retain the original failure */ }
-        if (error instanceof CodexAuthLockCompromised && !compensationSafe) {
+        if ((error instanceof CodexAuthLockCompromised || error instanceof ProperLockfileCompromised) && !compensationSafe) {
           throw unsafePredecessorError(identity.slotId);
         }
         throw error;
@@ -323,12 +329,14 @@ export async function addCodexAccount(input: CodexAddInput, deps: CodexAddDeps):
       throw new CodexAddError('native Codex auth.json changed during isolated login', 3);
     }
     if (cleaning) throw new CodexAddError('codex login interrupted');
-    // The isolated login deliberately runs outside this non-reentrant lock.
-    // Once its native-file checks pass, lock order is Codex auth → SQLite /
-    // Keychain so replacement cannot race import-active's re-validation.
-    return deps.withAuthLock({ home: input.home, env: deps.env }, (held) =>
-      persist(doc, input, deps, () => held.assertNotCompromised()),
-    );
+    // The isolated login deliberately runs outside these non-reentrant locks.
+    // Once its native-file checks pass, lock order is Codex switch → auth →
+    // SQLite / Keychain: auth so replacement cannot race import-active's
+    // re-validation, and switch (CX19) so the identity-replaced row, a stop,
+    // never lands between a switch's or freshen's admission check and its commit.
+    return deps.withSwitchLock((assertSwitchHeld) => deps.withAuthLock({ home: input.home, env: deps.env }, (held) =>
+      persist(doc, input, deps, () => { assertSwitchHeld(); held.assertNotCompromised(); }),
+    ));
   } finally {
     unregister();
     await cleanup();
@@ -439,6 +447,8 @@ export function productionCodexAddDeps(
     readAuth: readCodexAuthStable,
     installCleanup: installProcessCleanup,
     withDb: withDatabase,
+    withSwitchLock: (fn) => withCodexSwitchLock(store.dbPath, (held) => fn(() => held.assertNotCompromised()),
+      { timeoutMs: CODEX_ADD_SWITCH_LOCK_WAIT_MS }),
     withAuthLock: withCodexAuthLock,
   };
 }
