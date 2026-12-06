@@ -4,9 +4,22 @@ import { join } from 'node:path';
 import { applyBackupPrune, formatBytes, planBackupPrune, totalBytes } from '../backups';
 import { CodesignIncompleteError } from '../helper-signing';
 import { redactError } from '../redact';
-import { AUTO_AGENT_KICKSTART } from '../checks/auto-agent';
+import { AUTO_AGENT_SERVICE, autoAgentPlistPath } from '../auto-agent-control';
 import { installRelease, ReleaseIntegrityError, releaseAppDir, releaseSourceDir } from '../release';
 import type { CommandContext, CommandDefinition } from '../registry';
+
+/** The short form of the runbook's "Install a build"; `test/codex-go-live-runbook.test.ts` keeps it in that section's order. */
+const SAFE_INSTALL = [
+  'a running qlb-auto keeps the build it started with; reload it as "Install a build" in docs/CODEX-GO-LIVE-RUNBOOK.md describes (it covers cutting-over):',
+  `  launchctl kill SIGTERM ${AUTO_AGENT_SERVICE}`,
+  `  launchctl print ${AUTO_AGENT_SERVICE}    # repeat until it shows no pid = line`,
+  `  launchctl bootout ${AUTO_AGENT_SERVICE}`,
+  '  node dist/cli.js release install    # just ran; the steps above belong before it',
+  `  launchctl print ${AUTO_AGENT_SERVICE}    # repeat until it fails`,
+  `  launchctl bootstrap gui/$(id -u) ${autoAgentPlistPath({}, '~')}`,
+  '  qlb auto ready',
+  '  qlb doctor    # check auto:agent PASS',
+];
 
 export interface ReleaseCommandDeps {
   sourceDir: string;
@@ -83,7 +96,7 @@ export async function runReleaseCommand(
       dbPath,
     });
     ctx.stdout(`installed ${sha} at ${result.releaseDir}`);
-    ctx.stdout(`a running qlb-auto keeps the build it started with; restart it: ${AUTO_AGENT_KICKSTART}`);
+    for (const line of SAFE_INSTALL) ctx.stdout(line);
   } catch (err) {
     if (err instanceof ReleaseIntegrityError || err instanceof CodesignIncompleteError) {
       ctx.stderr(`qlb release: ${err.message}`);
