@@ -82,6 +82,38 @@ export function configuredMatchObserved(expected: string | null, observation: Pa
   return compare(expected, observation !== null && 'slotId' in observation ? observation.slotId : null);
 }
 
+export type PiCodexGateState = Pick<PiCodexObservation, 'lastAttemptAtMs' | 'retryAfterUntilMs'>;
+export interface PiCodexGateInput {
+  nowMs: number;
+  attributable: boolean;
+  expMs: number | null;
+  cliBackoffUntilS: number | null;
+}
+export type PiCodexGate = 'identity' | 'expired' | 'spacing' | 'retryAfter' | 'cliBackoff';
+export type PiCodexProbeResult =
+  | { status: 'ok' | 'rejected' | 'usage-unknown' | 'discarded-account-changed' }
+  | { status: 'http-429'; retryAfterS: number | undefined };
+
+export function admitPiCodexProbe(state: PiCodexGateState, input: PiCodexGateInput): PiCodexGate | 'send' {
+  const { nowMs, attributable, expMs, cliBackoffUntilS } = input;
+  if (!attributable) return 'identity';
+  if (expMs === null || expMs <= nowMs) return 'expired';
+  if (state.lastAttemptAtMs !== null && nowMs < state.lastAttemptAtMs + 60_000) return 'spacing';
+  if (state.retryAfterUntilMs !== null && nowMs < state.retryAfterUntilMs) return 'retryAfter';
+  if (cliBackoffUntilS !== null && nowMs < cliBackoffUntilS * 1000) return 'cliBackoff';
+  return 'send';
+}
+
+export function piCodexPreSend(state: PiCodexGateState, nowMs: number): PiCodexGateState {
+  return { ...state, lastAttemptAtMs: nowMs };
+}
+
+export function piCodexResult(state: PiCodexGateState, result: PiCodexProbeResult, responseAtMs: number): PiCodexGateState {
+  if (result.status !== 'http-429') return state;
+  const waitMs = result.retryAfterS === undefined ? 900_000 : Math.max(60, Math.ceil(result.retryAfterS)) * 1000;
+  return { ...state, retryAfterUntilMs: responseAtMs + waitMs };
+}
+
 export function isPiCodexReadingStale(fetchedAtMs: number, nowMs: number): boolean {
   return fetchedAtMs > nowMs || nowMs - fetchedAtMs > PROVIDER_READING_MAX_AGE_MS;
 }
