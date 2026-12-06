@@ -41,15 +41,34 @@ function pidsFromOutput(stdout: string): number[] {
   return stdout.split('\n').map((line) => Number(line.trim())).filter((n) => Number.isInteger(n) && n > 1);
 }
 
+/** How long a step may take only because a loaded machine starts or reaps processes slowly; a healthy run never waits it out. */
+const SLOW_START_MS = 30_000;
+
+/** A process listing that fails or runs past SLOW_START_MS fails the test; it is never read as an empty answer. */
+function lookup(command: string, args: string[]): string {
+  const r = spawnSync(command, args, { encoding: 'utf8', timeout: SLOW_START_MS });
+  if (r.error) throw new Error(`${command} ${args.join(' ')} did not answer: ${r.error.message}`);
+  return r.stdout;
+}
+
 function pidsReferencing(path: string): number[] {
-  const r = spawnSync('lsof', ['-t', path], { encoding: 'utf8' });
-  return pidsFromOutput(r.stdout || '');
+  return pidsFromOutput(lookup('lsof', ['-t', path]));
+}
+
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/** Pids of every qlb-proxy-mutex that found the lock busy, read from its QLB_PROXY_MUTEX_WAITING_MARKER file. */
+async function mutexWaiters(marker: string): Promise<number[]> {
+  const read = () => (existsSync(marker) ? pidsFromOutput(readFileSync(marker, 'utf8')) : []);
+  await waitFor(() => read().length > 0, SLOW_START_MS, 'a helper waiting on the mutex');
+  return read();
 }
 
 function fixtureProxyProcs(dir: string): Array<{ pid: number; cmd: string }> {
-  const r = spawnSync('ps', ['-ax', '-o', 'pid=,command='], { encoding: 'utf8' });
   const out: Array<{ pid: number; cmd: string }> = [];
-  for (const line of (r.stdout || '').split('\n')) {
+  for (const line of lookup('ps', ['-ax', '-o', 'pid=,command=']).split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const sp = trimmed.indexOf(' ');
@@ -89,9 +108,9 @@ async function assertCaseQuiet(dir: string, port: number): Promise<void> {
   const deadline = Date.now() + 4_000;
   while (Date.now() < deadline) {
     const listening = !(await portIsClosed(port));
-    const refs = existsSync(info) ? pidsReferencing(info) : [];
     const procs = fixtureProxyProcs(dir).filter((p) => p.cmd.includes('proxy'));
-    if (!listening && refs.length === 0 && procs.length === 0) return;
+    // lsof scans every process, so it runs only once the cheap checks are quiet.
+    if (!listening && procs.length === 0 && (!existsSync(info) || pidsReferencing(info).length === 0)) return;
     await delay(50);
   }
   reapDir(dir);
@@ -342,19 +361,15 @@ describe('fixture cleanup', () => {
     });
     const holdOut = collect(holder);
     await waitFor(() => holdOut.stdout.includes('HELD'), 5_000, 'mutex held');
-    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit', '0'], { env: envFor(dir, port, writeFakeClaude(dir)) });
-    let helper = 0;
-    await waitFor(() => {
-      helper = pidsReferencing(lock).find((pid) => pid !== holder.pid) ?? 0;
-      return helper > 0;
-    }, 10_000, 'setup helper waiting on the mutex');
+    const waiting = join(dir, 'mutex-waiting');
+    // The helper's own lock wait outlasts the check below, so the helper is gone only if teardown killed it.
+    const env = envFor(dir, port, writeFakeClaude(dir), { QLB_PROXY_MUTEX_WAITING_MARKER: waiting, QLB_PROXY_LOCK_TIMEOUT_S: '120' });
+    const w = spawnTracked('/usr/bin/python3', [WRAPPER, '--exit', '0'], { env });
+    const [helper] = await mutexWaiters(waiting);
     reapChild(w);
+    await waitFor(() => !pidAlive(helper!), SLOW_START_MS, 'setup helper killed by teardown while the lock is still held');
     writeFileSync(fifo, 'x');
     await waitExit(holder, 5_000);
-    await delay(1_000);
-    let alive = true;
-    try { process.kill(helper, 0); } catch { alive = false; }
-    assert.equal(alive, false, 'setup helper must not outlive teardown');
     await assertCaseQuiet(dir, port);
   });
 
@@ -1022,7 +1037,8 @@ print('SECOND_ACQUIRED')
     mkdirSync(leases, { recursive: true });
     const port = await freePort();
     const fake = writeFakeClaude(dir);
-    const env = envFor(dir, port, fake);
+    const waiting = join(dir, 'mutex-waiting');
+    const env = envFor(dir, port, fake, { QLB_PROXY_MUTEX_WAITING_MARKER: waiting });
     const gate = join(dir, 'exit-gate');
     const lock = join(dir, 'proxy.lock');
     // Own process group, like a terminal foreground job, so the whole group can be signalled.
@@ -1036,8 +1052,9 @@ print('SECOND_ACQUIRED')
     });
     const holdOut = collect(holder);
     await waitFor(() => holdOut.stdout.includes('HELD'), 5_000, 'mutex held');
-    writeFileSync(gate, 'go'); // native exits 0; final cleanup now waits on the mutex
-    await delay(600);
+    writeFileSync(gate, 'go'); // native exits 0; final cleanup then waits on the mutex
+    // Signal only once the cleanup helper is waiting; a signal while it is still starting is a different case.
+    await mutexWaiters(waiting);
     process.kill(-w.pid!, sig);
     const short = sig === 'SIGINT' ? 'INT' : 'TERM';
     await waitFor(() => out.stdout.includes(`SIGNAL=${short}`), 5_000, `wrapper recorded ${short}`);

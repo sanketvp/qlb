@@ -56,11 +56,6 @@ export interface PiRpcGuardDeps {
   piPackageRoot?: (env: NodeJS.ProcessEnv) => string | null;
   /** Defaults to stdin or stdout being a TTY. */
   isTty?: () => boolean;
-  /**
-   * Process inspected when `parent` is omitted. Defaults to `process.ppid`.
-   * Production leaves this unset; a caller that sets it chooses whom to trust.
-   */
-  parentPid?: number;
 }
 
 function commandWords(command: string): string[] {
@@ -273,11 +268,11 @@ function defaultIsTty(): boolean {
   return process.stdin.isTTY === true || process.stdout.isTTY === true;
 }
 
-function psField(pid: number, field: 'comm=' | 'ucomm=' | 'command='): string | null {
+function psField(pid: number, field: 'comm=' | 'ucomm=' | 'command=', timeoutMs: number): string | null {
   try {
     const output = execFileSync('/bin/ps', ['-o', field, '-p', String(pid)], {
       encoding: 'utf8',
-      timeout: EXEC_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: EXEC_MAX_BUFFER,
       stdio: ['ignore', 'pipe', 'ignore'],
       env: { PATH: '/bin:/usr/bin' },
@@ -302,13 +297,13 @@ function lsofBinary(): string | null {
   return null;
 }
 
-function readTextExecutable(pid: number): string | null | undefined {
+function readTextExecutable(pid: number, timeoutMs: number): string | null | undefined {
   const binary = lsofBinary();
   if (!binary) return undefined;
   try {
     const output = execFileSync(binary, ['-a', '-p', String(pid), '-d', 'txt', '-Fn'], {
       encoding: 'utf8',
-      timeout: EXEC_TIMEOUT_MS,
+      timeout: timeoutMs,
       maxBuffer: EXEC_MAX_BUFFER,
       stdio: ['ignore', 'pipe', 'ignore'],
       env: { PATH: '/bin:/usr/bin' },
@@ -320,13 +315,14 @@ function readTextExecutable(pid: number): string | null | undefined {
   }
 }
 
-function readPiRpcParent(pid: number): PiRpcParent | null {
+/** The parent as `ps` and `lsof` show it, or null when any lookup fails or runs past `timeoutMs`. */
+export function readPiRpcParent(pid: number, timeoutMs = EXEC_TIMEOUT_MS): PiRpcParent | null {
   if (!Number.isInteger(pid) || pid <= 1) return null;
-  const comm = psField(pid, 'comm=');
-  const ucomm = psField(pid, 'ucomm=');
-  const command = psField(pid, 'command=');
+  const comm = psField(pid, 'comm=', timeoutMs);
+  const ucomm = psField(pid, 'ucomm=', timeoutMs);
+  const command = psField(pid, 'command=', timeoutMs);
   if (!comm || !ucomm || !command) return null;
-  const textExecutable = readTextExecutable(pid);
+  const textExecutable = readTextExecutable(pid, timeoutMs);
   if (textExecutable === null) return null;
   return textExecutable === undefined
     ? { comm, ucomm, command }
@@ -341,7 +337,7 @@ export function piRpcCallAllowed(
   try {
     if (env.QLB_PI_TOKEN_CALL !== '1') return false;
     if ((deps.isTty ?? defaultIsTty)()) return false;
-    const parent = deps.parent ? deps.parent() : readPiRpcParent(deps.parentPid ?? process.ppid);
+    const parent = deps.parent ? deps.parent() : readPiRpcParent(process.ppid);
     const located = deps.piPackageRoot ? deps.piPackageRoot(env) : locatePi(env).root;
     const root = typeof located === 'string' ? located : null;
     return isPiRpcParent(parent, root, env);

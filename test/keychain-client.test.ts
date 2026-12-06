@@ -44,6 +44,9 @@ if (false) {
   keychainClientExec('/tmp/no-client', [], { timeout: 1 });
 }
 
+/** A deadline no healthy request reaches, for steps that only need a loaded machine to start a process in time. */
+const SLOW_START_MS = 30_000;
+
 function state(): { home: string; dir: string; lockfPath: string } {
   const dir = mkdtempSync(join(tmpdir(), 'qlb-nokill-fake-'));
   return { home: mkdtempSync(join(tmpdir(), 'qlb-nokill-home-')), dir, lockfPath: portableLockf(dir) };
@@ -282,21 +285,24 @@ describe('keychain client lockf runner', () => {
     });
   });
 
-  it('distinguishes lockf exit 75 from a real client exit 75 by the fd-3 sentinel', () => {
+  it('distinguishes lockf exit 75 from a real client exit 75 by the fd-3 sentinel', async () => {
     const s = state();
-    withState(s, () => {
+    await withState(s, async () => {
+      // Each request below finishes as soon as its client or lockf exits; the long deadline only keeps a loaded
+      // machine's slow process start from expiring it first.
       const status75 = fake(s, 'exit 75');
-      assert.throws(() => runKeychainClientSync(request(s, status75, 'svc-client-75')), (err: unknown) => {
+      assert.throws(() => runKeychainClientSync(request(s, status75, 'svc-client-75', SLOW_START_MS)), (err: unknown) => {
         assert.equal((err as { status?: unknown }).status, 75);
         assert.equal(err instanceof KeychainRequestStillWaiting, false);
         return true;
       });
-      const hold = fake(s, 'echo $$ > "$d/pid"\nsleep 20', 'hold');
+      const hold = fake(s, 'echo $$ > "$d/pid"\nsleep 60', 'hold');
+      const held = spawnPassThrough(keychainLockForService('svc-lock-75', { lockfPath: s.lockfPath }), hold, ['find-generic-password', '-s', 'svc-lock-75'], '');
       try {
-        assert.throws(() => runKeychainClientSync(request(s, hold, 'svc-lock-75', 250)), (err: unknown) => (err as { code?: unknown }).code === 'ETIMEDOUT');
-        waitFor(join(s.dir, 'pid'));
-        assert.throws(() => runKeychainClientSync(request(s, status75, 'svc-lock-75')), KeychainRequestStillWaiting);
+        waitFor(join(s.dir, 'pid'), SLOW_START_MS);
+        assert.throws(() => runKeychainClientSync(request(s, status75, 'svc-lock-75', SLOW_START_MS)), KeychainRequestStillWaiting);
       } finally { killOwn(join(s.dir, 'pid')); }
+      await held;
     });
   });
 

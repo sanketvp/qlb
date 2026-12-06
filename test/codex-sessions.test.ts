@@ -34,10 +34,14 @@ import {
   type CodexProcess,
   type CodexSessionFacts,
   type CodexSwitchLogRow,
+  runPsDefault,
   type PsRunner,
 } from '../src/codex-sessions';
 import { codexIdentityKey, type CodexIdentity } from '../src/codex-auth';
 import { installedCodexVersion } from '../src/codex-session-refusal';
+
+/** How long a live-process test lets one real ps or lsof run; past it the test skips rather than reading a killed lookup. */
+const LIVE_LOOKUP_MS = 60_000;
 
 const identityA: CodexIdentity = { chatgpt_user_id: 'user-a', account_id: 'account-a' };
 const identityB: CodexIdentity = { chatgpt_user_id: 'user-b', account_id: 'account-b' };
@@ -1010,19 +1014,44 @@ describe('inspectCodexProcess', () => {
     assert.deepEqual(facts, { exe: null, args: null });
   });
 
-  it('reads a live process\'s program file, not the argv[0] it was started with', { skip: process.platform !== 'darwin' && 'macOS only' }, async () => {
+  it('reads no program file when lsof is killed at its deadline', async () => {
+    const killed = Object.assign(new Error('Command failed: lsof'), { killed: true, signal: 'SIGKILL' });
+    const facts = await inspectCodexProcess(9, { runPs: runner({ [ARGS(9)]: 'codex --no-daemon\n' }), runLsof: runner({ [LSOF(9)]: killed }) });
+    assert.deepEqual(facts, { exe: null, args: ['--no-daemon'] });
+  });
+
+  it('reads a live process\'s program file, not the argv[0] it was started with', { skip: process.platform !== 'darwin' && 'macOS only' }, async (t) => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'qlb-codex-live-')));
     const codex = join(root, 'bin', 'codex');
     mkdirSync(join(root, 'bin'));
     // macOS refuses to run a copied platform binary, so the program file is a clone of this Node binary.
     copyFileSync(realpathSync.native(process.execPath), codex, fsConstants.COPYFILE_FICLONE);
-    const idle = ['-e', 'setTimeout(() => {}, 30000)'];
+    const idle = ['-e', 'setInterval(() => {}, 1000)'];
     const real = spawn(codex, idle, { argv0: 'codex', stdio: 'ignore' });
     const spoofed = spawn(process.execPath, idle, { argv0: codex, stdio: 'ignore' });
+    // A loaded machine can hold one lsof past PS_DEADLINE_MS, which production reads as unknown. This test is
+    // about which file the answer names, so it gives the real lookups longer and requires that each one answered.
+    const unanswered: string[] = [];
+    const liveRun: PsRunner = async (command, args, options) => {
+      try {
+        return await runPsDefault(command, args, options, LIVE_LOOKUP_MS);
+      } catch (error) {
+        unanswered.push(`${command}: ${(error as { killed?: boolean }).killed ? 'timed out' : String(error)}`);
+        throw error;
+      }
+    };
     try {
       await Promise.all([once(real, 'spawn'), once(spoofed, 'spawn')]);
-      assert.equal((await inspectCodexProcess(real.pid!)).exe, codex);
-      assert.equal((await inspectCodexProcess(spoofed.pid!)).exe, null);
+      const live = { runPs: liveRun, runLsof: liveRun };
+      const realFacts = await inspectCodexProcess(real.pid!, live);
+      const spoofedFacts = await inspectCodexProcess(spoofed.pid!, live);
+      if (unanswered.length > 0 && unanswered.every((reason) => reason.endsWith('timed out'))) {
+        t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so neither answer can be checked`);
+        return;
+      }
+      assert.deepEqual(unanswered, []);
+      assert.equal(realFacts.exe, codex);
+      assert.equal(spoofedFacts.exe, null);
     } finally {
       real.kill();
       spoofed.kill();
