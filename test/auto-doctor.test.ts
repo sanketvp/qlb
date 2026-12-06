@@ -1,11 +1,12 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { agentTickValue } from '../src/auto-agent-control';
 import { autoAgentCheck } from '../src/checks/auto-agent';
 import { autoParkedCheck } from '../src/checks/auto-parked';
 import { cswapAgentCheck } from '../src/checks/cswap-agent';
@@ -38,6 +39,25 @@ function cutoverFixture() {
   writeFileSync(consumeMarkerPathFor(config.dbPath), '{}\n');
   return config;
 }
+
+/** An app directory holding one empty release per sha, with `current` naming the last. */
+function appWithReleases(...shas: string[]): { appDir: string; dist: (sha: string) => string } {
+  const appDir = join(mkdtempSync(join(tmpdir(), 'qlb-auto-doctor-app-')), 'app');
+  for (const sha of shas) mkdirSync(join(appDir, sha, 'dist'), { recursive: true });
+  symlinkSync(shas.at(-1)!, join(appDir, 'current'));
+  return { appDir, dist: (sha) => realpathSync(join(appDir, sha, 'dist')) };
+}
+
+function freshFixture(agentTick?: string) {
+  const config = cutoverFixture();
+  const store = openStore(config.dbPath);
+  store.setConfig('auto.heartbeatAt', String(NOW));
+  if (agentTick !== undefined) store.setConfig('auto.agentTick', agentTick);
+  store.close();
+  return config;
+}
+
+const KICKSTART = 'launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto';
 
 describe('auto doctor (G14)', () => {
   it('a cutover fixture with deferred Pi has no FAIL row', async () => {
@@ -174,6 +194,99 @@ describe('auto doctor (G14)', () => {
 
     it('is unknown for root, whose launchd domain is not the one C-swap runs in', () => {
       assert.equal(inspect(missing, 0), 'unknown');
+    });
+  });
+  describe('build identity (CX20)', () => {
+    it('auto:agent passes when the agent tick build is the installed release', () => {
+      const app = appWithReleases('rel-a');
+      const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      assert.equal(result.level, 'PASS', result.message);
+    });
+
+    it('auto:agent fails stale-build when the heartbeat build is not the installed release', () => {
+      const app = appWithReleases('rel-a', 'rel-b');
+      const config = freshFixture(agentTickValue(4242, 7, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      assert.equal(result.level, 'FAIL');
+      assert.equal(result.code, 'stale-build');
+      assert.match(result.message, /pid 4242/);
+      assert.match(result.message, /rel-a/);
+      assert.match(result.message, /rel-b/);
+      assert.ok(result.message.includes(KICKSTART), result.message);
+    });
+
+    it('a dev checkout at the installed sha is not the installed release', () => {
+      const app = appWithReleases('rel-a');
+      const checkout = realpathSync(mkdtempSync(join(tmpdir(), 'qlb-auto-doctor-checkout-')));
+      const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: join(checkout, 'dist') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      assert.equal(result.level, 'FAIL');
+      assert.equal(result.code, 'stale-build');
+    });
+
+    it('a tick record without a build, or no readable record, fails build-unknown, never stale-build', () => {
+      const app = appWithReleases('rel-a');
+      for (const record of [agentTickValue(4242, 1, NOW), undefined, '{', JSON.stringify({ pid: 4242, seq: 1, at: NOW, build: { sha: 7 } })]) {
+        const config = freshFixture(record);
+        const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+        assert.equal(result.level, 'FAIL', String(record));
+        assert.equal(result.code, 'build-unknown', String(record));
+        assert.ok(result.message.includes(KICKSTART), result.message);
+      }
+    });
+
+    it('a fresh heartbeat over an old tick, as a dev checkout --once leaves after the loop died, is not a current agent', () => {
+      const app = appWithReleases('rel-a');
+      const config = freshFixture(agentTickValue(4242, 9, NOW - 6 * 60 * 1_000, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      assert.equal(result.level, 'FAIL');
+      assert.equal(result.code, 'build-unknown');
+      assert.match(result.message, /older than 5 minutes/);
+    });
+
+    it('a current link naming a release with no dist asks for a reinstall, not a restart', () => {
+      const app = appWithReleases('rel-a');
+      const broken = join(app.appDir, '..', 'app2');
+      mkdirSync(broken);
+      symlinkSync('rel-gone', join(broken, 'current'));
+      const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, broken);
+      assert.equal(result.code, 'build-unknown');
+      assert.match(result.message, /qlb release install/);
+      assert.equal(result.message.includes(KICKSTART), false, result.message);
+    });
+
+    it('auto:agent without an installed release does not compare builds', () => {
+      const appDir = join(mkdtempSync(join(tmpdir(), 'qlb-auto-doctor-noapp-')), 'app');
+      for (const record of [agentTickValue(4242, 1, NOW), undefined]) {
+        const config = freshFixture(record);
+        assert.equal(autoAgentCheck(config.dbPath, CUTOVER, NOW, appDir).level, 'PASS', String(record));
+      }
+    });
+
+    it('a stale heartbeat still reports its age before the build', () => {
+      const app = appWithReleases('rel-a', 'rel-b');
+      const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW + 6 * 60 * 1_000, app.appDir);
+      assert.match(result.message, /older than 5 minutes/);
+    });
+
+    it('auto:agent compares builds under a QLB_DB_PATH override', () => {
+      const qlbHome = mkdtempSync(join(tmpdir(), 'qlb-auto-doctor-qlbhome-'));
+      mkdirSync(join(qlbHome, 'app', 'rel-a', 'dist'), { recursive: true });
+      mkdirSync(join(qlbHome, 'app', 'rel-b', 'dist'), { recursive: true });
+      symlinkSync('rel-b', join(qlbHome, 'app', 'current'));
+      // The store lives elsewhere, as under QLB_DB_PATH; the release tree still comes from QLB_HOME.
+      const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: realpathSync(join(qlbHome, 'app', 'rel-a', 'dist')) }));
+      const saved = process.env.QLB_HOME;
+      process.env.QLB_HOME = qlbHome;
+      try {
+        const result = autoAgentCheck(config.dbPath, CUTOVER, NOW);
+        assert.equal(result.code, 'stale-build', result.message);
+      } finally {
+        process.env.QLB_HOME = saved;
+      }
     });
   });
 });

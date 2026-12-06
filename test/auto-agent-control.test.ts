@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 
 import { runAuto } from '../src/auto';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
-import { observeAgent, probeAutoService, type LaunchctlExec } from '../src/auto-agent-control';
+import { agentTickValue, observeAgent, probeAutoService, stillConfirmedAgent, type LaunchctlExec } from '../src/auto-agent-control';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import { defaultConfig } from '../src/config';
 import type { CommandContext } from '../src/registry';
@@ -91,6 +91,22 @@ describe('observeAgent', () => {
   it('accepts a tick record carrying more fields than pid, seq and at', () => {
     const raw = JSON.stringify({ pid: P, seq: 1, at: START + 1, buildSha: 'fixture', lstart: 'fixture' });
     assert.deepEqual(observeAgent(null, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'ready', pid: P, tickAt: START + 1 });
+  });
+
+  it('readiness and the remeasure pid/seq check read a record that carries the agent build like one that does not (CX20)', () => {
+    const build = { sha: 'fixture-sha', dist: '/fixture/app/fixture-sha/dist' };
+    const withBuild = agentTickValue(P, 3, START + 1, build);
+    assert.deepEqual(JSON.parse(withBuild), { pid: P, seq: 3, at: START + 1, build });
+    for (const raw of [withBuild, agentTickValue(P, 3, START + 1)]) {
+      assert.deepEqual(observeAgent(null, { probe: loaded, readTick: () => raw, now: () => START + 2 }), { state: 'ready', pid: P, tickAt: START + 1 });
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec('CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)');
+        db.prepare("INSERT INTO config (key, value) VALUES ('auto.agentTick', ?)").run(raw);
+        assert.equal(stillConfirmedAgent(db, { pid: P, seq: 3, at: START + 1 }), true);
+        assert.equal(stillConfirmedAgent(db, { pid: P, seq: 4, at: START + 1 }), false);
+      } finally { db.close(); }
+    }
   });
 
   it('accepts only a record written after the start record, whatever its date: another pid, or a higher seq from the same pid', () => {

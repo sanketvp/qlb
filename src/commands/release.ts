@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { applyBackupPrune, formatBytes, planBackupPrune, totalBytes } from '../backups';
 import { CodesignIncompleteError } from '../helper-signing';
 import { redactError } from '../redact';
-import { installRelease, ReleaseIntegrityError, releaseSourceDir } from '../release';
+import { AUTO_AGENT_KICKSTART } from '../checks/auto-agent';
+import { installRelease, ReleaseIntegrityError, releaseAppDir, releaseSourceDir } from '../release';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 export interface ReleaseCommandDeps {
@@ -46,12 +47,6 @@ function defaultShaForSource(sourceDir: string): string {
   }
 }
 
-function releaseAppDir(ctx: CommandContext): string {
-  // Test mode deliberately redirects the release tree into the disposable QLB root.
-  if (ctx.env.QLB_TEST_MODE === '1' && ctx.env.QLB_HOME) return join(ctx.env.QLB_HOME, 'app');
-  return join(ctx.home, '.qlb', 'app');
-}
-
 function releaseDbPath(ctx: CommandContext): string {
   if (ctx.env.QLB_TEST_MODE === '1' && ctx.env.QLB_HOME) return join(ctx.env.QLB_HOME, 'qlb.db');
   return ctx.config.dbPath;
@@ -83,11 +78,12 @@ export async function runReleaseCommand(
   try {
     const result = await deps.install({
       sourceDir: deps.sourceDir,
-      appDir: releaseAppDir(ctx),
+      appDir: releaseAppDir(ctx.env, ctx.home),
       sha,
       dbPath,
     });
     ctx.stdout(`installed ${sha} at ${result.releaseDir}`);
+    ctx.stdout(`a running qlb-auto keeps the build it started with; restart it: ${AUTO_AGENT_KICKSTART}`);
   } catch (err) {
     if (err instanceof ReleaseIntegrityError || err instanceof CodesignIncompleteError) {
       ctx.stderr(`qlb release: ${err.message}`);

@@ -1,9 +1,9 @@
-import { existsSync, lstatSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
-import { AGENT_TICK_KEY, agentTickValue } from './auto-agent-control';
+import { AGENT_TICK_KEY, agentTickValue, type AgentBuild } from './auto-agent-control';
 import {
   anthropicBreakerRowsDrill, anthropicTick, pollAnthropic,
   type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult, type BreakerRowsDrillResult,
@@ -15,6 +15,7 @@ import { claudeSwitchJournalPath } from './cc-switch-journal';
 import { ClaudeSlots, readClaudeSlots, SqliteClaudeSlotRepository } from './cc-slots';
 import { ProbeVerdictMemo, resolveCswapCheck, type RefreshHttpResponse } from './cc-resync';
 import { processLstart, stillTheSameProcess } from './codex-sessions';
+import { readBuildStamp } from './codex-stop';
 import { makeProductionSwitchDeps, sendClaudeRequest } from './commands/switch-anthropic';
 import { resolveConfig, type QlbConfig } from './config';
 import type { CswapProcess } from './cswap-processes';
@@ -89,6 +90,20 @@ export interface AutoDependencies {
   stopWhen?: Promise<Error>;
   /** Synchronously observes a loss so no new or switching tick can start after it. */
   stopIf?: () => Error | undefined;
+  /** The compiled modules this agent runs; defaults to this module's directory. */
+  buildDir?: string;
+}
+
+/** Read once at start, so a later `release install` swapping `current` cannot change what this agent reports. */
+function loadedBuild(buildDir: string): AgentBuild {
+  let dist = buildDir;
+  try { dist = realpathSync(buildDir); } catch { /* keep the path the modules were loaded from */ }
+  let sha: string | null = null;
+  try {
+    const stamp = JSON.parse(readBuildStamp(dist) ?? 'null') as { sha?: unknown } | null;
+    if (typeof stamp?.sha === 'string') sha = stamp.sha;
+  } catch { /* an unreadable stamp leaves sha null; doctor matches on dist */ }
+  return { sha, dist };
 }
 
 function redactedLog(log: (line: string) => void, line: string): void {
@@ -292,6 +307,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     } finally { binding.close(); }
   }
 
+  const build = loadedBuild(dependencies.buildDir ?? __dirname);
   const binding = await (dependencies.makeLiveBinding?.() ?? productionLiveBinding({ env, home, config, now, log }));
   let stopping = false;
   let sleepTimer: ReturnType<typeof setTimeout> | undefined;
@@ -324,7 +340,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     binding.store.setConfig('auto.heartbeatAt', String(at));
     if (options.once) return;
     agentTicksWritten += 1;
-    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at));
+    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build));
   };
   const signals = dependencies.signals ?? process;
   signals.on('SIGTERM', onTerm);
