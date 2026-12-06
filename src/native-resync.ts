@@ -532,8 +532,13 @@ export function createNativeCredentialReader(opts: {
         if (raw === null) return null;
         const pool = asRecord(JSON.parse(raw));
         if (Array.isArray(pool?.accounts) && pool.accounts.length === 0) return null;
-        const { accounts } = parsePoolFile(raw);
+        const { accounts, unreadable } = parsePoolFile(raw);
+        // A broken entry may be this account under any spelling,
+        // so a miss proves absence only when no entry is broken.
         const acct = accounts.find((a) => a.id === accountId);
+        if (unreadable.some((entry) => entry.id === accountId) || (!acct && unreadable.length > 0)) {
+          throw new NativeStoreUnreadable('pool-entry-unreadable');
+        }
         return acct?.grant ?? null;
       }
       if (isStaticKeyProvider(provider)) {
@@ -572,6 +577,7 @@ export function createNativeCredentialReader(opts: {
       return null;
     } catch (error) {
       if (isNativeOpenRouterKeyNotFound(error)) return null;
+      if (error instanceof NativeStoreUnreadable) throw error;
       throw new NativeStoreUnreadable(unreadableCode(error, provider));
     }
   };

@@ -171,20 +171,6 @@ function fingerprintRefresh(refresh: string): string {
   return `sha256:${createHash('sha256').update(refresh, 'utf8').digest('hex')}`;
 }
 
-function assertPoolAccounts(raw: string): void {
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { fail('pool-file-invalid'); }
-  const file = asRecord(parsed);
-  if (!file || !Array.isArray(file.accounts)) fail('pool-file-invalid');
-  for (const account of file.accounts) {
-    const record = asRecord(account);
-    const credentials = record && asRecord(record.credentials);
-    if (!credentials || typeof credentials.access !== 'string' || typeof credentials.refresh !== 'string') {
-      fail('pool-account-invalid');
-    }
-  }
-}
-
 function isLkgCredential(value: unknown): value is Record<string, unknown> {
   const credential = asRecord(value);
   return credential !== null
@@ -222,12 +208,12 @@ function lkgLineages(value: unknown, allowConflict = true): string[] {
 
 /** Parse pool plus optional LKG credentials into a fingerprint-only inventory view. */
 export function loadPoolEntries(raw: string, lkgRaw?: string): PoolInventoryEntry[] {
-  assertPoolAccounts(raw);
-  let accounts: ReturnType<typeof parsePoolFile>['accounts'];
-  try { ({ accounts } = parsePoolFile(raw)); } catch { fail('pool-file-invalid'); }
+  let pool: ReturnType<typeof parsePoolFile>;
+  try { pool = parsePoolFile(raw); } catch { fail('pool-file-invalid'); }
+  if (pool.unreadable.length > 0) fail('pool-account-invalid');
   const byTarget = new Map<string, PoolInventoryEntry[]>();
   const poolTargets = new Set<string>();
-  for (const account of accounts) {
+  for (const account of pool.accounts) {
     if (!account.id || poolTargets.has(account.id)) fail('pool-target-invalid');
     poolTargets.add(account.id);
     const entry = {
