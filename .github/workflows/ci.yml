@@ -5,6 +5,51 @@ on:
   pull_request:
 
 jobs:
+  lean-models:
+    # Runs scripts/check-lean-model.sh; its header says what it checks.
+    runs-on: ubuntu-latest
+    name: lean models
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the pinned Lean toolchain
+        shell: bash
+        run: |
+          toolchains="$(cat proofs/*/lean-toolchain | sort -u)"
+          if [ "$(printf '%s\n' "$toolchains" | wc -l)" -ne 1 ]; then
+            echo "proofs/*/lean-toolchain pin different toolchains:" >&2
+            printf '%s\n' "$toolchains" >&2
+            exit 1
+          fi
+          echo "LEAN_TOOLCHAIN=$toolchains" >> "$GITHUB_ENV"
+      - name: Cache elan and the toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ env.LEAN_TOOLCHAIN }}
+      - name: Cache Lake build output
+        uses: actions/cache@v4
+        with:
+          path: proofs/*/.lake
+          key: lake-${{ runner.os }}-${{ env.LEAN_TOOLCHAIN }}-${{ hashFiles('proofs/*/lakefile.lean', 'proofs/*/lake-manifest.json') }}
+          restore-keys: lake-${{ runner.os }}-${{ env.LEAN_TOOLCHAIN }}-
+      - name: Install elan and the pinned toolchain
+        shell: bash
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+            sh elan-init.sh -y --default-toolchain none --no-modify-path
+            rm elan-init.sh
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check the Lean models
+        run: bash scripts/check-lean-model.sh
+
   test:
     runs-on: ubuntu-latest
     strategy:
