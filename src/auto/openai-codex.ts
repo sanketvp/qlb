@@ -424,7 +424,7 @@ export function productionCodexTickBinding(ctx: Pick<CommandContext, 'env' | 'co
       const timer = setTimeout(() => budget.abort(BUDGET), options.budgetMs ?? CODEX_TICK_BUDGET_MS);
       try {
         const stop = AbortSignal.any([cancel.stop, budget.signal]);
-        const deps = await engineDeps(store, { stop, exit: cancel.exit });
+        const deps = await engineDeps(store, { stop, exit: cancel.exit, exitDue: cancel.exitDue });
         return await codexAutoTick({ ...options.steps, switch: deps, active: deps, now: options.now },
           { cswapAlive, stop, readStageLog: () => store.readCodexStageLog() });
       } finally {

@@ -340,6 +340,9 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
   const codexStop = new AbortController();
   const codexExit = new AbortController();
   let codexExitTimer: ReturnType<typeof setTimeout> | undefined;
+  let codexExitAt: number | undefined;
+  // By the clock as well: a synchronous step keeps the cut's timer from running, and a check after it must still see the cut.
+  const codexExitDue = (): boolean => codexExit.signal.aborted || (codexExitAt !== undefined && performance.now() >= codexExitAt);
   let stopping = false;
   let sleepTimer: ReturnType<typeof setTimeout> | undefined;
   let wakeSleep: (() => void) | undefined;
@@ -350,7 +353,9 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
       codexStop.abort('stopping');
       // Real time, whatever the loop's sleep uses: the cut must come before launchd's SIGKILL. The timer keeps the
       // process alive while a tick still runs; `finally` clears it once the tick has ended.
-      codexExitTimer = globalThis.setTimeout(() => codexExit.abort('exit'), dependencies.codexExitAfterMs ?? CODEX_EXIT_CUT_MS);
+      const cutMs = dependencies.codexExitAfterMs ?? CODEX_EXIT_CUT_MS;
+      codexExitAt = performance.now() + cutMs;
+      codexExitTimer = globalThis.setTimeout(() => codexExit.abort('exit'), cutMs);
     }
     if (sleepTimer !== undefined) {
       clearSleep(sleepTimer);
@@ -385,7 +390,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     try {
       codex ??= await (dependencies.makeCodexBinding?.()
         ?? productionCodexTickBinding({ env, config }, { now, flagEnabled: codexFlagEnabled }));
-      const report = await codex.tick({ cswapAlive, cancel: { stop: codexStop.signal, exit: codexExit.signal } });
+      const report = await codex.tick({ cswapAlive, cancel: { stop: codexStop.signal, exit: codexExit.signal, exitDue: codexExitDue } });
       redactedLog(log, `auto: ${codexReportText(report)}`);
     } catch (error) {
       redactedLog(log, `auto: codex tick error: ${redactError(error, [])}`);

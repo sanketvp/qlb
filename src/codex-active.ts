@@ -28,6 +28,8 @@ export type CodexActiveDeps = Pick<CodexSwitchDeps,
   hooks?: CodexActiveHooks;
   /** Aborted when the caller is stopping: no lock is waited for, and no refresh is sent, after it. */
   stop?: AbortSignal;
+  /** True once the caller's exit cut is due: no persistence step starts after it (`CodexEngineCancel.exitDue`). */
+  exitDue?: () => boolean;
 };
 
 export interface CodexActiveHooks {
@@ -350,6 +352,8 @@ async function publishActiveDocument(
   cause: CodexLiveWriteCause,
 ): Promise<CodexActiveOutcome> {
   await deps.hooks?.beforeRename?.();
+  // Once the exit cut is due nothing more is written: the slot holds the login, and the next pass publishes it.
+  if (deps.exitDue?.()) return { status: 'posted-live-unwritten', document, cause };
   assertHeld();
   const cas = await deps.readLive();
   if (cas.status !== 'ok' || cas.sha256 !== outgoing.sha256 || cas.inode !== outgoing.inode) {
@@ -362,6 +366,7 @@ async function publishActiveDocument(
     return { status: 'posted-live-unverified', document, read: liveReadFailure(cas), cause };
   }
 
+  if (deps.exitDue?.()) return { status: 'posted-live-unwritten', document, cause };
   assertHeld();
   const publish = await publishCodexAuth(deps.authPath, document);
   if (publish.stage === 'rename-threw') return { status: 'posted-live-unwritten', document, cause };
@@ -574,6 +579,7 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
             // Only the auto tick refreshes the active login; the owner's forced refresh goes through codex refresh.
             by: 'qlb-auto',
             stopRules: { buildStamp: deps.buildStamp, flagEnabled: deps.flagEnabled, lifecycleId: deps.lifecycleId?.(), autoLog: deps.autoLog },
+            exitDue: deps.exitDue,
           });
           return result;
         })();

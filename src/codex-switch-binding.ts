@@ -42,6 +42,11 @@ export interface CodexEngineCancel {
   stop: AbortSignal;
   /** Aborted when a refresh already sent must end so the locks are released before the process is killed. */
   exit: AbortSignal;
+  /**
+   * True once the exit cut is due, by the clock: a synchronous step keeps the cut's timer from aborting `exit`, so a
+   * check between two such steps reads this. No persistence step starts once it is true.
+   */
+  exitDue: () => boolean;
 }
 
 export interface CodexSwitchBinding {
@@ -96,6 +101,7 @@ export function codexSwitchBinding(
       sameProcess: stillTheSameProcess,
       transport: cancel ? (request) => sendCodexRefresh(request, CODEX_REFRESH_DEADLINE_MS, cancel.exit) : sendCodexRefresh,
       stop: cancel?.stop,
+      exitDue: cancel?.exitDue,
       journalDir,
       admitted: (trigger) => {
         const admission = assertAdmitted(store, trigger === 'manual' ? 'switch:manual' : 'switch:auto');

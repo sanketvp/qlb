@@ -26,7 +26,8 @@ import { renderAutoLaunchAgent } from '../src/commands/auto';
 import { defaultConfig } from '../src/config';
 import { type CodexStageEvent, type CodexStageLog } from '../src/store';
 import { startCollecting } from '../test-support/child-output';
-import { A, B, codexHome, NOW, type CodexHome } from '../test-support/codex-auto-home';
+import { FileKeychain } from '../test-support/file-keychain';
+import { A, B, codexHome, login, NOW, SUCCESSOR_REFRESH_TOKEN, type CodexHome } from '../test-support/codex-auto-home';
 
 const stay = { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } as const;
 
@@ -39,12 +40,13 @@ function harnessBinding(h: CodexHome, options: Partial<CodexTickBindingOptions> 
   });
 }
 
-/** A tick's cancellation, with the controllers that abort it. */
+/** A tick's cancellation, with the controllers that abort it. `passExit` makes the exit cut due without aborting `exit`. */
 function cancellation() {
   const stop = new AbortController();
   const exit = new AbortController();
-  const signals: CodexEngineCancel = { stop: stop.signal, exit: exit.signal };
-  return { signals, stop: () => stop.abort('stopping'), exit: () => exit.abort('exit') };
+  let exitPassed = false;
+  const signals: CodexEngineCancel = { stop: stop.signal, exit: exit.signal, exitDue: () => exitPassed || exit.signal.aborted };
+  return { signals, stop: () => stop.abort('stopping'), exit: () => exit.abort('exit'), passExit: () => { exitPassed = true; } };
 }
 
 /** A cancellation nothing aborts. */
@@ -80,6 +82,32 @@ async function silentTokenServer(onPost: () => void = () => {}): Promise<{ url: 
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
+  };
+}
+
+/** A token endpoint that answers every POST at once with A's next login, issuing `SUCCESSOR_REFRESH_TOKEN`. */
+async function answeringTokenServer(): Promise<{ url: string; posts: () => number; close: () => Promise<void> }> {
+  let posts = 0;
+  const body = JSON.stringify({ refresh_token: SUCCESSOR_REFRESH_TOKEN, access_token: login('a', 'next', NOW + 10 * 3_600_000).tokens.access_token });
+  const server: Server = createServer((request, response) => {
+    request.resume();
+    request.on('end', () => { posts += 1; response.writeHead(200, { 'content-type': 'application/json' }).end(body); });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`,
+    posts: () => posts,
+    close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }),
+  };
+}
+
+/** A's slot as the Keychain and the store each hold it, and how many refreshes the lineage records. */
+function slotState(h: CodexHome): { keychain: string; store: unknown; posts: unknown } {
+  const row = (sql: string) => ({ ...(h.db.prepare(sql).get(A) as object) });
+  return {
+    keychain: h.slots.readSlot(A, { fresh: true }).fingerprint,
+    store: row('SELECT fingerprint FROM codex_slots WHERE account_id = ?'),
+    posts: row("SELECT COUNT(*) AS n FROM lineage_log WHERE provider = 'openai-codex' AND account_id = ? AND cause = 'post'"),
   };
 }
 
@@ -771,6 +799,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       const binding = codexSwitchBinding(h.ctx, { enabled: true, now: () => NOW, processLstart: async () => 'fixture-owner' });
       const deps = await binding.switchDeps(h.store, cancel.signals);
       assert.equal(deps.stop, cancel.signals.stop);
+      assert.equal(deps.exitDue, cancel.signals.exitDue);
       assert.equal(deps.authLockOptions?.signal, cancel.signals.stop);
       const started = Date.now();
       await assert.rejects(deps.transport({ method: 'POST', url: server.url, headers: {}, body: '' }),
@@ -779,6 +808,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       assert.equal(server.posts(), 1);
       const plain = await binding.switchDeps(h.store);
       assert.equal(plain.stop, undefined);
+      assert.equal(plain.exitDue, undefined);
       assert.equal(plain.transport, sendCodexRefresh);
     } finally { await server.close(); h.close(); }
   });
@@ -788,12 +818,17 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     assert.equal(CODEX_EXIT_CUT_MS, 45_000);
     assert.match(renderAutoLaunchAgent('/node', '/home', '/cli.js'), new RegExp(`<key>ExitTimeOut</key>\\s*<integer>${AUTO_EXIT_TIMEOUT_S}</integer>`));
     const signals = term();
-    const seen: { stop?: boolean; exit?: boolean; exitAfterMs?: number } = {};
+    const seen: { stop?: boolean; exit?: boolean; exitDue?: boolean; dueAfterMs?: number; exitAfterMs?: number } = {};
     const codex = fakeCodex([], async (input) => {
       const started = Date.now();
       signals.emit();
       seen.stop = input.cancel.stop.aborted;
       seen.exit = input.cancel.exit.aborted;
+      seen.exitDue = input.cancel.exitDue();
+      // By the clock, while nothing lets the cut's timer run: a synchronous step cannot see `exit` abort.
+      while (!input.cancel.exitDue() && Date.now() - started < 2_000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      seen.dueAfterMs = Date.now() - started;
+      assert.equal(input.cancel.exit.aborted, false);
       await new Promise((resolve) => input.cancel.exit.addEventListener('abort', resolve));
       seen.exitAfterMs = Date.now() - started;
       return { scope: 'stopped', reason: 'stopping' };
@@ -808,6 +843,8 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     });
     assert.equal(seen.stop, true);
     assert.equal(seen.exit, false);
+    assert.equal(seen.exitDue, false);
+    assert.ok((seen.dueAfterMs ?? 0) >= 190 && (seen.dueAfterMs ?? 0) < 2_000, `exit cut due after ${seen.dueAfterMs} ms`);
     assert.ok((seen.exitAfterMs ?? 0) >= 190, `exit cut after ${seen.exitAfterMs} ms`);
   });
 
@@ -1075,13 +1112,159 @@ describe('the Codex tick in qlb auto (CX12)', () => {
   });
 });
 
+describe('the exit cut also ends what follows the answer (Kimi P1 on #616)', () => {
+  const noMaintenance = { reconcileRecovery: async () => ({ state: 'clear' as const }), runDueWatches: async () => {} };
+
+  it('an answer that comes as the cut falls due is dropped: nothing is written, and its token stays held', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const before = { slot: slotState(h), live: readFileSync(h.authPath, 'utf8') };
+      const cancel = cancellation();
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, { hooks: { afterPost: () => { cancel.passExit(); } } }, signals),
+        steps: noMaintenance,
+      });
+      try {
+        const report = await countingFetch(async () => binding.tick({ cswapAlive: false, cancel: cancel.signals }));
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'refused', reason: 'spend-held' });
+      } finally { binding.close(); }
+      assert.equal(h.posts.length, 1);
+      assert.equal(spendRows(h.config.dbPath).length, 1);
+      assert.deepEqual(slotState(h), before.slot);
+      assert.equal(readFileSync(h.authPath, 'utf8'), before.live);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { h.close(); }
+  });
+
+  it('a refusal that comes as the cut falls due records nothing: the token stays held and the slot is not marked dead', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const cancel = cancellation();
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, {
+          transport: async () => { cancel.passExit(); return { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }; },
+        }, signals),
+        steps: noMaintenance,
+      });
+      try {
+        const report = await countingFetch(async () => binding.tick({ cswapAlive: false, cancel: cancel.signals }));
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'refused', reason: 'spend-held' });
+      } finally { binding.close(); }
+      assert.equal(spendRows(h.config.dbPath).length, 1);
+      assert.deepEqual({ ...(h.db.prepare('SELECT dead FROM codex_slots WHERE account_id = ?').get(A) as object) }, { dead: 0 });
+      assert.deepEqual({ ...(h.db.prepare("SELECT COUNT(*) AS n FROM relogin_events WHERE provider = 'openai-codex'").get() as object) }, { n: 0 });
+    } finally { h.close(); }
+  });
+
+  it('the cut falls due by the clock: a slot read that blocks past it is followed by no slot write', { timeout: 30_000 }, async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const before = { slot: slotState(h), live: readFileSync(h.authPath, 'utf8') };
+      const signals = term();
+      let block = false;
+      const slots = Object.create(h.slots) as typeof h.slots;
+      slots.readSlot = (accountId, options) => {
+        if (block) {
+          block = false;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+        }
+        return h.slots.readSlot(accountId, options);
+      };
+      const lines: string[] = [];
+      await countingFetch(async () => runAuto({}, {
+        ...base([], lines),
+        makeLiveBinding: () => fakeLive([]).binding,
+        codexFlagEnabled: true,
+        signals,
+        codexExitAfterMs: 100,
+        makeCodexBinding: () => harnessBinding(h, {
+          makeEngineDeps: async (store, cancel) => h.engineDeps(store, { slots, hooks: { afterPost: () => { signals.emit(); block = true; } } }, cancel),
+          steps: noMaintenance,
+        }),
+      }));
+      assert.equal(h.posts.length, 1);
+      assert.equal(spendRows(h.config.dbPath).length, 1);
+      assert.deepEqual(slotState(h), before.slot, lines.join('\n'));
+      assert.equal(readFileSync(h.authPath, 'utf8'), before.live);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { h.close(); }
+  });
+
+  it('a cut that falls due during the slot write lets it commit but publishes nothing, and the next tick publishes it', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const live = readFileSync(h.authPath, 'utf8');
+      const cancel = cancellation();
+      const slots = Object.create(h.slots) as typeof h.slots;
+      slots.writeSlot = (accountId, document, previous) => {
+        h.slots.writeSlot(accountId, document, previous);
+        cancel.passExit();
+      };
+      let ticks = 0;
+      // Reads under the refresh's locks; the poll's ownership check reads auth.json again once they are released.
+      let lockedReadsAfterCut = 0;
+      const readLive = () => {
+        if (cancel.signals.exitDue() && existsSync(join(h.root, '.qlb', 'locks', 'codex-auth.lock'))) lockedReadsAfterCut += 1;
+        return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 });
+      };
+      const binding = harnessBinding(h, {
+        // Only the first tick is cut; the next one runs on the harness as it is.
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, ticks++ === 0 ? { slots, readLive } : {}, signals),
+        steps: noMaintenance,
+      });
+      try {
+        const report = await countingFetch(async () => binding.tick({ cswapAlive: false, cancel: cancel.signals }));
+        const refresh = report.scope === 'full' ? report.poll.refresh : report;
+        assert.equal((refresh as { status?: string }).status, 'posted-live-unwritten', JSON.stringify(refresh));
+        assert.equal(lockedReadsAfterCut, 0);
+        assert.equal(readFileSync(h.authPath, 'utf8'), live);
+        const slot = slotState(h);
+        assert.deepEqual(slot.store, { fingerprint: slot.keychain });
+        assert.deepEqual(slot.posts, { n: 1 });
+        await countingFetch(async () => binding.tick({ cswapAlive: false, cancel: idle() }));
+      } finally { binding.close(); }
+      assert.equal(JSON.parse(readFileSync(h.authPath, 'utf8')).tokens.refresh_token, h.slots.readSlot(A, { fresh: true }).document.tokens.refresh_token);
+      assert.equal(h.posts.length, 1);
+    } finally { h.close(); }
+  });
+
+  it('a cut that falls due while auth.json is checked before the publish writes nothing to it', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const live = readFileSync(h.authPath, 'utf8');
+      const cancel = cancellation();
+      let posted = false;
+      const readLive = async () => {
+        const read = await readCodexAuthStableWithStat(h.authPath, { delayMs: 0 });
+        if (posted) cancel.passExit();
+        return read;
+      };
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, { readLive, hooks: { afterPost: () => { posted = true; } } }, signals),
+        steps: noMaintenance,
+      });
+      try {
+        const report = await countingFetch(async () => binding.tick({ cswapAlive: false, cancel: cancel.signals }));
+        const refresh = report.scope === 'full' ? report.poll.refresh : report;
+        assert.equal((refresh as { status?: string }).status, 'posted-live-unwritten', JSON.stringify(refresh));
+      } finally { binding.close(); }
+      assert.equal(readFileSync(h.authPath, 'utf8'), live);
+    } finally { h.close(); }
+  });
+});
+
 describe('a forced restart leaves no Codex lock behind (Sol probe on #616)', () => {
   // launchd's ExitTimeOut, scaled down: SIGTERM, then SIGKILL when the window ends. The child's exit cut sits inside it.
   const WINDOW_MS = 8_000;
   const EXIT_CUT_MS = 1_000;
 
-  function startAgent(root: string, url: string) {
-    const child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'codex-auto-exit-child.js'), root, url, String(EXIT_CUT_MS)], {
+  function startAgent(root: string, url: string, mode: 'plain' | 'hang-after-slot-write' | 'restart' = 'plain') {
+    const child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'codex-auto-exit-child.js'), root, url, String(EXIT_CUT_MS), mode], {
       env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -1094,6 +1277,7 @@ describe('a forced restart leaves no Codex lock behind (Sol probe on #616)', () 
     });
     return {
       child,
+      exited,
       output: () => ({ stdout, stderr }),
       printed: (marker: string) => new Promise<void>((resolve, reject) => {
         const wake = () => { if (stdout.includes(marker)) { waiting.delete(wake); resolve(); } };
@@ -1102,9 +1286,9 @@ describe('a forced restart leaves no Codex lock behind (Sol probe on #616)', () 
         wake();
       }),
       /** SIGTERM now; SIGKILL if the agent is still running when the window ends. */
-      terminate: async () => {
+      terminate: async (windowMs = WINDOW_MS) => {
         child.kill('SIGTERM');
-        const killer = setTimeout(() => child.kill('SIGKILL'), WINDOW_MS);
+        const killer = setTimeout(() => child.kill('SIGKILL'), windowMs);
         try { return await exited; } finally { clearTimeout(killer); }
       },
     };
@@ -1159,6 +1343,55 @@ describe('a forced restart leaves no Codex lock behind (Sol probe on #616)', () 
       assert.match(agent.output().stdout, /^auto:returned$/m);
     } finally {
       agent?.child.kill('SIGKILL');
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('SIGKILL while a refreshed login is being persisted: a restarted agent takes every lock at once, sends no second POST, and leaves a consistent slot', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-exit-'));
+    const dbPath = defaultConfig(root).dbPath;
+    const server = await answeringTokenServer();
+    const agents: Array<ReturnType<typeof startAgent>> = [];
+    try {
+      const hung = startAgent(root, server.url, 'hang-after-slot-write');
+      agents.push(hung);
+      await hung.printed('keychain:slot-written');
+      // The hung agent never runs its SIGTERM handler, so the window's SIGKILL ends it holding every lock.
+      assert.deepEqual(await hung.terminate(1_000), { code: null, signal: 'SIGKILL' });
+      const paths = codexLockPaths(dbPath, A);
+      for (const lock of [paths.consume, paths.switch, join(root, '.qlb', 'locks', 'codex-auth.lock')]) assert.equal(existsSync(lock), true, lock);
+      const keychain = new FileKeychain(join(root, 'keychain.json'));
+      // The refreshed login reached the slot's Keychain item; its metadata never committed.
+      const left = codexHome({ root, reopen: true, keychain });
+      try {
+        assert.equal(left.slots.readSlot(A, { fresh: true }).document.tokens.refresh_token, SUCCESSOR_REFRESH_TOKEN);
+        assert.notDeepEqual(slotState(left).store, { fingerprint: slotState(left).keychain });
+      } finally { left.close(); }
+
+      const restarted = startAgent(root, server.url, 'restart');
+      agents.push(restarted);
+      const started = Date.now();
+      assert.deepEqual(await restarted.exited, { code: 0, signal: null }, JSON.stringify(restarted.output()));
+      const { stdout } = restarted.output();
+      assert.ok(Date.now() - started < 8_000, `restart took ${Date.now() - started} ms: ${stdout}`);
+      assert.match(stdout, /^auto:returned$/m);
+      assert.doesNotMatch(stdout, /locks-held/);
+      assert.equal(server.posts(), 1);
+      assert.equal(await refreshLocksFree(root, dbPath), true);
+
+      // Recovery repairs the split from the store, which names the live login: the Keychain item, the store and auth.json
+      // agree again. The answered token stays held, so the restarted agent refuses to send it, and the owner logs in again.
+      assert.match(stdout, /refresh=refused/);
+      assert.equal(spendRows(dbPath).length, 1);
+      const h = codexHome({ root, reopen: true, keychain });
+      try {
+        const slot = slotState(h);
+        assert.deepEqual(slot.store, { fingerprint: slot.keychain }, stdout);
+        assert.equal(JSON.parse(readFileSync(h.authPath, 'utf8')).tokens.refresh_token, h.slots.readSlot(A, { fresh: true }).document.tokens.refresh_token);
+      } finally { h.close(); }
+    } finally {
+      for (const agent of agents) agent.child.kill('SIGKILL');
       await server.close();
       rmSync(root, { recursive: true, force: true });
     }

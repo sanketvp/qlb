@@ -11,11 +11,14 @@ import { defaultConfig } from '../src/config';
 import { MockKeychain } from '../src/keychain';
 import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
+import type { FileKeychain } from './file-keychain';
 
 export const NOW = 1_700_000_000_000;
 export const PROVIDER = 'openai-codex';
 export const A = 'a:account';
 export const B = 'b:account';
+/** The refresh token a test token endpoint issues for A's login. */
+export const SUCCESSOR_REFRESH_TOKEN = 'auto-tick-a-successor';
 
 function jwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
@@ -38,12 +41,17 @@ export interface CodexHomeOptions {
   root?: string;
   activeExpiresAt?: number;
   targetLastRefresh?: number;
+  /** The test Keychain; a new in-memory one when unset. A file Keychain lets a later process reopen the same home. */
+  keychain?: MockKeychain | FileKeychain;
+  /** Reopen a home an earlier `codexHome` built in `root`, as it was left, without seeding it again. */
+  reopen?: boolean;
 }
 
 /**
  * A cutover test home with Codex slots A (live) and B, and engine deps for a real tick on the harness
  * topology: a test Keychain, an auth.json in the home, no live process scan, and a counting refresh transport.
- * The deps take a tick's cancellation the way the production binding does: `stop` on the deps and the auth-lock wait.
+ * The deps take a tick's cancellation the way the production binding does: `stop` on the deps and the auth-lock wait,
+ * and `exitDue` on the deps.
  */
 export function codexHome(options: CodexHomeOptions = {}) {
   const root = options.root ?? mkdtempSync(join(tmpdir(), 'qlb-auto-codex-tick-'));
@@ -53,14 +61,16 @@ export function codexHome(options: CodexHomeOptions = {}) {
   const journalDir = join(root, 'journal');
   const store = openStore(config.dbPath);
   const db = (store as unknown as { db: DatabaseSync }).db;
-  db.prepare('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)').run('cutover', NOW - 10_000_000, NOW - 9_000_000);
-  const keychain = new MockKeychain();
-  const a = login('a', 'auto-tick-a', options.activeExpiresAt ?? NOW + 10 * 3_600_000);
-  const b = login('b', 'auto-tick-b', NOW + 10 * 3_600_000, options.targetLastRefresh);
-  importActiveCodexSlot(a, { store, keychain, now: () => NOW - 10 });
-  importActiveCodexSlot(b, { store, keychain, now: () => NOW - 5 });
-  store.setActiveLogin(PROVIDER, A, 'import', NOW - 1);
-  writeFileSync(authPath, JSON.stringify(a));
+  const keychain = options.keychain ?? new MockKeychain();
+  if (!options.reopen) {
+    db.prepare('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)').run('cutover', NOW - 10_000_000, NOW - 9_000_000);
+    const a = login('a', 'auto-tick-a', options.activeExpiresAt ?? NOW + 10 * 3_600_000);
+    const b = login('b', 'auto-tick-b', NOW + 10 * 3_600_000, options.targetLastRefresh);
+    importActiveCodexSlot(a, { store, keychain, now: () => NOW - 10 });
+    importActiveCodexSlot(b, { store, keychain, now: () => NOW - 5 });
+    store.setActiveLogin(PROVIDER, A, 'import', NOW - 1);
+    writeFileSync(authPath, JSON.stringify(a));
+  }
   const slots = new CodexSlots({ keychain, stashDir: join(root, 'unclaimed'), now: () => NOW });
   const posts: string[] = [];
   let clock = NOW;
@@ -71,7 +81,7 @@ export function codexHome(options: CodexHomeOptions = {}) {
     dbPath: store.dbPath,
     journalDir,
     authLockOptions: { home: root, timeoutMs: 200, retryMinMs: 1, retryJitterMs: 1, ...(cancel ? { signal: cancel.stop } : {}) },
-    ...(cancel ? { stop: cancel.stop } : {}),
+    ...(cancel ? { stop: cancel.stop, exitDue: cancel.exitDue } : {}),
     keychain,
     slots,
     list: async () => [],
@@ -93,7 +103,7 @@ export function codexHome(options: CodexHomeOptions = {}) {
   });
   const ctx: Pick<CommandContext, 'env' | 'config'> = { env: { QLB_TEST_MODE: '1', HOME: root, QLB_HOME: join(root, 'qlb') }, config };
   return {
-    root, config, store, db, authPath, journalDir, posts, ctx, engineDeps,
+    root, config, store, db, authPath, journalDir, posts, ctx, engineDeps, slots,
     setClock: (at: number) => { clock = at; },
     stageStart: (stage: 1 | 2 = 1) => {
       store.appendCodexStageEvent({ kind: 'stage-start', now: NOW - 1_000, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true, stage,
