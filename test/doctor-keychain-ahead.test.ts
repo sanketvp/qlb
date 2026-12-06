@@ -141,6 +141,10 @@ describe('claude:keychain-ahead', () => {
     const row = claudeKeychainAheadCheck(dbPath, keychain);
     assert.equal(row.level, 'WARN');
     assert.match(row.message, /Claude slot Keychain item unreadable, so it cannot be compared with its row: slot/);
+
+    const empty = claudeKeychainAheadCheck(dbPath, new CountingKeychain().item('slot', ''));
+    assert.equal(empty.level, 'WARN');
+    assert.match(empty.message, /Claude slot Keychain item unreadable, so it cannot be compared with its row: slot/);
   });
 
   it('warns instead of passing when the database cannot be read', () => {
