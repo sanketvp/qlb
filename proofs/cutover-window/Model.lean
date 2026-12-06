@@ -131,11 +131,24 @@ inductive Code where
   | autoLockStillHeld | agentStillLoaded | switchLockHeld | agentNotReady
   | drillActive | retirementJournalPresent | windowNotEnded | replacementUsed
   | lastOutcomeMissing | lastOutcomeNotFail | lastOutcomeReceiptOnly
-  | rollbackRecorded | windowChanged | drillAttemptChanged
+  | rollbackRecorded | windowChanged | drillAttemptChanged | drillNotRecorded
   deriving Repr, DecidableEq
 
 inductive Fact where
   | usage5xx | failStep8 | breakerRows | undoDryRun
+  deriving Repr, DecidableEq
+
+inductive AttemptOutcome where
+  | aborted | done
+  deriving Repr, DecidableEq
+
+/-- One `drill.attempts` entry (`endDrillAttempt`); the lifecycle id is fixed and the note is not modelled. -/
+structure Attempt where
+  generation : Nat
+  beganAt : Option Nat
+  endedAt : Nat
+  outcome : AttemptOutcome
+  factsPresent : List Fact
   deriving Repr, DecidableEq
 
 structure ReportStart where
@@ -176,6 +189,7 @@ structure State where
   binding : Option Binding
   nextToken : Nat
   marker : Option Marker
+  attempts : List Attempt
   rows : List Row
   ids : Ids
   floor : Nat
@@ -192,7 +206,7 @@ def initialAgent : Agent :=
 def initial (cutoverAt now : Nat) : State :=
   { now, phase := .cutover, fenced := false, journal := false, cutoverAt, windowEnd := cutoverAt + W7, extendedAt := none,
     history := [], drillBeganAt := none, drillDoneAt := none, binding := none, nextToken := 1, marker := none,
-    rows := [], ids := Ids.zero, floor := 0, bound := none, receipt := false, drillLockExternal := false,
+    attempts := [], rows := [], ids := Ids.zero, floor := 0, bound := none, receipt := false, drillLockExternal := false,
     agent := initialAgent, pending := .none }
 
 /-! ## The window (`cutoverWindow`) -/
@@ -252,10 +266,30 @@ def missingFacts (s : State) (upTo : Nat) : List Fact :=
   | none => allFacts
   | some b => allFacts.filter fun fact => !factPresent s b (min upTo s.window.stop) fact
 
-def drillRecorded (s : State) : Bool :=
+/-- `recordedDrillFacts`, the report's and doctor's drill check: `none` when the drill is recorded. -/
+def recordedDrill (s : State) : Option (Code × List Fact) :=
   match s.drillDoneAt with
-  | none => false
-  | some doneAt => decide (s.window.start ≤ doneAt) && decide (doneAt ≤ s.window.stop) && (missingFacts s doneAt).isEmpty
+  | none => some (.drillNotRecorded, allFacts)
+  | some doneAt =>
+    if s.window.start ≤ doneAt ∧ doneAt ≤ s.window.stop then
+      if (missingFacts s doneAt).isEmpty then none else some (.drillRowsMissing, missingFacts s doneAt)
+    else some (.drillNotRecorded, allFacts)
+
+def drillRecorded (s : State) : Bool := (recordedDrill s).isNone
+
+/-- `markDrillDone` after admission: the window, then the facts up to now. -/
+def doneFacts (s : State) : Option (Code × List Fact) :=
+  if s.window.stop < s.now then some (.windowEnded, [])
+  else if (missingFacts s s.now).isEmpty then none
+  else some (.drillRowsMissing, missingFacts s s.now)
+
+def presentFacts (missing : List Fact) : List Fact := allFacts.filter fun fact => !missing.contains fact
+
+def endAttempt (s : State) (outcome : AttemptOutcome) (missing : List Fact) : State :=
+  { s with attempts := s.attempts ++ [⟨s.window.generation, s.drillBeganAt, s.now, outcome, presentFacts missing⟩] }
+
+/-- `abortDrill` of an active drill: the attempt keeps the facts present by now, and the drill ends. -/
+def abortAttempt (s : State) : State := { endAttempt s .aborted (missingFacts s s.now) with drillBeganAt := none }
 
 /-! ## The report verdict (`reportRows`) -/
 
@@ -431,7 +465,7 @@ def drillAbort (s : State) : State × Out :=
     | some code => (s, refuse code)
     | none =>
       let aborted := drillActive s
-      let r := recoverAgent (if aborted then { s with drillBeganAt := none } else s)
+      let r := recoverAgent (if aborted then abortAttempt s else s)
       let obs := r.2
       (r.1,
        { exit := if obs == .ready then 0 else 1, code := if obs == .ready then none else some .agentNotReady,
@@ -444,12 +478,10 @@ def drillDone (s : State) : State × Out :=
     if drillLockHeld s then (s, refuse .drillBusy)
     else
       if !drillActive s then (s, refuse .drillNotActive)
-      else if s.window.stop < s.now then (s, refuse .windowEnded)
-      else
-        let missing := missingFacts s s.now
-        if !missing.isEmpty then (s, { refuse .drillRowsMissing with missing })
-        else
-          let r := recoverAgent { s with drillDoneAt := some s.now }
+      else match doneFacts s with
+        | some (code, missing) => (s, { refuse code with missing })
+        | none =>
+          let r := recoverAgent { endAttempt s .done [] with drillDoneAt := some s.now }
           let obs := r.2
           (r.1,
            { exit := if obs == .ready then 0 else 1, code := if obs == .ready then none else some .agentNotReady,

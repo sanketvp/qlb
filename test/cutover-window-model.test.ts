@@ -19,7 +19,8 @@ import type { DoctorReport } from '../src/diagnostics';
 import { appendHealthLog } from '../src/health-log';
 import { MockKeychain } from '../src/keychain';
 import {
-  RETIREMENT_IN_PROGRESS, beginCutover, beginRetirementFence, cutoverWindow, phase, retirementJournalPath, transition,
+  RETIREMENT_IN_PROGRESS, abortDrill, beginCutover, beginRetirementFence, cutoverWindow, markDrillDone, phase, recordedDrillFacts,
+  retirementJournalPath, transition,
 } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
 import { recordRelogin } from '../src/relogin';
@@ -50,28 +51,40 @@ type Out = {
 };
 type RowIds = { switchLog: number; healthLog: number; reloginEvents: number };
 type ModelRow = { table: 'switch_log' | 'health_log' | 'relogin_events'; id: number; ts: number };
+type Attempt = { generation: number | null; beganAt: number | null; endedAt: number; outcome: string; factsPresent: string[] };
+type Capture = { kind: RowKind; captured: number };
 type Final = {
   phase: string; fenced: boolean; generation: number; start: number; end: number; extendedAt: number | null;
   drillBeganAt: number | null; drillDoneAt: number | null; afterSwitchId: number | null;
   marker: { generation: number; at: number; current: boolean } | null; floor: number;
   bound: { generation: number; end: number; outcome: string; windowFailing: string[] } | null;
-  receipt: boolean; history: Array<{ start: number; end: number; replacedAt: number; lastRowIds: RowIds }>; rows: ModelRow[];
+  receipt: boolean; history: Array<{ start: number; end: number; replacedAt: number; lastRowIds: RowIds }>; attempts: Attempt[];
+  rows: ModelRow[];
 };
 type TraceCase = { family: 'trace'; name: string; events: ModelEvent[]; expected: { outs: Array<Out | null>; final: Final } };
 type MembershipCase = {
   family: 'membership';
-  input: { generation: number; floor: number; committedBeforeRemeasure: Array<{ kind: RowKind; captured: number }>; writes: Array<{ kind: RowKind; captured: number }>; replacedAt: number };
+  input: { generation: number; floor: number; committedBeforeRemeasure: Capture[]; writes: Capture[]; replacedAt: number };
   expected: { start: number; end: number; rows: ModelRow[]; counted: { relogin: number[]; bad: number[]; health: number; auto: number } };
+};
+type FactCase = {
+  family: 'facts';
+  input: {
+    decision: 'report' | 'done' | 'abort'; cutoff: number; before: Capture[]; after: Capture[]; floor: number; late: Capture[];
+    marker: { current: boolean; at: number } | null;
+  };
+  expected: { rows: ModelRow[]; code: string | null; missing: string[] | null; factsPresent: string[] | null };
 };
 type Mode = 'service' | 'throwing' | 'one-shot' | 'terminal';
 type ProbeChange = 'unload' | 'respawn' | 'print-fails';
 
-const cases = JSON.parse(readFileSync(join(process.cwd(), 'test/fixtures/cutover-window-model-cases.json'), 'utf8')) as Array<TraceCase | MembershipCase>;
+const cases = JSON.parse(readFileSync(join(process.cwd(), 'test/fixtures/cutover-window-model-cases.json'), 'utf8')) as Array<TraceCase | MembershipCase | FactCase>;
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const DAY = 24 * 60 * MINUTE;
 const CUTOVER_AT = 1_764_000_000_000;
+const DRILL_BEGAN_AT = CUTOVER_AT + DAY;
 const UID = process.getuid?.() ?? 0;
 const LABEL = 'com.modus.qlb-auto';
 const PID_BASE = 4_000;
@@ -497,6 +510,7 @@ class Replay {
       const rawBound = configValue(this.dbPath, 'report.lastOutcome');
       const bound = rawBound === null ? null : (({ generation, end, outcome, windowFailing }) => ({ generation, end, outcome, windowFailing }))(JSON.parse(rawBound) as Json);
       const history = JSON.parse(configValue(this.dbPath, 'cutover.remeasures') ?? '[]') as Json[];
+      const attempts = JSON.parse(configValue(this.dbPath, 'drill.attempts') ?? '[]') as Json[];
       return {
         phase: row.state, fenced: row.note === RETIREMENT_IN_PROGRESS, generation: window.generation, start: window.start, end: window.end,
         extendedAt: window.extendedAt, drillBeganAt: row.drillBeganAt, drillDoneAt: row.drillDoneAt,
@@ -504,6 +518,7 @@ class Replay {
         receipt: (configValue(this.dbPath, 'report.receiptAt') ?? '') !== '',
         history: history.filter((entry) => entry.lifecycleId === row.id)
           .map(({ start, end, replacedAt, lastRowIds }) => ({ start, end, replacedAt, lastRowIds })),
+        attempts: attempts.map(({ generation, beganAt, endedAt, outcome, factsPresent }) => ({ generation, beganAt, endedAt, outcome, factsPresent })),
         rows: storedRows(this.dbPath),
       };
     } finally { store.close(); }
@@ -586,6 +601,42 @@ function replayMembership(c: MembershipCase): void {
   } finally { replay.cleanup(); }
 }
 
+function decideFacts(c: FactCase, dbPath: string): Omit<FactCase['expected'], 'rows'> {
+  const { decision, cutoff } = c.input;
+  if (decision === 'report') {
+    sql(dbPath, 'UPDATE lifecycle SET drill_done_at = ?', cutoff);
+    const facts = inStore(dbPath, (store) => recordedDrillFacts((store as unknown as { db: DatabaseSync }).db, phase(store)));
+    return facts.ok ? { code: null, missing: [], factsPresent: null } : { code: facts.code, missing: facts.missing, factsPresent: null };
+  }
+  if (decision === 'done') {
+    const done = inStore(dbPath, (store) => markDrillDone(store, cutoff));
+    return { code: done.ok ? null : done.code ?? null, missing: done.missing ?? [], factsPresent: null };
+  }
+  assert.equal(inStore(dbPath, (store) => abortDrill(store, NOTE, cutoff)).aborted, true);
+  const attempts = JSON.parse(configValue(dbPath, 'drill.attempts')!) as Attempt[];
+  return { code: null, missing: null, factsPresent: attempts.at(-1)!.factsPresent };
+}
+
+function replayFacts(c: FactCase): void {
+  const replay = new Replay();
+  try {
+    const { before, after, floor, late, marker } = c.input;
+    for (const { kind, captured } of before) replay.write(kind, captured);
+    const afterSwitchId = readOnly(replay.dbPath, (db) => (db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM switch_log').get() as { id: number }).id);
+    inStore(replay.dbPath, (store) => store.setConfig('drill.attempt', JSON.stringify({ token: 'attempt-1', afterSwitchId })));
+    sql(replay.dbPath, 'UPDATE lifecycle SET drill_began_at = ?', DRILL_BEGAN_AT);
+    for (const { kind, captured } of after) replay.write(kind, captured);
+    inStore(replay.dbPath, (store) => raiseRowFloorInConnection((store as unknown as { db: DatabaseSync }).db, floor));
+    for (const { kind, captured } of late) replay.write(kind, captured);
+    if (marker !== null) {
+      inStore(replay.dbPath, (store) => store.setConfig('drill.undoDryRunAt', `${phase(store).id}:0:attempt-${marker.current ? 1 : 2}:${marker.at}`));
+    }
+    assert.deepEqual(byTable(storedRows(replay.dbPath)), byTable(c.expected.rows), 'stored ts');
+    const { code, missing, factsPresent } = c.expected;
+    assert.deepEqual(decideFacts(c, replay.dbPath), { code, missing, factsPresent });
+  } finally { replay.cleanup(); }
+}
+
 async function replayTrace(c: TraceCase): Promise<void> {
   const replay = new Replay();
   try {
@@ -605,9 +656,8 @@ async function replayTrace(c: TraceCase): Promise<void> {
 }
 
 describe('cutover window Lean model replay', () => {
-  it('the fixture holds both families', () => {
-    assert.ok(cases.filter((c) => c.family === 'trace').length > 0);
-    assert.ok(cases.filter((c) => c.family === 'membership').length > 0);
+  it('the fixture holds every family', () => {
+    for (const family of ['trace', 'membership', 'facts']) assert.ok(cases.some((c) => c.family === family), family);
   });
 
   for (const c of cases) {
@@ -616,5 +666,9 @@ describe('cutover window Lean model replay', () => {
 
   cases.filter((c): c is MembershipCase => c.family === 'membership').forEach((c, index) => {
     it(`membership ${index}: generation ${c.input.generation}, floor ${c.input.floor}, ${c.input.writes.length} write(s)`, () => replayMembership(c));
+  });
+
+  cases.filter((c): c is FactCase => c.family === 'facts').forEach((c, index) => {
+    it(`drill facts ${index}: ${c.input.decision} at ${c.input.cutoff - CUTOVER_AT} ms after the cutover`, () => replayFacts(c));
   });
 });

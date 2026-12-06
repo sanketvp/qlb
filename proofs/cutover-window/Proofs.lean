@@ -268,8 +268,8 @@ theorem good_drillAbort {s : State} (h : Inv s) : Good s (drillAbort s).1 := by
     split
     · exact good_refl h
     · split
-      · have g : Good s { s with drillBeganAt := none } :=
-          good_of h rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl (by simp) (fun e => absurd e hp)
+      · have g : Good s (abortAttempt s) :=
+          good_of h rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl (by simp [abortAttempt]) (fun e => absurd e hp)
         exact g.trans (good_agent g.1 hp _)
       · exact good_agent h hp _
 
@@ -576,6 +576,153 @@ theorem P4_fact {w : Window} {b : Binding} {last : Nat} {r : Row} :
       r.kind.table = .switch ∧ b.afterSwitchId < r.id ∧ w.rowsAfter.switch < r.id ∧ w.start ≤ r.ts ∧ r.ts ≤ last := by
   simp [factCounts, Nat.max_lt, and_assoc]
 
+/-- A row or marker that supplies `fact` to binding `b` by `last`, stated over the stored rows and marker. -/
+def Supplies (s : State) (b : Binding) (last : Nat) (fact : Fact) : Prop :=
+  match fact.kind with
+  | some kind => ∃ r ∈ s.rows, r.kind = kind ∧ max b.afterSwitchId s.window.rowsAfter.switch < r.id ∧
+      s.window.start ≤ r.ts ∧ r.ts ≤ last
+  | none => ∃ m, s.marker = some m ∧ m.generation = s.window.generation ∧ m.token = b.token ∧
+      s.window.start ≤ m.stamp ∧ m.stamp ≤ last
+
+theorem factPresent_iff {s : State} {b : Binding} {last : Nat} {fact : Fact} :
+    factPresent s b last fact = true ↔ Supplies s b last fact := by
+  cases fact
+  case undoDryRun =>
+    simp only [factPresent, Fact.kind, Supplies]
+    cases hm : s.marker <;> simp [markerCounts, and_assoc]
+  all_goals
+    simp only [factPresent, Fact.kind, Supplies, List.any_eq_true, Bool.and_eq_true, beq_iff_eq, factCounts,
+      decide_eq_true_eq, and_assoc]
+    constructor
+    · rintro ⟨r, hr, hk, -, h⟩; exact ⟨r, hr, hk, h⟩
+    · rintro ⟨r, hr, hk, h⟩; exact ⟨r, hr, hk, by rw [hk]; rfl, h⟩
+
+/-- P4 for drill facts: a fact is present at cutoff `upTo` exactly when a row or marker supplies it by `min(upTo, end)`. -/
+theorem present_iff {s : State} {upTo : Nat} {fact : Fact} :
+    fact ∉ missingFacts s upTo ↔ ∃ b, s.binding = some b ∧ Supplies s b (min upTo s.window.stop) fact := by
+  have hall : fact ∈ allFacts := by cases fact <;> simp [allFacts]
+  unfold missingFacts
+  cases hb : s.binding with
+  | none => simp [hall]
+  | some b =>
+    rw [List.mem_filter]
+    constructor
+    · intro hn
+      refine ⟨b, rfl, factPresent_iff.mp ?_⟩
+      cases hp : factPresent s b (min upTo s.window.stop) fact
+      · exact absurd ⟨hall, by simp [hp]⟩ hn
+      · rfl
+    · rintro ⟨b', hb', hp⟩ ⟨-, hn⟩
+      cases hb'
+      simp [factPresent_iff.mpr hp] at hn
+
+theorem missing_iff {s : State} {upTo : Nat} {fact : Fact} :
+    fact ∈ missingFacts s upTo ↔ ¬ ∃ b, s.binding = some b ∧ Supplies s b (min upTo s.window.stop) fact :=
+  ⟨fun hin hex => present_iff.mpr hex hin,
+   fun hn => if h : fact ∈ missingFacts s upTo then h else absurd (present_iff.mp h) hn⟩
+
+/-- P4 at the report's and doctor's drill check (`recordedDrillFacts`): the drill counts as recorded only when
+`drill_done_at` is in the window and every fact is supplied by a row or marker dated in [start, min(drill_done_at, end)]
+above both fences. A later or fenced row never records it. -/
+theorem P4_recorded {s : State} :
+    recordedDrill s = none ↔ ∃ d, s.drillDoneAt = some d ∧ s.window.start ≤ d ∧ d ≤ s.window.stop ∧
+      ∀ fact, ∃ b, s.binding = some b ∧ Supplies s b (min d s.window.stop) fact := by
+  unfold recordedDrill
+  cases hd : s.drillDoneAt with
+  | none => simp
+  | some d =>
+    simp only [Option.some.injEq, exists_eq_left']
+    split
+    · next hw =>
+      split
+      · next hm =>
+        refine iff_of_true rfl ⟨hw.1, hw.2, fun fact => present_iff.mp ?_⟩
+        rw [List.isEmpty_iff.mp hm]; exact List.not_mem_nil
+      · next hm =>
+        refine iff_of_false (by simp) ?_
+        rintro ⟨-, -, hall⟩
+        apply hm
+        cases hl : missingFacts s d with
+        | nil => rfl
+        | cons x _ => exact absurd (by rw [hl]; exact List.mem_cons_self ..) (present_iff.mpr (hall x))
+    · next hw =>
+      refine iff_of_false (by simp) ?_
+      rintro ⟨h1, h2, -⟩; exact hw ⟨h1, h2⟩
+
+/-- The facts the report names missing are exactly those nothing supplies by `min(drill_done_at, end)`. -/
+theorem P4_recorded_missing {s : State} {missing : List Fact} (h : recordedDrill s = some (.drillRowsMissing, missing)) :
+    ∃ d, s.drillDoneAt = some d ∧
+      ∀ fact, fact ∈ missing ↔ ¬ ∃ b, s.binding = some b ∧ Supplies s b (min d s.window.stop) fact := by
+  unfold recordedDrill at h
+  cases hd : s.drillDoneAt with
+  | none => simp [hd] at h
+  | some d =>
+    simp only [hd] at h
+    refine ⟨d, rfl, fun fact => ?_⟩
+    split at h
+    · split at h
+      · simp at h
+      · simp only [Option.some.injEq, Prod.mk.injEq] at h
+        rw [← h.2]; exact missing_iff
+    · simp at h
+
+theorem doneFacts_none {s : State} (h : doneFacts s = none) : s.now ≤ s.window.stop ∧ missingFacts s s.now = [] := by
+  unfold doneFacts at h
+  split at h
+  · simp at h
+  · next hw =>
+    split at h
+    · next hm => exact ⟨by omega, List.isEmpty_iff.mp hm⟩
+    · simp at h
+
+/-- P4 at drill-done: it records the drill only when `now ≤ end` and every fact is supplied by a row or marker dated
+in [start, now] above both fences. -/
+theorem P4_done_records {s : State} (h : (drillDone s).1.drillDoneAt ≠ s.drillDoneAt) :
+    s.now ≤ s.window.stop ∧ ∀ fact, ∃ b, s.binding = some b ∧ Supplies s b (min s.now s.window.stop) fact := by
+  unfold drillDone at h
+  dsimp only at h
+  split at h
+  · exact absurd rfl h
+  · split at h
+    · exact absurd rfl h
+    · split at h
+      · exact absurd rfl h
+      · split at h
+        · exact absurd rfl h
+        · next hd =>
+          obtain ⟨hw, hm⟩ := doneFacts_none hd
+          exact ⟨hw, fun fact => present_iff.mp (by rw [hm]; exact List.not_mem_nil)⟩
+
+/-- drill-done's refusal names exactly the facts nothing supplies by `now`. -/
+theorem P4_done_missing {s : State} {missing : List Fact} (h : doneFacts s = some (.drillRowsMissing, missing)) :
+    ∀ fact, fact ∈ missing ↔ ¬ ∃ b, s.binding = some b ∧ Supplies s b (min s.now s.window.stop) fact := by
+  unfold doneFacts at h
+  split at h
+  · simp at h
+  · split at h
+    · simp at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
+      intro fact; rw [← h.2]; exact missing_iff
+
+/-- P4 at drill-abort: the attempt it records lists exactly the facts a row or marker dated in [start, min(now, end)]
+above both fences supplies. -/
+theorem P4_abort {s : State} {a : Attempt} (h : (drillAbort s).1.attempts = s.attempts ++ [a]) (fact : Fact) :
+    fact ∈ a.factsPresent ↔ ∃ b, s.binding = some b ∧ Supplies s b (min s.now s.window.stop) fact := by
+  have ha : a.factsPresent = presentFacts (missingFacts s s.now) := by
+    unfold drillAbort recoverAgent at h
+    dsimp only at h
+    split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · split at h
+        · simp only [abortAttempt, endAttempt, List.append_cancel_left_eq, List.cons.injEq, and_true] at h
+          rw [← h]
+        · simp at h
+  have hall : fact ∈ allFacts := by cases fact <;> simp [allFacts]
+  rw [ha, ← present_iff]
+  simp [presentFacts, List.mem_filter, hall]
+
 /-- After a remeasure, no row written before it counts in any later state: generation 1 is final. -/
 theorem P4_fence {s u : State} (h : Inv s) (hg : remeasureGuard s = none) (hs : Steps (commitRemeasure s) u) :
     ∀ r ∈ s.rows, u.window.counts r = false := by
@@ -869,8 +1016,7 @@ theorem P7_abort {s : State} (hc : admitDrill s = none) (hl : drillLockHeld s = 
   · rfl
 
 theorem drillDone_ok {s : State} (h0 : (drillDone s).2.exit = 0) :
-    admitDrill s = none ∧ drillLockHeld s = false ∧ drillActive s = true ∧ s.now ≤ s.window.stop ∧
-      missingFacts s s.now = [] := by
+    admitDrill s = none ∧ drillLockHeld s = false ∧ drillActive s = true ∧ doneFacts s = none := by
   unfold drillDone at h0
   dsimp only at h0
   split at h0
@@ -884,18 +1030,12 @@ theorem drillDone_ok {s : State} (h0 : (drillDone s).2.exit = 0) :
       · next ha =>
         split at h0
         · simp [refuse] at h0
-        · next hw =>
-          split at h0
-          · simp [refuse] at h0
-          · next hm =>
-            refine ⟨hc, by simpa using hl, by simpa using ha, by simpa using hw, ?_⟩
-            simpa using hm
+        · next hd => exact ⟨hc, by simpa using hl, by simpa using ha, hd⟩
 
 theorem P7_done {s : State} (h0 : (drillDone s).2.exit = 0) : Observed s (drillDone s) := by
-  obtain ⟨hc, hl, ha, hw, hm⟩ := drillDone_ok h0
-  have hw' : ¬s.window.stop < s.now := by omega
+  obtain ⟨hc, hl, ha, hd⟩ := drillDone_ok h0
   unfold drillDone
-  simp only [hc, hl, ha, hw', hm, Bool.false_eq_true, ↓reduceIte, Bool.not_true, List.isEmpty_nil]
+  simp only [hc, hl, ha, hd, Bool.false_eq_true, ↓reduceIte, Bool.not_true]
   apply observed_recover
   · rfl
   · split <;> simp_all
@@ -1088,6 +1228,13 @@ theorem P8_later_rows {s t : State} (h : Inv s) (hs : Steps s t) :
   obtain ⟨e, he, hr⟩ := (hs.inv_grows h).2.rows
   exact ⟨e, he, fun r hm => (hr r hm).1⟩
 
+/-- `List.filter_eq_nil_iff` without its `Classical.choice`. -/
+theorem filter_nil_of {p : Row → Bool} : ∀ {l : List Row}, (∀ r ∈ l, p r = false) → l.filter p = []
+  | [], _ => rfl
+  | r :: l, h => by
+    rw [List.filter_cons, h r (List.mem_cons_self ..)]
+    exact filter_nil_of fun x hx => h x (List.mem_cons_of_mem _ hx)
+
 /-- Over an unchanged window whose end is below the floor, later rows change no window-row count. -/
 theorem P8_stable {u v : State} (h : Inv u) (hs : Steps u v) (hw : v.window = u.window)
     (hf : u.window.stop < u.floor) (k : RowKind) : countedOf v k = countedOf u k := by
@@ -1095,11 +1242,9 @@ theorem P8_stable {u v : State} (h : Inv u) (hs : Steps u v) (hw : v.window = u.
   unfold countedOf
   rw [he, hw, List.filter_append]
   have hnil : List.filter (fun r => r.kind == k && u.window.counts r) e = [] := by
-    rw [List.filter_eq_nil_iff]
-    intro r hm
-    have := hr r hm
-    simp only [Window.counts, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, not_and]
-    intro _ _ _; omega
+    refine filter_nil_of fun r hm => ?_
+    have hts : ¬ r.ts ≤ u.window.stop := Nat.not_le_of_lt (Nat.lt_of_lt_of_le hf (hr r hm))
+    simp [Window.counts, hts]
   rw [hnil, List.append_nil]
 
 /-- A committed finalize that did not extend leaves the floor above its window's end, so P8_stable applies to a rerun. -/
@@ -1140,8 +1285,8 @@ theorem P9_old_marker {s : State} (h : Inv s) {m : Marker} (hm : s.marker = some
 /-- drill-done needs an active, bound attempt with all four facts. -/
 theorem P9_done {s : State} (h : Inv s) (hx : (drillDone s).2.exit = 0) :
     drillActive s = true ∧ s.binding.isSome = true ∧ missingFacts s s.now = [] := by
-  obtain ⟨-, -, ha, -, hm⟩ := drillDone_ok hx
-  refine ⟨ha, h.began ?_, hm⟩
+  obtain ⟨-, -, ha, hd⟩ := drillDone_ok hx
+  refine ⟨ha, h.began ?_, (doneFacts_none hd).2⟩
   simp only [drillActive, Bool.and_eq_true] at ha
   exact ha.1.2
 
@@ -1433,6 +1578,36 @@ theorem witness_marker :
 theorem witness_behind_switch :
     let s := (run (initial 0 0) [.switchHold .failStep8, .drillBeginBehindSwitch]).1
     s.binding = some ⟨1, 1⟩ ∧ s.rows.map (·.ts) = [0] ∧ s.drillBeganAt = some 0 ∧ missingFacts s s.now = allFacts := by
+  decide
+
+/-- P4_abort: after the end, abort records none of the facts dated after it, though a row or the marker for each is
+above the fence and dated by now. -/
+theorem witness_abort_after_end :
+    let s := (run (initial 0 0) [.drillBegin false, .advance (W7 + 1), .write .usage5xx 1 (W7 + 1),
+      .write .failStep8 1 (W7 + 1), .write .breakerRows 1 (W7 + 1), .undoDryRun false]).1
+    (s.binding.any fun b => allFacts.all (factPresent s b s.now)) = true ∧
+      (step s .drillAbort).1.attempts.map (·.factsPresent) = [[]] := by
+  decide
+
+/-- P4_done_records, P4_done_missing: drill-done refuses a fact dated after its now, though the row is above the fence
+and inside the window, and records the drill once now reaches it. -/
+theorem witness_done_future_fact :
+    let s := (run (initial 0 0) [.drillBegin false, .write .usage5xx 1 0, .write .failStep8 1 0,
+      .write .breakerRows 1 DAY, .undoDryRun false]).1
+    (s.binding.any fun b => factPresent s b s.window.stop .breakerRows) = true ∧
+      doneFacts s = some (.drillRowsMissing, [.breakerRows]) ∧
+      (run s [.drillDone, .advance DAY, .drillDone]).1.attempts.map (·.factsPresent) = [allFacts] := by
+  decide
+
+/-- P4_recorded, P4_recorded_missing: a breaker row written after the report raised the floor lands past the end, so
+it never supplies the fact to a drill done inside the window. Seeded, because drill-done itself refuses before a trace
+can reach a done drill without its facts. -/
+theorem witness_recorded_late_row :
+    let s := (run (initial 0 0) [.drillBegin false, .write .usage5xx 1 0, .write .failStep8 1 0, .undoDryRun false,
+      .advance (W7 + 1), .report false false, .write .breakerRows 1 0]).1
+    let t := { s with drillDoneAt := some 0 }
+    (t.binding.any fun b => factPresent t b t.now .breakerRows) = true ∧
+      recordedDrill t = some (.drillRowsMissing, [.breakerRows]) := by
   decide
 
 end CutoverWindow

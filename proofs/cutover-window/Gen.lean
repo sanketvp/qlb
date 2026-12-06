@@ -42,6 +42,7 @@ private def codeName : Code → String
   | .rollbackRecorded => "rollback-recorded"
   | .windowChanged => "window-changed"
   | .drillAttemptChanged => "drill-attempt-changed"
+  | .drillNotRecorded => "drill-not-recorded"
 
 private def obsName : Obs → String
   | .ready => "ready"
@@ -144,6 +145,11 @@ private def replacedJson (r : Replaced) : String :=
     ("lastRowIds", jobj [("switchLog", jnum r.lastIds.switch), ("healthLog", jnum r.lastIds.health),
       ("reloginEvents", jnum r.lastIds.relogin)])]
 
+private def attemptJson (a : Attempt) : String :=
+  jobj [("generation", jnum a.generation), ("beganAt", jopt jnum a.beganAt), ("endedAt", jnum a.endedAt),
+    ("outcome", jstr (match a.outcome with | .aborted => "aborted" | .done => "done")),
+    ("factsPresent", jarr (a.factsPresent.map (jstr ∘ factName)))]
+
 private def stateJson (s : State) : String :=
   let w := s.window
   jobj [
@@ -155,12 +161,14 @@ private def stateJson (s : State) : String :=
     ("floor", jnum s.floor),
     ("bound", jopt (fun b => jobj [("generation", jnum b.generation), ("end", jnum b.stop), ("outcome", jstr (outcomeName b.outcome)),
       ("windowFailing", jarr (b.windowFailing.map (jstr ∘ checkName)))]) s.bound),
-    ("receipt", jbool s.receipt), ("history", jarr (s.history.map replacedJson)), ("rows", jarr (s.rows.map rowJson))]
+    ("receipt", jbool s.receipt), ("history", jarr (s.history.map replacedJson)),
+    ("attempts", jarr (s.attempts.map attemptJson)), ("rows", jarr (s.rows.map rowJson))]
 
 inductive Template where
   | ev (e : Event)
   | toEnd (plus : Nat)
   | late (kind : RowKind) (back : Nat)
+  | ahead (kind : RowKind) (ms : Nat)
   | row (kind : RowKind)
   | autos
 
@@ -168,6 +176,7 @@ private def resolve (s : State) : Template → Event
   | .ev e => e
   | .toEnd plus => .advance (s.window.stop + plus - s.now)
   | .late kind back => .write kind 1 (s.window.stop - back)
+  | .ahead kind ms => .write kind 1 (s.now + ms)
   | .row kind => .write kind 1 s.now
   | .autos => .write .auto COVERAGE_MIN s.now
 
@@ -212,6 +221,12 @@ private def scenarios : List (String × List Template) := [
   ("P9 drill-done after the window end", [begin] ++ switchFacts ++ [undoRun, .toEnd 1, done]),
   ("P9 drill-done at the window end", [begin] ++ switchFacts ++ [undoRun, .toEnd 0, done]),
   ("P4 facts dated after the end do not count", [begin, .toEnd 1] ++ switchFacts ++ [undoRun, abort]),
+  ("P4 facts dated at the end count for an abort after it", [begin, .toEnd 0] ++ switchFacts ++ [undoRun, adv 1, abort]),
+  ("P4 drill-done refuses a fact dated after its now", [begin, .row .usage5xx, .row .failStep8, .ahead .breakerRows HOUR,
+    undoRun, done, adv HOUR, done]),
+  ("P4 drill-abort keeps only the facts dated by its now", [begin, .row .usage5xx, .ahead .failStep8 HOUR, undoRun, abort]),
+  ("P4 a breaker row clamped past the end never supplies the fact", [begin, .row .usage5xx, .row .failStep8, undoRun,
+    .toEnd 1, report, .late .breakerRows HOUR, abort, report]),
   ("P7 abort active, then idle, then after done", [begin, abort, abort] ++ fullDrill ++ [abort]),
   ("P7 begin twice, begin after done", [begin, begin, abort] ++ fullDrill ++ [begin]),
   ("P7 throwing ticks: abort and done exit 1 loaded", [begin] ++ switchFacts ++ [undoRun, e (.mode .throwing), done, abort]),
@@ -378,12 +393,81 @@ private def membershipCases : List String :=
       let all := membershipCase ⟨generation, floor, committedBeforeRemeasure generation, countedKinds.flatMap fun kind => captures.map (kind, ·)⟩
       single ++ [all]
 
-private def cases : List String := traceCases ++ membershipCases
+inductive Decision where
+  | report | done | abort
+
+/-- A seeded drill attempt, decided by the report's drill check (`recordedDrillFacts`) at `drill_done_at = cutoff`, or
+by drill-done or drill-abort at `now = cutoff`. Rows in `before` are committed before the attempt binds, `after` before
+the floor is raised to `floor`, and `late` after it. -/
+private structure FactCase where
+  decision : Decision
+  cutoff : Nat
+  before : List (RowKind × Nat)
+  after : List (RowKind × Nat)
+  floor : Nat
+  late : List (RowKind × Nat)
+  marker : Option (Bool × Nat)
+
+private def BEGAN : Nat := CUTOVER_AT + DAY
+private def MID : Nat := CUTOVER_AT + 3 * DAY
+private def STOP : Nat := CUTOVER_AT + W7
+
+private def factState (c : FactCase) : State :=
+  let inserted := fun (s : State) (rows : List (RowKind × Nat)) => rows.foldl (fun s (kind, captured) => insert s kind captured) s
+  let before := inserted START c.before
+  let bound := inserted { before with binding := some ⟨1, before.ids.switch⟩, nextToken := 3, drillBeganAt := some BEGAN } c.after
+  let late := inserted { bound with floor := max bound.floor c.floor } c.late
+  let marked := { late with marker := c.marker.map fun (current, stamp) => ⟨0, if current = true then 1 else 2, stamp⟩ }
+  match c.decision with
+  | .report => { marked with drillDoneAt := some c.cutoff }
+  | .done | .abort => { marked with now := c.cutoff }
+
+private def factCase (c : FactCase) : String :=
+  let s := factState c
+  let pairs := fun (items : List (RowKind × Nat)) => jarr (items.map fun (kind, captured) => jobj [("kind", jstr (kindName kind)), ("captured", jnum captured)])
+  let facts := fun (items : List Fact) => jarr (items.map (jstr ∘ factName))
+  let (decision, code, missing, present) : String × Option Code × Option (List Fact) × Option (List Fact) :=
+    match c.decision with
+    | .report => match recordedDrill s with
+      | none => ("report", none, some [], none)
+      | some (code, missing) => ("report", some code, some missing, none)
+    | .done => ("done", (drillDone s).2.code, some (drillDone s).2.missing, none)
+    | .abort => ("abort", none, none, (drillAbort s).1.attempts.getLast?.map (·.factsPresent))
+  jobj [("family", jstr "facts"),
+    ("input", jobj [("decision", jstr decision), ("cutoff", jnum c.cutoff), ("before", pairs c.before), ("after", pairs c.after),
+      ("floor", jnum c.floor), ("late", pairs c.late),
+      ("marker", jopt (fun (current, stamp) => jobj [("current", jbool current), ("at", jnum stamp)]) c.marker)]),
+    ("expected", jobj [("rows", jarr (s.rows.map rowJson)), ("code", jopt (jstr ∘ codeName) code), ("missing", jopt facts missing),
+      ("factsPresent", jopt facts present)])]
+
+private def FACT_KINDS : List RowKind := [.usage5xx, .failStep8, .breakerRows]
+
+/-- Every fact dated at `min(cutoff, end)`, then one fact at a time moved before the start, past the cutoff, past the
+end, behind the binding's fence (another token for the marker), or written after the floor was raised past the end. -/
+private def factGrid (decision : Decision) (cutoff : Nat) : List FactCase :=
+  let b := min cutoff STOP
+  let base : FactCase := { decision, cutoff, before := [], after := FACT_KINDS.map (·, b), floor := 0, late := [], marker := some (true, b) }
+  let dates := if b + 1 = STOP + 1 then [CUTOVER_AT - 1, b + 1] else [CUTOVER_AT - 1, b + 1, STOP + 1]
+  let rows := FACT_KINDS.flatMap fun kind =>
+    let others := base.after.filter (·.1 != kind)
+    dates.map (fun date => { base with after := others ++ [(kind, date)] }) ++ [{ base with before := [(kind, b)], after := others }]
+  let marker := dates.map (fun date => { base with marker := some (true, date) }) ++ [{ base with marker := some (false, b) }]
+  let clamped := { base with after := base.after.filter (·.1 != .breakerRows), floor := STOP + 1, late := [(.breakerRows, b)] }
+  [base] ++ rows ++ marker ++ [clamped]
+
+private def baseOnly (decision : Decision) (cutoff : Nat) : List FactCase := (factGrid decision cutoff).take 1
+
+private def factCases : List String :=
+  (factGrid .report MID ++ factGrid .report STOP ++ baseOnly .report (STOP + HOUR) ++ baseOnly .report (CUTOVER_AT - 1) ++
+    factGrid .done MID ++ factGrid .done STOP ++ baseOnly .done (STOP + HOUR) ++
+    factGrid .abort MID ++ factGrid .abort STOP ++ factGrid .abort (STOP + HOUR)).map factCase
+
+private def cases : List String := traceCases ++ membershipCases ++ factCases
 
 private def fixture : String := "[\n" ++ String.intercalate ",\n" cases ++ "\n]\n"
 
 def main (args : List String) : IO UInt32 := do
   let output := args.getD 0 "../../test/fixtures/cutover-window-model-cases.json"
   IO.FS.writeFile output fixture
-  IO.println s!"generated {cases.length} fixed cases ({traceCases.length} traces, {membershipCases.length} membership)"
+  IO.println s!"generated {cases.length} fixed cases ({traceCases.length} traces, {membershipCases.length} membership, {factCases.length} drill facts)"
   return 0
