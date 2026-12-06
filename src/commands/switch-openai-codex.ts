@@ -1,24 +1,15 @@
-import { randomUUID } from 'node:crypto';
-
-import { isWhitespaceFreeId, readCodexAuthStableWithStat } from '../codex-auth';
-import { sendCodexRefresh } from '../codex-consume';
-import { CodexSlots } from '../codex-slots';
+import { isWhitespaceFreeId } from '../codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED, codexOldAccountLine, codexRecoveryFenceMessage, listCodexOldAccountSessions, switchCodex, type CodexOldAccountSession, type CodexSwitchDeps, type CodexSwitchLatch, type CodexSwitchResult } from '../codex-switch';
-import { codexSwitchJournalDir } from '../codex-switch-journal';
-import { list as listCodexSessions, processLstart } from '../codex-sessions';
-import { listCswapProcesses } from '../cswap-processes';
-import { platformKeychain } from '../keychain';
-import { isCodexStopPointer, readBuildStamp } from '../codex-stop';
-import { assertAdmitted, phase } from '../lifecycle';
+import { codexSwitchBinding, type CodexSwitchBindingOptions } from '../codex-switch-binding';
+import { isCodexStopPointer } from '../codex-stop';
 import { openStore, type Store } from '../store';
-import { resolveCodexAuthPath } from '../config';
 import type { CommandContext, CommandDefinition } from '../registry';
 
 type ParsedArgs = { target: string; json: boolean };
 
 const NOT_ENABLED = "qlb switch openai-codex is not enabled yet: it turns on together with QLB's background checks (C8).";
 
-export interface SwitchOpenAiCodexCommandDeps {
+export interface SwitchOpenAiCodexCommandDeps extends CodexSwitchBindingOptions {
   /** C8 is the only production owner permitted to activate this command. */
   enabled?: boolean;
   openStore?: typeof openStore;
@@ -27,9 +18,6 @@ export interface SwitchOpenAiCodexCommandDeps {
   codexOldAccountLine?: typeof codexOldAccountLine;
   /** Construction seam covering the engine's filesystem, process, Keychain and HTTP dependencies. */
   makeSwitchDeps?: (ctx: CommandContext, store: Store) => Promise<CodexSwitchDeps> | CodexSwitchDeps;
-  now?: () => number;
-  randomUUID?: () => string;
-  processLstart?: typeof processLstart;
 }
 
 function parse(args: string[]): ParsedArgs | null {
@@ -122,38 +110,6 @@ function exitCode(result: CodexSwitchResult, fenced: boolean): 0 | 1 | 3 {
   return 1;
 }
 
-export function defaultSwitchDeps(
-  ctx: CommandContext,
-  store: Store,
-  commandDeps: Pick<SwitchOpenAiCodexCommandDeps, 'now' | 'randomUUID' | 'enabled'>,
-): CodexSwitchDeps {
-  const slots = new CodexSlots({ keychain: platformKeychain });
-  const now = commandDeps.now ?? Date.now;
-  return {
-    store,
-    readLive: () => readCodexAuthStableWithStat(resolveCodexAuthPath(ctx.env, ctx.config)),
-    cswapProcesses: listCswapProcesses,
-    now,
-    attempt: (commandDeps.randomUUID ?? randomUUID)(),
-    dbPath: store.dbPath,
-    slots,
-    keychain: platformKeychain,
-    authPath: resolveCodexAuthPath(ctx.env, ctx.config),
-    list: listCodexSessions,
-    transport: sendCodexRefresh,
-    journalDir: codexSwitchJournalDir({ env: ctx.env }),
-    admitted: (trigger) => {
-      const admission = assertAdmitted(store, trigger === 'manual' ? 'switch:manual' : 'switch:auto');
-      return { ok: admission.ok, reason: admission.code?.replace(/^phase=/, 'phase-') };
-    },
-    journalOwner: { pid: process.pid, lstart: '' },
-    flagEnabled: commandDeps.enabled ?? CODEX_SWITCH_COMMAND_ENABLED,
-    buildStamp: readBuildStamp(),
-    // Lifecycle id 0 is the synthetic pre-cutover row: no lifecycle.
-    lifecycleId: () => phase(store).id || null,
-  };
-}
-
 /** `qlb switch openai-codex <slot-id> [--trigger manual] [--json]` (C6-24). */
 export function createSwitchOpenAiCodexCommand(deps: SwitchOpenAiCodexCommandDeps = {}): CommandDefinition {
   return {
@@ -170,15 +126,10 @@ export function createSwitchOpenAiCodexCommand(deps: SwitchOpenAiCodexCommandDep
 
       const store = (deps.openStore ?? openStore)(ctx.config.dbPath);
       try {
+        // Injected engine deps own their complete test topology.
         const engineDeps = deps.makeSwitchDeps
           ? await deps.makeSwitchDeps(ctx, store)
-          : defaultSwitchDeps(ctx, store, deps);
-        // Production captures the process incarnation before a journal can be
-        // written; injected engine deps own their complete test topology.
-        if (!deps.makeSwitchDeps) engineDeps.journalOwner = {
-          pid: process.pid,
-          lstart: await (deps.processLstart ?? processLstart)(process.pid) ?? '',
-        };
+          : await codexSwitchBinding(ctx, deps).switchDeps(store);
         const result = await (deps.switchCodex ?? switchCodex)(engineDeps, { target: parsed.target, trigger: 'manual' });
         const from = result.from;
         let oldSessions: CodexOldAccountSession[] = [];
