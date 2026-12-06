@@ -51,7 +51,7 @@ async function switchAwayFromUnattributedLogin(profile: ProfileReply) {
     return reply(500, {});
   };
 
-  const setup = await makeProductionSwitchDeps({ processLstart: async () => '' }, context, store, () => {});
+  const setup = await makeProductionSwitchDeps({ ownStartTime: async () => '' }, context, store, () => {});
   const { slots } = setup.deps;
   try {
     for (const accountId of [OUTGOING, TARGET, OTHER]) {
@@ -67,7 +67,7 @@ async function switchAwayFromUnattributedLogin(profile: ProfileReply) {
     await platformKeychain.set(...liveItem, liveLogin);
 
     const warnings: string[] = [];
-    const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => 'attempt-1' }, context, store, (message) => warnings.push(message));
+    const resources = await makeProductionSwitchDeps({ ownStartTime: async () => '', now: () => NOW, fetchFn, randomUUID: () => 'attempt-1' }, context, store, (message) => warnings.push(message));
     let result;
     try {
       result = await switchClaude({ ...resources.deps, afterSwitch: undefined }, { to: TARGET, trigger: 'manual' });

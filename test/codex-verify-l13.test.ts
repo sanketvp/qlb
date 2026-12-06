@@ -18,7 +18,7 @@ import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { applyL13Step, readL13Launch, readL13StatusFacts, recordL13Launch } from '../src/codex-l13-store';
 import * as codexSessions from '../src/codex-sessions';
 import {
-  codexHomeIdentity, installedCodexBinary, processLstart, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
+  codexHomeIdentity, installedCodexBinary, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
 } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { withCodexSwitchLocks } from '../src/codex-switch';
@@ -1303,12 +1303,12 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
       const marker = await waitFor(() => markerOf(r), 'the fake Codex marker in the watched home');
       assert.deepEqual(marker.argv, ['--no-daemon']);
       assert.equal(launched.pid, marker.pid);
-      assert.equal(launched.lstart, await processLstart(marker.pid));
+      assert.deepEqual(await sightProcess(marker.pid), { state: 'running', lstart: launched.lstart });
       assert.equal(launched.exe, realpathSync(fake.binary));
       assert.equal(launched.codexHome, r.codexHome);
       assert.equal(launched.homeId, codexHomeIdentity(r.codexHome));
       assert.equal(launched.parentPid, process.pid, 'the row names the qlb that launched pane 1');
-      assert.equal(launched.parentLstart, await processLstart(process.pid));
+      assert.deepEqual(await sightProcess(process.pid), { state: 'running', lstart: launched.parentLstart });
       assert.equal(launched.endedAt, null);
       assert.ok(r.out.some((line) => line.startsWith('launching pane 1:')), r.out.join('\n'));
 

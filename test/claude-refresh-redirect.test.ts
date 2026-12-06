@@ -39,7 +39,7 @@ async function switchDeps(fetchFn?: SwitchFetch) {
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
   const dbPath = join(home, 'qlb.db');
   const store = openStore(dbPath);
-  const resources = await makeProductionSwitchDeps({ processLstart: async () => '', ...(fetchFn === undefined ? {} : { fetchFn }) },
+  const resources = await makeProductionSwitchDeps({ ownStartTime: async () => '', ...(fetchFn === undefined ? {} : { fetchFn }) },
     { env, home, config: { ...defaultConfig(home), dbPath } } as never, store, () => {}, 'qlb-cli');
   return {
     deps: resources.deps,

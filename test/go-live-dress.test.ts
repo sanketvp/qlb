@@ -131,7 +131,7 @@ describe('Stage 1 sandbox dress rehearsal (G19)', () => {
       fetchFn,
       now: () => clock,
       randomUUID: (() => { let number = 0; return () => `dress-${++number}`; })(),
-      processLstart: async () => '',
+      ownStartTime: async () => '',
     };
 
     try {

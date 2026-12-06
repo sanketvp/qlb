@@ -48,7 +48,7 @@ async function fixture(specs: SlotSpec[]) {
     return { status: 500, headers: new Headers(), text: async () => '{}' };
   };
   let attempt = 0;
-  const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, (message) => { warnings.push(message); });
+  const resources = await makeProductionSwitchDeps({ ownStartTime: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, (message) => { warnings.push(message); });
   const { slots } = resources.deps;
   const blobs = new Map<string, string>();
   for (const spec of specs) {

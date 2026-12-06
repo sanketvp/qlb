@@ -11,7 +11,7 @@ import type { CodexAuthLockOptions } from './cc-locks';
 import type { CodexActiveDeps } from './codex-active';
 import { readCodexAuthStableWithStat } from './codex-auth';
 import { CODEX_REFRESH_DEADLINE_MS, sendCodexRefresh } from './codex-consume';
-import { list as listCodexSessions, processLstart, stillTheSameProcess } from './codex-sessions';
+import { list as listCodexSessions } from './codex-sessions';
 import { CodexSlots } from './codex-slots';
 import { readBuildStamp } from './codex-stop';
 import { CODEX_SWITCH_COMMAND_ENABLED, withCodexSwitchLocks, type CodexSwitchDeps } from './codex-switch';
@@ -20,6 +20,7 @@ import { resolveCodexAuthPath } from './config';
 import { listCswapProcesses } from './cswap-processes';
 import { platformKeychain } from './keychain';
 import { assertAdmitted, phase } from './lifecycle';
+import { ownStartTime, provenLiveness } from './process-sighting';
 import type { CommandContext } from './registry';
 import type { Store } from './store';
 
@@ -28,7 +29,7 @@ export interface CodexSwitchBindingOptions {
   enabled?: boolean;
   now?: () => number;
   randomUUID?: () => string;
-  processLstart?: typeof processLstart;
+  ownStartTime?: typeof ownStartTime;
   /** Where the engine's stop and refresh lines go. Unset, the stop sweep appends its lines to `auto.log` beside the store and the active refresh writes none. */
   autoLog?: (line: string) => void;
 }
@@ -85,7 +86,7 @@ export function codexSwitchBinding(
   const switchDeps = async (store: Store, cancel?: CodexEngineCancel): Promise<CodexProductionDeps> => {
     const authPath = resolveCodexAuthPath(ctx.env, ctx.config);
     // Captured before the engine can write a journal, so recovery can tell this process from a recycled pid.
-    const lstart = await (options.processLstart ?? processLstart)(process.pid) ?? '';
+    const lstart = await (options.ownStartTime ?? ownStartTime)();
     return Object.freeze(mark({
       store,
       readLive: () => readCodexAuthStableWithStat(authPath),
@@ -98,7 +99,7 @@ export function codexSwitchBinding(
       authPath,
       authLockOptions: cancel ? { ...authLockOptions, signal: cancel.stop } : authLockOptions,
       list: listCodexSessions,
-      sameProcess: stillTheSameProcess,
+      liveness: provenLiveness,
       transport: cancel ? (request) => sendCodexRefresh(request, CODEX_REFRESH_DEADLINE_MS, cancel.exit) : sendCodexRefresh,
       stop: cancel?.stop,
       exitDue: cancel?.exitDue,

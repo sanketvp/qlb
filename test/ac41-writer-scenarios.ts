@@ -672,7 +672,7 @@ export async function runJournalResolve(): Promise<ScenarioArtifacts> {
         resolveProfile: async () => null,
         consume: { postRefresh: async () => ({ status: 500, body: '' }), withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn() },
         env, home, now: () => now, by: 'qlb-cli', attempt: 'ac41-resolve', journalOwner: { pid: process.pid, lstart: '' },
-        stillTheSameProcess: async () => false, cswapProcesses: () => [],
+        ownerLiveness: async () => 'dead', cswapProcesses: () => [],
       };
       const { ctx, take } = commandContext(home, dbPath);
       const command = createClaudeJournalResolveCommand({ makeSwitchDeps: async () => ({ deps }) });

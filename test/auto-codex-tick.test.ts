@@ -19,7 +19,7 @@ import {
 import { needsRefresh, readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_REFRESH_DEADLINE_MS, CodexRefreshNotSent, codexLockPaths, sendCodexRefresh, withCodexConsumeThenSwitchLocks, withCodexSlotLocks } from '../src/codex-consume';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
-import { list as listCodexSessions, processLstart, PS_DEADLINE_MS, runPsDefault, sightProcess, type PsRunner } from '../src/codex-sessions';
+import { list as listCodexSessions, PS_DEADLINE_MS, runPsDefault, sightProcess, type PsRunner } from '../src/codex-sessions';
 import { reconcileCodexRecovery, runDueCodexWatches, switchCodex, withCodexSwitchLocks } from '../src/codex-switch';
 import { codexSwitchBinding, producedByCodexSwitchBinding, type CodexEngineCancel } from '../src/codex-switch-binding';
 import { renderAutoLaunchAgent } from '../src/commands/auto';
@@ -669,7 +669,6 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       await assert.rejects(runPsDefault(ps, [], { env: { LC_ALL: 'C', TZ: 'UTC' } }, 200));
       assert.ok(Date.now() - started < 3_000, `took ${Date.now() - started} ms`);
       const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 200);
-      await assert.rejects(processLstart(process.pid, { runPs: hung }));
       assert.deepEqual(await sightProcess(process.pid, { runPs: hung }), { state: 'unknown' });
       await assert.rejects(listCodexSessions({ runPs: hung }));
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -796,7 +795,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     const cancel = cancellation();
     const server = await silentTokenServer(() => cancel.exit());
     try {
-      const binding = codexSwitchBinding(h.ctx, { enabled: true, now: () => NOW, processLstart: async () => 'fixture-owner' });
+      const binding = codexSwitchBinding(h.ctx, { enabled: true, now: () => NOW, ownStartTime: async () => 'fixture-owner' });
       const deps = await binding.switchDeps(h.store, cancel.signals);
       assert.equal(deps.stop, cancel.signals.stop);
       assert.equal(deps.exitDue, cancel.signals.exitDue);

@@ -16,13 +16,12 @@ import {
   codexIdentityParts,
   holderSets,
   parseCodexRecoveryFence,
-  processLstart,
   readCodexSwitchHistory,
   renewers,
   startTime,
-  stillTheSameProcess,
   type CodexProcess,
 } from './codex-sessions';
+import { ownStartTime, provenLiveness, type ProcessLiveness } from './process-sighting';
 import { CODEX_SWITCH_JOURNAL_STALENESS_MS, type CodexSwitchJournal, type CodexSwitchJournalOptions, type HeldCodexSwitchJournalOwner, codexSwitchJournalOwnerLockPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, isCodexProcess, markCodexSwitchJournalAdoptingTarget, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from './codex-switch-journal';
 import type { CswapProcess } from './cswap-processes';
 import { CodexStashUnverifiable, type CodexSlots } from './codex-slots';
@@ -94,7 +93,7 @@ export interface CodexSwitchDeps {
   observationBeforeSave?: AttributeLiveDocumentInput['beforeSave'];
   observationBeforeSaveCommit?: AttributeLiveDocumentInput['beforeSaveCommit'];
   list?: () => Promise<CodexProcess[]>;
-  sameProcess?: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<boolean>;
+  liveness?: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<ProcessLiveness>;
   transport?: CodexConsumeOptions['transport'];
   journalDir?: string;
   /**
@@ -939,10 +938,11 @@ function ownerLockRetryAt(options: CodexSwitchJournalOptions): number {
   catch { return (options.now ?? Date.now)() + (options.ownerLockStalenessMs ?? CODEX_SWITCH_JOURNAL_STALENESS_MS); }
 }
 
-type CodexSwitchJournalProbeOptions = CodexSwitchJournalOptions & Pick<CodexSwitchDeps, 'sameProcess'>;
+type CodexSwitchJournalProbeOptions = CodexSwitchJournalOptions & Pick<CodexSwitchDeps, 'liveness'>;
+/** An active owner is in progress until it is provably gone; one `ps` cannot read is never handed to recovery. */
 async function journalInProgress(journal: CodexSwitchJournal, options: CodexSwitchJournalProbeOptions): Promise<boolean> {
   return journal.owner.state === 'active'
-    && await (options.sameProcess ?? stillTheSameProcess)(journal.owner)
+    && await (options.liveness ?? provenLiveness)(journal.owner) !== 'dead'
     && !(journal.owner.pid === process.pid && !executingCodexAttempts.has(journal.attemptId));
 }
 
@@ -1142,7 +1142,7 @@ export async function reconcileCodexRecoveryLocked(
   const slots = deps.slots;
   const keychain = deps.keychain;
   const list = deps.list;
-  const options: CodexSwitchJournalProbeOptions = { ...deps.journalOptions, journalDir: deps.journalDir, now: deps.now, sameProcess: deps.sameProcess };
+  const options: CodexSwitchJournalProbeOptions = { ...deps.journalOptions, journalDir: deps.journalDir, now: deps.now, liveness: deps.liveness };
   const fenced = (reason: string, accounts: Set<string> | '*', retryAt?: number, message = codexRecoveryFenceMessage(reason)) => ({
     state: 'fenced' as const, reason, accounts, message,
     ...(retryAt === undefined ? {} : { retryAt }),
@@ -1753,19 +1753,20 @@ function identitiesHeldAt(process: CodexProcess, sets: ReturnType<typeof holderS
 
 /**
  * Step 7: report only live processes whose conservative holder set still includes
- * the account switched away from. A second pid/lstart read rejects PID reuse.
+ * the account switched away from. A second read drops a process only once it is
+ * provably gone, PID reuse included; one that `ps` cannot read stays listed.
  */
 export async function listCodexOldAccountSessions(
-  deps: Pick<CodexSwitchDeps, 'dbPath' | 'journalDir' | 'list' | 'sameProcess'>,
+  deps: Pick<CodexSwitchDeps, 'dbPath' | 'journalDir' | 'list' | 'liveness'>,
   switchRow: CodexOldAccountSwitchRow,
 ): Promise<CodexOldAccountSession[]> {
   if (!deps.dbPath || !deps.list) throw new Error('Codex old-account session dependencies are required');
   const history = readCodexSwitchHistory(deps.dbPath, { journalDir: deps.journalDir });
   const sets = holderSets(history.rows, history.observations);
-  const sameProcess = deps.sameProcess ?? stillTheSameProcess;
+  const liveness = deps.liveness ?? provenLiveness;
   const current = await deps.list();
   const sessions = await Promise.all(current.map(async (process) => {
-    if (!await sameProcess(process)) return undefined;
+    if (await liveness(process) === 'dead') return undefined;
     const identities = identitiesHeldAt(process, sets);
     if (!identities.includes(switchRow.from)) return undefined;
     return { pid: process.pid, host: process.host, identities, ambiguous: identities.length > 1 } satisfies CodexOldAccountSession;
@@ -1868,8 +1869,8 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
           if (!sameLiveObservation({ status: 'ok', doc: outgoing.document, sha256: outgoing.sha256, inode: outgoing.inode }, cas)) continue;
           assertHeld();
           const decision = journalDecision(input.decision);
-          // C6-10 owner identity: the same `ps lstart` that stillTheSameProcess compares.
-          const owner = deps.journalOwner ?? { pid: process.pid, lstart: await processLstart(process.pid) ?? '' };
+          // C6-10 owner identity: this process's `ps` start time, which provenLiveness compares.
+          const owner = deps.journalOwner ?? { pid: process.pid, lstart: await ownStartTime() };
           return withCodexSwitchJournalOwner(options, async (held) => {
             assertHeld(); held.assertHeld();
             await deps.hooks?.beforeJournal?.();

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { buildUsageRequest } from '../src/anthropic-oauth';
-import { AUTO_BINDINGS, anthropicModelScope, autoReconcileStillTheSameProcess, productionRequest, runAuto } from '../src/auto';
+import { AUTO_BINDINGS, anthropicModelScope, autoReconcileOwnerLiveness, productionRequest, runAuto } from '../src/auto';
 import { anthropicTick, pollAnthropic, type AnthropicTickResult } from '../src/auto/anthropic';
 import * as autoAnthropicModule from '../src/auto/anthropic';
 import { claudePaths } from '../src/cc-paths';
@@ -87,7 +87,7 @@ function productionUsageResponse(retryAfter: string) {
   return productionRequest(buildUsageRequest('fixture')).finally(() => { globalThis.fetch = originalFetch; });
 }
 
-async function reconcileFixture(owner: ClaudeSwitchJournal['owner'], sameProcess: ClaudeSwitchDeps['stillTheSameProcess']) {
+async function reconcileFixture(owner: ClaudeSwitchJournal['owner'], ownerLiveness: ClaudeSwitchDeps['ownerLiveness']) {
   const root = mkdtempSync(join(tmpdir(), 'qlb-auto-reconcile-'));
   const home = join(root, 'home');
   const env = { QLB_TEST_MODE: '1', QLB_HOME: join(root, 'qlb-home'), HOME: home };
@@ -106,7 +106,7 @@ async function reconcileFixture(owner: ClaudeSwitchJournal['owner'], sameProcess
     readConfig: () => ({}), resolveProfile: async () => null,
     consume: { postRefresh: async () => ({ status: 500, body: '' }) },
     cswapProcesses: () => [], env, home, now: () => 1_000_000, by: 'qlb-auto', attempt: 'fixture',
-    journalDir, journalOwner: owner, stillTheSameProcess: sameProcess,
+    journalDir, journalOwner: owner, ownerLiveness,
   };
   const journal: ClaudeSwitchJournal = {
     v: 1, provider: 'anthropic', attemptId: 'orphaned-attempt', from: 'a', to: 'b', trigger: 'manual', by: 'qlb-auto', republish: false, injected: false, detail: null,
@@ -478,13 +478,13 @@ describe('auto once failover (G11)', () => {
   it('the auto reconcile process check recovers this process journal but leaves another live owner', async () => {
     const ownLstart = 'Tue Oct 28 10:00:00 2026';
     const checked: ClaudeSwitchJournal['owner'][] = [];
-    const fallback: NonNullable<ClaudeSwitchDeps['stillTheSameProcess']> = async (owner) => {
+    const fallback: NonNullable<ClaudeSwitchDeps['ownerLiveness']> = async (owner) => {
       checked.push(owner);
-      return owner.pid === 4242;
+      return owner.pid === 4242 ? 'alive' : 'dead';
     };
     const own = await reconcileFixture(
       { pid: process.pid, lstart: ownLstart },
-      autoReconcileStillTheSameProcess(ownLstart, fallback),
+      autoReconcileOwnerLiveness(ownLstart, fallback),
     );
     await reconcileOnNextTick(own.deps);
     assert.equal(existsSync(own.journalPath), false);
@@ -493,7 +493,7 @@ describe('auto once failover (G11)', () => {
 
     const other = await reconcileFixture(
       { pid: 4242, lstart: 'another live process' },
-      autoReconcileStillTheSameProcess(ownLstart, fallback),
+      autoReconcileOwnerLiveness(ownLstart, fallback),
     );
     await reconcileOnNextTick(other.deps);
     assert.equal(existsSync(other.journalPath), true);

@@ -1072,7 +1072,7 @@ describe('Claude switch transaction (K5-5)', () => {
   it('an owner lock held by a fixture beside an unfinished journal refuses switch-journal-present with nothing written', async () => {
     const subject = await transactionFixture(); const journalPath = seedJournal(subject);
     const before = await subject.backend.get(subject.paths.keychainService, 'fixture-user');
-    subject.deps.probeOwner = () => 'free'; subject.deps.stillTheSameProcess = async () => true;
+    subject.deps.probeOwner = () => 'free'; subject.deps.ownerLiveness = async () => 'alive';
     subject.deps.locks = { owner: async () => { throw new ClaudeCodeLockTimeout('/fixture/journal.lock'); } };
     const result = await switchClaude(subject.deps, manual);
     assert.deepEqual({ outcome: result.outcome, reason: result.reason, exitCode: result.exitCode }, { outcome: 'refused', reason: 'switch-journal-present', exitCode: 3 });
@@ -1124,7 +1124,7 @@ describe('Claude switch transaction (K5-5)', () => {
 
   it('an orphaned unfinished journal refuses before Phase A with zero writes', async () => {
     const subject = await transactionFixture(); const path = seedJournal(subject);
-    subject.deps.probeOwner = () => 'free'; subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.probeOwner = () => 'free'; subject.deps.ownerLiveness = async () => 'dead';
     const result = await switchClaude(subject.deps, manual);
     assert.equal(result.reason, 'switch-journal-present'); assert.equal(existsSync(path), true);
   });
@@ -1137,9 +1137,9 @@ describe('Claude switch transaction (K5-5)', () => {
     assert.equal(existsSync(path), false); assert.equal(subject.backend.listServices().includes('qlb:anthropic:staged-rollback:older'), false);
   });
 
-  it('a journal whose owner process is alive (stillTheSameProcess spy true) is left in place', async () => {
+  it('a journal whose owner process is alive (ownerLiveness spy alive) is left in place', async () => {
     const subject = await transactionFixture(); const path = seedJournal(subject);
-    subject.deps.probeOwner = () => 'free'; subject.deps.stillTheSameProcess = async () => true;
+    subject.deps.probeOwner = () => 'free'; subject.deps.ownerLiveness = async () => 'alive';
     subject.deps.locks = { owner: async () => { throw new ClaudeCodeLockTimeout('/fixture/owner'); } };
     const result = await switchClaude(subject.deps, manual);
     assert.equal(result.reason, 'switch-journal-present'); assert.equal(existsSync(path), true);
@@ -1238,7 +1238,7 @@ describe('Claude switch transaction (K5-5)', () => {
     subject.deps.journalOps = undefined;
     subject.deps.live.backend = subject.backend;
     subject.deps.probeOwner = () => 'free';
-    subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.ownerLiveness = async () => 'dead';
     const next = await switchClaude(subject.deps, manual);
     assert.deepEqual({ outcome: next.outcome, reason: next.reason }, { outcome: 'refused', reason: 'switch-journal-present' });
   });
@@ -1272,7 +1272,7 @@ describe('Claude switch transaction (K5-5)', () => {
     subject.deps.journalOps = undefined;
     subject.deps.live.backend = subject.backend;
     subject.deps.probeOwner = () => 'free';
-    subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.ownerLiveness = async () => 'dead';
     const next = await switchClaude(subject.deps, manual);
     assert.equal(next.outcome, 'ok');
     assert.equal(existsSync(journalPath), false);
@@ -1291,7 +1291,7 @@ describe('Claude switch transaction (K5-5)', () => {
     subject.deps.store.findCommittedSwitchByAttempt = (_provider, attempt) => attempt === 'attempt-k5-5'
       ? committedRow(42) : null;
     subject.deps.probeOwner = () => 'free';
-    subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.ownerLiveness = async () => 'dead';
     subject.deps.crashAt = undefined;
     const next = await switchClaude(subject.deps, manual);
     assert.equal(next.outcome, 'noop');
@@ -1343,7 +1343,7 @@ describe('Claude switch transaction (K5-5)', () => {
 
   it('a journal marked closed rolled-back whose staged item is already gone is deleted and the switch proceeds', async () => {
     const subject = await transactionFixture(); const path = seedJournal(subject, { closed: 'rolled-back' });
-    subject.deps.probeOwner = () => 'free'; subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.probeOwner = () => 'free'; subject.deps.ownerLiveness = async () => 'dead';
     assert.equal((await switchClaude(subject.deps, manual)).outcome, 'ok');
     assert.equal(existsSync(path), false);
   });
@@ -1351,7 +1351,7 @@ describe('Claude switch transaction (K5-5)', () => {
   it('a journal marked closed stage-failed that still names its staged item is deleted with the item and the switch proceeds', async () => {
     const subject = await transactionFixture(); const path = seedJournal(subject, { closed: 'stage-failed' });
     await subject.backend.set('qlb:anthropic:staged-rollback:older', 'qlb', credential('old'));
-    subject.deps.probeOwner = () => 'free'; subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.probeOwner = () => 'free'; subject.deps.ownerLiveness = async () => 'dead';
     assert.equal((await switchClaude(subject.deps, manual)).outcome, 'ok');
     assert.equal(existsSync(path), false);
     assert.equal(subject.backend.listServices().includes('qlb:anthropic:staged-rollback:older'), false);
@@ -1360,7 +1360,7 @@ describe('Claude switch transaction (K5-5)', () => {
   it('a journal whose only row for the attempt is rolled-back or refused and that carries no marker is not finished: the switch refuses switch-journal-present and the staged item survives', async () => {
     const subject = await transactionFixture(); const path = seedJournal(subject);
     await subject.backend.set('qlb:anthropic:staged-rollback:older', 'qlb', credential('old'));
-    subject.deps.probeOwner = () => 'free'; subject.deps.stillTheSameProcess = async () => false;
+    subject.deps.probeOwner = () => 'free'; subject.deps.ownerLiveness = async () => 'dead';
     subject.deps.store.findCommittedSwitchByAttempt = () => null;
     assert.equal((await switchClaude(subject.deps, manual)).reason, 'switch-journal-present');
     assert.equal(existsSync(path), true);

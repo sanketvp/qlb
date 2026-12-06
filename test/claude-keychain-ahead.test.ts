@@ -50,7 +50,7 @@ async function withPair<T>(run: (pair: Pair) => Promise<T>): Promise<T> {
     return reply(400, { error: 'invalid_grant' });
   };
   let attempt = 0;
-  const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, () => {});
+  const resources = await makeProductionSwitchDeps({ ownStartTime: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, () => {});
   const { slots } = resources.deps;
   const login = credential(ACTIVE, { expiresAt: NOW + 2 * 60 * 60_000 });
   try {

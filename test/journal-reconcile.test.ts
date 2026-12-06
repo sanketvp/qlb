@@ -1,5 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,6 +37,7 @@ import { claudeSwitchJournalCheck } from '../src/checks/claude-switch-journal';
 import { journalInProgressCheck } from '../src/checks/journal-in-progress';
 import { runPiGate } from '../src/pi-gate';
 import type { CommandContext } from '../src/registry';
+import type { ProcessLiveness } from '../src/process-sighting';
 import { openStore } from '../src/store';
 
 const NOW = 1_000_000;
@@ -82,7 +84,7 @@ async function fixture(repository: ClaudeSlotRepository = new InMemoryClaudeSlot
     consume: { postRefresh: async () => ({ status: 500, body: '' }), withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn() },
     env, home, now: () => NOW, by: 'qlb-cli', attempt: 'next-switch', journalDir: join(root, 'journal'),
     journalOwner: { pid: process.pid, lstart: 'fixture' },
-    stillTheSameProcess: async () => false,
+    ownerLiveness: async () => 'dead',
     warn: (message) => warnings.push(message),
   };
   return { root, home, env, paths, backend, slots, outgoing, target, configText, deps, rows, commits, committed, warnings, active: () => active };
@@ -158,7 +160,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     seedDoctorSlotInventory(dbPath);
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     };
     await withClaudeSwitchJournalOwner(options.journal, async () => {
       assert.deepEqual(await claudeSwitchJournalCheck(dbPath, 'cutover', options), {
@@ -176,7 +178,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     seedDoctorSlotInventory(dbPath);
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => true,
+      ownerLiveness: async () => 'alive' as const,
     };
     assert.deepEqual(await claudeSwitchJournalCheck(dbPath, 'cutover', options), {
       name: 'claude:switch-journal', level: 'PASS', message: 'in progress',
@@ -233,7 +235,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     const before = createHash('sha256').update(readFileSync(path)).digest('hex');
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     };
     const result = await claudeSwitchJournalCheck(dbPath, 'cutover', options);
     assert.equal(result.level, 'FAIL');
@@ -831,7 +833,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
   it('a live owner is left alone', async () => {
     const subject = await fixture();
     const entry = await install(subject);
-    subject.deps.stillTheSameProcess = async () => true;
+    subject.deps.ownerLiveness = async () => 'alive';
     await subject.backend.set(subject.paths.keychainService, 'fixture-user', subject.target);
     await reconcileClaudeSwitch(subject.deps);
     assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
@@ -888,7 +890,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     try { store.close(); } catch { /* test cleanup only */ }
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     };
 
     await withClaudeSwitchJournalOwner(options.journal, async () => {
@@ -923,7 +925,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), before);
     assert.equal((await claudeSwitchJournalCheck(dbPath, 'cutover', {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     })).level, 'FAIL');
     assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), before);
 
@@ -1040,6 +1042,106 @@ describe('Claude switch journal reconciliation (G10)', () => {
       assert.deepEqual(stderr, [`qlb claude journal resolve: warning: ${FIX}`, 'qlb claude journal resolve: refused: target-slot-removed']);
       assert.deepEqual(stdout, []);
       await assertUntouched(subject);
+    });
+  });
+});
+
+describe('a Claude switch journal whose owner QLB cannot prove gone (SAN-344)', () => {
+  async function exitedPid(): Promise<number> {
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await new Promise((resolve) => child.once('exit', resolve));
+    assert.ok(child.pid !== undefined);
+    return child.pid;
+  }
+
+  /** A journal owned by `owner`, checked by the production owner check, with the target credential already live. */
+  async function orphan(owner: ClaudeSwitchJournal['owner']) {
+    const subject = await fixture();
+    delete subject.deps.ownerLiveness;
+    const entry = await install(subject, journal(subject, { owner }));
+    await subject.backend.set(subject.paths.keychainService, 'fixture-user', subject.target);
+    return { subject, entry };
+  }
+
+  // This running process, recorded with no start time: ps can show neither that it wrote the journal nor that it is gone.
+  const unproven = { pid: process.pid, lstart: '' };
+
+  it('crash recovery leaves the journal, the staged copy, the live credential and the config alone', async () => {
+    const { subject, entry } = await orphan(unproven);
+    await reconcileClaudeSwitch(subject.deps);
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+    assert.equal(readFileSync(subject.paths.globalConfigPath, 'utf8'), subject.configText);
+    assert.equal(journalExists(subject), true);
+    assert.equal(await readStagedRollback(subject.backend, entry.stagedBlobService), subject.outgoing);
+    assert.deepEqual(subject.rows, []);
+  });
+
+  it('crash recovery still rolls back a journal whose owner pid signal 0 finds gone', async () => {
+    const { subject } = await orphan({ pid: await exitedPid(), lstart: '' });
+    await reconcileClaudeSwitch(subject.deps);
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.outgoing);
+    assert.equal(journalExists(subject), false);
+    assert.deepEqual(subject.rows.map((row) => row.outcome), ['rolled-back']);
+  });
+
+  it('qlb claude journal resolve refuses both directions with owner-liveness-unknown', async () => {
+    const { subject, entry } = await orphan(unproven);
+    for (const direction of ['forward', 'back'] as const) {
+      assert.deepEqual(await resolveClaudeSwitchJournal(subject.deps, direction), { outcome: 'refused', reason: 'owner-liveness-unknown' });
+    }
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+    assert.equal(journalExists(subject), true);
+    assert.equal(await readStagedRollback(subject.backend, entry.stagedBlobService), subject.outgoing);
+    assert.deepEqual(subject.rows, []);
+  });
+
+  // The owner reads as gone before the locks and as unknown under them: the second check alone decides.
+  function goneThenUnknown(): NonNullable<ClaudeSwitchDeps['ownerLiveness']> {
+    const answers: ProcessLiveness[] = ['dead', 'unknown'];
+    return async () => answers.shift() ?? 'unknown';
+  }
+
+  it('crash recovery checks the owner again under the locks and leaves it when ps cannot tell', async () => {
+    const { subject, entry } = await orphan(unproven);
+    subject.deps.ownerLiveness = goneThenUnknown();
+    await reconcileClaudeSwitch(subject.deps);
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+    assert.equal(journalExists(subject), true);
+    assert.equal(await readStagedRollback(subject.backend, entry.stagedBlobService), subject.outgoing);
+    assert.deepEqual(subject.rows, []);
+  });
+
+  it('qlb claude journal resolve checks the owner again under the locks and refuses owner-liveness-unknown', async () => {
+    const { subject } = await orphan(unproven);
+    for (const direction of ['forward', 'back'] as const) {
+      subject.deps.ownerLiveness = goneThenUnknown();
+      assert.deepEqual(await resolveClaudeSwitchJournal(subject.deps, direction), { outcome: 'refused', reason: 'owner-liveness-unknown' });
+    }
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+    assert.equal(journalExists(subject), true);
+  });
+
+  it('doctor claude:switch-journal fails without sending the operator to journal resolve', async () => {
+    const { subject, entry } = await orphan(unproven);
+    const dbPath = join(subject.root, 'qlb.sqlite');
+    openStore(dbPath).close();
+    seedDoctorSlotInventory(dbPath);
+    const journalOptions = { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService };
+    const path = claudeSwitchJournalPath({ journalDir: subject.deps.journalDir });
+    assert.deepEqual(await claudeSwitchJournalCheck(dbPath, 'cutover', { journal: journalOptions }), {
+      name: 'claude:switch-journal', level: 'FAIL',
+      message: `unfinished Claude switch journal ${path}: attemptId=${entry.attemptId} step=${entry.step} from=${entry.from} to=${entry.to}; QLB cannot tell whether process ${process.pid}, which wrote it, still runs, so it is left alone`,
+    });
+  });
+
+  it('doctor journal:in-progress warns that the journal may still be in progress', async () => {
+    const { subject } = await orphan(unproven);
+    const dbPath = join(subject.root, 'qlb.sqlite');
+    openStore(dbPath).close();
+    const journalOptions = { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService };
+    const path = claudeSwitchJournalPath({ journalDir: subject.deps.journalDir });
+    assert.deepEqual(await journalInProgressCheck(dbPath, 'cutover', { journal: journalOptions, journalDir: join(subject.root, 'backups') }), {
+      name: 'journal:in-progress', level: 'WARN', message: `Claude switch journal ${path} may be in progress: QLB cannot tell whether process ${process.pid}, which wrote it, still runs`,
     });
   });
 });
