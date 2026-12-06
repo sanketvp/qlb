@@ -3304,13 +3304,17 @@ export class Store {
     return newest === undefined ? 'none' : `${newest.id}:${newest.closed_at === null ? 'open' : 'closed'}`;
   }
 
-  /** The latest row that resolved this watch's own recovery fence (`via` fence, the watch's attempt). */
-  codexWatchFenceResolution(switchId: number, attempt: string): { outcome: string; detail: string | null } | null {
-    const row = this.db.prepare(`SELECT outcome, detail FROM switch_log
-      WHERE provider = 'openai-codex' AND id > ? AND published_at IS NOT NULL
-        AND CASE WHEN json_valid(steps_json) THEN json_extract(steps_json, '$.via') = 'fence' AND json_extract(steps_json, '$.attempt') = ? END
-      ORDER BY id DESC LIMIT 1`).get(switchId, attempt) as { outcome: string; detail: string | null } | undefined;
-    return row ?? null;
+  /**
+   * The published Codex rows after a watch's switch, split into the latest one that resolved this watch's own
+   * recovery fence (`via` fence, the watch's attempt) and whether any other exists.
+   */
+  codexWatchPublicationsAfter(switchId: number, attempt: string): { ownFence: { outcome: string; detail: string | null } | null; other: boolean } {
+    const rows = this.db.prepare(`SELECT outcome, detail,
+        CASE WHEN json_valid(steps_json) THEN json_extract(steps_json, '$.via') = 'fence' AND json_extract(steps_json, '$.attempt') = ? END AS own
+      FROM switch_log WHERE provider = 'openai-codex' AND id > ? AND published_at IS NOT NULL ORDER BY id`).all(attempt, switchId) as
+      Array<{ outcome: string; detail: string | null; own: number | null }>;
+    const own = rows.filter((row) => row.own === 1).at(-1);
+    return { ownFence: own ? { outcome: own.outcome, detail: own.detail } : null, other: rows.some((row) => row.own !== 1) };
   }
 
   /**

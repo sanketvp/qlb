@@ -76,7 +76,7 @@ export interface CodexSwitchDeps {
   store: Pick<Store, 'getCodexActiveLogin' | 'getCodexSlot' | 'getConfig' | 'hasConfig' | 'recordSwitch'
     | 'recordCodexObservation' | 'setActiveLogin' | 'commitCodexSwitch' | 'findCommittedSwitchByAttempt'
     | 'setRecoveryFence' | 'clearRecoveryFence' | 'commitFenceResolution'
-    | 'codexWatchFenceResolution' | 'codexWatchSupersededByCommit' | 'commitCodexWatchRevert' | 'commitCodexWatchStop'
+    | 'codexWatchPublicationsAfter' | 'codexWatchSupersededByCommit' | 'commitCodexWatchRevert' | 'commitCodexWatchStop'
     | 'listDueCodexWatches' | 'advanceCodexWatch' | 'endCodexWatch' | 'hasCodexWatch' | 'findCodexWatchCompletion'
     | 'readCodexWatchDurableResult'> & CodexStopContext['store'] & CodexAttributionStore;
   readLive: () => Promise<CodexAuthStableWithStatResult>;
@@ -1449,16 +1449,19 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
   const keychain = deps.keychain;
   const list = deps.list;
   /**
-   * The generation guard (§3): this watch's own fence resolution reports its effect, and only a later ok
-   * switch away from the target in its lifecycle supersedes it. Any other later row leaves the live file to be observed.
+   * The generation guard (§3), read as the overdue ending reads it: this watch's own fence resolution reports its
+   * effect; a later ok switch away from the target in its lifecycle supersedes it; any other later publication may
+   * be QLB's own write to the live file, so the watch ends inconclusive and attributes nothing.
    */
   const settledByRows = (): CodexWatchTickResult | undefined => {
-    const own = deps.store.codexWatchFenceResolution(watch.switchId, watch.attempt);
+    const publications = deps.store.codexWatchPublicationsAfter(watch.switchId, watch.attempt);
+    const own = publications.ownFence;
     if (own?.outcome === 'reverted-by-codex') return { state: 'reverted' };
     if (own && own.outcome !== 'ok') return { state: 'stopped', reason: own.detail ?? own.outcome };
     // An ok resolution before until leaves the watch open: keep observing the live file.
     if (own && !deps.store.hasCodexWatch(watch.switchId)) return { state: 'quiet' };
-    return deps.store.codexWatchSupersededByCommit(watch.switchId, watch.target) ? { state: 'stopped', reason: 'superseded' } : undefined;
+    if (deps.store.codexWatchSupersededByCommit(watch.switchId, watch.target)) return { state: 'stopped', reason: 'superseded' };
+    return publications.other ? { state: 'inconclusive' } : undefined;
   };
   const observe = async (assertHeld: () => void): Promise<CodexWatchTickResult> => {
     await deps.hooks?.afterWatchLock?.();
@@ -1476,7 +1479,7 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
       return { state: 'stopped', reason: ownFence ? 'unresolved' : 'fenced' };
     }
     // A fence this recovery resolved already wrote its effect row: report it, never attribute again.
-    // A later switch's orphaned journal it committed ok away from the target supersedes the watch.
+    // A later switch's orphaned journal it committed supersedes the watch or ends it inconclusive.
     const after = settledByRows();
     if (after) return after;
     // A caller that loaded the same watch already consumed it (its stop row is unpublished, so the rows miss it).
