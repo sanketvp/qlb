@@ -1,8 +1,10 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { describe, it } from 'node:test';
+
+import { PI_PROVIDERS } from '../src/lifecycle';
 
 const SRC = join(__dirname, '..', '..', 'src');
 
@@ -44,25 +46,33 @@ const ALLOWED: Record<string, Record<string, readonly string[] | 'any'>> = {
     './schema-version': ['newerSchemaMessage', 'readUserVersion', 'SCHEMA_VERSION'],
   },
   'pi-codex-observe.ts': {
-    './codex-auth': ['codexSlotIdFromAccessToken'],
+    './codex-auth': ['accessTokenExpiryMs', 'codexIdentityFromAccessToken', 'codexIdentityKey'],
     './pi-codex-auth': ['piCodexEntryIsQlbPlaceholder', 'readPiCredentialStable'],
-    './pi-codex-db': ['isManagedCodexSlot', 'openPiCodexDbReadOnly', 'readPiCodexKey'],
-    './pi-codex-observation': OBSERVATION_FOR_PI_STATUS,
+    './pi-codex-db': ['isManagedCodexSlot', 'openPiCodexDbReadOnly', 'readCodexBackoffUntilS', 'readPiCodexKey', 'writePiCodexKey'],
+    './pi-codex-observation': [...OBSERVATION_FOR_PI_STATUS, 'admitPiCodexProbe', 'piCodexPreSend', 'piCodexResult'],
+    './usage/openai-codex-access': ['probeCodexUsageWithAccess'],
   },
   'commands/codex-pi-status.ts': {
-    '../pi-codex-observe': ['piCodexStatusReport'],
+    '../pi-codex-observe': ['observePiCodex', 'piCodexStatusReport'],
     '../pi-codex-observation': OBSERVATION_FOR_PI_STATUS,
+  },
+  'usage/openai-codex-access.ts': {
+    '../credentialed-fetch': ['fetchWithinOrigin'],
+    '../codex-oauth': ['buildUsageRequest', 'parseUsage', 'usageWindowMatches'],
+    './codex-usage-evidence': ['describeResponseShape'],
   },
 };
 
+const PI_CODEX_MODULES = [
+  ...readdirSync(SRC).filter((name) => /^pi-codex-.*\.ts$/.test(name)),
+  'usage/openai-codex-access.ts',
+  ...['codex-pi-status.ts', 'codex-pi-account.ts'].filter((name) => existsSync(join(SRC, 'commands', name)))
+    .map((name) => `commands/${name}`),
+].sort();
+
 describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
   it('covers every pi-codex module and the pi-status command', () => {
-    const covered = [
-      ...readdirSync(SRC).filter((name) => /^pi-codex-.*\.ts$/.test(name)),
-      ...['codex-pi-status.ts', 'codex-pi-account.ts'].filter((name) => existsSync(join(SRC, 'commands', name)))
-        .map((name) => `commands/${name}`),
-    ].sort();
-    assert.deepEqual(covered, Object.keys(ALLOWED).sort());
+    assert.deepEqual(PI_CODEX_MODULES, Object.keys(ALLOWED).sort());
   });
 
   it('each module makes only its allowed runtime imports', () => {
@@ -87,5 +97,82 @@ describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
       assert.equal(specifier, './pi-codex-observation', 'the export reads Pi Codex state only through pi-codex-observation');
       assert.ok(symbols !== '*' && !symbols.includes('configuredMatchLive'), 'the export imports configuredMatchLive');
     }
+  });
+});
+
+function runtimeEdges(file: string): string[] {
+  const text = readFileSync(join(SRC, file), 'utf8');
+  assert.doesNotMatch(text, /\brequire\s*\(|\bimport\s*\(/, `${file} must not load modules dynamically`);
+  const edges = [...text.matchAll(/^(?<keyword>import|export)\s+(?<typeOnly>type\s+)?[^;]*?\s+from\s+'(?<specifier>[^']+)';$/gm)]
+    .map((edge) => edge.groups as { keyword: string; typeOnly?: string; specifier: string });
+  assert.equal(edges.filter((edge) => edge.keyword === 'import').length, text.match(/^import\b/gm)?.length ?? 0, `${file} has an import this walk cannot read`);
+  assert.equal(edges.length, text.match(/\bfrom\s+['"]/g)?.length ?? 0, `${file} has a module edge this walk cannot read`);
+  return edges.filter((edge) => edge.typeOnly === undefined && edge.specifier.startsWith('.')).map(({ specifier }) => {
+    const target = join(dirname(join(SRC, file)), specifier);
+    const resolved = [`${target}.ts`, join(target, 'index.ts')].find((path) => existsSync(path));
+    assert.ok(resolved, `${file} imports ${specifier}, which this walk cannot resolve`);
+    return relative(SRC, resolved);
+  });
+}
+
+function closure(roots: string[]): string[] {
+  const seen = new Set<string>(roots);
+  for (const file of seen) for (const next of runtimeEdges(file)) seen.add(next);
+  return [...seen].sort();
+}
+
+const FORBIDDEN = /^(store|keychain|credential-backends|usage\/openai-codex|codex-active|codex-consume|codex-switch.*|auto.*|adapters\/.*|oauth\/.*|token\/.*|gate\/.*|pi-gate|pi-migrate|migration)\.ts$/;
+
+describe('Pi Codex transitive imports (r5.1 I10)', () => {
+  it('no S2/S3 module reaches the Store, a credential store, the Codex CLI usage poll, a refresh or a switch', () => {
+    const reached = closure(PI_CODEX_MODULES);
+    assert.deepEqual(reached.filter((file) => FORBIDDEN.test(file)), []);
+    assert.deepEqual(reached.filter((file) => !PI_CODEX_MODULES.includes(file)), [
+      'codex-auth.ts', 'codex-oauth.ts', 'credentialed-fetch.ts', 'fsutil.ts', 'schema-version.ts',
+      'usage-freshness.ts', 'usage/codex-usage-evidence.ts',
+    ]);
+  });
+});
+
+function srcFiles(dir = SRC): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return srcFiles(path);
+    return entry.name.endsWith('.ts') ? [relative(SRC, path)] : [];
+  });
+}
+
+function occurrences(pattern: RegExp): string[] {
+  return srcFiles().flatMap((file) => [...readFileSync(join(SRC, file), 'utf8').matchAll(pattern)].map((match) => `${file}: ${match[0]}`)).sort();
+}
+
+const tally = (entries: string[]) => entries.reduce<Record<string, number>>((counts, entry) => ({ ...counts, [entry]: (counts[entry] ?? 0) + 1 }), {});
+
+describe('Pi Codex config keys stay their own (r5.1 C2, I4)', () => {
+  it('only pi-codex-observation names a pi.codex key', () => {
+    assert.deepEqual([...new Set(occurrences(/pi\.codex\b/g).map((entry) => entry.split(':')[0]))], ['pi-codex-observation.ts']);
+  });
+
+  it('every computed pi. key is a provider key, and no provider is codex', () => {
+    assert.deepEqual(occurrences(/['"]pi\.['"]\s*\+/g), []);
+    assert.deepEqual(tally(occurrences(/`pi\.\$\{[^}]*\}/g)), {
+      'commands/pi-signals.ts: `pi.${provider}': 2,
+      'commands/report-cutover.ts: `pi.${provider}': 3,
+      'cswap-retire.ts: `pi.${provider}': 3,
+      'lifecycle.ts: `pi.${provider}': 1,
+      'migration.ts: `pi.${this.provider}': 1,
+      'pi-gate.ts: `pi.${provider}': 3,
+      'pi-migrate.ts: `pi.${provider}': 7,
+      'pi-placeholder.ts: `pi.${provider}': 1,
+      'single-consume.ts: `pi.${provider}': 1,
+    });
+    assert.equal((PI_PROVIDERS as readonly string[]).includes('codex'), false);
+  });
+
+  it('the pi. config scans are the reviewed two', () => {
+    assert.deepEqual(occurrences(/LIKE 'pi\.[^']*'/g), [
+      "codex-restore-baseline.ts: LIKE 'pi.%'",
+      "cswap-undo.ts: LIKE 'pi.%.state'",
+    ]);
   });
 });

@@ -4,6 +4,7 @@ export interface CredentialedRequest {
   headers: Record<string, string>;
   body?: string;
   signal: AbortSignal;
+  redirects?: 'same-origin' | 'refuse';
 }
 
 export interface RedirectableResponse {
@@ -36,7 +37,7 @@ export async function fetchWithinOrigin<R extends RedirectableResponse>(fetchFn:
       signal: request.signal,
     });
     const location = response.headers.get('Location');
-    if (request.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
+    if (request.redirects === 'refuse' || request.method === 'POST' || !REDIRECT_STATUSES.has(response.status) || location === null || hops === MAX_REDIRECT_HOPS) return response;
     const next = URL.canParse(location, url) ? new URL(location, url) : null;
     if (next?.origin !== origin || next.username !== '' || next.password !== '') return response;
     await response.body?.cancel();

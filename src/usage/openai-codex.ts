@@ -5,17 +5,18 @@ import { lstat, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config, resolveCodexAuthPath } from '../config';
 import { readCodexAuthStable, type CodexAuthDocument } from '../codex-auth';
-import { fetchWithinOrigin } from '../credentialed-fetch';
-import { buildUsageRequest, parseUsage, usageWindowMatches, type UsageParseResult, type UsageWindow, type UsageWindowMatch } from '../codex-oauth';
+import { parseUsage, type UsageWindow } from '../codex-oauth';
 import type { CodexUsageDiagnosticAttempt } from '../codex-usage-diagnostic-shared';
-import { describeResponseShape, type ResponseShape } from './codex-usage-evidence';
+import {
+  attemptUsageEndpoints, diagnosticFor, isUsable, retryAfterS,
+  type Attempt, type CodexUsageEvidenceAttempt, type UsageFetch,
+} from './openai-codex-access';
 
-export const CODEX_USAGE_WHAM_URL = 'https://chatgpt.com/backend-api/wham/usage';
-export const CODEX_USAGE_FALLBACK_URL = 'https://chatgpt.com/backend-api/api/codex/usage';
+export { CODEX_USAGE_FALLBACK_URL, CODEX_USAGE_WHAM_URL } from './openai-codex-access';
+export type { CodexUsageEvidenceAttempt } from './openai-codex-access';
 /** Bound passive fallback work when Codex has accumulated a large session history. */
 export const MAX_ROLLOUT_FILES = 50;
 const MAX_ROLLOUT_LINE_BYTES = 1024 * 1024;
-const USAGE_REQUEST_TIMEOUT_MS = 10_000;
 
 export type CodexUsageSource = 'wham' | 'codex-api' | 'codex-rollout' | 'unknown';
 
@@ -32,133 +33,25 @@ export interface CodexUsageProbeResult {
   evidence?: CodexUsageEvidenceAttempt[];
 }
 
-export interface CodexUsageEvidenceAttempt {
-  endpoint: 'wham' | 'codex-api';
-  httpStatus: number | null;
-  shape: ResponseShape;
-  /** The gauges this response parsed to, each with its root; empty unless the status was 2xx. */
-  matches: UsageWindowMatch[];
-}
-
 export interface RolloutSnapshot {
   /** Omitted when Codex's own persisted event did not identify an account. */
   accountId?: string;
   body: unknown;
 }
 
-type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
-
 export interface CodexUsageProbeDeps {
   auth?: CodexAuthDocument;
   authPath?: string;
-  fetchFn?: FetchFn;
+  fetchFn?: UsageFetch;
   /** Returns active-account snapshots ordered newest first. */
   readRollout?: (activeAccountId: string) => Promise<RolloutSnapshot[]>;
   /** Records a value-free shape of each HTTP response for `usage probe --evidence`. */
   evidence?: boolean;
 }
 
-interface Attempt {
-  status: number | null;
-  keys: string[];
-  parsed: UsageParseResult | undefined;
-  evidence?: CodexUsageEvidenceAttempt;
-}
-
-function objectKeys(bodyText: string): string[] {
-  try {
-    const parsed = JSON.parse(bodyText) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
-    return Object.keys(parsed).slice(0, 20).map((key) => key.slice(0, 64));
-  } catch {
-    return [];
-  }
-}
-
-function isUsable(parsed: UsageParseResult | undefined): parsed is UsageWindow[] {
-  return Array.isArray(parsed) && parsed.length > 0;
-}
-
-function isUnparseable(parsed: UsageParseResult | undefined): boolean {
-  return parsed !== undefined && !Array.isArray(parsed) && parsed.kind === 'unknown';
-}
-
-function retryAfterS(attempt: Attempt): number | undefined {
-  return attempt.parsed !== undefined && !Array.isArray(attempt.parsed) && attempt.parsed.kind === 'rate-limited'
-    ? attempt.parsed.retryAfter
-    : undefined;
-}
-
-function diagnosticFor(attempt: Attempt, endpoint: 'wham' | 'codex-api', fallbackAttempted: boolean): CodexUsageDiagnosticAttempt {
-  if (attempt.status === null) return {
-    classification: 'transport-failure', httpStatus: null, endpoint, fallbackAttempted,
-    parserShape: 'not-applicable', entitlementEvidence: 'unknown',
-  };
-  if (Array.isArray(attempt.parsed) && attempt.parsed.length > 0) return {
-    classification: 'provider-gauge', httpStatus: attempt.status, endpoint, fallbackAttempted,
-    parserShape: 'recognized-primary-or-secondary', entitlementEvidence: 'provider-gauge-recognized',
-  };
-  if (attempt.parsed && !Array.isArray(attempt.parsed)) {
-    if (attempt.parsed.kind === 'unauthorized') return {
-      classification: 'unauthorized', httpStatus: 401, endpoint, fallbackAttempted,
-      parserShape: 'not-applicable', entitlementEvidence: 'unknown',
-    };
-    if (attempt.parsed.kind === 'rate-limited') return {
-      classification: 'rate-limited', httpStatus: 429, endpoint, fallbackAttempted,
-      parserShape: 'not-applicable', entitlementEvidence: 'unknown',
-    };
-    if (attempt.parsed.kind === 'unknown') return {
-      classification: 'success-unrecognized-shape', httpStatus: attempt.status, endpoint, fallbackAttempted,
-      parserShape: 'unrecognized-success', entitlementEvidence: 'unknown',
-    };
-  }
-  if (attempt.status === 403) return {
-    classification: 'forbidden-or-provider-ineligible', httpStatus: 403, endpoint, fallbackAttempted,
-    parserShape: 'not-applicable', entitlementEvidence: 'provider-forbidden-or-ineligible',
-  };
-  return {
-    classification: 'http-other', httpStatus: attempt.status, endpoint, fallbackAttempted,
-    parserShape: 'not-applicable', entitlementEvidence: 'unknown',
-  };
-}
-
 function accountId(doc: CodexAuthDocument): string | null {
   const value = doc.tokens.account_id;
   return typeof value === 'string' && value.trim() !== '' ? value : null;
-}
-
-async function attemptUsage(
-  url: string,
-  accessToken: string,
-  activeAccountId: string,
-  fetchFn: FetchFn,
-  evidence: boolean,
-): Promise<Attempt> {
-  const endpoint = url === CODEX_USAGE_WHAM_URL ? 'wham' : 'codex-api';
-  try {
-    const request = buildUsageRequest(accessToken, activeAccountId);
-    const response = await fetchWithinOrigin(fetchFn, {
-      url,
-      method: request.method,
-      headers: request.headers,
-      signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS),
-    });
-    const body = await response.text();
-    const parsed = parseUsage(response.status, body, response.headers);
-    return {
-      status: response.status, keys: objectKeys(body), parsed,
-      ...(evidence ? { evidence: {
-        endpoint, httpStatus: response.status, shape: describeResponseShape(body),
-        matches: isUsable(parsed) ? usageWindowMatches(JSON.parse(body)) : [],
-      } } : {}),
-    };
-  } catch {
-    // Network errors are intentionally summarized as no status/keys; never surface request details.
-    return {
-      status: null, keys: [], parsed: undefined,
-      ...(evidence ? { evidence: { endpoint, httpStatus: null, shape: 'no-response' as const, matches: [] } } : {}),
-    };
-  }
 }
 
 function nestedRateLimits(value: unknown, depth = 0): Record<string, unknown> | undefined {
@@ -313,18 +206,13 @@ export async function probeCodexUsage(deps: CodexUsageProbeDeps = {}): Promise<C
 
   const fetchFn = deps.fetchFn ?? fetch;
   const evidence = deps.evidence === true;
-  const wham = await attemptUsage(CODEX_USAGE_WHAM_URL, auth.tokens.access_token, activeAccountId, fetchFn, evidence);
+  const { wham, fallback } = await attemptUsageEndpoints(auth.tokens.access_token, activeAccountId, fetchFn, { evidence, redirects: 'same-origin' });
   const evidenceOf = (...attempts: Attempt[]) => (evidence ? { evidence: attempts.flatMap((attempt) => attempt.evidence ?? []) } : {});
   if (isUsable(wham.parsed)) return { status: wham.status, source: 'wham', keys: wham.keys, windows: wham.parsed, diagnostic: diagnosticFor(wham, 'wham', false), ...evidenceOf(wham) };
-
-  let last = wham;
-  if (wham.status === 404 || wham.status === 410 || isUnparseable(wham.parsed)) {
-    const fallback = await attemptUsage(CODEX_USAGE_FALLBACK_URL, auth.tokens.access_token, activeAccountId, fetchFn, evidence);
-    if (isUsable(fallback.parsed)) {
-      return { status: fallback.status, source: 'codex-api', keys: fallback.keys, windows: fallback.parsed, diagnostic: diagnosticFor(fallback, 'codex-api', true), ...evidenceOf(wham, fallback) };
-    }
-    last = fallback;
+  if (fallback !== undefined && isUsable(fallback.parsed)) {
+    return { status: fallback.status, source: 'codex-api', keys: fallback.keys, windows: fallback.parsed, diagnostic: diagnosticFor(fallback, 'codex-api', true), ...evidenceOf(wham, fallback) };
   }
+  const last = fallback ?? wham;
   const attempted = evidenceOf(...(last === wham ? [wham] : [wham, last]));
 
   const rollouts = await (deps.readRollout ?? ((id: string) => readRolloutSnapshots(authPath, id)))(activeAccountId);

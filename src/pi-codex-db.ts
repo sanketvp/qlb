@@ -50,6 +50,12 @@ export function isManagedCodexSlot(db: DatabaseSync, slotId: string): boolean {
   return db.prepare('SELECT 1 FROM codex_slots WHERE account_id = ?').get(slotId) !== undefined;
 }
 
+export function readCodexBackoffUntilS(db: DatabaseSync, slotId: string): number | null {
+  const row = db.prepare("SELECT backoff_until FROM usage_polls WHERE provider = 'openai-codex' AND account_id = ?").get(slotId) as { backoff_until: unknown } | undefined;
+  const until = row?.backoff_until;
+  return typeof until === 'number' && Number.isFinite(until) ? Math.ceil(until) : null;
+}
+
 /** Upserts one of the two Pi Codex config keys, and writes nothing else (plan §3.4). */
 export function writePiCodexKey(dbPath: string, key: PiCodexKey, value: string): PiCodexDbRefusal | { kind: 'written' } {
   if (!KEYS.includes(key)) throw new Error('pi-codex-db writes only its own keys');
