@@ -57,7 +57,7 @@ function freshFixture(agentTick?: string) {
   return config;
 }
 
-const KICKSTART = 'launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto';
+const SAFE_RESTART = /launchctl kill SIGTERM gui\/\$\(id -u\)\/com\.modus\.qlb-auto, wait until launchctl print shows no pid/;
 
 describe('auto doctor (G14)', () => {
   it('a cutover fixture with deferred Pi has no FAIL row', async () => {
@@ -213,7 +213,8 @@ describe('auto doctor (G14)', () => {
       assert.match(result.message, /pid 4242/);
       assert.match(result.message, /rel-a/);
       assert.match(result.message, /rel-b/);
-      assert.ok(result.message.includes(KICKSTART), result.message);
+      assert.match(result.message, SAFE_RESTART);
+      assert.doesNotMatch(result.message, /kickstart/);
     });
 
     it('a dev checkout at the installed sha is not the installed release', () => {
@@ -232,7 +233,8 @@ describe('auto doctor (G14)', () => {
         const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
         assert.equal(result.level, 'FAIL', String(record));
         assert.equal(result.code, 'build-unknown', String(record));
-        assert.ok(result.message.includes(KICKSTART), result.message);
+        assert.match(result.message, SAFE_RESTART);
+      assert.doesNotMatch(result.message, /kickstart/);
       }
     });
 
@@ -254,7 +256,7 @@ describe('auto doctor (G14)', () => {
       const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, broken);
       assert.equal(result.code, 'build-unknown');
       assert.match(result.message, /qlb release install/);
-      assert.equal(result.message.includes(KICKSTART), false, result.message);
+      assert.doesNotMatch(result.message, SAFE_RESTART);
     });
 
     it('auto:agent without an installed release does not compare builds', () => {
