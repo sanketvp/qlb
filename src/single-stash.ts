@@ -248,8 +248,9 @@ async function recoverStashFiles(root: string, provider: SingleStashProvider): P
   }
 }
 
-function notNewer(successor: OAuthCredential, current: OAuthCredential): boolean {
-  return successor.expires != null && current.expires != null && successor.expires <= current.expires;
+/** Claude's `sameTokenCopyIsNewer` (src/cc-slots.ts): a copy with no expiry is never newer. */
+function sameTokenCopyIsNewer(copy: OAuthCredential, current: OAuthCredential): boolean {
+  return copy.expires != null && (current.expires == null || copy.expires > current.expires);
 }
 
 /**
@@ -309,7 +310,12 @@ export async function adoptStashedSuccessor(
     }
     // A new refresh token proves the current one is spent, so expiry cannot rank this successor.
     const rotatedSuccessor = matching && credentialLineage(record.credential) !== currentFp;
-    if (!rotatedSuccessor && notNewer(record.credential, installed)) {
+    if (!rotatedSuccessor && !sameTokenCopyIsNewer(record.credential, installed)) {
+      // No expiry proves the copy neither newer nor obsolete, so it is kept, not installed.
+      if (record.credential.expires == null) {
+        warn(deps, `stash-unranked ${entry.stashId} no-expiry`);
+        continue;
+      }
       try {
         await cleanupReadBody(provider, entry, body.readFrom, keychain, root);
         warn(deps, `stash-obsolete ${entry.stashId} not-newer-than-primary`);
