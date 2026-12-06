@@ -1,122 +1,99 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { AUTO_BINDINGS, runAuto, type AutoDependencies, type LiveBinding } from '../src/auto';
+import { AUTO_BINDINGS, AUTO_EXIT_TIMEOUT_S, CODEX_EXIT_CUT_MS, runAuto, type AutoDependencies, type LiveBinding } from '../src/auto';
 import { AGENT_TICK_KEY } from '../src/auto-agent-control';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
 import {
-  codexPollGate, productionCodexTickBinding,
-  type CodexTickBinding, type CodexTickBindingOptions, type CodexTickEngineDeps, type CodexTickInput, type CodexTickReport,
+  CODEX_TICK_BUDGET_MS, codexPollGate, productionCodexTickBinding,
+  type CodexTickBinding, type CodexTickBindingOptions, type CodexTickCancel, type CodexTickEngineDeps, type CodexTickInput, type CodexTickReport,
 } from '../src/auto/openai-codex';
 import { needsRefresh, readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
+import { CODEX_REFRESH_DEADLINE_MS, CodexRefreshNotSent, codexLockPaths, sendCodexRefresh, withCodexConsumeThenSwitchLocks, withCodexSlotLocks } from '../src/codex-consume';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
-import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
+import { list as listCodexSessions, processLstart, PS_DEADLINE_MS, runPsDefault, sightProcess, type PsRunner } from '../src/codex-sessions';
 import { reconcileCodexRecovery, runDueCodexWatches, switchCodex, withCodexSwitchLocks } from '../src/codex-switch';
-import { producedByCodexSwitchBinding } from '../src/codex-switch-binding';
+import { codexSwitchBinding, producedByCodexSwitchBinding } from '../src/codex-switch-binding';
+import { renderAutoLaunchAgent } from '../src/commands/auto';
 import { defaultConfig } from '../src/config';
-import { MockKeychain } from '../src/keychain';
-import type { CommandContext } from '../src/registry';
-import { openStore, type CodexStageEvent, type CodexStageLog, type Store } from '../src/store';
+import { type CodexStageEvent, type CodexStageLog } from '../src/store';
 import { startCollecting } from '../test-support/child-output';
+import { A, codexHome, NOW, type CodexHome } from '../test-support/codex-auto-home';
 
-const NOW = 1_700_000_000_000;
-const PROVIDER = 'openai-codex';
-const A = 'a:account';
-const B = 'b:account';
 const stay = { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } as const;
-
-function jwt(payload: Record<string, unknown>): string {
-  return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
-}
-
-function login(user: string, refresh: string, expiresAt: number, lastRefresh = NOW - 60_000): CodexAuthDocument {
-  return {
-    tokens: {
-      id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: user, chatgpt_account_id: 'account' } }),
-      access_token: jwt({ exp: Math.floor(expiresAt / 1_000), tag: refresh }),
-      refresh_token: refresh,
-      account_id: 'account',
-    },
-    last_refresh: new Date(lastRefresh).toISOString(),
-  };
-}
-
-/**
- * A cutover test home with Codex slots A (live) and B, and engine deps for a real tick on the harness
- * topology: Mock Keychain, an auth.json in the home, no live process scan, and a counting refresh transport.
- */
-function codexHome(options: { activeExpiresAt?: number; targetLastRefresh?: number } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'qlb-auto-codex-tick-'));
-  const config = defaultConfig(root);
-  mkdirSync(join(root, '.codex'), { recursive: true });
-  const authPath = join(root, '.codex', 'auth.json');
-  const journalDir = join(root, 'journal');
-  const store = openStore(config.dbPath);
-  const db = (store as unknown as { db: DatabaseSync }).db;
-  db.prepare('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)').run('cutover', NOW - 10_000_000, NOW - 9_000_000);
-  const keychain = new MockKeychain();
-  const a = login('a', 'auto-tick-a', options.activeExpiresAt ?? NOW + 10 * 3_600_000);
-  const b = login('b', 'auto-tick-b', NOW + 10 * 3_600_000, options.targetLastRefresh);
-  importActiveCodexSlot(a, { store, keychain, now: () => NOW - 10 });
-  importActiveCodexSlot(b, { store, keychain, now: () => NOW - 5 });
-  store.setActiveLogin(PROVIDER, A, 'import', NOW - 1);
-  writeFileSync(authPath, JSON.stringify(a));
-  const slots = new CodexSlots({ keychain, stashDir: join(root, 'unclaimed'), now: () => NOW });
-  const posts: string[] = [];
-  let clock = NOW;
-  let attempts = 0;
-  const engineDeps = (store: Store, overrides: Partial<CodexTickEngineDeps> = {}): CodexTickEngineDeps => ({
-    store,
-    authPath,
-    dbPath: store.dbPath,
-    journalDir,
-    authLockOptions: { home: root, timeoutMs: 200, retryMinMs: 1, retryJitterMs: 1 },
-    keychain,
-    slots,
-    list: async () => [],
-    transport: async (request) => {
-      posts.push(request.url);
-      return { status: 200, body: JSON.stringify({ refresh_token: `auto-tick-a-${posts.length}`, access_token: login('a', 'next', NOW + 10 * 3_600_000).tokens.access_token }) };
-    },
-    readLive: () => readCodexAuthStableWithStat(authPath, { delayMs: 0 }),
-    cswapProcesses: () => [],
-    now: () => clock,
-    sleep: async () => { throw new Error('skip foreground checks'); },
-    journalOwner: { pid: process.pid, lstart: 'fixture-owner' },
-    attempt: `auto-tick-attempt-${++attempts}`,
-    flagEnabled: true,
-    buildStamp: 'build-abc',
-    lifecycleId: () => 1,
-    autoLog: () => {},
-    ...overrides,
-  });
-  const ctx: Pick<CommandContext, 'env' | 'config'> = { env: { QLB_TEST_MODE: '1', HOME: root, QLB_HOME: join(root, 'qlb') }, config };
-  return {
-    root, config, store, db, authPath, journalDir, posts, ctx, engineDeps,
-    setClock: (at: number) => { clock = at; },
-    stageStart: (stage: 1 | 2 = 1) => {
-      store.appendCodexStageEvent({ kind: 'stage-start', now: NOW - 1_000, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true, stage,
-        detail: stage === 2 ? { allow: [], frozenStatus: 'pass' } : { allow: [] } });
-    },
-    close: () => { store.close(); rmSync(root, { recursive: true, force: true }); },
-  };
-}
-
-type CodexHome = ReturnType<typeof codexHome>;
 
 /** The production Codex tick binding on the harness's engine deps; `options` adds step seams. */
 function harnessBinding(h: CodexHome, options: Partial<CodexTickBindingOptions> = {}): CodexTickBinding {
   return productionCodexTickBinding(h.ctx, {
     now: () => NOW, flagEnabled: true,
-    makeEngineDeps: async (store) => h.engineDeps(store),
+    makeEngineDeps: async (store, cancel) => h.engineDeps(store, {}, cancel),
     ...options,
   });
+}
+
+/** A tick's cancellation, with the controllers that abort it. */
+function cancellation() {
+  const stop = new AbortController();
+  const exit = new AbortController();
+  const signals: CodexTickCancel = { stop: stop.signal, exit: exit.signal };
+  return { signals, stop: () => stop.abort('stopping'), exit: () => exit.abort('exit') };
+}
+
+/** A cancellation nothing aborts. */
+const idle = (): CodexTickCancel => cancellation().signals;
+
+/** A sleep the loop asks for runs on the next turn, after any work already queued; the ask is recorded. */
+function nextTurn(sleeps: number[] = []): NonNullable<AutoDependencies['setTimeout']> {
+  return (callback, ms) => { sleeps.push(ms); setImmediate(callback); return {} as ReturnType<typeof setTimeout>; };
+}
+
+/** A `ps` that never answers: a script that sleeps far past any deadline. */
+function hungPs(dir: string): string {
+  const path = join(dir, 'ps');
+  writeFileSync(path, '#!/bin/sh\nexec /bin/sleep 30\n');
+  chmodSync(path, 0o755);
+  return path;
+}
+
+/** A token endpoint that takes the POST and never answers; `onPost` runs when the request body has arrived. */
+async function silentTokenServer(onPost: () => void = () => {}): Promise<{ url: string; posts: () => number; close: () => Promise<void> }> {
+  let posts = 0;
+  const sockets = new Set<Socket>();
+  const server: Server = createServer((request) => {
+    request.resume();
+    request.on('end', () => { posts += 1; onPost(); });
+  });
+  server.on('connection', (socket) => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/oauth/token`,
+    posts: () => posts,
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+/** Whether the refresh path's three locks are free now: taken at once, with no wait. */
+async function refreshLocksFree(root: string, dbPath: string): Promise<boolean> {
+  const paths = codexLockPaths(dbPath, A);
+  if (existsSync(paths.consume) || existsSync(paths.switch) || existsSync(join(root, '.qlb', 'locks', 'codex-auth.lock'))) return false;
+  return withCodexSlotLocks(dbPath, A, { home: root, timeoutMs: 200 }, () => true, { timeoutMs: 200 });
+}
+
+/** The held refresh tokens: one config row per POST whose answer was not seen. */
+function spendRows(dbPath: string): unknown[] {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try { return db.prepare("SELECT key FROM config WHERE key LIKE 'codex.spend.%'").all(); } finally { db.close(); }
 }
 
 /** A manual A→B switch that leaves its durable watch: publishedAt + 120 s, then until. */
@@ -264,7 +241,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         ...base([], lines),
         makeLiveBinding: () => fakeLive([]).binding,
         codexFlagEnabled: true,
-        makeCodexBinding: () => harnessBinding(h, { makeEngineDeps: async (store) => h.engineDeps(store, { lockTimeoutMs: 50 }) }),
+        makeCodexBinding: () => harnessBinding(h, { makeEngineDeps: async (store, cancel) => h.engineDeps(store, { lockTimeoutMs: 50 }, cancel) }),
       })));
       assert.deepEqual(h.posts, []);
       assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex(full,refresh=deferred)']);
@@ -350,7 +327,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       });
       assert.deepEqual(events.filter((entry) => !entry.startsWith('log:')), [
         'anthropic:reconcile', 'anthropic:poll', 'anthropic:tick', 'heartbeat:auto.heartbeatAt',
-        'codex:reconcile', 'codex:watches', 'codex:refresh', 'heartbeat:auto.heartbeatAt',
+        'codex:reconcile', 'codex:watches', 'codex:refresh',
       ]);
       assert.equal(h.posts.length, 1);
     } finally { h.close(); }
@@ -381,7 +358,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       const binding = harnessBinding(h, { now: () => watch.until });
       try {
         h.setClock(watch.until);
-        const report = await countingFetch(() => binding.tick({ cswapAlive: false, stopRequested: () => false }));
+        const report = await countingFetch(() => binding.tick({ cswapAlive: false, cancel: idle() }));
         assert.equal(report.scope, 'full');
       } finally { binding.close(); }
       assert.equal(h.db.prepare('SELECT 1 FROM codex_watch').get(), undefined);
@@ -417,7 +394,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         },
       });
       try {
-        assert.deepEqual(await binding.tick({ cswapAlive: true, stopRequested: () => false }), { scope: 'maintenance', reason: 'cswap-alive' });
+        assert.deepEqual(await binding.tick({ cswapAlive: true, cancel: idle() }), { scope: 'maintenance', reason: 'cswap-alive' });
       } finally { binding.close(); }
       assert.deepEqual(steps, ['reconcile', 'watches']);
       assert.deepEqual(h.posts, []);
@@ -453,7 +430,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       codexFlagEnabled: true,
       makeCodexBinding: codex.make,
       signals,
-      setTimeout: (callback) => { callback(); return {} as ReturnType<typeof setTimeout>; },
+      setTimeout: nextTurn(),
     });
     assert.equal(output.ticks, 2);
     assert.equal(events.filter((entry) => entry === 'anthropic:tick').length, 2);
@@ -479,7 +456,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         return fakeCodex(events).make();
       },
       signals,
-      setTimeout: (callback) => { callback(); return {} as ReturnType<typeof setTimeout>; },
+      setTimeout: nextTurn(),
     });
     assert.equal(events.filter((entry) => entry === 'anthropic:tick').length, 2);
     assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex tick error: store busy', 'auto: stay(unknown)', 'auto: codex(maintenance,no-stage-start)']);
@@ -590,47 +567,266 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       });
       assert.equal(output.ticks, 1);
       assert.deepEqual(steps, ['reconcile:start', 'reconcile:end']);
-      assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex(stopped)']);
-      // Only the Anthropic tick's heartbeat: a stopped Codex tick writes none.
+      assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex(stopped,stopping)']);
+      // Only the Anthropic tick's heartbeat: the Codex tick writes none.
       assert.deepEqual(live.writes.map(([key]) => key), ['auto.heartbeatAt', AGENT_TICK_KEY]);
       assert.deepEqual(h.posts, []);
       assert.equal(existsSync(join(h.journalDir, 'switch-openai-codex.json')), false);
     } finally { h.close(); }
   });
 
-  it('two codex ticks never run at once, and the next anthropic tick waits for the codex tick', async () => {
-    const events: string[] = [];
+  it('a codex tick hung on ps does not delay the anthropic passes, and no second codex tick starts while it runs', { timeout: 30_000 }, async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-hung-ps-'));
+    try {
+      h.stageStart(1);
+      const ps = hungPs(dir);
+      const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 3_000);
+      const events: string[] = [];
+      const lines: string[] = [];
+      const sleeps: number[] = [];
+      const signals = term();
+      const live = fakeLive(events);
+      let codexTicks = 0;
+      const output = await runAuto({}, {
+        ...base(events, lines),
+        makeLiveBinding: () => live.binding,
+        codexFlagEnabled: true,
+        signals,
+        setTimeout: (callback, ms) => {
+          sleeps.push(ms);
+          if (sleeps.length === 3) signals.emit();
+          setImmediate(callback);
+          return {} as ReturnType<typeof setTimeout>;
+        },
+        makeCodexBinding: () => {
+          const binding = harnessBinding(h, {
+            makeEngineDeps: async (store, cancel) => h.engineDeps(store, { list: () => listCodexSessions({ runPs: hung }) }, cancel),
+            steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
+          });
+          return {
+            close: () => binding.close(),
+            tick: async (input) => {
+              codexTicks += 1;
+              try { return await binding.tick(input); } finally { events.push('codex:end'); }
+            },
+          };
+        },
+      });
+      assert.equal(output.ticks, 3);
+      assert.equal(codexTicks, 1);
+      // All three Anthropic passes ran, each 60 s after the last, while the one Codex tick waited on ps.
+      assert.deepEqual(events.filter((entry) => entry === 'anthropic:tick' || entry === 'codex:end'),
+        ['anthropic:tick', 'anthropic:tick', 'anthropic:tick', 'codex:end']);
+      assert.deepEqual(sleeps, [60_000, 60_000, 60_000]);
+      assert.deepEqual(live.writes.map(([key]) => key), ['auto.heartbeatAt', AGENT_TICK_KEY, 'auto.heartbeatAt', AGENT_TICK_KEY, 'auto.heartbeatAt', AGENT_TICK_KEY]);
+      assert.deepEqual(lines.filter((line) => line.startsWith('auto: codex')), [
+        'auto: codex skipped (previous tick still running)',
+        'auto: codex skipped (previous tick still running)',
+        'auto: codex(full,refresh=refused)',
+      ]);
+      assert.deepEqual(h.posts, []);
+    } finally { rmSync(dir, { recursive: true, force: true }); h.close(); }
+  });
+
+  it('a ps that never answers is killed at its deadline, and every process check reads that as unknown', { timeout: 30_000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-hung-ps-'));
+    try {
+      const ps = hungPs(dir);
+      assert.equal(PS_DEADLINE_MS, 5_000);
+      const started = Date.now();
+      await assert.rejects(runPsDefault(ps, [], { env: {} }, 200));
+      assert.ok(Date.now() - started < 3_000, `took ${Date.now() - started} ms`);
+      const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 200);
+      await assert.rejects(processLstart(process.pid, { runPs: hung }));
+      assert.deepEqual(await sightProcess(process.pid, { runPs: hung }), { state: 'unknown' });
+      await assert.rejects(listCodexSessions({ runPs: hung }));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a codex tick past its budget starts no further step, and its refresh gives up its lock wait', { timeout: 30_000 }, async () => {
+    assert.equal(CODEX_TICK_BUDGET_MS, 30_000);
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const steps: string[] = [];
+      const slow = harnessBinding(h, {
+        budgetMs: 50,
+        steps: {
+          reconcileRecovery: async () => { steps.push('reconcile'); await new Promise((resolve) => setTimeout(resolve, 200)); return { state: 'clear' }; },
+          runDueWatches: async () => { steps.push('watches'); },
+        },
+      });
+      try {
+        assert.deepEqual(await slow.tick({ cswapAlive: false, cancel: idle() }), { scope: 'stopped', reason: 'budget' });
+      } finally { slow.close(); }
+      assert.deepEqual(steps, ['reconcile']);
+
+      const waiting = harnessBinding(h, { budgetMs: 300, steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} } });
+      try {
+        const started = Date.now();
+        // The consume lock's own wait is 10 s; the budget ends it first.
+        const report = await withCodexConsumeThenSwitchLocks(h.config.dbPath, A, () => waiting.tick({ cswapAlive: false, cancel: idle() }));
+        assert.ok(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'deferred', reason: 'stopping' });
+      } finally { waiting.close(); }
+      assert.deepEqual(h.posts, []);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { h.close(); }
+  });
+
+  it('a stop while the refresh waits for its locks takes none of them once they free up, and sends no POST', { timeout: 30_000 }, async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const cancel = cancellation();
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, { hooks: { afterCheck: () => { setTimeout(cancel.stop, 100); } } }, signals),
+        steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
+      });
+      try {
+        let locked!: () => void;
+        const ready = new Promise<void>((resolve) => { locked = resolve; });
+        // Held for 300 ms: past the stop, then free for the waiter to take.
+        const held = withCodexConsumeThenSwitchLocks(h.config.dbPath, A, async () => { locked(); await new Promise((resolve) => setTimeout(resolve, 300)); });
+        await ready;
+        const report = await binding.tick({ cswapAlive: false, cancel: cancel.signals });
+        await held;
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'deferred', reason: 'stopping' });
+      } finally { binding.close(); }
+      assert.deepEqual(h.posts, []);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { h.close(); }
+  });
+
+  it('a stop seen once the refresh holds its locks releases them and sends no POST', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const cancel = cancellation();
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, { hooks: { afterLock: () => { cancel.stop(); } } }, signals),
+        steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
+      });
+      try {
+        const report = await binding.tick({ cswapAlive: false, cancel: cancel.signals });
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'deferred', reason: 'stopping' });
+      } finally { binding.close(); }
+      assert.deepEqual(h.posts, []);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { h.close(); }
+  });
+
+  it('a stop seen just before the POST sends none and releases the spend', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const cancel = cancellation();
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, { hooks: { afterObserve: () => { cancel.stop(); } } }, signals),
+        steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
+      });
+      try {
+        const report = await binding.tick({ cswapAlive: false, cancel: cancel.signals });
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'transient' });
+      } finally { binding.close(); }
+      assert.deepEqual(h.posts, []);
+      assert.deepEqual(spendRows(h.config.dbPath), []);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { h.close(); }
+  });
+
+  it('the exit cut ends a POST in flight: the locks are released and the spend stays held', { timeout: 30_000 }, async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    const cancel = cancellation();
+    const server = await silentTokenServer(() => { cancel.stop(); setTimeout(cancel.exit, 50); });
+    try {
+      h.stageStart(1);
+      const binding = harnessBinding(h, {
+        makeEngineDeps: async (store, signals) => h.engineDeps(store, {
+          transport: (request) => sendCodexRefresh({ ...request, url: server.url }, CODEX_REFRESH_DEADLINE_MS, signals.exit),
+        }, signals),
+        steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
+      });
+      try {
+        const started = Date.now();
+        const report = await binding.tick({ cswapAlive: false, cancel: cancel.signals });
+        assert.ok(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : report, { status: 'refused', reason: 'spend-held' });
+      } finally { binding.close(); }
+      assert.equal(server.posts(), 1);
+      assert.equal(spendRows(h.config.dbPath).length, 1);
+      assert.equal(await refreshLocksFree(h.root, h.config.dbPath), true);
+    } finally { await server.close(); h.close(); }
+  });
+
+  it('the production binding aborts its lock waits on stop and cuts the refresh POST on exit', { timeout: 30_000 }, async () => {
+    const h = codexHome();
+    const cancel = cancellation();
+    const server = await silentTokenServer(() => cancel.exit());
+    try {
+      const binding = codexSwitchBinding(h.ctx, { enabled: true, now: () => NOW, processLstart: async () => 'fixture-owner' });
+      const deps = await binding.switchDeps(h.store, cancel.signals);
+      assert.equal(deps.stop, cancel.signals.stop);
+      assert.equal(deps.authLockOptions?.signal, cancel.signals.stop);
+      const started = Date.now();
+      await assert.rejects(deps.transport({ method: 'POST', url: server.url, headers: {}, body: '' }),
+        (error) => !(error instanceof CodexRefreshNotSent));
+      assert.ok(Date.now() - started < 5_000, `took ${Date.now() - started} ms`);
+      assert.equal(server.posts(), 1);
+      const plain = await binding.switchDeps(h.store);
+      assert.equal(plain.stop, undefined);
+      assert.equal(plain.transport, sendCodexRefresh);
+    } finally { await server.close(); h.close(); }
+  });
+
+  it('SIGTERM aborts the codex tick stop at once and its exit cut after the cut delay', { timeout: 30_000 }, async () => {
+    assert.equal(AUTO_EXIT_TIMEOUT_S, 60);
+    assert.equal(CODEX_EXIT_CUT_MS, 45_000);
+    assert.match(renderAutoLaunchAgent('/node', '/home', '/cli.js'), new RegExp(`<key>ExitTimeOut</key>\\s*<integer>${AUTO_EXIT_TIMEOUT_S}</integer>`));
     const signals = term();
-    let running = 0;
-    let most = 0;
-    let codexTicks = 0;
-    const codex = fakeCodex(events, async () => {
-      running += 1;
-      most = Math.max(most, running);
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-      events.push('codex:end');
-      running -= 1;
-      codexTicks += 1;
-      if (codexTicks === 3) signals.emit();
-      return { scope: 'maintenance', reason: 'no-stage-start' };
+    const seen: { stop?: boolean; exit?: boolean; exitAfterMs?: number } = {};
+    const codex = fakeCodex([], async (input) => {
+      const started = Date.now();
+      signals.emit();
+      seen.stop = input.cancel.stop.aborted;
+      seen.exit = input.cancel.exit.aborted;
+      await new Promise((resolve) => input.cancel.exit.addEventListener('abort', resolve));
+      seen.exitAfterMs = Date.now() - started;
+      return { scope: 'stopped', reason: 'stopping' };
     });
     await runAuto({}, {
-      ...base(events, []),
-      makeLiveBinding: () => fakeLive(events).binding,
+      ...base([], []),
+      makeLiveBinding: () => fakeLive([]).binding,
       codexFlagEnabled: true,
       makeCodexBinding: codex.make,
       signals,
-      setTimeout: (callback) => { callback(); return {} as ReturnType<typeof setTimeout>; },
+      codexExitAfterMs: 200,
     });
-    assert.equal(most, 1);
-    assert.equal(codexTicks, 3);
-    const order = events.filter((entry) => entry === 'anthropic:tick' || entry === 'codex:tick' || entry === 'codex:end');
-    assert.deepEqual(order, [
-      'anthropic:tick', 'codex:tick', 'codex:end',
-      'anthropic:tick', 'codex:tick', 'codex:end',
-      'anthropic:tick', 'codex:tick', 'codex:end',
-    ]);
-    assert.equal(codex.built(), 1);
+    assert.equal(seen.stop, true);
+    assert.equal(seen.exit, false);
+    assert.ok((seen.exitAfterMs ?? 0) >= 190, `exit cut after ${seen.exitAfterMs} ms`);
+  });
+
+  it('a lease lost during the codex tick aborts its stop', { timeout: 30_000 }, async () => {
+    let lose!: (error: Error) => void;
+    const stopWhen = new Promise<Error>((resolve) => { lose = resolve; });
+    let stopped = false;
+    const codex = fakeCodex([], async (input) => {
+      lose(new Error('lease lost'));
+      await new Promise((resolve) => input.cancel.stop.addEventListener('abort', resolve));
+      stopped = true;
+      return { scope: 'stopped', reason: 'stopping' };
+    });
+    await assert.rejects(runAuto({}, {
+      ...base([], []),
+      makeLiveBinding: () => fakeLive([]).binding,
+      codexFlagEnabled: true,
+      makeCodexBinding: codex.make,
+      stopWhen,
+      codexExitAfterMs: 50,
+    }), /lease lost/);
+    assert.equal(stopped, true);
   });
 
   it('dry-run makes 0 POSTs and 0 DB writes for codex', async () => {
@@ -662,12 +858,12 @@ describe('the Codex tick in qlb auto (CX12)', () => {
 
   it('a stop seen during the due watches starts no usage poll and no refresh', async () => {
     const h = codexHome({ activeExpiresAt: NOW + 60_000 });
-    let stop = false;
-    const binding = harnessBinding(h, { steps: { runDueWatches: async () => { stop = true; } } });
+    const cancel = cancellation();
+    const binding = harnessBinding(h, { steps: { runDueWatches: async () => { cancel.stop(); } } });
     try {
       h.stageStart(1);
       await countingFetch(async (calls) => {
-        assert.deepEqual(await binding.tick({ cswapAlive: false, stopRequested: () => stop }), { scope: 'stopped' });
+        assert.deepEqual(await binding.tick({ cswapAlive: false, cancel: cancel.signals }), { scope: 'stopped', reason: 'stopping' });
         assert.deepEqual(calls, []);
       });
       assert.deepEqual(h.posts, []);
@@ -676,38 +872,38 @@ describe('the Codex tick in qlb auto (CX12)', () => {
 
   it('a stop seen inside the poll, before the scheduled refresh, sends no refresh', async () => {
     const h = codexHome({ activeExpiresAt: NOW + 60_000 });
-    let stop = false;
+    const cancel = cancellation();
     const binding = harnessBinding(h, {
-      makeEngineDeps: async (store) => h.engineDeps(store, {
-        readLive: () => { stop = true; return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }); },
-      }),
+      makeEngineDeps: async (store, signals) => h.engineDeps(store, {
+        readLive: () => { cancel.stop(); return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }); },
+      }, signals),
       steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
     });
     try {
       h.stageStart(1);
       await countingFetch(async (calls) => {
-        const report = await binding.tick({ cswapAlive: false, stopRequested: () => stop });
+        const report = await binding.tick({ cswapAlive: false, cancel: cancel.signals });
         assert.equal(report.scope === 'full' ? report.poll.refresh : 'not-full', undefined);
         assert.deepEqual(calls, []);
       });
-      assert.equal(stop, true);
+      assert.equal(cancel.signals.stop.aborted, true);
       assert.deepEqual(h.posts, []);
     } finally { binding.close(); h.close(); }
   });
 
   it('a stop seen during the usage probe sends no 401 refresh', async () => {
     const h = codexHome();
-    let stop = false;
+    const cancel = cancellation();
     const binding = harnessBinding(h, {
       steps: {
         reconcileRecovery: async () => ({ state: 'clear' }),
         runDueWatches: async () => {},
-        probeUsage: async () => { stop = true; return { status: 401, source: 'unknown', keys: [] }; },
+        probeUsage: async () => { cancel.stop(); return { status: 401, source: 'unknown', keys: [] }; },
       },
     });
     try {
       h.stageStart(1);
-      const report = await binding.tick({ cswapAlive: false, stopRequested: () => stop });
+      const report = await binding.tick({ cswapAlive: false, cancel: cancel.signals });
       assert.equal(report.scope === 'full' ? report.poll.refresh : 'not-full', undefined);
       assert.deepEqual(h.posts, []);
     } finally { binding.close(); h.close(); }
@@ -727,7 +923,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         },
       });
       try {
-        const report = await binding.tick({ cswapAlive: false, stopRequested: () => false });
+        const report = await binding.tick({ cswapAlive: false, cancel: idle() });
         assert.deepEqual(report.scope === 'full' ? report.poll.refresh : 'not-full', { status: 'refused', reason: 'codex-stop-latched' });
       } finally { binding.close(); }
       const autoLog = readFileSync(join(dirname(h.config.dbPath), 'auto.log'), 'utf8');
@@ -753,7 +949,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         },
       });
       try {
-        const report = await binding.tick({ cswapAlive: false, stopRequested: () => false });
+        const report = await binding.tick({ cswapAlive: false, cancel: idle() });
         assert.deepEqual(report.scope === 'full' ? report.poll.refresh : 'not-full', { status: 'refused', reason: 'codex-stop-latched' });
       } finally { binding.close(); }
     } finally { h.close(); }
@@ -761,17 +957,17 @@ describe('the Codex tick in qlb auto (CX12)', () => {
 
   it('a stop seen while the engine deps are built runs no step', async () => {
     const h = codexHome();
-    let stop = false;
+    const cancel = cancellation();
     const steps: string[] = [];
     const binding = harnessBinding(h, {
-      makeEngineDeps: async (store) => { stop = true; return h.engineDeps(store); },
+      makeEngineDeps: async (store, signals) => { cancel.stop(); return h.engineDeps(store, {}, signals); },
       steps: {
         reconcileRecovery: async (deps) => { steps.push('reconcile'); return reconcileCodexRecovery(deps); },
         runDueWatches: async () => { steps.push('watches'); },
       },
     });
     try {
-      assert.deepEqual(await binding.tick({ cswapAlive: false, stopRequested: () => stop }), { scope: 'stopped' });
+      assert.deepEqual(await binding.tick({ cswapAlive: false, cancel: cancel.signals }), { scope: 'stopped', reason: 'stopping' });
       assert.deepEqual(steps, []);
     } finally { binding.close(); h.close(); }
   });
@@ -806,7 +1002,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     assert.equal(lines.join('\n').includes('sk-abcdefghijklmnopqrstuvwxyz123456'), false);
   });
 
-  it('the heartbeat is written after the codex tick', async () => {
+  it('the codex tick writes no heartbeat: the Anthropic pass alone keeps auto:agent current', async () => {
     const events: string[] = [];
     await runAuto({ once: true }, {
       ...base(events, []),
@@ -816,7 +1012,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     });
     assert.deepEqual(events.filter((entry) => !entry.startsWith('anthropic:')), [
       'heartbeat:auto.heartbeatAt', 'log:auto: stay(unknown)',
-      'codex:tick', 'heartbeat:auto.heartbeatAt', 'log:auto: codex(full,refresh=posted)',
+      'codex:tick', 'log:auto: codex(full,refresh=posted)',
     ]);
   });
 
@@ -832,8 +1028,8 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         },
       });
       try {
-        await binding.tick({ cswapAlive: true, stopRequested: () => false });
-        await binding.tick({ cswapAlive: true, stopRequested: () => false });
+        await binding.tick({ cswapAlive: true, cancel: idle() });
+        await binding.tick({ cswapAlive: true, cancel: idle() });
       } finally { binding.close(); }
       assert.equal(seen.length, 4);
       for (const deps of seen) {
@@ -847,5 +1043,95 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       assert.equal(first!.flagEnabled, true);
       assert.equal(first!.dbPath, h.config.dbPath);
     } finally { h.close(); }
+  });
+});
+
+describe('a forced restart leaves no Codex lock behind (Sol probe on #616)', () => {
+  // launchd's ExitTimeOut, scaled down: SIGTERM, then SIGKILL when the window ends. The child's exit cut sits inside it.
+  const WINDOW_MS = 8_000;
+  const EXIT_CUT_MS = 1_000;
+
+  function startAgent(root: string, url: string) {
+    const child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'codex-auto-exit-child.js'), root, url, String(EXIT_CUT_MS)], {
+      env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const waiting = new Set<() => void>();
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; for (const wake of waiting) wake(); });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    return {
+      child,
+      output: () => ({ stdout, stderr }),
+      printed: (marker: string) => new Promise<void>((resolve, reject) => {
+        const wake = () => { if (stdout.includes(marker)) { waiting.delete(wake); resolve(); } };
+        waiting.add(wake);
+        void exited.then(() => reject(new Error(`exited before ${marker}: ${stdout}${stderr}`)));
+        wake();
+      }),
+      /** SIGTERM now; SIGKILL if the agent is still running when the window ends. */
+      terminate: async () => {
+        child.kill('SIGTERM');
+        const killer = setTimeout(() => child.kill('SIGKILL'), WINDOW_MS);
+        try { return await exited; } finally { clearTimeout(killer); }
+      },
+    };
+  }
+
+  it('SIGTERM while the refresh waits for its locks: no POST, and every lock can be taken at once after the window', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-exit-'));
+    const dbPath = defaultConfig(root).dbPath;
+    const server = await silentTokenServer();
+    let agent: ReturnType<typeof startAgent> | undefined;
+    try {
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const ready = new Promise<void>((resolve) => { locked = resolve; });
+      const held = withCodexConsumeThenSwitchLocks(dbPath, A, async () => { locked(); await released; });
+      await ready;
+      agent = startAgent(root, server.url);
+      await agent.printed('codex:waiting-for-locks');
+      const exit = agent.terminate();
+      // The locks free up after the stop, while the agent is still inside its window.
+      setTimeout(release, 200);
+      await held;
+      const outcome = await exit;
+      assert.equal(await refreshLocksFree(root, dbPath), true, JSON.stringify(agent.output()));
+      assert.equal(server.posts(), 0);
+      assert.deepEqual(outcome, { code: 0, signal: null }, JSON.stringify(agent.output()));
+      assert.match(agent.output().stdout, /^auto:returned$/m);
+    } finally {
+      agent?.child.kill('SIGKILL');
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('SIGTERM while the refresh POST is unanswered: the exit cut releases every lock before the window ends', { timeout: 60_000 }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-auto-exit-'));
+    const dbPath = defaultConfig(root).dbPath;
+    let posted!: () => void;
+    const post = new Promise<void>((resolve) => { posted = resolve; });
+    const server = await silentTokenServer(() => posted());
+    let agent: ReturnType<typeof startAgent> | undefined;
+    try {
+      agent = startAgent(root, server.url);
+      await post;
+      const outcome = await agent.terminate();
+      assert.equal(await refreshLocksFree(root, dbPath), true, JSON.stringify(agent.output()));
+      assert.equal(server.posts(), 1);
+      // The answer was never seen, so the token stays held for the owner.
+      assert.equal(spendRows(dbPath).length, 1);
+      assert.deepEqual(outcome, { code: 0, signal: null }, JSON.stringify(agent.output()));
+      assert.match(agent.output().stdout, /^auto:returned$/m);
+    } finally {
+      agent?.child.kill('SIGKILL');
+      await server.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

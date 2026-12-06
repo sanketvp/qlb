@@ -112,7 +112,7 @@ const STAGE_STARTED: CodexStageLog = { status: 'readable', events: [{ id: 1, kin
 
 /** One tick after a stage start: reconcile, due watches, then the poll. */
 async function fullTick(deps: CodexAutoDeps): Promise<CodexAutoPollResult> {
-  const report = await codexAutoTick(deps, { cswapAlive: false, stopRequested: () => false, readStageLog: () => STAGE_STARTED });
+  const report = await codexAutoTick(deps, { cswapAlive: false, stop: new AbortController().signal, readStageLog: () => STAGE_STARTED });
   if (report.scope !== 'full') throw new Error(`expected a full tick, got ${report.scope}`);
   return report.poll;
 }
