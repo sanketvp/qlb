@@ -9,6 +9,11 @@ jobs:
     # Runs scripts/check-lean-model.sh; its header says what it checks.
     runs-on: ubuntu-latest
     name: lean models
+    env:
+      # elan release binary for linux x86_64, pinned by tag and by the
+      # sha256 of its release tarball (matches the digest GitHub lists).
+      ELAN_VERSION: v4.4.0
+      ELAN_SHA256: 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
     steps:
       - uses: actions/checkout@v4
       - name: Read the pinned Lean toolchain
@@ -25,7 +30,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.elan
-          key: elan-${{ runner.os }}-${{ env.LEAN_TOOLCHAIN }}
+          key: elan-${{ runner.os }}-${{ env.ELAN_VERSION }}-${{ env.LEAN_TOOLCHAIN }}
       - name: Cache Lake build output
         uses: actions/cache@v4
         with:
@@ -35,11 +40,25 @@ jobs:
       - name: Install elan and the pinned toolchain
         shell: bash
         run: |
+          work="$(mktemp -d)"
+          curl -sSfL -o "$work/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+          # Fails the job before anything downloaded is run.
+          echo "$ELAN_SHA256  $work/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$work/elan.tar.gz" -C "$work" elan-init
+          # Everything in ~/.elan/bin is a copy of elan-init, so a cache hit
+          # is kept only when each one matches the verified binary.
+          for f in "$HOME"/.elan/bin/*; do
+            if [ -e "$f" ] && ! cmp -s "$f" "$work/elan-init"; then
+              echo "cached $f differs from verified elan-init; reinstalling" >&2
+              rm -rf "$HOME/.elan"
+              break
+            fi
+          done
           if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
-            sh elan-init.sh -y --default-toolchain none --no-modify-path
-            rm elan-init.sh
+            "$work/elan-init" -y --default-toolchain none --no-modify-path
           fi
+          ls -l "$HOME/.elan/bin"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
       - uses: actions/setup-node@v4
