@@ -1273,7 +1273,8 @@ export async function reconcileCodexRecoveryLocked(
       trigger: journal.trigger, outcome, attempt: journal.attemptId, via: 'journal', openSessionsJson: openSessionsJson(deps, journal.openSessions),
       publishedAt: detail === 'not-published' ? null : journal.publishedAt,
       published: outcome === 'ok' ? landedTarget(slots, journal, live) : null, committedAt: deps.now(), detail,
-      watchedAuth: codexAuthFileIdentity(deps.authPath),
+      // The file the switch published, from its journal; a recovering process in another home never substitutes its own.
+      watchedAuth: journal.watchedAuth ?? null,
       outgoing: journal.from, target: journal.to,
       observation: live ? { identity: liveIdentity, lineageFp: codexFingerprint(live) } : { identity: null, lineageFp: null },
       decision: { leftHeadroom: journal.decision?.leftHeadroom ?? null, leftRecoveryAt: journal.decision?.leftRecoveryAtMs ?? null,
@@ -1442,15 +1443,17 @@ function endUnobservedOverdueWatch(deps: CodexSwitchDeps, watch: CodexWatch, ass
 }
 
 /**
- * Which auth.json a path names: its directory's device and inode, and the real path of the file in it.
- * Null when the directory cannot be read, which no watch accepts.
+ * Which file a publication to `authPath` writes: the final path resolved as the publisher resolves it (a final-path
+ * symlink is followed), named by its directory's device and inode and the file's real path. Null when it cannot be
+ * resolved, which no watch accepts.
  */
 export function codexAuthFileIdentity(authPath: string | undefined): string | null {
   if (!authPath) return null;
   try {
-    const directory = dirname(authPath);
+    const target = publishTarget(authPath);
+    const directory = dirname(target);
     const stat = statSync(directory, { bigint: true });
-    return `${stat.dev}:${stat.ino}:${join(realpathSync(directory), basename(authPath))}`;
+    return `${stat.dev}:${stat.ino}:${join(realpathSync(directory), basename(target))}`;
   } catch {
     return null;
   }
@@ -1880,6 +1883,9 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
               target: { identity: codexIdentityParts(targetIdentity), fingerprint: codexFingerprint(target.document) }, adoptingTarget: [], trigger: input.trigger,
               decision, openSessions: sessions, outgoing: { sha256: outgoing.sha256, inode: outgoing.inode }, publishedAt,
               owner: { ...owner, state: 'active' } };
+            // The file this publication writes, recorded before it is written, so its watch is bound to it whoever commits.
+            const watchedAuth = codexAuthFileIdentity(deps.authPath);
+            if (watchedAuth !== null) journal.watchedAuth = watchedAuth;
             if (!journal.from) throw new Error('Codex switch outgoing identity is required');
             recordedFrom = journal.from;
             writeCodexSwitchJournal(journal, options); journalExists = true;
@@ -1979,7 +1985,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                   // I11: a not-landed row is the Q1 marker, so it never carries a publish time.
                   publishedAt: detail === 'not-published' ? null : publishedAt,
                   published: outcome === 'ok' ? landedTarget(deps.slots!, journal, liveDocument) : null, committedAt: now, detail,
-                  watchedAuth: codexAuthFileIdentity(deps.authPath),
+                  watchedAuth: journal.watchedAuth ?? null,
                   outgoing: journal.from, target: input.target,
                   // The observation describes the document actually read: a not-landed
                   // row keeps C6-18's outgoing observation, and a wiped read is null/null

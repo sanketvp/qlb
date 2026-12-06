@@ -2791,7 +2791,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       install(h, j);
       assert.deepEqual(await h.recover(), { state: 'clear' });
       assert.equal(switchRows(h.db).length, 1);
-      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, watchedOf(h)));
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, j.watchedAuth ?? null));
       assert.deepEqual(activeLogin(h), { account_id: 'b:account', set_by: 'journal' });
       assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM codex_watch WHERE outgoing = 'a:account' AND target = 'b:account'"), 1);
       assert.equal(onDisk(h).state, 'absent');
@@ -2864,7 +2864,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
         assert.deepEqual(await h.recover(), { state: 'clear' }, crash);
         assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM lineage_log WHERE cause = 'adopt' AND account_id = 'b:account'"), 1, crash);
         // CX3: the row names B′, the grant that landed, and marks it an adopted rewrite.
-        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime), watchedOf(h)), crash);
+        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime), j.watchedAuth ?? null), crash);
         assert.deepEqual(slotFps(h, 'b:account'), { db: codexFingerprint(bPrime), keychain: codexFingerprint(bPrime) }, crash);
         assert.equal((activeLogin(h) as { account_id: string }).account_id, 'b:account', crash);
         assert.equal(onDisk(h).state, 'absent', crash);
@@ -3209,7 +3209,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       writeFileSync(h.authPath, JSON.stringify(h.b));
       assert.deepEqual(await Promise.all([h.recover(), h.recover()]), [{ state: 'clear' }, { state: 'clear' }]);
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, watchedAuth: watchedOf(h), lifecycle: 'none' }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, ...(j.watchedAuth ? { watchedAuth: j.watchedAuth } : {}), lifecycle: 'none' }) }]);
       assert.equal(onDisk(h).state, 'absent');
     } finally { close(h); }
   });
@@ -3226,7 +3226,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       finishCodexSwitchAttempt(successor.attemptId);
       assert.deepEqual(result, { state: 'clear' });
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, watchedAuth: watchedOf(h), lifecycle: 'none' }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, ...(j.watchedAuth ? { watchedAuth: j.watchedAuth } : {}), lifecycle: 'none' }) }]);
       assert.deepEqual(onDisk(h), { state: 'ok', journal: successor });
     } finally { close(h); }
   });
@@ -3365,7 +3365,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       assert.deepEqual(await h.recover(), { state: 'clear' });
       // Both were resolved by the one call: the journal as ok, then the fence (live = B's head ⇒ ok).
       assert.deepEqual(switchRows(h.db).slice(-2).map(({ outcome, steps_json }) => ({ outcome, steps_json })), [
-        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, watchedAuth: watchedOf(h), lifecycle: 'none' }) },
+        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, ...(j.watchedAuth ? { watchedAuth: j.watchedAuth } : {}), lifecycle: 'none' }) },
         { outcome: 'ok', steps_json: JSON.stringify({ attempt: fence.attempt, via: 'fence' }) }]);
       assert.equal(onDisk(h).state, 'absent');
       assert.equal(h.store.hasConfig('codex.recoveryFence'), false);
@@ -3777,7 +3777,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       codexWrites(h, h.b);
       assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
       assert.deepEqual(await h.recover(), { state: 'clear' });
-      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, watchedOf(h)));
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, j.watchedAuth ?? null));
       assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
     } finally { close(h); }
   });
