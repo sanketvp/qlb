@@ -23,7 +23,7 @@ import { looksLikeApiKey, readLiveClaudeCredentials } from '../cc-credentials';
 import { withClaudeCredentialLocks } from '../cc-locks';
 import { claudePaths } from '../cc-paths';
 import { isCredentialNotFound } from '../credential-backends';
-import { ClaudeSlots, claudeSpendHold } from '../cc-slots';
+import { ClaudeSlots, claudeKeychainAhead, claudeSpendHold, type ConfigRow } from '../cc-slots';
 import { decideAutoswitch, RECOVERY_HORIZON_MS, type AutoswitchAccount, type AutoswitchDecision, type AutoswitchInput } from '../autoswitch';
 import { switchClaude, targetOauthAccount, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
 import { admitBreakerRowsWrite } from '../lifecycle';
@@ -176,8 +176,12 @@ function pollingState(slots: ReturnType<ClaudeSlots['listSlots']>, polls: Record
   ]));
 }
 
+function configRow(store: Store): (key: string) => ConfigRow {
+  return (key) => store.hasConfig(key) ? { value: store.getConfig(key) } : undefined;
+}
+
 function spendHeld(store: Store, slot: ReturnType<ClaudeSlots['listSlots']>[number]): boolean {
-  return claudeSpendHold(slot, (key) => store.hasConfig(key) ? { value: store.getConfig(key) } : undefined) !== 'none';
+  return claudeSpendHold(slot, configRow(store)) !== 'none';
 }
 
 export function freshAnthropicAccounts(slots: ReturnType<ClaudeSlots['listSlots']>, store: Store, polls: Record<string, UsagePollRow>, nowS: number, models: readonly string[]): AutoswitchAccount[] {
@@ -528,7 +532,7 @@ export async function projectDrillFailover(deps: Pick<AnthropicTickDeps, 'store'
   if (from === null || rollback === undefined || rollback.dead || rollback.archivedAt != null || targetOauthAccount(rollback.configJson, from) === null) {
     return { ready: false, step: 'b', reason: 'rollback-target-unusable' };
   }
-  const expired = new Set((await expiredInactiveLogins({ ...deps, recordedLoginExpiry: true })).map((login) => login.accountId));
+  const expired = new Set((await inactiveExclusions({ ...deps, recordedLoginExpiry: true })).expired.map((login) => login.accountId));
   const nowMs = deps.now();
   const instants = forecastInstants(deps, nowMs, nowMs + DRILL_FORECAST_MARGIN_MS);
   let to: string | null = null;
@@ -594,23 +598,31 @@ function setOrDelete(store: Store, key: string, value: number | string | undefin
   store.setConfig(key, value === undefined ? '' : String(value));
 }
 
-/** Inactive live slots whose stored login date passed with no refresh after it. An unreadable slot is not proof. */
-async function expiredInactiveLogins(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'recordedLoginExpiry'>): Promise<ExpiredClaudeLogin[]> {
+interface InactiveExclusions {
+  expired: ExpiredClaudeLogin[];
+  heldAhead: string[];
+}
+
+async function inactiveExclusions(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'recordedLoginExpiry'>): Promise<InactiveExclusions> {
   const activeId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
   const candidates = deps.slots.listSlots().filter((slot) => !slot.dead && slot.archivedAt == null && slot.accountId !== activeId);
   if (deps.recordedLoginExpiry === true) {
     // A recorded verdict holds only for the credential it was made on.
     const recorded = recordedExpiredClaudeLogins(deps.store.getConfig(CLAUDE_LOGIN_EXPIRED_KEY));
-    return recorded.filter((entry) => candidates.some((slot) => slot.accountId === entry.accountId && slot.fingerprint === entry.fingerprint));
+    const expired = recorded.filter((entry) => candidates.some((slot) => slot.accountId === entry.accountId && slot.fingerprint === entry.fingerprint));
+    return { expired, heldAhead: [] };
   }
-  const expired: ExpiredClaudeLogin[] = [];
+  const exclusions: InactiveExclusions = { expired: [], heldAhead: [] };
+  const readConfigRow = configRow(deps.store);
   for (const slot of candidates) {
     let credential: string;
     try { credential = (await deps.slots.readSlot(slot.accountId, { cached: true })).credential; } catch { continue; }
     const expiresAt = expiredClaudeLogin(credential, deps.now(), () => deps.store.latestClaudeRefreshAt(slot.accountId));
-    if (expiresAt !== null) expired.push({ accountId: slot.accountId, fingerprint: slot.fingerprint, expiresAt });
+    if (expiresAt !== null) exclusions.expired.push({ accountId: slot.accountId, fingerprint: slot.fingerprint, expiresAt });
+    const aheadSpend = claudeKeychainAhead(deps.store, slot, credential, readConfigRow);
+    if (aheadSpend !== 'not-ahead' && aheadSpend !== 'none') exclusions.heldAhead.push(slot.accountId);
   }
-  return expired;
+  return exclusions;
 }
 
 /** `statuses` projects poll results the accounts have not recorded yet, as a tick that polls them would record them. */
@@ -724,8 +736,8 @@ function persistTickState(store: Store, input: AutoswitchInput, decision: Autosw
  * by G8/G11; this function consumes only its supplied or stored readings.
  */
 export async function anthropicTick(deps: AnthropicTickDeps): Promise<AnthropicTickResult> {
-  const expired = await expiredInactiveLogins(deps);
-  const input = decisionInput(deps, new Set(expired.map((item) => item.accountId)));
+  const { expired, heldAhead } = await inactiveExclusions(deps);
+  const input = decisionInput(deps, new Set([...expired.map((item) => item.accountId), ...heldAhead]));
   const decision = decideAutoswitch(input);
   const explained = expired.length === 0 ? {} : { loginExpired: expired.map(({ accountId, expiresAt }) => ({ accountId, expiresAt })) };
   if (deps.dryRun) return { decision, ...explained };

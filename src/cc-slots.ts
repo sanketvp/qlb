@@ -12,7 +12,8 @@
 import { createHash } from 'node:crypto';
 import { link, lstat, open, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, persistUsageObservation } from './store';
+import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, persistUsageObservation, type Store } from './store';
+import { isSuccessor } from './lineage-log';
 import { assertAdmittedInConnection } from './lifecycle';
 import { buildRefreshRequest, credentialFingerprint, parseCredentialBlob } from './anthropic-oauth';
 import { ClaudeSwitchLockLost, assertSwitchLockStillHeld, withClaudeSwitchLock } from './cc-locks';
@@ -177,11 +178,30 @@ export function spendHoldWarning(accountId: string, start: Exclude<ClaudeSpendSt
 }
 
 export type ClaudeSpendHold = 'none' | 'held' | 'unreadable';
+export type ClaudeSpendOf = ClaudeSpendHold | 'rejected';
+
+export function claudeSpendOf(accountId: string, fingerprint: string | null, readConfigRow: (key: string) => ConfigRow): ClaudeSpendOf {
+  const spend = readClaudeSpend(readConfigRow(claudeSpendKey(accountId)));
+  if (spend.kind === 'unreadable') return 'unreadable';
+  if (spend.kind !== 'sent' || spend.fp !== fingerprint) return 'none';
+  return spend.rejected ? 'rejected' : 'held';
+}
 
 export function claudeSpendHold(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>, readConfigRow: (key: string) => ConfigRow): ClaudeSpendHold {
-  const spend = readClaudeSpend(readConfigRow(claudeSpendKey(slot.accountId)));
-  if (spend.kind === 'unreadable') return 'unreadable';
-  return spend.kind === 'sent' && spend.fp === slot.fingerprint ? 'held' : 'none';
+  const spend = claudeSpendOf(slot.accountId, slot.fingerprint, readConfigRow);
+  return spend === 'rejected' ? 'held' : spend;
+}
+
+export function claudeKeychainAhead(
+  lineage: Pick<Store, 'listLineageTransitions' | 'getSlotLineage'>,
+  slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>,
+  item: string,
+  readConfigRow: (key: string) => ConfigRow,
+): ClaudeSpendOf | 'not-ahead' {
+  const itemFp = credentialFingerprint(item);
+  if (slot.fingerprint === null || itemFp === null || itemFp === slot.fingerprint) return 'not-ahead';
+  if (isSuccessor(lineage, ANTHROPIC_PROVIDER, slot.accountId, itemFp, slot.fingerprint)) return 'not-ahead';
+  return claudeSpendOf(slot.accountId, itemFp, readConfigRow);
 }
 
 export type LineageMark = 'stash-discard' | 'keychain-ahead';
