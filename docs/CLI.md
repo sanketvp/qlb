@@ -599,6 +599,57 @@ A bound pane does not make the receipt possible. The launch proves which Codex h
 
 Exit `0` on success or a status report, `1` on a `FINDING <code>` or `PROOF-GAP <code>`, `3` on a refusal, `2` on a usage error.
 
+## `qlb codex pi-status`
+
+Report Pi's own Codex login: the account Pi is signed into now, whether it is the account set with `qlb codex pi-account`, and the last usage reading QLB took for it. **Live state:** it reads Pi's `auth.json` and `~/.qlb/qlb.db`, and `--probe` also sends Pi's access token to the Codex usage endpoint and writes `qlb.db`. Run it only on the owner's machine, never from an agent session.
+
+```console
+$ qlb codex pi-status
+pi account: user-AbC…:1a2b3c4d… (unmanaged)
+expected account: user-AbC…:1a2b3c4d…
+configuredMatch: match
+last observation: ok at 2026-12-06T10:00:00.000Z for user-AbC…:1a2b3c4d…
+next eligible: 2026-12-06T10:01:00.000Z
+last reading: 2026-12-06T10:00:00.000Z, 42s old (fresh): 12% of 300m window, resets 2026-12-06T14:00:00.000Z
+eligible at: 2026-12-06T10:01:00.000Z
+```
+
+- Account ids print as prefixes only: the first 8 characters of the user part and of the account part.
+- `pi account` is derived from Pi's `auth.json` in this run. `managed` means the account is a QLB Codex slot. With no attributable account it prints `none (<status>)`, where the status is `no-pi-login`, `pi-auth-unreadable`, `qlb-placeholder` (QLB's own placeholder entry) or `unattributed` (Pi's stored account id disagrees with its token).
+- `configuredMatch` compares the expected account with Pi's account in this run: `unset`, `unknown` (no attributable account), `match` or `mismatch`. It never reads the stored observation.
+- `last observation` and `last reading` come from the last `--probe`. A reading is shown only for Pi's current account, and is `stale` once it is more than 5 minutes old.
+- `next eligible` is when the 60-second spacing and any Retry-After wait end. It omits the Codex CLI's backoff. `codex cli backoff until` shows that backoff, the `usage_polls.backoff_until` that the Codex CLI usage poll keeps for Pi's account. `eligible at` is the later of the two.
+- With no `qlb.db` it prints Pi's account and `no QLB database`, and exits `0`. It never creates or migrates the database, and refuses a schema that is not current with exit `1`.
+
+`--probe` reads Pi's Codex usage first, then prints the report. It sends a request only when every gate is open, checked in this order: Pi's account is attributable; the access token has an `exp` and has not expired; 60 seconds have passed since the last attempt; any Retry-After wait has ended; the Codex CLI's backoff for Pi's account has ended. The first closed gate is recorded as the status (the account status above, `pi-login-expired`, `deferred-spacing`, `deferred-retry-after` or `deferred-cli-backoff`), and nothing is sent. When every gate is open:
+
+- It records the attempt time before the first request, so a run that is killed still spaces the next one.
+- It sends at most two GETs with Pi's own access token: `wham/usage`, then the Codex API usage endpoint only after a 404, 410 or unreadable answer. It never follows a redirect; a 3xx records `usage-unknown`.
+- It re-reads Pi's account afterward. A changed or unreadable account records `discarded-account-changed`, and a 429's wait still applies. Otherwise a 401 or 403 records `rejected`, with no retry or refresh; a 429 records `http-429` and waits `max(60, Retry-After)` seconds, or 15 minutes when the wait is not a number; an answer with no usable window records `usage-unknown`; and a reading records `ok`.
+- It writes only the `pi.codex.observation` config row. It never refreshes a token, reads the Codex CLI login, or writes `usage_polls` or any other shared table.
+
+Exit `0` on success, `1` when the database is missing or refused or a result cannot be recorded, `2` on a usage error.
+
+## `qlb codex pi-account`
+
+Set the account Pi's Codex login is expected to use. `qlb codex pi-status` and `qlb export` compare it with Pi's account. **Live state:** `set` and `clear` write `~/.qlb/qlb.db`, and `set --current` reads Pi's `auth.json`. Run them only on the owner's machine, never from an agent session.
+
+```console
+$ qlb codex pi-account set --current
+expected account: user-AbC…:1a2b3c4d… (unmanaged)
+$ qlb codex pi-account show
+expected account: user-AbC…:1a2b3c4d… (unmanaged)
+$ qlb codex pi-account clear
+expected account: unset
+```
+
+- `set <slotId>` takes a QLB Codex slot id exactly as stored (`<chatgpt_user_id>:<account_id>`). It refuses any other value, including a prefix of one, and writes nothing.
+- `set --current` takes Pi's account from its `auth.json` in this run, whether or not it is a managed slot, and needs no earlier `--probe`. An expired access token is accepted, because the account comes from the token's claims. With no attributable account it exits `1` and writes nothing.
+- `clear` removes the expected account. `show` prints it and writes nothing; with no `qlb.db` it prints `no QLB database` and exits `0`.
+- `set` and `clear` write only the `pi.codex.expectedAccount` config row. They open `qlb.db` without the normal store, so nothing is migrated, and refuse a missing database or a schema that is not current with exit `1`.
+
+Exit `0` on success, `1` on a refusal, `2` on a usage error.
+
 ## `qlb export`
 
 Emit the last persisted usage readings as JSON without loading provider adapters or credential stores, making network requests, or migrating the database. The SQLite database is opened read-only and is never created when absent. This is the cache-only interface for status consumers; unlike `qlb status`, it does not refresh readings.
@@ -609,6 +660,14 @@ $ qlb export --cache-only --json
 ```
 
 `exportedAt`, `fetchedAt`, `resetAt`, and surface `recordedAt` are Unix timestamps in milliseconds; `fetchedAt` and `resetAt` may be `null`. A reading is `stale: true` when its `fetchedAt` is more than 300 seconds old, including a missing timestamp. The remaining reading fields are the stored account and snapshot values. `routingAuthority` labels an individual persisted row `fresh-provider` only when it is a current direct provider reading with no later persisted failed provider attempt; every other value is `display-only`. Rows superseded by a newer provider poll are `display-only` and ignored by routing. This is provenance for consumers, not a route decision: export never selects an account. It reads persisted account, snapshot, and poll state, including providerless legacy `usage_polls` schemas, but never reads `observed:<provider>`. Failed Kimi or OpenRouter probes recorded only in `observed:<provider>` are therefore not reflected by cache-only export; use `qlb why` to inspect the saved observation or `qlb status` to probe live. An account can route a model only when it has at least one current relevant reading and every present current relevant reading is `fresh-provider`; absent buckets are skipped. `surfaces` is additive: `anthropic-pi-pool` records a non-secret Pi Anthropic inventory with `source: "pool-inventory"`, its `recordedAt`, and `complete` flag. `complete` means every non-empty current inventory member was classified exactly against a current slot; unmatched members and an empty pool make the surface incomplete. Re-running `qlb pi pool-inventory --against slots --record` refreshes the inventory without changing an existing non-empty target mapping. Recording is admitted only during `cutting-over`, `cutover`, or steady `retired` lifecycle states; it writes only the non-secret inventory snapshot. Export emits the pool surface only in those serving lifecycle states after an inventory has been recorded; target mappings alone emit no surface. `recordedAt` is membership-inventory time, not quota freshness. Consumers must reject a surface whose `complete` is false. The surface never includes credential data or lineage fingerprints. A missing database succeeds with `{"exportedAt":...,"readings":[],"surfaces":[]}`. A database with a schema newer than this QLB binary is refused without emitting rows; upgrade QLB before retrying.
+
+`piCodex` is additive, and present whenever the database has a `config` table. It reports Pi's own Codex login as of its last `qlb codex pi-status --probe`, with account ids as prefixes only (the first 8 characters of each part):
+
+- `status`: that probe's outcome (the `--probe` statuses of `qlb codex pi-status`), `none` before the first probe, or `unknown` when the stored row cannot be read. It is Pi's own probe outcome, separate from the `usage_polls` status behind any `openai-codex` reading.
+- `slotIdPrefix`, `managedSlot` and `observedAtMs`: the observed account, whether it was a QLB Codex slot, and when the row was written. They are `null` when `status` is `none` or `unknown`.
+- `nextEligibleAtMs`: when the next probe may send, as stored. It omits the Codex CLI's backoff, which `qlb codex pi-status` shows.
+- `expectedSlotIdPrefix` and `configuredMatch`: the account set with `qlb codex pi-account`, and how it compares with the **last observation's** account: `unset`, `unknown` (no observed account), `match` or `mismatch`. It is not compared with Pi's live login. After Pi signs into another account, the export keeps the last observation's answer until the next probe, while `qlb codex pi-status` compares with Pi's account at once.
+- `lastOk`: the last successful reading, `{slotIdPrefix, fetchedAtMs, readings, stale, routingAuthority}`, or `null`. `stale` is computed at export time and is true when `fetchedAtMs` is more than 5 minutes old or in the future. `routingAuthority` is always `display-only`: these readings never route.
 
 The command accepts exactly `qlb export --cache-only --json` (the two flags may be ordered either way). It resolves the database through `QLB_DB_PATH`, config `dbPath`, or the default path; it does not accept per-invocation configuration flags such as `--db-path` or `--config`.
 

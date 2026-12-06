@@ -56,6 +56,11 @@ const ALLOWED: Record<string, Record<string, readonly string[] | 'any'>> = {
     '../pi-codex-observe': ['observePiCodex', 'piCodexStatusReport'],
     '../pi-codex-observation': OBSERVATION_FOR_PI_STATUS,
   },
+  'commands/codex-pi-account.ts': {
+    '../pi-codex-db': ['isManagedCodexSlot', 'openPiCodexDbReadOnly', 'readPiCodexKey', 'writePiCodexKey'],
+    '../pi-codex-observe': ['derivePiCodexIdentity'],
+    '../pi-codex-observation': ['PI_CODEX_EXPECTED_ACCOUNT_KEY', 'slotIdPrefix'],
+  },
   'usage/openai-codex-access.ts': {
     '../credentialed-fetch': ['fetchWithinOrigin'],
     '../codex-oauth': ['buildUsageRequest', 'parseUsage', 'usageWindowMatches'],
@@ -71,7 +76,7 @@ const PI_CODEX_MODULES = [
 ].sort();
 
 describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
-  it('covers every pi-codex module and the pi-status command', () => {
+  it('covers every pi-codex module and the pi-status and pi-account commands', () => {
     assert.deepEqual(PI_CODEX_MODULES, Object.keys(ALLOWED).sort());
   });
 
@@ -89,14 +94,22 @@ describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
   });
 
   it('pi-status never uses the observed match, and the export never uses the live one', () => {
-    for (const file of ['commands/codex-pi-status.ts', 'pi-codex-observe.ts']) {
+    for (const file of ['commands/codex-pi-status.ts', 'commands/codex-pi-account.ts', 'pi-codex-observe.ts']) {
       for (const { symbols } of importsOf(file)) assert.ok(symbols !== '*' && !symbols.includes('configuredMatchObserved'), file);
     }
-    for (const { specifier, symbols } of importsOf('export.ts')) {
-      if (!/pi-codex/.test(specifier)) continue;
+    const piCodexImports = importsOf('export.ts').filter(({ specifier }) => /pi-codex/.test(specifier));
+    for (const { specifier, symbols } of piCodexImports) {
       assert.equal(specifier, './pi-codex-observation', 'the export reads Pi Codex state only through pi-codex-observation');
       assert.ok(symbols !== '*' && !symbols.includes('configuredMatchLive'), 'the export imports configuredMatchLive');
     }
+  });
+
+  it('the export builds its Pi Codex block from the observed match and the stored rows only (plan S3, P7)', () => {
+    const runtime = importsOf('export.ts').filter(({ specifier, typeOnly }) => /pi-codex/.test(specifier) && !typeOnly);
+    assert.deepEqual(runtime.map(({ specifier, symbols }) => ({ specifier, symbols: symbols === '*' ? symbols : [...symbols].sort() })), [{
+      specifier: './pi-codex-observation',
+      symbols: ['PI_CODEX_EXPECTED_ACCOUNT_KEY', 'PI_CODEX_OBSERVATION_KEY', 'configuredMatchObserved', 'isPiCodexReadingStale', 'parsePiCodexObservation', 'slotIdPrefix'],
+    }]);
   });
 });
 
