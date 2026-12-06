@@ -100,6 +100,12 @@ interface StoredCredential { credential: OAuthCredential; bytes: string; }
 const GATE_FRESHEN_MS = 60_000;
 const PROCESS_UUID = randomUUID();
 const RELOOP = Symbol('reloop');
+/**
+ * A writer outside the consume lock (native-resync) may move G between this
+ * consumer's read and its lease attempt. Each such move is re-read, before any
+ * POST, at most this many times; the next one refuses with cas-conflict.
+ */
+const MAX_STALE_REREADS = 3;
 
 function credentialService(provider: SingleConsumeProvider): string {
   return qlbKeychainService(provider, 'default');
@@ -244,7 +250,8 @@ function sharedItemOwner(provider: SingleConsumeProvider, deps: Pick<SingleConsu
 /** The generic item as read outside the write transaction: its G and its exact bytes. */
 interface GenericBaseline { generation: number; bytes: string; }
 
-function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: SingleConsumeStore): GenericBaseline {
+/** 'stale': G moved past the item between the two reads, so the item must be re-read. */
+function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: SingleConsumeStore): GenericBaseline | 'stale' {
   const accountId = ADAPTER_ACCOUNT_IDS[provider];
   const generation = store.getGrantGeneration(accountId);
   if (generation === null) throw new SingleConsumeFailure('generic-ownership-unreadable');
@@ -253,7 +260,7 @@ function genericBaseline(provider: SingleConsumeProvider, bytes: string, store: 
     store.repairGrantGeneration(accountId, generation, kgen);
     return { generation: kgen, bytes };
   }
-  if (kgen < generation) throw new SingleConsumeFailure('cas-conflict');
+  if (kgen < generation) return 'stale';
   return { generation, bytes };
 }
 
@@ -323,13 +330,23 @@ export async function consumeSingleCredential(
     try { keychain.assertHelperUsable?.(); } catch { throw new SingleConsumeFailure('helper-unusable'); }
   };
   return lock.withLock(provider, async () => {
+    let staleReads = 0;
+    const noteStaleRead = (): void => {
+      staleReads += 1;
+      if (staleReads > MAX_STALE_REREADS) throw new SingleConsumeFailure('cas-conflict');
+    };
     for (;;) {
     // A generic-held item may not spend a refresh token unless W2 admits it.
     const owner = sharedItemOwner(provider, deps);
     let current = readStoredCredential(provider, keychain);
-    let holding: Holding = owner === 'generic'
-      ? { owner, baseline: genericBaseline(provider, current.bytes, deps.store) }
-      : { owner };
+    let holding: Holding;
+    if (owner === 'generic') {
+      const baseline = genericBaseline(provider, current.bytes, deps.store);
+      if (baseline === 'stale') { noteStaleRead(); continue; }
+      holding = { owner, baseline };
+    } else {
+      holding = { owner };
+    }
     const adoptedFromFp = credentialLineage(current.credential);
     let adopted: StashCredential | null;
     try {
@@ -385,7 +402,8 @@ export async function consumeSingleCredential(
         generation,
         DEFAULT_LEASE_TTL_MS,
       );
-      if (acquired === 'stale_gen') throw new SingleConsumeFailure('cas-conflict');
+      // Nothing has been POSTed in this pass: re-read the item G moved to.
+      if (acquired === 'stale_gen') { noteStaleRead(); continue; }
       if (acquired === 'busy') {
         const waited = await waitForRefreshLease(leaseStore, accountId, generation, {
           timeoutMs: DEFAULT_WAIT_TIMEOUT_MS,
