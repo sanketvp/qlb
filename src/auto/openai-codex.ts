@@ -3,9 +3,11 @@
 import { CodexProcessCheckFailed, accessFingerprint, activeCodexRenewers, classifyActiveCodexExpiry, isDueForRefresh, refreshActiveCodexLogin, type CodexActiveDeps, type CodexActiveInput, type CodexActiveOutcome } from '../codex-active';
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import { reconcileCodexRecovery, runDueCodexWatches, type CodexSwitchDeps } from '../codex-switch';
+import { codexSwitchBinding } from '../codex-switch-binding';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
+import type { CommandContext } from '../registry';
 import { failedProviderAttemptAfterReadings, isProviderAuthoritativeReading } from '../routing-authority';
-import type { Store, UsagePollRow } from '../store';
+import { openStore, type CodexStageLog, type Store, type UsagePollRow } from '../store';
 import { probeCodexUsage, type CodexUsageProbeDeps, type CodexUsageProbeResult } from '../usage/openai-codex';
 import type { BucketReading } from '../types';
 
@@ -333,9 +335,74 @@ export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPol
   return base(false, null, refresh, false);
 }
 
-/** C8 maintenance ordering: settle recovery, consume due watches, then poll. */
-export async function codexAutoTick(deps: CodexAutoDeps): Promise<CodexAutoPollResult> {
+/** What one `qlb auto` loop pass tells the Codex tick. */
+export interface CodexTickInput {
+  /** A C-swap process is alive, or the check failed. */
+  cswapAlive: boolean;
+  /** The agent is stopping (SIGTERM or a lost lease). Checked before each step, never inside one; CX15 checks it before a switch. */
+  stopRequested: () => boolean;
+}
+
+export type CodexPollGate = 'poll' | 'cswap-alive' | 'no-stage-start';
+
+/**
+ * Whether the usage poll and active refresh may follow reconcile and due watches: never with C-swap
+ * alive (D29), and only once a stage has started (D11). An unreadable stage log counts as none.
+ */
+export function codexPollGate(cswapAlive: boolean, log: CodexStageLog): CodexPollGate {
+  if (cswapAlive) return 'cswap-alive';
+  return log.status === 'readable' && log.events.some((event) => event.kind === 'stage-start') ? 'poll' : 'no-stage-start';
+}
+
+export type CodexTickReport =
+  | { scope: 'full'; poll: CodexAutoPollResult }
+  | { scope: 'maintenance'; reason: Exclude<CodexPollGate, 'poll'> }
+  | { scope: 'stopped' };
+
+/** C8 ordering: settle recovery, consume due watches, then poll when the gate admits it. */
+export async function codexAutoTick(
+  deps: CodexAutoDeps,
+  input: CodexTickInput & { readStageLog: () => CodexStageLog },
+): Promise<CodexTickReport> {
+  if (input.stopRequested()) return { scope: 'stopped' };
   await (deps.reconcileRecovery ?? reconcileCodexRecovery)(deps.switch);
+  if (input.stopRequested()) return { scope: 'stopped' };
   await (deps.runDueWatches ?? runDueCodexWatches)(deps.switch, deps.now());
-  return pollOpenAiCodex(deps);
+  const gate = codexPollGate(input.cswapAlive, input.readStageLog());
+  if (gate !== 'poll') return { scope: 'maintenance', reason: gate };
+  if (input.stopRequested()) return { scope: 'stopped' };
+  return { scope: 'full', poll: await pollOpenAiCodex(deps) };
+}
+
+/** The engine deps one tick runs on: the switch engine's and the active refresh's, in one set. */
+export type CodexTickEngineDeps = CodexSwitchDeps & CodexAutoDeps['active'];
+
+export interface CodexTickBinding {
+  tick(input: CodexTickInput): Promise<CodexTickReport>;
+  close(): void;
+}
+
+export interface CodexTickBindingOptions {
+  now: () => number;
+  log: (line: string) => void;
+  flagEnabled: boolean;
+  /** Test-only: engine deps with their complete test topology. Production takes them from `codexSwitchBinding`. */
+  makeEngineDeps?: (store: Store) => Promise<CodexTickEngineDeps>;
+  /** Test-only step seams. */
+  steps?: Partial<Pick<CodexAutoDeps, 'reconcileRecovery' | 'runDueWatches' | 'probeUsage' | 'refreshActive' | 'activeRenewers'>>;
+}
+
+/** The `qlb auto` Codex binding: its own store connection, and one set of engine deps per tick. */
+export function productionCodexTickBinding(ctx: Pick<CommandContext, 'env' | 'config'>, options: CodexTickBindingOptions): CodexTickBinding {
+  const store = openStore(ctx.config.dbPath);
+  const engineDeps = options.makeEngineDeps
+    ?? codexSwitchBinding(ctx, { enabled: options.flagEnabled, now: options.now, autoLog: options.log }).switchDeps;
+  return {
+    close: () => store.close(),
+    tick: async (input) => {
+      const deps = await engineDeps(store);
+      return codexAutoTick({ ...options.steps, switch: deps, active: deps, now: options.now },
+        { ...input, readStageLog: () => store.readCodexStageLog() });
+    },
+  };
 }

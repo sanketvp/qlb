@@ -10,7 +10,7 @@ Every `qlb` command below changes or reads the owner's live store (`~/.qlb/qlb.d
 - **Stage 1** is manual switches only. It starts with a PR that flips the flag to `true`, the owner's install of that build, and a `qlb codex stage start --stage 1`.
 - **Stage 2** adds automatic switches by `qlb-auto`. It starts once the report shows Stage 1 as `PASS`.
 
-The stage markers are admitted only in the `cutover` lifecycle phase. Today no stage can start yet: the `auto-tick-wired` and `l13-receipt` preconditions fail for both stages, and `decide-and-switch-tick` fails for Stage 2, because the Codex automatic tick (`src/auto/openai-codex.ts`) is not wired into `qlb auto` and no build writes the L13 receipt. `qlb codex stage report` lists each precondition as `PASS` or `FAIL`.
+The stage markers are admitted only in the `cutover` lifecycle phase. Today no stage can start yet: the `l13-receipt` precondition fails for both stages, and `decide-and-switch-tick` fails for Stage 2, because no build writes the L13 receipt and the Codex tick in `qlb auto` (`src/auto/openai-codex.ts`) does not yet decide and switch. `qlb codex stage report` lists each precondition as `PASS` or `FAIL`.
 - **Live** follows when the report shows Stage 2 as `PASS` and the owner closes the stage.
 
 A stop during either stage sets the stop latch. While it is set, qlb refuses every new Codex switch and every refresh qlb starts of an owned Codex token. The answer to a stop is always the same: go back to dark with a working native login, fix the cause in an ordinary PR, then restart. The latch never clears itself, and only the owner clears it.

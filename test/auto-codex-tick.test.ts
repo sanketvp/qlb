@@ -1,9 +1,9 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
@@ -13,10 +13,10 @@ import {
   codexPollGate, productionCodexTickBinding,
   type CodexTickBinding, type CodexTickBindingOptions, type CodexTickEngineDeps, type CodexTickInput, type CodexTickReport,
 } from '../src/auto/openai-codex';
-import { readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
+import { needsRefresh, readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
-import { reconcileCodexRecovery, runDueCodexWatches, switchCodex } from '../src/codex-switch';
+import { reconcileCodexRecovery, runDueCodexWatches, switchCodex, withCodexSwitchLocks } from '../src/codex-switch';
 import { producedByCodexSwitchBinding } from '../src/codex-switch-binding';
 import { defaultConfig } from '../src/config';
 import { MockKeychain } from '../src/keychain';
@@ -34,7 +34,7 @@ function jwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
 }
 
-function login(user: string, refresh: string, expiresAt: number): CodexAuthDocument {
+function login(user: string, refresh: string, expiresAt: number, lastRefresh = NOW - 60_000): CodexAuthDocument {
   return {
     tokens: {
       id_token: jwt({ 'https://api.openai.com/auth': { chatgpt_user_id: user, chatgpt_account_id: 'account' } }),
@@ -42,7 +42,7 @@ function login(user: string, refresh: string, expiresAt: number): CodexAuthDocum
       refresh_token: refresh,
       account_id: 'account',
     },
-    last_refresh: new Date(NOW - 60_000).toISOString(),
+    last_refresh: new Date(lastRefresh).toISOString(),
   };
 }
 
@@ -50,7 +50,7 @@ function login(user: string, refresh: string, expiresAt: number): CodexAuthDocum
  * A cutover test home with Codex slots A (live) and B, and engine deps for a real tick on the harness
  * topology: Mock Keychain, an auth.json in the home, no live process scan, and a counting refresh transport.
  */
-function codexHome(options: { activeExpiresAt?: number; targetExpiresAt?: number } = {}) {
+function codexHome(options: { activeExpiresAt?: number; targetLastRefresh?: number } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'qlb-auto-codex-tick-'));
   const config = defaultConfig(root);
   mkdirSync(join(root, '.codex'), { recursive: true });
@@ -61,14 +61,13 @@ function codexHome(options: { activeExpiresAt?: number; targetExpiresAt?: number
   db.prepare('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)').run('cutover', NOW - 10_000_000, NOW - 9_000_000);
   const keychain = new MockKeychain();
   const a = login('a', 'auto-tick-a', options.activeExpiresAt ?? NOW + 10 * 3_600_000);
-  const b = login('b', 'auto-tick-b', options.targetExpiresAt ?? NOW + 10 * 3_600_000);
+  const b = login('b', 'auto-tick-b', NOW + 10 * 3_600_000, options.targetLastRefresh);
   importActiveCodexSlot(a, { store, keychain, now: () => NOW - 10 });
   importActiveCodexSlot(b, { store, keychain, now: () => NOW - 5 });
   store.setActiveLogin(PROVIDER, A, 'import', NOW - 1);
   writeFileSync(authPath, JSON.stringify(a));
   const slots = new CodexSlots({ keychain, stashDir: join(root, 'unclaimed'), now: () => NOW });
   const posts: string[] = [];
-  const autoLog: string[] = [];
   let clock = NOW;
   let attempts = 0;
   const engineDeps = (store: Store, overrides: Partial<CodexTickEngineDeps> = {}): CodexTickEngineDeps => ({
@@ -93,12 +92,12 @@ function codexHome(options: { activeExpiresAt?: number; targetExpiresAt?: number
     flagEnabled: true,
     buildStamp: 'build-abc',
     lifecycleId: () => 1,
-    autoLog: (line) => { autoLog.push(line); },
+    autoLog: () => {},
     ...overrides,
   });
   const ctx: Pick<CommandContext, 'env' | 'config'> = { env: { QLB_TEST_MODE: '1', HOME: root, QLB_HOME: join(root, 'qlb') }, config };
   return {
-    root, config, store, db, authPath, journalDir, keychain, a, b, posts, autoLog, ctx, engineDeps,
+    root, config, store, db, authPath, journalDir, posts, ctx, engineDeps,
     setClock: (at: number) => { clock = at; },
     stageStart: (stage: 1 | 2 = 1) => {
       store.appendCodexStageEvent({ kind: 'stage-start', now: NOW - 1_000, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true, stage,
@@ -148,10 +147,9 @@ function codexState(dbPath: string): string {
   } finally { db.close(); }
 }
 
-/** Codex lock files under both lock roots (the auth lock's home and the store's directory). */
-function codexLocks(h: CodexHome): string[] {
-  const roots = new Set([join(h.root, '.qlb', 'locks'), join(dirname(h.config.dbPath), 'locks')]);
-  return [...roots].flatMap((root) => (existsSync(root) ? readdirSync(root) : []).filter((name) => name.includes('codex')));
+/** Runs `fn` while this test holds the Codex switch and auth locks, which every Codex write path takes. */
+function whileCodexLocked<T>(h: CodexHome, fn: () => Promise<T>): Promise<T> {
+  return withCodexSwitchLocks({ dbPath: h.config.dbPath, authLockOptions: { home: h.root, timeoutMs: 2_000 } }, fn);
 }
 
 /** Counts usage GETs; every Codex usage probe goes through the global fetch. */
@@ -236,7 +234,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         const lines: string[] = [];
         const { binding, writes } = fakeLive(events);
         let built = 0;
-        await countingFetch(async (usage) => {
+        await whileCodexLocked(h, () => countingFetch(async (usage) => {
           await runAuto({ once: true }, {
             ...base(events, lines),
             makeLiveBinding: () => binding,
@@ -244,7 +242,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
             makeCodexBinding: () => { built += 1; return harnessBinding(h); },
           });
           assert.deepEqual(usage, []);
-        });
+        }));
         assert.equal(built, 0);
         // Today's run, byte for byte: one Anthropic tick, one heartbeat, one log line.
         assert.deepEqual(writes, [['auto.heartbeatAt', '100']]);
@@ -253,7 +251,22 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       assert.deepEqual(h.posts, []);
       assert.deepEqual(readFileSync(h.authPath), auth);
       assert.equal(codexState(h.config.dbPath), before);
-      assert.deepEqual(codexLocks(h), []);
+    } finally { h.close(); }
+  });
+
+  it('the held Codex locks block a flag-on tick, so the flag-off run above took none', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    try {
+      h.stageStart(1);
+      const lines: string[] = [];
+      await whileCodexLocked(h, () => countingFetch(() => runAuto({ once: true }, {
+        ...base([], lines),
+        makeLiveBinding: () => fakeLive([]).binding,
+        codexFlagEnabled: true,
+        makeCodexBinding: () => harnessBinding(h, { makeEngineDeps: async (store) => h.engineDeps(store, { lockTimeoutMs: 50 }) }),
+      })));
+      assert.deepEqual(h.posts, []);
+      assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex(full,refresh=deferred)']);
     } finally { h.close(); }
   });
 
@@ -264,23 +277,26 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       h.store.setConfig('codex.l40Verified', '1');
       const auth = readFileSync(h.authPath);
       const before = codexState(h.config.dbPath);
-      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(__dirname, '..', 'src', 'cli.js'), 'auto', '--once', '--json'], {
-        env: { QLB_TEST_MODE: '1', QLB_HOME: h.root, HOME: h.root }, stdio: ['ignore', 'pipe', 'pipe'],
+      const result = await whileCodexLocked(h, () => {
+        const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(__dirname, '..', 'src', 'cli.js'), 'auto', '--once', '--json'], {
+          env: { QLB_TEST_MODE: '1', QLB_HOME: h.root, HOME: h.root }, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        return startCollecting(child).result();
       });
-      const result = await startCollecting(child).result();
       assert.equal(result.code, 0, result.stderr);
       assert.doesNotMatch(result.stderr, /codex/i);
       assert.deepEqual(readFileSync(h.authPath), auth);
       assert.equal(codexState(h.config.dbPath), before);
-      assert.deepEqual(codexLocks(h), []);
     } finally { h.close(); }
   });
 
   it('with the flag on and no stage started the tick reconciles and closes due watches but makes 0 usage requests and 0 POSTs', async () => {
-    // B is not due at the switch (6 min left) but is due at until (1 min left), so a refresh would POST if the gate let it.
-    const h = codexHome({ targetExpiresAt: NOW + 6 * 60_000 });
+    // B's last refresh turns 8 days old between the switch and until, so a refresh would POST at until if the gate let it.
+    const h = codexHome({ targetLastRefresh: NOW - 8 * 24 * 3_600_000 + 2 * 60_000 });
     try {
       const watch = await switchToB(h);
+      assert.deepEqual(h.posts, []);
+      assert.equal(needsRefresh(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument, watch.until + 1), true);
       h.setClock(watch.until + 1);
       const steps: string[] = [];
       const lines: string[] = [];
@@ -492,6 +508,20 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       makeCodexBinding: codex.make,
     });
     assert.deepEqual(codex.inputs.map((input) => input.cswapAlive), [true]);
+  });
+
+  it('an anthropic error before the C-swap check limits the codex tick to maintenance', async () => {
+    const lines: string[] = [];
+    const codex = fakeCodex([]);
+    await runAuto({ once: true }, {
+      ...base([], lines),
+      assertAdmitted: () => { throw new Error('store busy'); },
+      makeLiveBinding: () => fakeLive([]).binding,
+      codexFlagEnabled: true,
+      makeCodexBinding: codex.make,
+    });
+    assert.deepEqual(codex.inputs.map((input) => input.cswapAlive), [true]);
+    assert.deepEqual(lines, ['auto: tick error: store busy', 'auto: codex(maintenance,no-stage-start)']);
   });
 
   it('a lease lost after the anthropic tick skips the codex tick', async () => {
