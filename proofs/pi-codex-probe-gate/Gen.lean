@@ -3,17 +3,6 @@ import Proofs
 
 open PiCodexProbeGate
 
-/-
-Fixed cases for test/pi-codex-probe-gate-model.test.ts. Traces start from the
-empty state and from one seeded state with both fields set. Each run starts
-exactly at, or 1 ms before, a gate boundary: spacing, Retry-After and the CLI
-backoff. A completed send answers 1,000 ms after its start, so a mix-up between
-`now` and the response time shows. At most one run per trace takes a pre-gate
-variant other than open. The fixture keeps every one-step trace, every two-step
-trace whose runs are both open, and a fixed stride over the rest: the smallest
-stride that keeps the file at or under 600 lines.
--/
-
 private def base : Nat := 1800000000000
 private def latency : Nat := 1000
 
@@ -26,14 +15,11 @@ private inductive Variant where
   deriving Repr, DecidableEq
 
 private def boundaries : List Boundary := [.spacingAt, .spacingBefore, .retryAt, .retryBefore, .cliAt, .cliBefore]
-/-- The last closes identity and expiry together, which pins identity before expiry. -/
 private def variants : List Variant := [.openV, .nonAttributable, .expired, .expNull, .nonAttributableExpNull]
-/-- `none` is a crash after the pre-send write. -/
 private def outcomes : List (Option Outcome) :=
   [some .ok, some .rejected, some .usageUnknown, some .discarded,
    some (.http429 none), some (.http429 (some 0)), some (.http429 (some 120)), none]
 
-/-- A start `(now, cliBackoffUntilS)`, or `none` when the boundary is absent or precedes the previous end. -/
 private def resolve (s : State) (prevEnd : Nat) : Boundary → Option (Nat × Option Nat)
   | .spacingAt => s.lastAttempt.bind fun a => let t := a + spacingMs; if prevEnd ≤ t then some (t, none) else none
   | .spacingBefore => s.lastAttempt.bind fun a => let t := a + spacingMs - 1; if prevEnd ≤ t then some (t, none) else none
@@ -45,7 +31,6 @@ private def resolve (s : State) (prevEnd : Nat) : Boundary → Option (Nat × Op
 private def starts (s : State) (prevEnd : Nat) : List (Nat × Option Nat) :=
   (boundaries.filterMap (resolve s prevEnd)).eraseDups
 
-/-- Every `expMs` is a whole second, so a JWT `exp` in seconds can carry it. -/
 private def inputFor (v : Variant) (now : Nat) (cli : Option Nat) : Input :=
   { now := now,
     attributable := v != .nonAttributable && v != .nonAttributableExpNull,
@@ -65,7 +50,6 @@ private def stepFor (i : Input) : Option Outcome → Step
   | some o => .run i o (i.now + latency)
   | none => .crash i
 
-/-- Every trace of exactly `n` steps from `s`. A closed run's outcome is irrelevant, so it takes one. -/
 private def tracesN : Nat → State → Nat → Bool → List (List Rec)
   | 0, _, _, _ => [[]]
   | n + 1, s, prevEnd, variantUsed =>
@@ -99,7 +83,6 @@ private def variantJson : Variant → String
   | .expNull => "\"expNull\""
   | .nonAttributableExpNull => "\"nonAttributableExpNull\""
 
-/-- The step 5 status the shipped code records for each outcome. -/
 private def outcomeJson : Step → String
   | .crash _ => "{\"kind\":\"crash\"}"
   | .run _ o responseAt =>
@@ -141,7 +124,6 @@ def main (args : List String) : IO UInt32 := do
   let three := all 3
   let kept := one ++ two.filter (allOpen ·.2)
   let rest := two.filter (!allOpen ·.2) ++ three
-  -- Two lines hold the brackets; the stride fills the remaining room.
   let room := maxLines - 2 - kept.length
   let stride := (rest.length + room - 1) / room
   let strided := (rest.zip (List.range rest.length)).filterMap fun (c, k) => if k % stride == 0 then some c else none

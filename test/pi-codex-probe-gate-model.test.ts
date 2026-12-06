@@ -12,13 +12,6 @@ import {
   type PiCodexProbeResult,
 } from '../src/pi-codex-observation';
 
-/*
- * Replays the cases the Lean model in proofs/pi-codex-probe-gate generates
- * (scripts/check-lean-model.sh pi-codex-probe-gate) through the shipped pure
- * gate functions, from each case's start state. A mismatch means the code and
- * the proved model disagree.
- */
-
 type Variant = 'open' | 'nonAttributable' | 'expired' | 'expNull' | 'nonAttributableExpNull';
 type Decision = 'send' | 'identity' | 'expired' | 'spacing' | 'retryAfter' | 'cliBackoff';
 type Response =
@@ -37,7 +30,6 @@ type Case = { start: PiCodexGateState; steps: ModelStep[] };
 
 const cases = JSON.parse(readFileSync(join(process.cwd(), 'test/fixtures/pi-codex-probe-gate-model-cases.json'), 'utf8')) as Case[];
 
-/** `fractional` delivers a whole Retry-After `r > 0` as `r - 0.75`, as the parser can; it must still round up to `r`. */
 function toResult(response: Response, fractional: boolean): PiCodexProbeResult {
   if (response.status !== 'http-429') return { status: response.status };
   const seconds = response.retryAfterS;
