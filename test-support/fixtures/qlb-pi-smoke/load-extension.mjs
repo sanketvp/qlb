@@ -94,7 +94,22 @@ if (process.env.SMOKE_CALL === '1' && provider && !provider.pool) {
   );
   for await (const event of stream) events.push(event);
 }
+// SMOKE_STREAM_PROVIDERS="*" streams every provider QLB registered, except anthropic.
+const providerEvents = {};
+if (process.env.SMOKE_STREAM_PROVIDERS === '*') {
+  for (const [name, registered] of providers) {
+    if (name === 'anthropic' || registered === XAI) continue;
+    const stream = registered.streamSimple(
+      { id: 'smoke-model', api: registered.api ?? 'unknown', provider: name },
+      { messages: [] },
+      {},
+    );
+    providerEvents[name] = [];
+    for await (const event of stream) providerEvents[name].push(event);
+  }
+}
 console.log(JSON.stringify({
+  providerEvents,
   calls,
   poolStillRegistered: provider === POOL,
   xaiStillRegistered: providers.get('xai') === XAI,
