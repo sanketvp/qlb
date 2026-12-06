@@ -292,6 +292,35 @@ describe('single-account consume gate', () => {
     }
   });
 
+  it('never hands out a same-token stash with no expiry, and keeps it (SAN-345)', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+    const keychain = new MockKeychain();
+    const primary = qlbKeychainService('xai', 'default');
+    const stashId = 'same-token-unknown-expiry';
+    const before = oauthCredential('before', 'refresh-before', NOW + 3_600_000);
+    const copy = { type: 'oauth', access: 'copy', refresh: 'refresh-before' };
+    const warnings: string[] = [];
+    keychain.setSync(primary, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(before));
+    try {
+      await recordStash(root(home), {
+        provider: 'xai', accountId: 'default', stashId, consumedFp: lineageFp('refresh-before'), location: 'keychain', createdAt: NOW,
+      });
+      keychain.setSync(qlbKeychainService('xai', `unclaimed:${stashId}`), QLB_KEYCHAIN_ACCOUNT,
+        JSON.stringify({ credential: copy, consumedFp: lineageFp('refresh-before') }));
+      const result = await consumeSingleCredential('xai', before, {
+        keychain, store: NO_JOURNAL, home, lock: createInMemorySingleConsumeLock(), now: () => NOW, warn: (message) => warnings.push(message),
+        refresh: async () => assert.fail('a primary an hour from expiry is not refreshed'),
+      });
+      assert.equal(result.outcome, 'winner');
+      assert.equal(result.credential.access, 'before');
+      assert.equal(JSON.parse(keychain.getSync(primary, QLB_KEYCHAIN_ACCOUNT)).access, 'before');
+      assert.deepEqual((await listStashes(root(home), 'xai', 'default')).map((entry) => entry.stashId), [stashId]);
+      assert.deepEqual(warnings, [`stash-unranked ${stashId} no-expiry`]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('uses an adopted successor with an unknown expiry instead of re-posting its spent lineage', async () => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
     const keychain = new MockKeychain();
