@@ -599,13 +599,10 @@ function setOrDelete(store: Store, key: string, value: number | string | undefin
 }
 
 interface InactiveExclusions {
-  /** Stored login date passed with no refresh after it. An unreadable slot is not proof. */
   expired: ExpiredClaudeLogin[];
-  /** A crash left the Keychain item ahead of its row, and QLB holds that item's refresh token unsent. */
   heldAhead: string[];
 }
 
-/** Inactive live slots auto must not pick, from one read of each slot's Keychain item. */
 async function inactiveExclusions(deps: Pick<AnthropicTickDeps, 'store' | 'slots' | 'now' | 'recordedLoginExpiry'>): Promise<InactiveExclusions> {
   const activeId = deps.store.getActiveLogin(PROVIDER)?.accountId ?? null;
   const candidates = deps.slots.listSlots().filter((slot) => !slot.dead && slot.archivedAt == null && slot.accountId !== activeId);
@@ -622,8 +619,8 @@ async function inactiveExclusions(deps: Pick<AnthropicTickDeps, 'store' | 'slots
     try { credential = (await deps.slots.readSlot(slot.accountId, { cached: true })).credential; } catch { continue; }
     const expiresAt = expiredClaudeLogin(credential, deps.now(), () => deps.store.latestClaudeRefreshAt(slot.accountId));
     if (expiresAt !== null) exclusions.expired.push({ accountId: slot.accountId, fingerprint: slot.fingerprint, expiresAt });
-    const ahead = claudeKeychainAhead(deps.store, slot, credential, readConfigRow);
-    if (ahead !== null && ahead !== 'none') exclusions.heldAhead.push(slot.accountId);
+    const aheadSpend = claudeKeychainAhead(deps.store, slot, credential, readConfigRow);
+    if (aheadSpend !== 'not-ahead' && aheadSpend !== 'none') exclusions.heldAhead.push(slot.accountId);
   }
   return exclusions;
 }

@@ -180,7 +180,6 @@ export function spendHoldWarning(accountId: string, start: Exclude<ClaudeSpendSt
 export type ClaudeSpendHold = 'none' | 'held' | 'unreadable';
 export type ClaudeSpendOf = ClaudeSpendHold | 'rejected';
 
-/** What the account's spend record says about sending the refresh token of `fingerprint`. */
 export function claudeSpendOf(accountId: string, fingerprint: string | null, readConfigRow: (key: string) => ConfigRow): ClaudeSpendOf {
   const spend = readClaudeSpend(readConfigRow(claudeSpendKey(accountId)));
   if (spend.kind === 'unreadable') return 'unreadable';
@@ -193,21 +192,15 @@ export function claudeSpendHold(slot: Pick<ClaudeSlot, 'accountId' | 'fingerprin
   return spend === 'rejected' ? 'held' : spend;
 }
 
-/**
- * A slot write sets the Keychain item before its row commits, so an item lineage that is neither the row head
- * nor a recorded ancestor of it was written by a write whose commit a crash lost. The consume gate spends the
- * item's lineage while `strikeDead` binds to the row head, so such a slot cannot be marked dead. Returns null
- * when the item is not ahead, else what the spend record says about the item's lineage.
- */
 export function claudeKeychainAhead(
   lineage: Pick<Store, 'listLineageTransitions' | 'getSlotLineage'>,
   slot: Pick<ClaudeSlot, 'accountId' | 'fingerprint'>,
   item: string,
   readConfigRow: (key: string) => ConfigRow,
-): ClaudeSpendOf | null {
+): ClaudeSpendOf | 'not-ahead' {
   const itemFp = credentialFingerprint(item);
-  if (slot.fingerprint === null || itemFp === null || itemFp === slot.fingerprint) return null;
-  if (isSuccessor(lineage, ANTHROPIC_PROVIDER, slot.accountId, itemFp, slot.fingerprint)) return null;
+  if (slot.fingerprint === null || itemFp === null || itemFp === slot.fingerprint) return 'not-ahead';
+  if (isSuccessor(lineage, ANTHROPIC_PROVIDER, slot.accountId, itemFp, slot.fingerprint)) return 'not-ahead';
   return claudeSpendOf(slot.accountId, itemFp, readConfigRow);
 }
 

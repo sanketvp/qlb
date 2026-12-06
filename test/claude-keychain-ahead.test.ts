@@ -34,7 +34,6 @@ interface Pair {
   autoTarget: () => Promise<string | null>;
 }
 
-/** A at 100% and active, B at 0%: auto targets B unless something excludes it. Anthropic rejects every refresh token. */
 async function withPair<T>(run: (pair: Pair) => Promise<T>): Promise<T> {
   const home = mkdtempSync(join(tmpdir(), 'qlb-keychain-ahead-'));
   const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home, USER: macosKeychainAccountName() };
@@ -87,7 +86,6 @@ async function withPair<T>(run: (pair: Pair) => Promise<T>): Promise<T> {
   }
 }
 
-/** The crash residue: the slot's Keychain write landed, its row commit did not. */
 async function crashLeavesItemAhead(item = AHEAD): Promise<void> {
   await platformKeychain.set(...TARGET_ITEM, item);
 }

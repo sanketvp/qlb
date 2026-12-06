@@ -21,7 +21,6 @@ interface SlotRow extends SlotLineageRow {
   accountId: string;
 }
 
-/** Reads each live slot's item through `keychain`, which doctor shares with claude:login-expiry so no item is read twice. */
 export function claudeKeychainAheadCheck(dbPath: string, keychain: Pick<KeychainBackend, 'getSync'>): HealthCheck {
   return guardCheck(NAME, () => {
     const db = openStoreConnection(dbPath, true);
@@ -50,7 +49,7 @@ export function claudeKeychainAheadCheck(dbPath: string, keychain: Pick<Keychain
           continue;
         }
         const spend = claudeKeychainAhead(lineage, slot, item, (key) => config.get(key) as ConfigRow);
-        if (spend !== null) ahead.push({ accountId: slot.accountId, spend });
+        if (spend !== 'not-ahead') ahead.push({ accountId: slot.accountId, spend });
       }
       const message = [
         ahead.length > 0 && `Claude slot Keychain item is ahead of its database row, so QLB cannot mark the slot dead: ${ahead.map(({ accountId, spend }) => `${accountId} (${SPEND_NOTE[spend]})`).join(', ')}; ${CLAUDE_RELOGIN}`,
