@@ -1634,6 +1634,73 @@ describe('Codex target freshen — C6-12b', () => {
   });
 });
 
+describe('Codex target freshen admission — CX19', () => {
+  const at = 1_700_000_000_000;
+  /** B within ten minutes of expiry, so the switch's freshen spends B's grant; counts the POSTs it sends. */
+  const nearExpiryTarget = (h: ReturnType<typeof switchHarness>) => {
+    const soon = { ...h.b, tokens: { ...h.b.tokens, access_token: freshenJwt({ exp: Math.floor((at + 6 * 60_000) / 1_000) }) } };
+    h.keychain.setSync(qlbKeychainService('openai-codex', 'b:account'), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(soon));
+    h.db.prepare('UPDATE codex_slots SET fingerprint = ? WHERE account_id = ?').run(codexFingerprint(soon), 'b:account');
+    let posts = 0;
+    const transport = async () => {
+      posts += 1;
+      return { status: 200, body: JSON.stringify({ refresh_token: `cx19-post-${posts}`, access_token: freshenJwt({ exp: Math.floor((at + 60 * 60_000) / 1_000) }) }) };
+    };
+    // Consume records the new head in its own transaction; the slot write is the Keychain's alone.
+    const slots = { ...h.slots, writeSlot: (id: string, document: CodexAuthDocument) => {
+      h.keychain.setSync(qlbKeychainService('openai-codex', id), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(document));
+    } } as never;
+    return { deps: { transport, slots }, posts: () => posts };
+  };
+  const closeStage2 = (h: ReturnType<typeof switchHarness>, now: number) => {
+    h.store.appendCodexStageEvent({ kind: 'stage-close', now, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 2, detail: { frozenStatus: 'not-yet' } });
+  };
+  const liveAccount = (h: ReturnType<typeof switchHarness>) => codexIdentity(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument);
+  /** An automatic switch whose pre-freshen check passes; Stage 2 closes before its freshen takes the locks. */
+  const autoSwitchClosedBeforeFreshen = async (h: ReturnType<typeof switchHarness>) => {
+    openStage2(h.store);
+    h.store.setConfig('codex.l13VerifiedAt', String(at - 2_000));
+    const target = nearExpiryTarget(h);
+    const result = await h.runWith({ ...target.deps, hooks: { beforeFreshenLock: () => closeStage2(h, at + 1) } },
+      { target: 'b:account', trigger: 'auto' });
+    return { result, posts: target.posts() };
+  };
+
+  it('a Stage 2 close between the pre-freshen check and the freshen lock sends no target POST', async () => {
+    const h = switchHarness();
+    try {
+      const { result, posts } = await autoSwitchClosedBeforeFreshen(h);
+      assert.equal(result.outcome, 'refused', JSON.stringify(result));
+      assert.equal(result.reason, 'codex-auto-outside-stage-2');
+      assert.equal(posts, 0);
+      assert.equal(liveAccount(h), 'a:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a freshen stage refusal writes no switch_log row', async () => {
+    const h = switchHarness();
+    try {
+      const { result } = await autoSwitchClosedBeforeFreshen(h);
+      assert.equal(result.reason, 'codex-auto-outside-stage-2');
+      assert.deepEqual(switchRows(h.db), []);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a manual switch\'s freshen ignores stage state', async () => {
+    const h = switchHarness();
+    try {
+      // Automatic switching is off: Stage 2 ran and closed not-yet.
+      openStage2(h.store);
+      closeStage2(h, at - 500);
+      const target = nearExpiryTarget(h);
+      const result = await h.runWith(target.deps);
+      assert.equal(result.outcome, 'ok', JSON.stringify(result));
+      assert.equal(target.posts(), 1);
+      assert.equal(liveAccount(h), 'b:account');
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+});
+
 describe('Codex switch journal v2', () => {
   it('journal v2 round-trips at mode 0600 and contains no token value', () => {
     const h = journalHarness();

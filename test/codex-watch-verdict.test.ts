@@ -1,12 +1,14 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
+import { withCodexAuthLock } from '../src/cc-locks';
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
+import { codexLockPaths } from '../src/codex-consume';
 import type { CodexProcess, CodexRecoveryFence } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import {
@@ -157,6 +159,17 @@ function holdForeignFence(h: Harness): void {
 }
 
 const holderOfA: CodexProcess = { pid: 4401, lstart: 'Mon Nov 13 10:00:00 2023', host: 'codex' };
+
+/** The real store, recording at each watch ending whether the Codex switch lock was held (another process would find it taken). */
+function endingsUnderLock(h: Harness): { store: Store; held: boolean[] } {
+  const lock = codexLockPaths(h.store.dbPath, '').switch;
+  const held: boolean[] = [];
+  const store = Object.create(h.store, { endCodexWatch: { value: (input: Parameters<Store['endCodexWatch']>[0]) => {
+    held.push(existsSync(lock));
+    h.store.endCodexWatch(input);
+  } } }) as Store;
+  return { store, held };
+}
 
 describe('Codex watch verdicts (U5): one verdict per watch ending', () => {
   it('quiet at until with the target live and no fence: confirmed', async () => {
@@ -441,5 +454,66 @@ describe('Codex watch verdicts (U5): one writer', () => {
     const deletions = sources.flatMap(([name, text]) => (text.match(/DELETE FROM codex_watch\b(?!_)/g) ?? []).map(() => name));
     assert.deepEqual(deletions, ['store.ts'], 'one deletion site, inside the ending helper');
     assert.deepEqual(sources.filter(([, text]) => text.includes('deleteCodexWatch')).map(([name]) => name), []);
+  });
+});
+
+describe('Codex watch verdicts (CX19): written under the switch lock', () => {
+  it('an inconclusive foreground verdict is committed before the switch lock is released', async () => {
+    const h = harness();
+    try {
+      const ending = endingsUnderLock(h);
+      let clock = NOW;
+      let foreground = false;
+      // The first foreground check starts after until and finds the login file unreadable.
+      const result = await switchCodex(h.deps({
+        store: ending.store,
+        now: () => clock++,
+        sleep: async () => { foreground = true; clock += 310_000; },
+        readLive: async () => foreground
+          ? { status: 'unreadable', code: 'EACCES' } as never
+          : readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }),
+      }), { target: 'b:account', trigger: 'manual' });
+      assert.equal(result.outcome, 'ok', JSON.stringify(result));
+      assert.deepEqual(result.watch, { state: 'stopped', reason: 'inconclusive' });
+      const [verdict] = h.store.listCodexWatchVerdicts();
+      assert.equal(verdict?.verdict, 'inconclusive');
+      assert.ok(ending.held.length > 0);
+      assert.deepEqual(ending.held.filter((held) => !held), [], 'every ending was written while the switch lock was held');
+    } finally { close(h); }
+  });
+
+  it('an overdue watch whose tick threw ends inconclusive under the switch lock', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      const ending = endingsUnderLock(h);
+      await due(h, watch.until + 90_000, { store: ending.store, hooks: { afterWatchLock: () => { throw new Error('slot read failed'); } } });
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.deepEqual(ending.held, [true]);
+    } finally { close(h); }
+  });
+
+  it('an overdue watch whose tick threw on the auth lock still ends inconclusive', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      const ending = endingsUnderLock(h);
+      let release!: () => void;
+      const releasing = new Promise<void>((resolve) => { release = resolve; });
+      let entered!: () => void;
+      const holding = new Promise<void>((resolve) => { entered = resolve; });
+      // Another QLB operation holds the auth lock past the tick's wait, so the tick throws a lock timeout.
+      const holder = withCodexAuthLock({ home: h.root, retryMinMs: 1, retryJitterMs: 0 }, async () => { entered(); await releasing; });
+      await holding;
+      try {
+        await due(h, watch.until + 90_000, { store: ending.store });
+      } finally {
+        release();
+        await holder;
+      }
+      assert.equal(watchCount(h), 0);
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.deepEqual(ending.held, [true]);
+    } finally { close(h); }
   });
 });

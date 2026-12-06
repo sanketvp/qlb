@@ -12,6 +12,7 @@ import { addCodexAccount, CodexAddError, productionCodexAddDeps, type CodexAddDe
 import { runCodexAddCommand } from '../src/commands/codex-add';
 import { CodexAuthLockCompromised, withCodexAuthLock } from '../src/cc-locks';
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
+import { CODEX_REFRESH_DEADLINE_MS, withCodexConsumeThenSwitchLocks } from '../src/codex-consume';
 import { LinuxEncryptedFileBackend } from '../src/credential-backends';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
@@ -239,6 +240,54 @@ describe('codex add', () => {
       assert.equal(rows(f.store).slot?.fingerprint, codexFingerprint(document('locked-replacement')));
     } finally {
       f.store.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a codex add --replace waits for the switch lock a freshen holds', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-codex-add-switch-lock-'));
+    const nativeAuthPath = join(home, 'native-auth.json');
+    const store = openStore(join(home, 'qlb.db'));
+    const keychain = new MockKeychain();
+    const slotId = 'fixture-user:fixture-account';
+    const depsFor = (doc: ReturnType<typeof document>): CodexAddDeps => {
+      const deps = productionCodexAddDeps(store, keychain, { QLB_TEST_MODE: '1', HOME: home, QLB_HOME: join(home, 'qlb') });
+      deps.login = async (options) => {
+        writeFileSync(join(options.cwd, 'auth.json'), JSON.stringify(doc), { mode: 0o600 });
+        return 0;
+      };
+      deps.installCleanup = () => () => undefined;
+      return deps;
+    };
+    let release!: () => void;
+    const posting = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      writeFileSync(nativeAuthPath, '{}', { mode: 0o600 });
+      await addCodexAccount({ home, nativeAuthPath }, depsFor(document('switch-lock-original')));
+      // A target freshen holds consume → switch for its whole POST (not the auth lock).
+      let entered!: () => void;
+      const holding = new Promise<void>((resolve) => { entered = resolve; });
+      const freshen = withCodexConsumeThenSwitchLocks(store.dbPath, slotId, async () => { entered(); await posting; });
+      await holding;
+      // The lock wait is timed on performance.now: advance it past a POST at its deadline while the freshen still holds the lock.
+      const realNow = performance.now.bind(performance);
+      let elapsed = 0;
+      t.mock.method(performance, 'now', () => realNow() + elapsed);
+      const replacing = addCodexAccount({ home, nativeAuthPath, replace: slotId }, depsFor(document('switch-lock-replacement')));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      elapsed = CODEX_REFRESH_DEADLINE_MS + 5_000;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      assert.deepEqual(rows(store).relogins, [], 'no identity-replaced row while the freshen holds the switch lock');
+      assert.equal(rows(store).slot?.fingerprint, codexFingerprint(document('switch-lock-original')));
+      release();
+      await freshen;
+      const result = await replacing;
+      assert.equal(result.added, false);
+      assert.deepEqual(rows(store).relogins, [{ kind: 'identity-replaced' }]);
+      assert.equal(rows(store).slot?.fingerprint, codexFingerprint(document('switch-lock-replacement')));
+    } finally {
+      release();
+      store.close();
       rmSync(home, { recursive: true, force: true });
     }
   });

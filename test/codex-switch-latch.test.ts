@@ -8,16 +8,17 @@ import type { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
 
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
+import { codexLockPaths } from '../src/codex-consume';
 import { CODEX_NAMED_REFUSALS } from '../src/codex-refusals';
 import { importActiveCodexSlot } from '../src/codex-slots';
-import { CODEX_SWITCH_COMMAND_ENABLED, runDueCodexWatches, switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
-import { codexSwitchJournalPath, writeCodexSwitchJournal } from '../src/codex-switch-journal';
+import { CODEX_SWITCH_COMMAND_ENABLED, runDueCodexWatches, switchCodex, type CodexSwitchDeps, type CodexSwitchResult, type CodexWatch } from '../src/codex-switch';
+import { codexSwitchJournalPath, readCodexSwitchJournal, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { createSwitchOpenAiCodexCommand, defaultSwitchDeps } from '../src/commands/switch-openai-codex';
 import { readBuildStamp } from '../src/codex-stop';
 import { defaultConfig } from '../src/config';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import type { CommandContext } from '../src/registry';
-import { openStore, type CodexStageEvent } from '../src/store';
+import { openStore, type CodexStageEvent, type Store } from '../src/store';
 
 const NOW = 1_700_000_000_000;
 const PROVIDER = 'openai-codex';
@@ -458,6 +459,114 @@ describe('Codex switch latch check (U7)', () => {
       assert.deepEqual(latchSets(h), []);
       const refused = await switchCodex(h.deps(), { target: 'b:account', trigger: 'manual' });
       assert.equal(refused.reason, 'codex-stop-latched');
+    } finally { close(h); }
+  });
+
+  it('a switch that takes the lock after a due watch\'s inconclusive verdict is refused stop-latched', async () => {
+    const h = harness();
+    try {
+      stageStart(h, 1);
+      const committed = await switchCodex(h.deps(), { target: 'b:account', trigger: 'manual' });
+      assert.equal(committed.outcome, 'ok', JSON.stringify(committed));
+      const watch = watchOf(h);
+      const before = live(h);
+      const rows = switchRows(h);
+      const lock = codexLockPaths(h.store.dbPath, '').switch;
+      const held: boolean[] = [];
+      const store = Object.create(h.store, { endCodexWatch: { value: (input: Parameters<Store['endCodexWatch']>[0]) => {
+        held.push(existsSync(lock));
+        h.store.endCodexWatch(input);
+      } } }) as Store;
+      let queued: Promise<CodexSwitchResult> | undefined;
+      // The tick at until finds the login file unreadable. While it holds the lock, a switch back to A queues behind it.
+      await runDueCodexWatches(h.deps({ store, now: () => watch.until, readLive: async () => ({ status: 'unreadable', code: 'EACCES' }) as never,
+        hooks: { afterWatchLock: () => { queued = switchCodex(h.deps(), { target: 'a:account', trigger: 'manual' }); } } }), watch.until);
+      const result = await queued!;
+      assert.equal(h.store.listCodexWatchVerdicts().find((row) => row.switchId === watch.switchId)?.verdict, 'inconclusive');
+      assert.deepEqual(held, [true], 'the verdict was written while the switch lock was held');
+      assert.equal(result.reason, 'codex-stop-latched', JSON.stringify(result));
+      assert.deepEqual(result.latch && result.latch.state === 'set' ? result.latch.evidence : result.latch, `codex_watch_verdicts:${watch.switchId}`);
+      assert.equal(live(h), before);
+      assert.equal(switchRows(h), rows);
+    } finally { close(h); }
+  });
+
+  it('a doctor-gate stop recorded while another switch holds the lock lands after that switch commits', async () => {
+    const h = harness();
+    try {
+      stageStart(h, 1);
+      let releaseFirst!: () => void;
+      const renaming = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      let paused = false;
+      // The first switch has passed every admission check and holds switch → auth, journaled, about to rename.
+      const first = switchCodex(h.deps({ hooks: { beforeRename: async () => { paused = true; await renaming; } } }), { target: 'b:account', trigger: 'manual' });
+      try {
+        while (!paused) await new Promise((resolve) => setImmediate(resolve));
+        // A WARN off the run's allow-list (an invalid C9 receipt) is what the second switch's doctor gate finds.
+        h.store.setConfig('codex.l13VerifiedAt', 'not-a-receipt');
+        let gated = false;
+        const second = switchCodex(h.deps({ hooks: { beforeDoctorGate: () => { gated = true; } } }), { target: 'b:account', trigger: 'manual' });
+        while (!gated) await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.deepEqual(latchSets(h), [], 'no stop lands while the first switch holds the lock');
+        releaseFirst();
+        assert.equal((await first).outcome, 'ok');
+        const refused = await second;
+        assert.equal(refused.reason, 'codex-stop-latched', JSON.stringify(refused));
+        const [stop] = latchSets(h);
+        assert.match(stop?.evidence ?? '', /^doctor:codex:first-switch:receipt-invalid@\d+$/);
+        const { committedAt } = h.db.prepare("SELECT committed_at AS committedAt FROM switch_log WHERE outcome = 'ok'").get() as { committedAt: number };
+        assert.ok(stop.recordedAt > committedAt, `stop at ${stop.recordedAt}, commit at ${committedAt}`);
+      } finally { releaseFirst(); await first.catch(() => undefined); }
+    } finally { close(h); }
+  });
+
+  it('a stop row present at the journal write refuses before the journal and rename', async () => {
+    const h = harness();
+    try {
+      stageStart(h, 1);
+      const before = live(h);
+      // Under the switch lock the switch lists sessions three times: twice to observe the live login,
+      // then the snapshot it journals, just before its CAS read. The stop lands at that snapshot.
+      let lists = 0;
+      let relogin = 0;
+      const list = async () => { lists += 1; if (lists === 3) relogin = wiped(h, NOW + 5); return []; };
+      let renamed = false;
+      const result = await switchCodex(h.deps({ list, hooks: { beforeRename: () => { renamed = true; } } }), { target: 'b:account', trigger: 'manual' });
+      assert.ok(relogin > 0, 'the stop landed under the lock');
+      assert.equal(result.outcome, 'refused', JSON.stringify(result));
+      assert.equal(result.reason, 'codex-stop-latched');
+      assert.deepEqual(result.latch && result.latch.state === 'set' ? result.latch.evidence : result.latch, `relogin_events:${relogin}`);
+      assert.equal(renamed, false);
+      assert.equal(readCodexSwitchJournal({ journalDir: join(h.root, 'journal') }).state, 'absent');
+      assert.equal(live(h), before);
+      assert.equal(h.store.getCodexActiveLogin(), 'a:account');
+    } finally { close(h); }
+  });
+
+  it('a refusal at the journal write writes no switch_log row', async () => {
+    const h = harness();
+    try {
+      stageStart(h, 2);
+      h.store.setConfig('codex.l13VerifiedAt', String(NOW - 2_000));
+      const before = live(h);
+      let lists = 0;
+      // A Stage 2 close that lands at the journalled session snapshot (see above) ends automatic switching.
+      const list = async () => {
+        lists += 1;
+        if (lists === 3) {
+          h.store.appendCodexStageEvent({ kind: 'stage-close', now: NOW + 5, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true,
+            stage: 2, detail: { frozenStatus: 'not-yet' } });
+        }
+        return [];
+      };
+      const result = await switchCodex(h.deps({ list }), { target: 'b:account', trigger: 'auto' });
+      assert.equal(lists, 3);
+      assert.equal(result.outcome, 'refused', JSON.stringify(result));
+      assert.equal(result.reason, 'codex-auto-outside-stage-2');
+      assert.equal(switchRows(h), 0);
+      assert.equal(readCodexSwitchJournal({ journalDir: join(h.root, 'journal') }).state, 'absent');
+      assert.equal(live(h), before);
     } finally { close(h); }
   });
 
