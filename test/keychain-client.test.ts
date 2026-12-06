@@ -296,7 +296,7 @@ describe('keychain client lockf runner', () => {
         assert.equal(err instanceof KeychainRequestStillWaiting, false);
         return true;
       });
-      const hold = fake(s, 'echo $$ > "$d/pid"\nsleep 60', 'hold');
+      const hold = fake(s, 'echo $$ > "$d/pid"\nexec sleep 60', 'hold');
       const held = spawnPassThrough(keychainLockForService('svc-lock-75', { lockfPath: s.lockfPath }), hold, ['find-generic-password', '-s', 'svc-lock-75'], '');
       try {
         waitFor(join(s.dir, 'pid'), SLOW_START_MS);
