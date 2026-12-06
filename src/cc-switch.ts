@@ -598,16 +598,25 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           let transactionInput = input;
           let republishSlotHead = false;
           let verifiedPredecessor: string | null = null;
+          const readSelfSlot = async (): Promise<string | ClaudeSwitchResult> => {
+            try { return (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) {
+              const reason = targetReadFailure(deps, input.to, error);
+              return reason === 'target-slot-removed' ? failed(deps, input, attempt, from, reason) : refusal(deps, input, attempt, from, reason);
+            }
+          };
+          if (input.republish) {
+            // Step 5 adopts an own-rotated live login with ifCurrent null,
+            // which would re-create a slot removed while this run waited.
+            const slotRead = await readSelfSlot();
+            if (typeof slotRead !== 'string') return slotRead;
+          }
           if (!input.republish && from === input.to) {
             let liveHead: string | null = null;
             try { liveHead = await readLiveClaudeCredentials(live); } catch (error) {
               if (!isCredentialNotFound(error)) return refusal(deps, input, attempt, from, 'live-credential-unreadable');
             }
-            let slotHead: string;
-            try { slotHead = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) {
-              const reason = targetReadFailure(deps, input.to, error);
-              return reason === 'target-slot-removed' ? failed(deps, input, attempt, from, reason) : refusal(deps, input, attempt, from, reason);
-            }
+            const slotHead = await readSelfSlot();
+            if (typeof slotHead !== 'string') return slotHead;
             if (liveHead && slotHead && !sameAccountCredential(slotHead, liveHead)) {
               // Only this run's own freshen record proves live is older than
               // the slot head. prevFingerprint is not used: it hashes only the
