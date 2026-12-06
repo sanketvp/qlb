@@ -92,15 +92,20 @@ const CLOSED_STATUS: Record<Exclude<Decision, 'send'>, string> = {
   retryAfter: 'deferred-retry-after', cliBackoff: 'deferred-cli-backoff',
 };
 
-/** How replay (b) realizes each fixture response on the wire (plan §3.6). */
 function reply(response: Response, f: PiCodexFixture): { status: number; body?: unknown } {
   if (response.status === 'http-429') {
-    return response.retryAfterS === null ? { status: 429 } : { status: 429, body: { retry_after: response.retryAfterS === 120 ? 119.25 : response.retryAfterS } };
+    if (response.retryAfterS === null) return { status: 429 };
+    return { status: 429, body: { retry_after: response.retryAfterS === 120 ? 119.25 : response.retryAfterS } };
   }
   if (response.status === 'rejected') return { status: 401 };
   if (response.status === 'usage-unknown') return { status: 500 };
   if (response.status === 'discarded-account-changed') writePiAuth(f, piEntry(ACCOUNT_B, ACCOUNT_B));
   return { status: 200, body: { primary: { used_percent: 12, window_minutes: 300 } } };
+}
+
+async function settleOrAbandonCrash(run: Promise<unknown>, getStarted: Promise<void>, answered: boolean): Promise<void> {
+  await Promise.race([run, getStarted]);
+  if (answered) await run;
 }
 
 test('every Lean trace gives the same sends and persisted gate state through observePiCodex', { timeout: 300_000 }, () => inFixture(async (f) => {
@@ -116,7 +121,7 @@ test('every Lean trace gives the same sends and persisted gate state through obs
       for (const [index, step] of entry.steps.entries()) {
         const label = `${JSON.stringify(entry)} step ${index}`;
         const attributable = step.variant !== 'nonAttributable' && step.variant !== 'nonAttributableExpNull';
-        const expS = step.expMs === null ? null : step.expMs / 1000;
+        const expS = step.expMs === null ? 'no-exp' : step.expMs / 1000;
         writePiAuth(f, piEntry(ACCOUNT_A, attributable ? ACCOUNT_A : ACCOUNT_B, { expS }));
         db.prepare("DELETE FROM usage_polls WHERE provider = 'openai-codex'").run();
         if (step.cliBackoffUntilS !== null) {
@@ -124,20 +129,18 @@ test('every Lean trace gives the same sends and persisted gate state through obs
         }
         let nowMs = step.nowMs;
         let calls = 0;
-        let called!: () => void;
-        const sent = new Promise<void>((resolve) => { called = resolve; });
+        let markGetStarted!: () => void;
+        const getStarted = new Promise<void>((resolve) => { markGetStarted = resolve; });
         const fetchFn = async (): Promise<globalThis.Response> => {
           calls += 1;
-          called();
+          markGetStarted();
           if (step.outcome === null || step.outcome.kind === 'crash') return new Promise<globalThis.Response>(() => {});
           nowMs = step.outcome.responseAtMs;
           const { status, body } = reply(step.outcome, f);
           return new globalThis.Response(body === undefined ? null : JSON.stringify(body), { status });
         };
         const run = observePiCodex({ piAuthJsonPath: f.piPath, dbPath: f.dbPath }, { now: () => nowMs, fetchFn });
-        // A crashed run never settles: the replay abandons it once its GET has started.
-        await Promise.race([run, sent]);
-        if (step.outcome?.kind === 'response') await run;
+        await settleOrAbandonCrash(run, getStarted, step.outcome?.kind === 'response');
         assert.equal(calls, step.decision === 'send' ? 1 : 0, label);
         const stored = JSON.parse((db.prepare("SELECT value FROM config WHERE key = 'pi.codex.observation'").get() as { value: string }).value) as Record<string, unknown>;
         assert.deepEqual({ lastAttemptAtMs: stored.lastAttemptAtMs, retryAfterUntilMs: stored.retryAfterUntilMs }, step.after, label);

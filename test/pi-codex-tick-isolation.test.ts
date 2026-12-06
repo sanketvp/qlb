@@ -13,8 +13,8 @@ const SENTINELS = [
 ];
 
 const isPiCodex = (row: unknown) => (row as { key: string }).key.startsWith('pi.codex.');
+const maskStoreOpenWallClock = (row: unknown) => ((row as { key: string }).key === 'relogin.scrubbedAt' ? { ...(row as object), value: '<store open>' } : row);
 
-/** One flag-on, stage-started Codex tick on a fresh home, with or without the Pi Codex rows. */
 async function tick(withSentinels: boolean) {
   const h = codexHome();
   try {
@@ -30,9 +30,7 @@ async function tick(withSentinels: boolean) {
       { cswapAlive: false, stop: new AbortController().signal, readStageLog: () => h.store.readCodexStageLog() });
     const tables = dumpTables(h.config.dbPath);
     const piCodex = tables.config!.filter(isPiCodex);
-    // Opening the store stamps relogin.scrubbedAt from the wall clock, before the tick runs.
-    const config = tables.config!.filter((row) => !isPiCodex(row))
-      .map((row) => ((row as { key: string }).key === 'relogin.scrubbedAt' ? { ...(row as object), value: '<store open>' } : row));
+    const config = tables.config!.filter((row) => !isPiCodex(row)).map(maskStoreOpenWallClock);
     const state = JSON.parse(JSON.stringify({ ...tables, config }).replaceAll(h.root, '<root>')) as unknown;
     return { report, probes, posts: [...h.posts], state, piCodex };
   } finally {

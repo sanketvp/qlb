@@ -180,7 +180,8 @@ describe('qlb codex pi-status: read-only and redacted (plan S1, P6)', () => {
 
   it('Pi auth that changes between reads is pi-auth-unreadable', () => inFixture(async (f) => {
     execFileSync('mkfifo', [f.piPath]);
-    const writer = 'const fs = require("fs"); for (let i = 0; ; i++) fs.writeFileSync(process.argv[1], process.argv[2 + (i % 2)]);';
+    // A write that meets a reader closing its end fails with EPIPE; the writer must outlive it, or the next read blocks forever.
+    const writer = 'const fs = require("fs"); for (let i = 0; ; i++) { try { fs.writeFileSync(process.argv[1], process.argv[2 + (i % 2)]); } catch {} }';
     const contents = [ACCOUNT_A, ACCOUNT_B].map((account) => JSON.stringify({ 'openai-codex': piEntry(account) }));
     const child = spawn(process.execPath, ['-e', writer, f.piPath, ...contents], { stdio: 'ignore' });
     try {

@@ -25,7 +25,6 @@ type Reply = { status: number; body?: unknown; headers?: Record<string, string> 
 type Call = { url: string; headers: Record<string, string>; redirect: unknown };
 type Script = Reply | (() => Reply | Promise<Reply>);
 
-/** A fetch that answers each call with the next scripted reply and records it; it never touches the network. */
 function scripted(...replies: Script[]) {
   const calls: Call[] = [];
   const fetchFn = async (url: string, init?: RequestInit): Promise<Response> => {
@@ -39,7 +38,6 @@ function scripted(...replies: Script[]) {
   return { fetchFn, calls };
 }
 
-/** A clock the test moves; each scripted reply may advance it to stand for a slow response. */
 function clock(start = NOW) {
   let at = start;
   return { now: () => at, set: (ms: number) => { at = ms; }, advance: (ms: number) => { at += ms; } };
@@ -79,7 +77,6 @@ function seedPoll(f: PiCodexFixture, provider: string, accountId: string, backof
   }
 }
 
-/** A prior observation row with these gate fields and a reading for `slotId`. */
 function prior(slotId: string, fields: { lastAttemptAtMs?: number | null; retryAfterUntilMs?: number | null; status?: string } = {}) {
   return {
     v: 1, slotId, managedSlot: true, status: fields.status ?? 'ok', observedAtMs: NOW - 600_000,
@@ -228,7 +225,7 @@ describe('qlb codex pi-status --probe: wire identity, never the Codex CLI login 
 describe('qlb codex pi-status --probe: units and event times (P5)', () => {
   it('sends a token valid for 10 more minutes, and not an expired token or one without exp', () => inFixture(async (f) => {
     seedDb(f, [SLOT_A]);
-    const cells: Array<[number | null, string, number]> = [[(NOW + 600_000) / 1000, 'ok', 1], [NOW / 1000, 'pi-login-expired', 0], [null, 'pi-login-expired', 0]];
+    const cells: Array<[number | 'no-exp', string, number]> = [[(NOW + 600_000) / 1000, 'ok', 1], [NOW / 1000, 'pi-login-expired', 0], ['no-exp', 'pi-login-expired', 0]];
     for (const [expS, status, sent] of cells) {
       writePiAuth(f, piEntry(ACCOUNT_A, ACCOUNT_A, { expS }));
       setConfig(f, OBSERVATION, prior(SLOT_A));

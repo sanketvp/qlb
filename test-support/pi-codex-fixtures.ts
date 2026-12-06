@@ -18,13 +18,12 @@ export const EMAIL = 'owner@example.test';
 export const REFRESH_MARKER = 'refresh-marker-never-printed';
 export const PLACEHOLDER = { type: 'oauth', access: 'qlb-managed', refresh: '', expires: 1_900_000_000_000 };
 
-/** The access token's user (default `USER`) and `exp` in seconds (default 1,900,000,000; null for none). */
-export type TokenClaims = { user?: string; expS?: number | null };
+export type TokenClaims = { user?: string; expS?: number | 'no-exp' };
 
 export function accessToken(accountId: string | undefined, claims: TokenClaims = {}): string {
   const auth = { chatgpt_user_id: claims.user ?? USER, ...(accountId === undefined ? {} : { chatgpt_account_id: accountId }) };
-  const expS = claims.expS === undefined ? 1_900_000_000 : claims.expS;
-  const payload = { ...(expS === null ? {} : { exp: expS }), email: EMAIL, 'https://api.openai.com/auth': auth };
+  const expS = claims.expS ?? 1_900_000_000;
+  const payload = { ...(expS === 'no-exp' ? {} : { exp: expS }), email: EMAIL, 'https://api.openai.com/auth': auth };
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.access-marker`;
 }
 
@@ -86,7 +85,6 @@ export function context(f: PiCodexFixture): CommandContext {
   };
 }
 
-/** Every row of every table, in rowid order, keyed by table name. */
 export function dumpTables(dbPath: string): Record<string, unknown[]> {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {

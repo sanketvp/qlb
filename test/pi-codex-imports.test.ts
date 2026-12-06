@@ -46,7 +46,7 @@ const ALLOWED: Record<string, Record<string, readonly string[] | 'any'>> = {
     './schema-version': ['newerSchemaMessage', 'readUserVersion', 'SCHEMA_VERSION'],
   },
   'pi-codex-observe.ts': {
-    './codex-auth': ['accessTokenExpiry', 'codexIdentityFromAccessToken', 'codexIdentityKey'],
+    './codex-auth': ['accessTokenExpiryMs', 'codexIdentityFromAccessToken', 'codexIdentityKey'],
     './pi-codex-auth': ['piCodexEntryIsQlbPlaceholder', 'readPiCredentialStable'],
     './pi-codex-db': ['isManagedCodexSlot', 'openPiCodexDbReadOnly', 'readCodexBackoffUntilS', 'readPiCodexKey', 'writePiCodexKey'],
     './pi-codex-observation': [...OBSERVATION_FOR_PI_STATUS, 'admitPiCodexProbe', 'piCodexPreSend', 'piCodexResult'],
@@ -63,7 +63,6 @@ const ALLOWED: Record<string, Record<string, readonly string[] | 'any'>> = {
   },
 };
 
-/** Every module S1–S3 add: the Pi Codex modules, the access prober and the two commands. */
 const PI_CODEX_MODULES = [
   ...readdirSync(SRC).filter((name) => /^pi-codex-.*\.ts$/.test(name)),
   'usage/openai-codex-access.ts',
@@ -101,17 +100,17 @@ describe('Pi Codex import allow-list (plan §3.5 P1, P7)', () => {
   });
 });
 
-/** The `src/` modules a module loads at run time, through `import … from` and `export … from`; type-only edges are erased. */
 function runtimeEdges(file: string): string[] {
   const text = readFileSync(join(SRC, file), 'utf8');
   assert.doesNotMatch(text, /\brequire\s*\(|\bimport\s*\(/, `${file} must not load modules dynamically`);
-  const edges = [...text.matchAll(/^(import|export)\s+(type\s+)?([^;]*?)\s+from\s+'([^']+)';$/gm)];
-  assert.equal(edges.filter((edge) => edge[1] === 'import').length, text.match(/^import\b/gm)?.length ?? 0, `${file} has an import this walk cannot read`);
+  const edges = [...text.matchAll(/^(?<keyword>import|export)\s+(?<typeOnly>type\s+)?[^;]*?\s+from\s+'(?<specifier>[^']+)';$/gm)]
+    .map((edge) => edge.groups as { keyword: string; typeOnly?: string; specifier: string });
+  assert.equal(edges.filter((edge) => edge.keyword === 'import').length, text.match(/^import\b/gm)?.length ?? 0, `${file} has an import this walk cannot read`);
   assert.equal(edges.length, text.match(/\bfrom\s+['"]/g)?.length ?? 0, `${file} has a module edge this walk cannot read`);
-  return edges.filter((edge) => edge[2] === undefined && edge[4]!.startsWith('.')).map((edge) => {
-    const target = join(dirname(join(SRC, file)), edge[4]!);
+  return edges.filter((edge) => edge.typeOnly === undefined && edge.specifier.startsWith('.')).map(({ specifier }) => {
+    const target = join(dirname(join(SRC, file)), specifier);
     const resolved = [`${target}.ts`, join(target, 'index.ts')].find((path) => existsSync(path));
-    assert.ok(resolved, `${file} imports ${edge[4]}, which this walk cannot resolve`);
+    assert.ok(resolved, `${file} imports ${specifier}, which this walk cannot resolve`);
     return relative(SRC, resolved);
   });
 }
@@ -143,7 +142,6 @@ function srcFiles(dir = SRC): string[] {
   });
 }
 
-/** Each match of `pattern` in `src/`, as `file: match`, sorted. */
 function occurrences(pattern: RegExp): string[] {
   return srcFiles().flatMap((file) => [...readFileSync(join(SRC, file), 'utf8').matchAll(pattern)].map((match) => `${file}: ${match[0]}`)).sort();
 }
