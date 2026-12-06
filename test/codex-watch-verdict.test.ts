@@ -846,3 +846,73 @@ describe('Codex watch supersession (SAN-340): a lifecycle close in the same mill
     });
   }
 });
+
+describe('Codex watch verdicts (SAN-340, Sol P1): a watch judges only the auth.json its switch published', () => {
+  /** A second Codex home on the same QLB database that still holds Codex's own A login. */
+  function otherHome(h: Harness): Partial<CodexSwitchDeps> {
+    const home = mkdtempSync(join(h.root, 'other-codex-home-'));
+    const authPath = join(home, 'auth.json');
+    writeFileSync(authPath, JSON.stringify(login('a', 'a-prime')));
+    return { authPath, readLive: () => readCodexAuthStableWithStat(authPath, { delayMs: 0 }), list: async () => [holderOfA] };
+  }
+
+  it('a due pass from another CODEX_HOME holding A writes nothing and leaves the watch for its own home', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA]);
+      const loginBefore = activeLogin(h);
+      const rowsBefore = switchRowCount(h);
+      await due(h, watch.until - 1_000, otherHome(h));
+      assert.equal(verdictOf(h, watch.switchId), null);
+      assert.equal(watchCount(h), 1);
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.equal(switchRowCount(h), rowsBefore);
+      assert.deepEqual(activeLogin(h), loginBefore);
+      assert.deepEqual(latchSets(h), []);
+      await due(h, watch.until, { list: async () => [holderOfA] });
+      assert.equal(verdictOf(h, watch.switchId), 'confirmed');
+    } finally { close(h); }
+  });
+
+  it('overdue from another CODEX_HOME holding A: inconclusive and latched, with no revert row and active_login unchanged', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA]);
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, otherHome(h));
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+    } finally { close(h); }
+  });
+
+  it('in its own CODEX_HOME, Codex writing back A is still reverted', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA]);
+      codexWrites(h, login('a', 'a-prime'));
+      await due(h, watch.until - 1_000, { list: async () => [holderOfA] });
+      assert.equal(verdictOf(h, watch.switchId), 'reverted');
+      assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
+    } finally { close(h); }
+  });
+
+  it('a watch whose switch recorded no auth.json reads no file: no revert before the overdue line, inconclusive after it', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA]);
+      h.db.prepare("UPDATE switch_log SET steps_json = json_remove(steps_json, '$.watchedAuth') WHERE id = ?").run(watch.switchId);
+      codexWrites(h, login('a', 'a-prime'));
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until - 1_000, { list: async () => [holderOfA] });
+      assert.equal(verdictOf(h, watch.switchId), null);
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+      await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, { list: async () => [holderOfA] });
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+    } finally { close(h); }
+  });
+});
