@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
 
-import { attributeForPhase, checkCodexSwitchPreconditions, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
+import { attributeForPhase, checkCodexSwitchPreconditions, codexAuthFileIdentity, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
 import { type CodexSwitchJournal, codexSwitchJournalOwnerLockPath, codexSwitchJournalPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/codex-consume';
@@ -25,6 +25,9 @@ import { assertAdmitted, beginCutover, type LifecycleOperation } from '../src/li
 import { openStore, type Store } from '../src/store';
 import { withL13Transaction } from '../src/codex-l13-store';
 import { decideL13Receipt, type L13Attempt, type L13Evidence, type L13SwitchRow } from '../src/codex-l13';
+
+/** SAN-340: the auth.json identity an ok row records for its watch, for a harness whose live file is <root>/auth.json. */
+const watchedOf = (h: { root: string }): string | null => codexAuthFileIdentity(join(h.root, 'auth.json'));
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'qlb-codex-switch-'));
@@ -2751,11 +2754,13 @@ describe('reconcileCodexRecovery — C6-20', () => {
   };
   const refused = (reason: string) => ({ code: 3, posts: 0, writes: 0, errors: [recoveryMessage(reason)] });
   /** CX3: an ok row records the grant that landed (by default the journaled one); every other row records null. */
+  /** CX3: an ok row records the grant that landed and (SAN-340) the auth.json its watch judges. */
   const viaJournal = (j: CodexSwitchJournal, outcome: string, detail: string | null, publishedAt: number | null = j.publishedAt,
-    landed: string | null = outcome === 'ok' ? j.target.fingerprint : null) => ({
+    landed: string | null = outcome === 'ok' ? j.target.fingerprint : null, watchedAuth: string | null = null) => ({
     from_account: j.from, to_account: j.to, trigger: j.trigger, outcome, detail, published_at: publishedAt,
     steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: landed,
-      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}), lifecycle: 'none' }),
+      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}),
+      ...(watchedAuth === null ? {} : { watchedAuth }), lifecycle: 'none' }),
   });
 
   it('kill before the rename ⇒ recovery records failed not-published and holderSets open no era for B', async () => {
@@ -2786,7 +2791,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       install(h, j);
       assert.deepEqual(await h.recover(), { state: 'clear' });
       assert.equal(switchRows(h.db).length, 1);
-      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null));
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, watchedOf(h)));
       assert.deepEqual(activeLogin(h), { account_id: 'b:account', set_by: 'journal' });
       assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM codex_watch WHERE outgoing = 'a:account' AND target = 'b:account'"), 1);
       assert.equal(onDisk(h).state, 'absent');
@@ -2859,7 +2864,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
         assert.deepEqual(await h.recover(), { state: 'clear' }, crash);
         assert.equal(scalarCount(h.db, "SELECT COUNT(*) AS count FROM lineage_log WHERE cause = 'adopt' AND account_id = 'b:account'"), 1, crash);
         // CX3: the row names B′, the grant that landed, and marks it an adopted rewrite.
-        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime)), crash);
+        assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, codexFingerprint(bPrime), watchedOf(h)), crash);
         assert.deepEqual(slotFps(h, 'b:account'), { db: codexFingerprint(bPrime), keychain: codexFingerprint(bPrime) }, crash);
         assert.equal((activeLogin(h) as { account_id: string }).account_id, 'b:account', crash);
         assert.equal(onDisk(h).state, 'absent', crash);
@@ -3204,7 +3209,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       writeFileSync(h.authPath, JSON.stringify(h.b));
       assert.deepEqual(await Promise.all([h.recover(), h.recover()]), [{ state: 'clear' }, { state: 'clear' }]);
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, lifecycle: 'none' }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, watchedAuth: watchedOf(h), lifecycle: 'none' }) }]);
       assert.equal(onDisk(h).state, 'absent');
     } finally { close(h); }
   });
@@ -3221,7 +3226,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       finishCodexSwitchAttempt(successor.attemptId);
       assert.deepEqual(result, { state: 'clear' });
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, lifecycle: 'none' }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, watchedAuth: watchedOf(h), lifecycle: 'none' }) }]);
       assert.deepEqual(onDisk(h), { state: 'ok', journal: successor });
     } finally { close(h); }
   });
@@ -3360,7 +3365,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       assert.deepEqual(await h.recover(), { state: 'clear' });
       // Both were resolved by the one call: the journal as ok, then the fence (live = B's head ⇒ ok).
       assert.deepEqual(switchRows(h.db).slice(-2).map(({ outcome, steps_json }) => ({ outcome, steps_json })), [
-        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, lifecycle: 'none' }) },
+        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, watchedAuth: watchedOf(h), lifecycle: 'none' }) },
         { outcome: 'ok', steps_json: JSON.stringify({ attempt: fence.attempt, via: 'fence' }) }]);
       assert.equal(onDisk(h).state, 'absent');
       assert.equal(h.store.hasConfig('codex.recoveryFence'), false);
@@ -3772,7 +3777,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       codexWrites(h, h.b);
       assert.deepEqual(await repairSlot(h, 'b:account'), { ok: true });
       assert.deepEqual(await h.recover(), { state: 'clear' });
-      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null));
+      assert.deepEqual(lastRow(h), viaJournal(j, 'ok', null, j.publishedAt, j.target.fingerprint, watchedOf(h)));
       assert.deepEqual(codexRecoveryFenceState(journalDir(h), h.store), { state: 'none' });
     } finally { close(h); }
   });
@@ -5256,7 +5261,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.equal(liveFp(h), fp);
       assert.equal(h.slots.readSlot('b:account').fingerprint, fp);
       // The row holds the fingerprint and nothing else new: no token.
-      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, lifecycle: 'none' }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, watchedAuth: watchedOf(h), lifecycle: 'none' }]);
     } finally { close(h); }
   });
 
@@ -5293,7 +5298,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.deepEqual({ live: liveFp(h), db: h.store.getCodexSlot('b:account')?.fingerprint, keychain: h.slots.readSlot('b:account').fingerprint },
         { live: fp, db: fp, keychain: fp });
       assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp, adoptedExternal: true }]);
-      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true, lifecycle: 'none' }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true, watchedAuth: watchedOf(h), lifecycle: 'none' }]);
     } finally { close(h); }
   });
 

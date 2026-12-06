@@ -3136,6 +3136,8 @@ export class Store {
      */
     published: { fp: string; adoptedExternal: boolean } | null;
     committedAt: number;
+    /** The auth.json an ok row's watch may judge (`codexAuthFileIdentity`); null when it could not be read. */
+    watchedAuth?: string | null;
     detail?: string | null;
     outgoing: string;
     target: string;
@@ -3169,7 +3171,8 @@ export class Store {
         trigger: input.trigger,
         outcome: input.outcome,
         stepsJson: JSON.stringify({ attempt: input.attempt, via: input.via, publishedFp: input.published?.fp ?? null,
-          ...(input.published?.adoptedExternal ? { adoptedExternal: true } : {}), lifecycle: this.lifecycleMarkIn() }),
+          ...(input.published?.adoptedExternal ? { adoptedExternal: true } : {}),
+          ...(input.outcome === 'ok' && input.watchedAuth ? { watchedAuth: input.watchedAuth } : {}), lifecycle: this.lifecycleMarkIn() }),
         openSessionsJson: input.openSessionsJson,
         publishedAt: input.publishedAt,
         committedAt: input.committedAt,
@@ -3315,6 +3318,13 @@ export class Store {
       Array<{ outcome: string; detail: string | null; own: number | null }>;
     const own = rows.filter((row) => row.own === 1).at(-1);
     return { ownFence: own ? { outcome: own.outcome, detail: own.detail } : null, other: rows.some((row) => row.own !== 1) };
+  }
+
+  /** The auth.json a watch's switch published, as `codexAuthFileIdentity` names it; null when the row recorded none. */
+  codexWatchedAuthFile(switchId: number): string | null {
+    const row = this.db.prepare(`SELECT CASE WHEN json_valid(steps_json) THEN json_extract(steps_json, '$.watchedAuth') END AS watched
+      FROM switch_log WHERE id = ?`).get(switchId) as { watched: unknown } | undefined;
+    return typeof row?.watched === 'string' ? row.watched : null;
   }
 
   /**

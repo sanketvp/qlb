@@ -1,5 +1,5 @@
-import { statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, isMalformedCodexSlot, writeCodexAuthAtomic, type CodexAuthDocument, type CodexAuthStableWithStatResult, type CodexIdentity } from './codex-auth';
 import { codexL13ReceiptAt } from './codex-l13-receipt';
 import { attributeLiveDocument, type AttributeLiveDocumentInput, type CodexAttributionResult, type CodexAttributionStore } from './codex-attribution';
@@ -76,7 +76,7 @@ export interface CodexSwitchDeps {
   store: Pick<Store, 'getCodexActiveLogin' | 'getCodexSlot' | 'getConfig' | 'hasConfig' | 'recordSwitch'
     | 'recordCodexObservation' | 'setActiveLogin' | 'commitCodexSwitch' | 'findCommittedSwitchByAttempt'
     | 'setRecoveryFence' | 'clearRecoveryFence' | 'commitFenceResolution'
-    | 'codexWatchPublicationsAfter' | 'codexWatchSupersededByCommit' | 'commitCodexWatchRevert' | 'commitCodexWatchStop'
+    | 'codexWatchPublicationsAfter' | 'codexWatchSupersededByCommit' | 'codexWatchedAuthFile' | 'commitCodexWatchRevert' | 'commitCodexWatchStop'
     | 'listDueCodexWatches' | 'advanceCodexWatch' | 'endCodexWatch' | 'hasCodexWatch' | 'findCodexWatchCompletion'
     | 'readCodexWatchDurableResult'> & CodexStopContext['store'] & CodexAttributionStore;
   readLive: () => Promise<CodexAuthStableWithStatResult>;
@@ -1273,6 +1273,7 @@ export async function reconcileCodexRecoveryLocked(
       trigger: journal.trigger, outcome, attempt: journal.attemptId, via: 'journal', openSessionsJson: openSessionsJson(deps, journal.openSessions),
       publishedAt: detail === 'not-published' ? null : journal.publishedAt,
       published: outcome === 'ok' ? landedTarget(slots, journal, live) : null, committedAt: deps.now(), detail,
+      watchedAuth: codexAuthFileIdentity(deps.authPath),
       outgoing: journal.from, target: journal.to,
       observation: live ? { identity: liveIdentity, lineageFp: codexFingerprint(live) } : { identity: null, lineageFp: null },
       decision: { leftHeadroom: journal.decision?.leftHeadroom ?? null, leftRecoveryAt: journal.decision?.leftRecoveryAtMs ?? null,
@@ -1415,6 +1416,8 @@ export interface CodexWatch {
 
 export type CodexWatchTickResult =
   | { state: 'quiet' }
+  /** This process's auth.json is not the one the switch published, or that file is unknown: nothing was judged and the row stays. */
+  | { state: 'other-auth-file' }
   /** A recovery fence is set: the watch keeps its row until the fence resolves or the watch goes overdue. */
   | { state: 'fenced' }
   | { state: 'reverted' }
@@ -1436,6 +1439,21 @@ function endUnobservedOverdueWatch(deps: CodexSwitchDeps, watch: CodexWatch, ass
   deps.store.endCodexWatch({ switchId: watch.switchId, verdict: 'inconclusive', now: deps.now(),
     detail: { error: error instanceof Error ? error.message : String(error) } });
   return { state: 'inconclusive' };
+}
+
+/**
+ * Which auth.json a path names: its directory's device and inode, and the real path of the file in it.
+ * Null when the directory cannot be read, which no watch accepts.
+ */
+export function codexAuthFileIdentity(authPath: string | undefined): string | null {
+  if (!authPath) return null;
+  try {
+    const directory = dirname(authPath);
+    const stat = statSync(directory, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${join(realpathSync(directory), basename(authPath))}`;
+  } catch {
+    return null;
+  }
 }
 
 /** One locked, phase-safe observation of a committed switch's live Codex file. */
@@ -1484,6 +1502,12 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
     if (after) return after;
     // A caller that loaded the same watch already consumed it (its stop row is unpublished, so the rows miss it).
     if (!deps.store.hasCodexWatch(watch.switchId)) return { state: 'stopped', reason: 'superseded' };
+    // A watch judges only the auth.json its switch published. Another CODEX_HOME's file, or an unknown one, is no
+    // evidence: nothing is written, and the row waits for a run in its own home or ends inconclusive once overdue.
+    const watchedAuth = deps.store.codexWatchedAuthFile(watch.switchId);
+    if (watchedAuth === null || watchedAuth !== codexAuthFileIdentity(deps.authPath)) {
+      return overdue ? { state: 'inconclusive' } : { state: 'other-auth-file' };
+    }
     const observed = await deps.readLive();
     if (observed.status === 'missing') return { state: 'stopped', reason: 'logged-out' };
     if (observed.status === 'unstable' || observed.status === 'unreadable') {
@@ -1609,6 +1633,7 @@ export function codexWatchVerdict(tick: CodexWatchTickResult, observedAtOrAfterU
       return observedAtOrAfterUntil ? 'confirmed' : null;
     case 'fenced':
     case 'unresolved':
+    case 'other-auth-file':
       return null;
     case 'reverted':
       return 'reverted';
@@ -1954,6 +1979,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
                   // I11: a not-landed row is the Q1 marker, so it never carries a publish time.
                   publishedAt: detail === 'not-published' ? null : publishedAt,
                   published: outcome === 'ok' ? landedTarget(deps.slots!, journal, liveDocument) : null, committedAt: now, detail,
+                  watchedAuth: codexAuthFileIdentity(deps.authPath),
                   outgoing: journal.from, target: input.target,
                   // The observation describes the document actually read: a not-landed
                   // row keeps C6-18's outgoing observation, and a wiped read is null/null
