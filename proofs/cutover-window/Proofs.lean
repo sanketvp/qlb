@@ -1610,4 +1610,34 @@ theorem witness_recorded_late_row :
       recordedDrill t = some (.drillRowsMissing, [.breakerRows]) := by
   decide
 
+/-! ## The stored history -/
+
+/-- P11 (history): a valid entry ends strictly before its replacement starts. -/
+theorem Entry.valid_stop_lt {e : Entry} (h : e.valid = true) : e.stop < e.replacedAt := by
+  simp [Entry.valid] at h
+  exact h.2
+
+/-- P11: so no stored ts counts in both the replaced window, which ends at `stop`, and the window that starts at
+`replacedAt`. `replacedAt = stop` with both endpoints inclusive was the T4b false PASS. -/
+theorem replaced_disjoint {e : Entry} (h : e.valid = true) {ts : Nat} (hts : ts ≤ e.stop) : ts < e.replacedAt :=
+  Nat.lt_of_le_of_lt hts (Entry.valid_stop_lt h)
+
+/-- P11: an invalid entry of any lifecycle, including another lifecycle's, invalidates the whole history. Filtering by
+lifecycle before validating was the other T4b false PASS. -/
+theorem historyValid_of_invalid_entry {c : Nat} {entries : List Entry} {e : Entry} (he : e ∈ entries)
+    (hv : e.valid = false) : historyValid c entries = false := by
+  have hall : entries.all Entry.valid = false := by
+    cases h : entries.all Entry.valid with
+    | false => rfl
+    | true =>
+      have := List.all_eq_true.mp h e he
+      rw [hv] at this
+      exact absurd this (by decide)
+  simp [historyValid, hall]
+
+/-- P11: over an invalid history every report refuses `window-state-invalid` and leaves the state unchanged. -/
+theorem reportStep_invalid {entries : List Entry} {s : State} (h : historyValid s.cutoverAt entries = false)
+    (hold d : Bool) : reportStep entries s (.report hold d) = (s, some (refuse .windowStateInvalid)) := by
+  simp [reportStep, h]
+
 end CutoverWindow
