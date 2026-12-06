@@ -3306,6 +3306,20 @@ export class Store {
   }
 
   /**
+   * Whether a later committed switch supersedes an overdue watch the switch lock holder could not observe: an
+   * `ok`, published Codex switch away from the watched target, with no lifecycle beginning or closing between the two commits.
+   */
+  codexWatchSupersededByCommit(switchId: number, target: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM switch_log watched JOIN switch_log later ON later.id > watched.id
+      WHERE watched.id = ? AND later.provider = 'openai-codex' AND later.from_account = ? AND later.outcome = 'ok'
+        AND later.published_at IS NOT NULL AND later.committed_at IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM lifecycle
+          WHERE (began_at > watched.committed_at AND began_at <= later.committed_at)
+            OR (closed_at > watched.committed_at AND closed_at <= later.committed_at))
+      LIMIT 1`).get(switchId, target) !== undefined;
+  }
+
+  /**
    * The terminal row a watch wrote for one committed switch attempt.  The
    * attempt is unique and is stored on both the committing and watch rows, so
    * it remains a stable association after the watch row has been consumed.

@@ -10,8 +10,9 @@ import { describe, it, type TestContext } from 'node:test';
 
 import { addCodexAccount, CodexAddError, productionCodexAddDeps, type CodexAddDeps } from '../src/codex-add';
 import { runCodexAddCommand } from '../src/commands/codex-add';
-import { CodexAuthLockCompromised, withCodexAuthLock } from '../src/cc-locks';
+import { CodexAuthLockCompromised, ProperLockfileCompromised, withCodexAuthLock } from '../src/cc-locks';
 import { codexFingerprint, parseCodexAuth } from '../src/codex-auth';
+import { CODEX_REFRESH_DEADLINE_MS, withCodexConsumeThenSwitchLocks } from '../src/codex-consume';
 import { LinuxEncryptedFileBackend } from '../src/credential-backends';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
@@ -56,6 +57,7 @@ function fixture(doc = document()) {
     readAuth: async () => ({ status: 'ok', doc }),
     installCleanup: (handler) => { cleanup = handler; return () => { cleanup = undefined; }; },
     withDb: (_store, fn) => fn((store as unknown as { db: DatabaseSync }).db),
+    withSwitchLock: async (fn) => fn(() => undefined),
     withAuthLock: async (_options, fn) => fn({ assertNotCompromised: () => undefined }),
   };
   return { store, keychain, calls, deps, fireCleanup: () => cleanup?.(), setHash: (fn: () => string) => { deps.hashFile = fn; }, hashCalls: () => hashCalls };
@@ -243,6 +245,57 @@ describe('codex add', () => {
     }
   });
 
+  it('a codex add --replace waits for the switch lock a freshen holds', async (t) => {
+    const home = mkdtempSync(join(tmpdir(), 'qlb-codex-add-switch-lock-'));
+    const nativeAuthPath = join(home, 'native-auth.json');
+    const store = openStore(join(home, 'qlb.db'));
+    const keychain = new MockKeychain();
+    const slotId = 'fixture-user:fixture-account';
+    const depsFor = (doc: ReturnType<typeof document>): CodexAddDeps => {
+      const deps = productionCodexAddDeps(store, keychain, { QLB_TEST_MODE: '1', HOME: home, QLB_HOME: join(home, 'qlb') });
+      deps.login = async (options) => {
+        writeFileSync(join(options.cwd, 'auth.json'), JSON.stringify(doc), { mode: 0o600 });
+        return 0;
+      };
+      deps.installCleanup = () => () => undefined;
+      return deps;
+    };
+    let release!: () => void;
+    const posting = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      writeFileSync(nativeAuthPath, '{}', { mode: 0o600 });
+      await addCodexAccount({ home, nativeAuthPath }, depsFor(document('switch-lock-original')));
+      let entered!: () => void;
+      const holding = new Promise<void>((resolve) => { entered = resolve; });
+      const freshen = withCodexConsumeThenSwitchLocks(store.dbPath, slotId, async () => { entered(); await posting; });
+      await holding;
+      const realNow = performance.now.bind(performance);
+      let elapsed = 0;
+      t.mock.method(performance, 'now', () => realNow() + elapsed);
+      const replaceDeps = depsFor(document('switch-lock-replacement'));
+      const productionSwitchLock = replaceDeps.withSwitchLock;
+      let waiting!: () => void;
+      const waitingForSwitchLock = new Promise<void>((resolve) => { waiting = resolve; });
+      replaceDeps.withSwitchLock = (fn) => { const wait = productionSwitchLock(fn); waiting(); return wait; };
+      const replacing = addCodexAccount({ home, nativeAuthPath, replace: slotId }, replaceDeps);
+      await waitingForSwitchLock;
+      elapsed = CODEX_REFRESH_DEADLINE_MS + 5_000;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      assert.deepEqual(rows(store).relogins, [], 'no identity-replaced row while the freshen holds the switch lock');
+      assert.equal(rows(store).slot?.fingerprint, codexFingerprint(document('switch-lock-original')));
+      release();
+      await freshen;
+      const result = await replacing;
+      assert.equal(result.added, false);
+      assert.deepEqual(rows(store).relogins, [{ kind: 'identity-replaced' }]);
+      assert.equal(rows(store).slot?.fingerprint, codexFingerprint(document('switch-lock-replacement')));
+    } finally {
+      release();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('checks native auth twice before persisting, so a change between checks leaves nothing committed', async () => {
     const f = fixture();
     let count = 0;
@@ -394,6 +447,27 @@ describe('codex add', () => {
       assert.notEqual(
         codexFingerprint(JSON.parse(f.keychain.getSync(`${service}:prev`, QLB_KEYCHAIN_ACCOUNT))),
         codexFingerprint(replacement),
+      );
+    } finally { f.store.close(); }
+  });
+
+  it('a lost switch lock that cannot safely restore the predecessor asks for a retry', async () => {
+    const f = fixture(document('lost-switch-original'));
+    try {
+      await addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth' }, f.deps);
+      const service = qlbKeychainService('openai-codex', 'fixture-user:fixture-account');
+      let assertions = 0;
+      f.deps.withSwitchLock = async (fn) => fn(() => {
+        assertions += 1;
+        if (assertions < 4) return;
+        f.keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(document('lost-switch-newer')));
+        throw new ProperLockfileCompromised('/fixture-switch-lock');
+      });
+      f.deps.readAuth = async () => ({ status: 'ok', doc: document('lost-switch-replacement') });
+
+      await assert.rejects(
+        addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth', replace: 'fixture-user:fixture-account' }, f.deps),
+        (error: unknown) => error instanceof CodexAddError && error.exitCode === 3 && /safely preserve predecessor/.test(error.message),
       );
     } finally { f.store.close(); }
   });
