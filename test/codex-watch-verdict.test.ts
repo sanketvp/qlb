@@ -20,6 +20,7 @@ import {
   type CodexSwitchDeps,
   type CodexWatch,
 } from '../src/codex-switch';
+import { closeLifecycle } from '../src/lifecycle';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { openStore, type Store } from '../src/store';
 
@@ -344,7 +345,8 @@ describe('Codex watch verdicts (U5): one verdict per watch ending', () => {
     try {
       const watch = await committedWatch(h);
       h.store.recordSwitch({ ts: watch.publishedAt + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-        outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: watch.publishedAt + 1 });
+        outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: watch.publishedAt + 1,
+        committedAt: watch.publishedAt + 1 });
       await due(h, watch.until - 1_000);
       assert.equal(watchCount(h), 0);
       assert.equal(verdictOf(h, watch.switchId), 'superseded');
@@ -633,39 +635,45 @@ describe('Codex watch verdicts (CX19): an overdue watch a later switch supersede
   }
 });
 
+const committedAtOf = (h: Harness, switchId: number): number =>
+  (h.db.prepare('SELECT committed_at FROM switch_log WHERE id = ?').get(switchId) as { committed_at: number }).committed_at;
+
+function laterRow(h: Harness, fromAccount: string, at: number, outcome = 'ok'): number {
+  return h.store.recordSwitch({ ts: at, provider: 'openai-codex', fromAccount, toAccount: 'a:account', trigger: 'manual', outcome,
+    stepsJson: JSON.stringify({ attempt: `fixture-${at}`, via: outcome === 'ok' ? 'switch' : 'journal' }), publishedAt: at, committedAt: at });
+}
+
+/** Later Codex rows that publish but do not switch away from the watched target in its lifecycle. */
+const notSupersedingRows: ReadonlyArray<readonly [string, (h: Harness, watch: CodexWatch) => Promise<void>]> = [
+  ['a later attempt recovery records failed/target-changed with published_at while B stays live', async (h, watch) => {
+    const stopped = await switchCodex(h.deps({ attempt: 'later-attempt', hooks: { beforeRename: () => { throw new Error('stopped before rename'); } } }),
+      { target: 'a:account', trigger: 'manual' }).then(() => null, (error: unknown) => error);
+    assert.ok(stopped instanceof Error && stopped.message === 'stopped before rename', String(stopped));
+    h.slots.writeSlot('a:account', login('a', 'verdict-a-moved'));
+    codexWrites(h, h.b);
+    await reconcileCodexRecovery(h.deps({ attempt: 'recovery-attempt' }));
+    const row = h.db.prepare('SELECT from_account, outcome, detail, published_at FROM switch_log WHERE id > ? ORDER BY id DESC LIMIT 1')
+      .get(watch.switchId) as { from_account: string; outcome: string; detail: string | null; published_at: number | null };
+    assert.deepEqual({ from: row.from_account, outcome: row.outcome, detail: row.detail, published: row.published_at !== null },
+      { from: 'b:account', outcome: 'failed', detail: 'target-changed', published: true });
+    assert.equal(readFileSync(h.authPath, 'utf8'), JSON.stringify(h.b));
+  }],
+  ['an ok publication away from a different slot', async (h, watch) => {
+    laterRow(h, 'c:account', committedAtOf(h, watch.switchId) + 10);
+  }],
+  ['an ok publication away from its target in a later lifecycle', async (h, watch) => {
+    const committedAt = committedAtOf(h, watch.switchId);
+    h.db.prepare("INSERT INTO lifecycle (state, began_at, closed_at) VALUES ('closed', ?, ?)").run(NOW - 100, committedAt + 3);
+    h.db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)").run(committedAt + 5);
+    laterRow(h, 'b:account', committedAt + 10);
+  }],
+  ['another attempt\'s reverted-by-codex row away from its target', async (h, watch) => {
+    laterRow(h, 'b:account', committedAtOf(h, watch.switchId) + 10, 'reverted-by-codex');
+  }],
+];
+
 describe('Codex watch verdicts (CX19): an overdue watch with no later ok switch away from its target in its lifecycle', () => {
-  const committedAtOf = (h: Harness, switchId: number): number =>
-    (h.db.prepare('SELECT committed_at FROM switch_log WHERE id = ?').get(switchId) as { committed_at: number }).committed_at;
-  const okPublication = (h: Harness, fromAccount: string, at: number): number => h.store.recordSwitch({ ts: at, provider: 'openai-codex',
-    fromAccount, toAccount: 'a:account', trigger: 'manual', outcome: 'ok', stepsJson: JSON.stringify({ attempt: `fixture-${at}`, via: 'switch' }),
-    publishedAt: at, committedAt: at });
-
-  const fixtures: ReadonlyArray<readonly [string, (h: Harness, watch: CodexWatch) => Promise<void>]> = [
-    ['a later attempt recovery records failed/target-changed with published_at while B stays live', async (h, watch) => {
-      const stopped = await switchCodex(h.deps({ attempt: 'later-attempt', hooks: { beforeRename: () => { throw new Error('stopped before rename'); } } }),
-        { target: 'a:account', trigger: 'manual' }).then(() => null, (error: unknown) => error);
-      assert.ok(stopped instanceof Error && stopped.message === 'stopped before rename', String(stopped));
-      h.slots.writeSlot('a:account', login('a', 'verdict-a-moved'));
-      codexWrites(h, h.b);
-      await reconcileCodexRecovery(h.deps({ attempt: 'recovery-attempt' }));
-      const row = h.db.prepare('SELECT from_account, outcome, detail, published_at FROM switch_log WHERE id > ? ORDER BY id DESC LIMIT 1')
-        .get(watch.switchId) as { from_account: string; outcome: string; detail: string | null; published_at: number | null };
-      assert.deepEqual({ from: row.from_account, outcome: row.outcome, detail: row.detail, published: row.published_at !== null },
-        { from: 'b:account', outcome: 'failed', detail: 'target-changed', published: true });
-      assert.equal(readFileSync(h.authPath, 'utf8'), JSON.stringify(h.b));
-    }],
-    ['an ok publication away from a different slot', async (h, watch) => {
-      okPublication(h, 'c:account', committedAtOf(h, watch.switchId) + 10);
-    }],
-    ['an ok publication away from its target in a later lifecycle', async (h, watch) => {
-      const committedAt = committedAtOf(h, watch.switchId);
-      h.db.prepare("INSERT INTO lifecycle (state, began_at, closed_at) VALUES ('closed', ?, ?)").run(NOW - 100, committedAt + 3);
-      h.db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)").run(committedAt + 5);
-      okPublication(h, 'b:account', committedAt + 10);
-    }],
-  ];
-
-  for (const [fixture, apply] of fixtures) {
+  for (const [fixture, apply] of notSupersedingRows.slice(0, 3)) {
     for (const [path, runOverdue] of unobservedOverduePaths) {
       it(`${fixture}: ends inconclusive and latches ${path}`, async () => {
         const h = harness();
@@ -681,5 +689,106 @@ describe('Codex watch verdicts (CX19): an overdue watch with no later ok switch 
         } finally { close(h); }
       });
     }
+  }
+});
+
+describe('Codex watch verdicts (SAN-340): an observing tick ends superseded only for a later ok switch away from its target in its lifecycle', () => {
+  for (const [fixture, apply] of notSupersedingRows) {
+    it(`${fixture}, target still live: the tick at until observes and confirms`, async () => {
+      const h = harness();
+      try {
+        const watch = await committedWatch(h);
+        await apply(h, watch);
+        openStageOne(h);
+        await due(h, watch.until);
+        assert.equal(verdictOf(h, watch.switchId), 'confirmed');
+        assert.deepEqual(latchSets(h).filter((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), []);
+      } finally { close(h); }
+    });
+  }
+
+  for (const [fixture, apply] of notSupersedingRows.slice(1)) {
+    it(`${fixture}, then Codex writes back its own login: reverted, and the latch is set`, async () => {
+      const h = harness();
+      try {
+        const watch = await committedWatch(h, 'auto', async () => [holderOfA]);
+        await apply(h, watch);
+        codexWrites(h, login('a', 'a-prime'));
+        await due(h, watch.until - 1_000, { list: async () => [holderOfA] });
+        assert.equal(verdictOf(h, watch.switchId), 'reverted');
+        assert.equal(latchSets(h).length, 1, JSON.stringify(latchSets(h)));
+      } finally { close(h); }
+    });
+  }
+
+  it('a real later B→A commit: the observing tick ends superseded and the latch stays clear', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      const later = await switchCodex(h.deps({ sleep: async () => { throw new Error('skip foreground checks'); } }), { target: 'a:account', trigger: 'manual' });
+      assert.equal(later.outcome, 'ok', JSON.stringify(later));
+      openStageOne(h);
+      await due(h, watch.until - 1_000);
+      assert.equal(verdictOf(h, watch.switchId), 'superseded');
+      assert.deepEqual(latchSets(h), []);
+    } finally { close(h); }
+  });
+});
+
+describe('Codex watch supersession (SAN-340): a lifecycle close in the same millisecond as the later commit', () => {
+  /**
+   * A→B commits inside an open lifecycle; B→A commits on a fixed clock at T; the lifecycle
+   * closes at T + `closeAfter` after that commit, or at T before it when `closeAfter` is null.
+   */
+  async function replay(h: Harness, closeAfter: number | null): Promise<CodexWatch> {
+    const lifecycleId = Number(h.db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('retired', ?)").run(NOW - 100).lastInsertRowid);
+    const watch = await committedWatch(h);
+    const at = committedAtOf(h, watch.switchId) + 1_000;
+    const closeAt = (when: number): void => assert.equal(closeLifecycle(h.store, lifecycleId, 'fixture close', when).ok, true);
+    if (closeAfter === null) closeAt(at);
+    const later = await switchCodex(h.deps({ now: () => at, sleep: async () => { throw new Error('skip foreground checks'); } }),
+      { target: 'a:account', trigger: 'manual' });
+    assert.equal(later.outcome, 'ok', JSON.stringify(later));
+    assert.deepEqual(h.db.prepare("SELECT committed_at FROM switch_log WHERE from_account = 'b:account' AND outcome = 'ok'").all()
+      .map((row) => (row as { committed_at: number }).committed_at), [at]);
+    if (closeAfter !== null) closeAt(at + closeAfter);
+    openStageOne(h);
+    return watch;
+  }
+
+  for (const closeAfter of [0, 1]) {
+    for (const [path, runOverdue] of unobservedOverduePaths) {
+      it(`a close ${closeAfter} ms after the later commit, overdue ${path}: superseded, no latch`, async () => {
+        const h = harness();
+        try {
+          const watch = await replay(h, closeAfter);
+          await runOverdue(h, watch);
+          assert.equal(verdictOf(h, watch.switchId), 'superseded');
+          assert.deepEqual(latchSets(h), []);
+        } finally { close(h); }
+      });
+    }
+
+    it(`a close ${closeAfter} ms after the later commit, observing tick: superseded, no latch`, async () => {
+      const h = harness();
+      try {
+        const watch = await replay(h, closeAfter);
+        await due(h, watch.until - 1_000);
+        assert.equal(verdictOf(h, watch.switchId), 'superseded');
+        assert.deepEqual(latchSets(h), []);
+      } finally { close(h); }
+    });
+  }
+
+  for (const [path, runOverdue] of unobservedOverduePaths) {
+    it(`a close in the same ms but before the later commit, overdue ${path}: inconclusive, latched`, async () => {
+      const h = harness();
+      try {
+        const watch = await replay(h, null);
+        await runOverdue(h, watch);
+        assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+        assert.equal(latchSets(h).length, 1, JSON.stringify(latchSets(h)));
+      } finally { close(h); }
+    });
   }
 });
