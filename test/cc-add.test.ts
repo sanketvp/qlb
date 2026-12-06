@@ -13,6 +13,7 @@ import { readClaudeLiveStateAtomically, runClaudeAddCommand } from '../src/comma
 import { MockKeychain } from '../src/keychain';
 import { beginCutover, transition } from '../src/lifecycle';
 import { openStore } from '../src/store';
+import { listStashes } from '../src/unclaimed-index';
 import type { CommandContext } from '../src/registry';
 import { credential } from '../test-support/claude-fixtures';
 
@@ -348,4 +349,67 @@ describe('qlb claude add (K11 / AC32)', () => {
       readLive: async () => { throw new Error('must not read'); }, add: async () => { throw new Error('must not add'); },
     }), 2);
   });
+});
+
+describe('qlb claude add --replace after qlb auto switched accounts (SAN-343)', () => {
+  const STASH = '2026-12-06T00-40-00Z';
+  const RESTORE = `qlb claude restore-unclaimed ${STASH} account-x`;
+  const DOCTOR = /if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command/;
+
+  async function race(options: { stashFor?: string; xDead?: boolean } = {}) {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-cc-add-race-'));
+    const dbPath = join(root, 'qlb.db');
+    const store = openStore(dbPath);
+    beginCutover(store);
+    store.close();
+    const { slots, repository } = fixture();
+    await slots.createSlot({ accountId: 'account-x', credential: credential('x-expiring'), source: 'cswap-import' });
+    await slots.createSlot({ accountId: 'account-y', credential: credential('y'), source: 'cswap-import' });
+    if (options.xDead ?? true) {
+      const struckFp = (await slots.readSlot('account-x')).fingerprint;
+      assert.equal(await slots.strikeDead('account-x', { reason: 'invalid_grant', struckFp, ts: 1_000 }), 'struck');
+    }
+    // The switch away from X's fresh login stashed it, tagged with X.
+    await slots.stashUnclaimed(STASH, credential('x-fresh'), undefined, options.stashFor ?? 'account-x');
+    const stashDir = (slots as unknown as { options: { stashDir: string } }).options.stashDir;
+    const transitions = repository.transitions.length;
+    const output: string[] = [];
+    const code = await runClaudeAddCommand(['--replace', 'account-x'], context(dbPath, output), {
+      readLive: async () => ({ credential: credential('y'), config: config('account-y') }),
+      add: async (input) => addClaudeLogin({ ...input, slots }),
+    });
+    return { code, output, slots, repository, stashDir, transitions };
+  }
+
+  it('refuses, writes nothing, and names the restore command for the stash that holds the new login', async () => {
+    const { code, output, slots, repository, stashDir, transitions } = await race();
+
+    assert.equal(code, 3);
+    assert.equal(output[0], 'ERR:qlb claude add: refused: replace target belongs to a different identity');
+    assert.ok(output.some((line) => line.includes(RESTORE)), output.join('\n'));
+    assert.ok(output.some((line) => /qlb auto switched accounts after you signed in; your new login was saved/.test(line)), output.join('\n'));
+    assert.equal(repository.transitions.length, transitions);
+    assert.equal((await slots.readSlot('account-x', { fresh: true })).credential, credential('x-expiring'));
+    assert.equal((await slots.readSlot('account-y', { fresh: true })).credential, credential('y'));
+    assert.equal(slots.getSlot('account-x')?.dead, true);
+    assert.deepEqual((await listStashes(stashDir, 'anthropic')).map((entry) => entry.stashId), [STASH]);
+
+    await slots.restoreUnclaimed(STASH, 'account-x');
+    assert.equal((await slots.readSlot('account-x', { fresh: true })).credential, credential('x-fresh'));
+  });
+
+  for (const [name, options] of [
+    ['a stash tagged for another account', { stashFor: 'account-z' }],
+    ['a stash restore-unclaimed would refuse because the slot is not dead', { xDead: false }],
+  ] as const) {
+    it(`names no restore command for ${name}, and points at qlb doctor`, async () => {
+      const { code, output, stashDir } = await race(options);
+
+      assert.equal(code, 3);
+      assert.match(output[0]!, /different identity/);
+      assert.ok(!output.some((line) => line.includes('restore-unclaimed ' + STASH)), output.join('\n'));
+      assert.ok(output.some((line) => DOCTOR.test(line)), output.join('\n'));
+      assert.equal((await listStashes(stashDir, 'anthropic')).length, 1);
+    });
+  }
 });
