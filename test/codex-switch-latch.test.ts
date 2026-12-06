@@ -14,6 +14,7 @@ import { importActiveCodexSlot } from '../src/codex-slots';
 import { CODEX_SWITCH_COMMAND_ENABLED, runDueCodexWatches, switchCodex, type CodexSwitchDeps, type CodexSwitchResult, type CodexWatch } from '../src/codex-switch';
 import { codexSwitchJournalPath, readCodexSwitchJournal, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { codexSwitchBinding } from '../src/codex-switch-binding';
+import { closeLifecycle } from '../src/lifecycle';
 import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
 import { readBuildStamp } from '../src/codex-stop';
 import { defaultConfig } from '../src/config';
@@ -589,6 +590,33 @@ describe('Codex switch latch check (U7)', () => {
       assert.equal(switchRows(h), 0);
       assert.equal(readCodexSwitchJournal({ journalDir: join(h.root, 'journal') }).state, 'absent');
       assert.equal(live(h), before);
+    } finally { close(h); }
+  });
+
+  it('a manual switch admitted while retired refuses at the journal write once lifecycle close lands', async () => {
+    const h = harness();
+    try {
+      h.db.prepare("UPDATE lifecycle SET state = 'retired', retired_at = ?").run(NOW - 100);
+      const lifecycleId = (h.db.prepare('SELECT id FROM lifecycle').get() as { id: number }).id;
+      const production = await codexSwitchBinding(context().ctx, { enabled: true }).switchDeps(h.store);
+      const before = live(h);
+      let closed = false;
+      let renamed = false;
+      const result = await switchCodex(h.deps({
+        admitted: production.admitted,
+        hooks: {
+          beforeJournal: () => { closed = closeLifecycle(h.store, lifecycleId, 'fixture close', NOW + 5).ok; },
+          beforeRename: () => { renamed = true; },
+        },
+      }), { target: 'b:account', trigger: 'manual' });
+      assert.ok(closed);
+      assert.equal(result.outcome, 'refused', JSON.stringify(result));
+      assert.equal(result.reason, 'phase-pre-cutover');
+      assert.equal(renamed, false);
+      assert.equal(switchRows(h), 0);
+      assert.equal(readCodexSwitchJournal({ journalDir: join(h.root, 'journal') }).state, 'absent');
+      assert.equal(live(h), before);
+      assert.equal(h.store.getCodexActiveLogin(), 'a:account');
     } finally { close(h); }
   });
 

@@ -1422,6 +1422,41 @@ export type CodexWatchTickResult =
   | { state: 'unresolved'; reason: string }
   | { state: 'inconclusive' };
 
+/**
+ * The generation guard (§3) with this watch's own fence resolution told apart: the row
+ * commitFenceResolution writes for this switch carries its attempt and via 'fence'
+ * (attempts are unique per switch). Latest row wins; an unparseable row supersedes.
+ */
+function codexWatchSettledByRows(store: CodexSwitchDeps['store'], watch: CodexWatch): CodexWatchTickResult | undefined {
+  const latest = store.codexPublishingRowsAfter(watch.switchId).at(-1);
+  if (!latest) return undefined;
+  let steps: { attempt?: unknown; via?: unknown } | null = {};
+  try { steps = latest.stepsJson ? JSON.parse(latest.stepsJson) as typeof steps : {}; } catch { /* not a fence resolution */ }
+  // Valid JSON that is not an object is no fence resolution either.
+  if (typeof steps !== 'object' || steps === null || steps.via !== 'fence' || steps.attempt !== watch.attempt) {
+    return { state: 'stopped', reason: 'superseded' };
+  }
+  if (latest.outcome === 'reverted-by-codex') return { state: 'reverted' };
+  // An ok resolution before until leaves the watch open: keep observing the live file.
+  if (latest.outcome === 'ok') return store.hasCodexWatch(watch.switchId) ? undefined : { state: 'quiet' };
+  return { state: 'stopped', reason: latest.detail ?? latest.outcome };
+}
+
+/**
+ * Ends, under the switch lock, an overdue watch its tick could not observe: the
+ * publication rows' ending when they settle it (a later switch supersedes it), else inconclusive.
+ */
+function endUnobservedOverdueWatch(deps: CodexSwitchDeps, watch: CodexWatch, assertSwitchHeld: () => void, error: unknown): CodexWatchTickResult {
+  const tick = codexWatchSettledByRows(deps.store, watch) ?? { state: 'inconclusive' };
+  const verdict = codexWatchVerdict(tick, true);
+  assertSwitchHeld();
+  if (verdict !== null) {
+    deps.store.endCodexWatch({ switchId: watch.switchId, verdict, now: deps.now(),
+      ...(tick.state === 'inconclusive' ? { detail: { error: error instanceof Error ? error.message : String(error) } } : {}) });
+  }
+  return tick;
+}
+
 /** One locked, phase-safe observation of a committed switch's live Codex file. */
 export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): Promise<CodexWatchTickResult> {
   const startedAtOrAfterUntil = deps.now() >= watch.until;
@@ -1432,31 +1467,12 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
   const slots = deps.slots;
   const keychain = deps.keychain;
   const list = deps.list;
-  /**
-   * The generation guard (§3) with this watch's own fence resolution told apart: the row
-   * commitFenceResolution writes for this switch carries its attempt and via 'fence'
-   * (attempts are unique per switch). Latest row wins; an unparseable row supersedes.
-   */
-  const settledByRows = (): CodexWatchTickResult | undefined => {
-    const latest = deps.store.codexPublishingRowsAfter(watch.switchId).at(-1);
-    if (!latest) return undefined;
-    let steps: { attempt?: unknown; via?: unknown } | null = {};
-    try { steps = latest.stepsJson ? JSON.parse(latest.stepsJson) as typeof steps : {}; } catch { /* not a fence resolution */ }
-    // Valid JSON that is not an object is no fence resolution either.
-    if (typeof steps !== 'object' || steps === null || steps.via !== 'fence' || steps.attempt !== watch.attempt) {
-      return { state: 'stopped', reason: 'superseded' };
-    }
-    if (latest.outcome === 'reverted-by-codex') return { state: 'reverted' };
-    // An ok resolution before until leaves the watch open: keep observing the live file.
-    if (latest.outcome === 'ok') return deps.store.hasCodexWatch(watch.switchId) ? undefined : { state: 'quiet' };
-    return { state: 'stopped', reason: latest.detail ?? latest.outcome };
-  };
   const observe = async (assertHeld: () => void): Promise<CodexWatchTickResult> => {
     await deps.hooks?.afterWatchLock?.();
     // X10b: an overdue watch ends on this tick. It still makes one final live
     // observation under the lock, so a write-back after until records reverted.
     const overdue = deps.now() >= watch.until + CODEX_WATCH_OVERDUE_MS;
-    const before = settledByRows();
+    const before = codexWatchSettledByRows(deps.store, watch);
     if (before) return before;
     // The locked form: this tick already holds switch → auth (no re-entry).
     const recovery = await reconcileCodexRecoveryLocked(deps, assertHeld);
@@ -1468,7 +1484,7 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
     }
     // A fence this recovery resolved already wrote its effect row: report it, never attribute again.
     // A later switch's orphaned journal it committed supersedes the watch.
-    const after = settledByRows();
+    const after = codexWatchSettledByRows(deps.store, watch);
     if (after) return after;
     // A caller that loaded the same watch already consumed it (its stop row is unpublished, so the rows miss it).
     if (!deps.store.hasCodexWatch(watch.switchId)) return { state: 'stopped', reason: 'superseded' };
@@ -1552,8 +1568,8 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
     // Missing and wiped returned above; failed/ok are post/recovery effects only.
     throw new Error(`Codex watch cannot apply the ${effect.outcome} effect`);
   };
-  const end = (verdict: CodexWatchVerdict, detail?: { error: string }): void =>
-    deps.store.endCodexWatch({ switchId: watch.switchId, verdict, now: deps.now(), ...(detail ? { detail } : {}) });
+  const end = (verdict: CodexWatchVerdict): void =>
+    deps.store.endCodexWatch({ switchId: watch.switchId, verdict, now: deps.now() });
   return withCodexSwitchLock(dbPath, async (switchLock): Promise<CodexWatchTickResult> => {
     if (!admitted.ok) {
       switchLock.assertNotCompromised(); end('not-admitted');
@@ -1569,8 +1585,7 @@ export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): 
       });
     } catch (error) {
       if (!(error instanceof ClaudeCodeLockTimeout) || deps.now() < watch.until + CODEX_WATCH_OVERDUE_MS) throw error;
-      switchLock.assertNotCompromised(); end('inconclusive', { error: error.message });
-      return { state: 'inconclusive' };
+      return endUnobservedOverdueWatch(deps, watch, () => switchLock.assertNotCompromised(), error);
     }
   });
 }
@@ -1678,9 +1693,7 @@ async function runDueCodexWatchTicks(deps: CodexSwitchDeps, now: number): Promis
     catch (error) {
       if (error instanceof ClaudeCodeLockTimeout || !deps.dbPath || deps.now() < watch.until + CODEX_WATCH_OVERDUE_MS) throw error;
       await withCodexSwitchLock(deps.dbPath, (held) => {
-        held.assertNotCompromised();
-        deps.store.endCodexWatch({ switchId: watch.switchId, verdict: 'inconclusive', now: deps.now(),
-          detail: { error: error instanceof Error ? error.message : String(error) } });
+        endUnobservedOverdueWatch(deps, watch, () => held.assertNotCompromised(), error);
       });
       continue;
     }
@@ -1750,7 +1763,7 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
   let recordedFrom = deps.store.getCodexActiveLogin();
   const admitted = await deps.admitted?.(input.trigger) ?? { ok: true };
   if (!admitted.ok) return switchResult(recordedFrom, admitted.reason ?? admitted.code ?? 'not-admitted');
-  // Read once, so no later check opens another connection under the switch lock.
+  // Read once; under the switch lock only lifecycle admission is read again, at the journal write.
   const lifecycleId = deps.lifecycleId?.() ?? null;
   // Before recovery, preflight and the pre-switch refresh: a latched qlb starts none of them (KTD16). The doctor gate
   // runs only after this first check, so it never records a stop beside one that already latched qlb.
@@ -1836,6 +1849,8 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
           return withCodexSwitchJournalOwner(options, async (held) => {
             assertHeld(); held.assertHeld();
             await deps.hooks?.beforeJournal?.();
+            const stillAdmitted = await deps.admitted?.(input.trigger) ?? { ok: true };
+            if (!stillAdmitted.ok) return { result: switchResult(deps.store.getCodexActiveLogin(), stillAdmitted.reason ?? stillAdmitted.code ?? 'not-admitted') };
             const refusedAtJournal = stopRulesRefusal(deps, input, deps.store.getCodexActiveLogin(), lifecycleId);
             if (refusedAtJournal) return { result: refusedAtJournal };
             const publishedAt = deps.now();

@@ -4485,7 +4485,7 @@ describe('Codex watch tick — C6-21', () => {
     try {
       const seen: Array<string | undefined> = [];
       assert.equal((await h.runWith({ admitted: (trigger?: string) => { seen.push(trigger); return { ok: true }; } })).outcome, 'ok');
-      assert.deepEqual(seen, ['manual', 'manual', 'manual', 'manual']);
+      assert.deepEqual(seen, ['manual', 'manual', 'manual', 'manual', 'manual']);
     } finally { close(h); }
   });
 
@@ -4530,7 +4530,7 @@ describe('Codex watch tick — C6-21', () => {
         });
         assert.equal(result.outcome, 'ok');
         assert.deepEqual(waits, [1_000, 4_000, 25_000]);
-        assert.deepEqual(admissions, ['manual', 'manual', 'manual', 'manual'], 'initial admission plus all three ticks');
+        assert.deepEqual(admissions, ['manual', 'manual', 'manual', 'manual', 'manual'], 'initial admission, the journal-time re-read and all three ticks');
         assert.deepEqual(result.watch, { state: 'pending', until: 1_700_000_300_000 });
       } finally { close(h); }
     });
@@ -4590,7 +4590,7 @@ describe('Codex watch tick — C6-21', () => {
           let checks = 0;
           const result = await h.runWith({
             now: () => clock,
-            admitted: () => ({ ok: terminal !== 'not-admitted' || ++checks === 1, reason: 'not-admitted' }),
+            admitted: () => ({ ok: terminal !== 'not-admitted' || ++checks <= 2, reason: 'not-admitted' }),
             sleep: async (ms) => {
               clock += ms;
               if (terminal === 'superseded' && clock === 1_700_000_001_000) {
@@ -4794,7 +4794,7 @@ describe('Codex watch tick — C6-21', () => {
           },
         });
         assert.equal(result.outcome, 'ok');
-        assert.deepEqual(admissions, ['manual', 'manual', 'manual', 'manual']);
+        assert.deepEqual(admissions, ['manual', 'manual', 'manual', 'manual', 'manual']);
       } finally { close(h); }
     });
 

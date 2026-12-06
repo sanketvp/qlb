@@ -570,3 +570,57 @@ describe('Codex watch verdicts (CX19): written under the switch lock', () => {
     } finally { close(h); }
   });
 });
+
+describe('Codex watch verdicts (CX19): an overdue watch a later switch superseded', () => {
+  async function supersededPair(h: Harness): Promise<CodexWatch> {
+    const watch = await committedWatch(h);
+    const later = await switchCodex(h.deps({ sleep: async () => { throw new Error('skip foreground checks'); } }), { target: 'a:account', trigger: 'manual' });
+    assert.equal(later.outcome, 'ok', JSON.stringify(later));
+    h.store.appendCodexStageEvent({ kind: 'stage-start', now: NOW, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 1,
+      detail: { allow: [] } });
+    return watch;
+  }
+
+  const latchSets = (h: Harness) => h.store.readCodexStageLog().events.filter((event) => event.kind === 'latch-set');
+
+  it('ends superseded, not inconclusive, while another process holds the auth lock', async () => {
+    const h = harness();
+    try {
+      const watch = await supersededPair(h);
+      let release!: () => void;
+      const releasing = new Promise<void>((resolve) => { release = resolve; });
+      let entered!: () => void;
+      const holding = new Promise<void>((resolve) => { entered = resolve; });
+      const holder = withCodexAuthLock({ home: h.root, retryMinMs: 1, retryJitterMs: 0 }, async () => { entered(); await releasing; });
+      await holding;
+      let failure: unknown = null;
+      try {
+        await due(h, watch.until + CODEX_WATCH_OVERDUE_MS);
+      } catch (error) {
+        failure = error;
+      } finally {
+        release();
+        await holder;
+      }
+      assert.ok(failure === null || failure instanceof ClaudeCodeLockTimeout, String(failure));
+      assert.equal(verdictOf(h, watch.switchId), 'superseded');
+      assert.deepEqual(latchSets(h), []);
+    } finally { close(h); }
+  });
+
+  it('ends superseded, not inconclusive, when its tick threw', async () => {
+    const h = harness();
+    try {
+      const watch = await supersededPair(h);
+      let failure: unknown = null;
+      try {
+        await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, { hooks: { afterWatchLock: () => { throw new Error('slot read failed'); } } });
+      } catch (error) {
+        failure = error;
+      }
+      assert.ok(failure === null || (failure instanceof Error && failure.message === 'slot read failed'), String(failure));
+      assert.equal(verdictOf(h, watch.switchId), 'superseded');
+      assert.deepEqual(latchSets(h), []);
+    } finally { close(h); }
+  });
+});
