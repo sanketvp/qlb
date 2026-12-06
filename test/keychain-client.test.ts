@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, mock } from 'node:test';
 
+import { waitForOwnPid } from '../test-support/own-pid';
 import { portableLockf } from '../test-support/portable-lockf';
 
 import {
@@ -97,8 +98,9 @@ function waitForFree(s: ReturnType<typeof state>, service: string, timeoutMs = 2
 }
 
 function killOwn(path: string): void {
-  if (existsSync(path)) {
-    try { process.kill(Number(readFileSync(path, 'utf8')), 'SIGKILL'); } catch { /* process already exited */ }
+  const pid = waitForOwnPid(path);
+  if (pid !== undefined) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* process already exited */ }
   }
 }
 
@@ -466,7 +468,9 @@ sleep 20`);
     writeFileSync(caller, `const m=require(process.argv[2]);try{m.runKeychainClientSync(m.keychainRequestFromArgv('security',process.argv[3],['add-generic-password','-s','svc-foreign','-X','6869'],{timeoutMs:5000,lockfPath:process.argv[4]}))}catch(e){process.stdout.write(String(e.code||'')+':'+String(e.writeOutcome||''))}`);
     const child = spawn(process.execPath, [caller, leaf, runner, s.lockfPath], { env: { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: s.home, HOME: s.home } });
     waitFor(join(s.dir, 'outer'));
-    process.kill(Number(readFileSync(join(s.dir, 'outer'), 'utf8')), 'SIGKILL');
+    const outer = waitForOwnPid(join(s.dir, 'outer'));
+    assert.ok(outer !== undefined, 'the fake recorded its outer wrapper pid');
+    process.kill(outer, 'SIGKILL');
     assert.equal(withState(s, () => isKeychainServiceBusy('svc-foreign', { lockfPath: s.lockfPath })), true);
     const output = await new Promise<string>((resolve) => { let out = ''; child.stdout.on('data', (chunk) => { out += chunk; }); child.once('close', () => resolve(out)); });
     assert.equal(output, 'EQLBKEYCHAINWRAPPERSIGNALLED:unknown');

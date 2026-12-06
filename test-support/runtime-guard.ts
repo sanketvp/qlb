@@ -1,3 +1,4 @@
+import * as childProcess from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, isAbsolute, join, relative, sep } from 'node:path';
@@ -51,6 +52,47 @@ function pinHome(root: string): void {
   process.env.HOME = osHome;
   process.env.USERPROFILE = osHome;
 }
+
+// Captured now: a test may mock spawnSync before it signals a group.
+const spawnSync = childProcess.spawnSync;
+let ownGroup: number | undefined;
+
+/** The process group this test file shares with node --test, npm, lockf and the shell that started the suite. */
+function ownProcessGroup(): number | undefined {
+  if (ownGroup === undefined) {
+    const answer = spawnSync('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)], { encoding: 'utf8' });
+    const group = Number(answer.stdout?.trim());
+    if (answer.status === 0 && Number.isSafeInteger(group) && group > 0) ownGroup = group;
+  }
+  return ownGroup;
+}
+
+const RUNNER_GROUP = "it signals the test runner's process group";
+
+function refusedTarget(pid: number): string | undefined {
+  if (pid === 0) return RUNNER_GROUP;
+  if (pid === -1) return 'it signals every process this user owns';
+  if (pid > 0) return undefined;
+  const group = ownProcessGroup();
+  if (group === undefined) return 'the test cannot read its own process group';
+  return -pid === group ? RUNNER_GROUP : undefined;
+}
+
+// A group signal from a test also kills node --test and everything that started it, with no summary or exit code.
+const signalProcess = process.kill.bind(process);
+process.kill = ((pid: number, signal?: string | number) => {
+  // Node converts the pid with ToInt32, so '' and '0' from an unread pid file also reach group 0.
+  const target = pid | 0;
+  const reason = signal === 0 ? undefined : refusedTarget(target);
+  if (reason !== undefined) {
+    const message = `QLB tests refuse process.kill(${target}, ${signal ?? 'SIGTERM'}): ${reason}`;
+    // Fails the file even when the caller swallows the throw.
+    process.exitCode = 1;
+    process.stderr.write(`${message}\n`);
+    throw new Error(message);
+  }
+  return signalProcess(pid, signal);
+}) as typeof process.kill;
 
 const isOptedInKeychainSuite = process.env.QLB_REAL_KEYCHAIN_TESTS === '1'
   && require.main !== undefined && basename(require.main.filename) === 'keychain-real.test.js';
