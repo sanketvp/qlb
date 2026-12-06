@@ -7,60 +7,59 @@ on:
 jobs:
   lean-models:
     # Runs scripts/check-lean-model.sh; its header says what it checks.
+    # Nothing is cached: every binary the job runs comes from a download
+    # checked against a sha256 below, so a cache cannot swap one in.
     runs-on: ubuntu-latest
     name: lean models
     env:
-      # elan release binary for linux x86_64, pinned by tag and by the
-      # sha256 of its release tarball (matches the digest GitHub lists).
+      # elan release tarball for linux x86_64 (matches the GitHub asset digest).
       ELAN_VERSION: v4.4.0
       ELAN_SHA256: 0e8250aa2be86c7af929ade68db617af9edc8b9ccf6eaf5ece228250d0d032e2
+      # Lean release tarball for linux x86_64 (matches the GitHub asset digest).
+      # Must match the version in proofs/*/lean-toolchain.
+      LEAN_VERSION: 4.35.0
+      LEAN_SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
     steps:
       - uses: actions/checkout@v4
-      - name: Read the pinned Lean toolchain
+      - name: Check proofs pin the verified Lean toolchain
         shell: bash
         run: |
           toolchains="$(cat proofs/*/lean-toolchain | sort -u)"
-          if [ "$(printf '%s\n' "$toolchains" | wc -l)" -ne 1 ]; then
-            echo "proofs/*/lean-toolchain pin different toolchains:" >&2
+          if [ "$toolchains" != "leanprover/lean4:v$LEAN_VERSION" ]; then
+            echo "proofs/*/lean-toolchain must all pin leanprover/lean4:v$LEAN_VERSION (the verified download); found:" >&2
             printf '%s\n' "$toolchains" >&2
             exit 1
           fi
-          echo "LEAN_TOOLCHAIN=$toolchains" >> "$GITHUB_ENV"
-      - name: Cache elan and the toolchain
-        uses: actions/cache@v4
-        with:
-          path: ~/.elan
-          key: elan-${{ runner.os }}-${{ env.ELAN_VERSION }}-${{ env.LEAN_TOOLCHAIN }}
-      - name: Cache Lake build output
-        uses: actions/cache@v4
-        with:
-          path: proofs/*/.lake
-          key: lake-${{ runner.os }}-${{ env.LEAN_TOOLCHAIN }}-${{ hashFiles('proofs/*/lakefile.lean', 'proofs/*/lake-manifest.json') }}
-          restore-keys: lake-${{ runner.os }}-${{ env.LEAN_TOOLCHAIN }}-
       - name: Install elan and the pinned toolchain
         shell: bash
         run: |
           work="$(mktemp -d)"
           curl -sSfL -o "$work/elan.tar.gz" \
             "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
-          # Fails the job before anything downloaded is run.
+          curl -sSfL -o "$work/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/lean-$LEAN_VERSION-linux.tar.zst"
+          # Both checks run before anything downloaded is unpacked or run.
           echo "$ELAN_SHA256  $work/elan.tar.gz" | sha256sum -c -
+          echo "$LEAN_SHA256  $work/lean.tar.zst" | sha256sum -c -
           tar -xzf "$work/elan.tar.gz" -C "$work" elan-init
-          # Everything in ~/.elan/bin is a copy of elan-init, so a cache hit
-          # is kept only when each one matches the verified binary.
-          for f in "$HOME"/.elan/bin/*; do
-            if [ -e "$f" ] && ! cmp -s "$f" "$work/elan-init"; then
-              echo "cached $f differs from verified elan-init; reinstalling" >&2
-              rm -rf "$HOME/.elan"
-              break
+          "$work/elan-init" -y --default-toolchain none --no-modify-path
+          # Put the verified toolchain where elan looks for leanprover/lean4:v$LEAN_VERSION,
+          # so elan finds it installed and never downloads one.
+          toolchains="$HOME/.elan/toolchains"
+          mkdir -p "$toolchains"
+          tar --zstd -xf "$work/lean.tar.zst" -C "$toolchains"
+          mv "$toolchains/lean-$LEAN_VERSION-linux" "$toolchains/leanprover--lean4---v$LEAN_VERSION"
+          rm -rf "$work"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain list
+          for dir in proofs/*/; do
+            out="$(cd "$dir" && "$HOME/.elan/bin/lake" --version 2>&1)"
+            echo "$dir: $out"
+            if printf '%s\n' "$out" | grep -qiE 'downloading|installing'; then
+              echo "elan fetched a toolchain for $dir instead of using the verified one" >&2
+              exit 1
             fi
           done
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            "$work/elan-init" -y --default-toolchain none --no-modify-path
-          fi
-          ls -l "$HOME/.elan/bin"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
