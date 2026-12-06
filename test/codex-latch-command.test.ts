@@ -14,7 +14,7 @@ import type { CodexRecoveryFence } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { admitCodexAction, evaluateStages } from '../src/codex-stage';
 import { readBuildStamp, readCodexLatch, readCodexStageInputFrom, toStageLog } from '../src/codex-stop';
-import { switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
+import { codexAuthFileIdentity, switchCodex, type CodexSwitchDeps, type CodexWatch } from '../src/codex-switch';
 import { writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import command, { codexLatchClear, createCodexLatchCommand, type CodexLatchDeps, type CodexLatchRequest } from '../src/commands/codex-latch';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
@@ -264,6 +264,8 @@ describe('qlb codex latch clear', () => {
         adoptingTarget: [], trigger: 'manual', decision: null, openSessions: [],
         outgoing: { sha256: `sha256-file:${createHash('sha256').update(outgoing).digest('hex')}`, inode: statSync(h.authPath).ino },
         publishedAt, owner: { pid: process.pid, lstart: 'fixture-owner', state: 'released' },
+        // The attempt recorded the auth.json it published to before the rename, as every current switch does.
+        watchedAuth: codexAuthFileIdentity(h.authPath) ?? 'unreadable',
       }, { journalDir: join(h.root, 'journal') });
       const request: CodexLatchRequest = { kind: 'clear', throughId: stop, reason: 'ok' };
       // Recovery commits the switch when the clear runs; its watch ends 300 seconds later.
