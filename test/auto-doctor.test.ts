@@ -236,6 +236,27 @@ describe('auto doctor (G14)', () => {
       }
     });
 
+    it('a fresh heartbeat over an old tick, as a dev checkout --once leaves after the loop died, is not a current agent', () => {
+      const app = appWithReleases('rel-a');
+      const config = freshFixture(agentTickValue(4242, 9, NOW - 6 * 60 * 1_000, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      assert.equal(result.level, 'FAIL');
+      assert.equal(result.code, 'build-unknown');
+      assert.match(result.message, /older than 5 minutes/);
+    });
+
+    it('a current link naming a release with no dist asks for a reinstall, not a restart', () => {
+      const app = appWithReleases('rel-a');
+      const broken = join(app.appDir, '..', 'app2');
+      mkdirSync(broken);
+      symlinkSync('rel-gone', join(broken, 'current'));
+      const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, broken);
+      assert.equal(result.code, 'build-unknown');
+      assert.match(result.message, /qlb release install/);
+      assert.equal(result.message.includes(KICKSTART), false, result.message);
+    });
+
     it('auto:agent without an installed release does not compare builds', () => {
       const appDir = join(mkdtempSync(join(tmpdir(), 'qlb-auto-doctor-noapp-')), 'app');
       for (const record of [agentTickValue(4242, 1, NOW), undefined]) {
