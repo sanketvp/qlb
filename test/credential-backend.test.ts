@@ -865,7 +865,7 @@ describe('Linux credential key creation (SAN-269)', () => {
     return seen;
   };
 
-  const KEY_UNSYNCED = /credential key .*\.credkey is on disk, but its directory could not be synced after 3 tries \(EIO\), so the key may not survive a crash; the credential was not saved\. Keep .*\.credkey: saved credentials need it and a retry reuses it\. Retry once .* can be synced/;
+  const KEY_UNSYNCED = /credential key .*\.credkey is on disk, but its directory could not be synced after 3 tries \(EIO\), so the key may not survive a crash; the credential was not saved\. Keep .*\.credkey: a retry reuses it, and any credential already saved needs it\. Retry once .* can be synced/;
   const keyUnsyncedError = (backend: LinuxEncryptedFileBackend): Error => {
     try {
       backend.setSync(SERVICE, 'acct', 'credential');
