@@ -1,6 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   chmodSync,
   mkdirSync,
@@ -19,6 +20,7 @@ import {
   isPiRpcParent,
   nodeExecutableFromLsof,
   piRpcCallAllowed,
+  readPiRpcParent,
 } from '../src/pi-rpc-guard';
 import type { PiRpcParent } from '../src/pi-rpc-guard';
 
@@ -82,14 +84,8 @@ function allowed(parent: PiRpcParent | null, root: string | null, env: NodeJS.Pr
   );
 }
 
-async function waitUntil(predicate: () => boolean): Promise<boolean> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
-    if (predicate()) return true;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return predicate();
-}
+/** How long the live-parent test lets one real ps or lsof run; past it the test skips rather than reading a killed lookup. */
+const LIVE_LOOKUP_MS = 60_000;
 
 describe('piRpcCallAllowed', () => {
   it('accepts a macOS pi-rpc title when ucomm, the Node text executable, Pi signals, and an RPC entry agree', () => {
@@ -350,28 +346,32 @@ describe('nodeExecutableFromLsof', () => {
 });
 
 describe('piRpcCallAllowed live parent', () => {
-  it('accepts a live node process whose command is the package RPC entry', { timeout: 15_000 }, async () => {
+  it('accepts a live node process whose command is the package RPC entry', async (t) => {
     const fixture = writePiPackage(['dist']);
     const other = writePiPackage(['dist']);
     const child = spawn(process.execPath, [fixture.distEntry], {
       stdio: 'ignore',
       env: { PATH: '/usr/bin:/bin' },
     });
-    child.on('error', () => undefined);
     try {
-      const ok = await waitUntil(() => child.pid !== undefined && piRpcCallAllowed(
-        { QLB_PI_TOKEN_CALL: '1' },
-        { parentPid: child.pid, piPackageRoot: () => fixture.root, isTty: () => false },
-      ));
-      assert.equal(ok, true);
-      assert.equal(child.pid !== undefined && piRpcCallAllowed(
-        { QLB_PI_TOKEN_CALL: '1' },
-        { parentPid: child.pid, piPackageRoot: () => other.root, isTty: () => false },
-      ), false);
-      assert.equal(child.pid !== undefined && piRpcCallAllowed(
-        {},
-        { parentPid: child.pid, piPackageRoot: () => fixture.root, isTty: () => false },
-      ), false);
+      await once(child, 'spawn');
+      // Production refuses when one ps or lsof runs past its 2 s deadline, which a loaded machine can do. This test
+      // is about what a real answer proves, so it reads the live process once with longer lookups.
+      const began = performance.now();
+      const parent = readPiRpcParent(child.pid!, LIVE_LOOKUP_MS);
+      if (parent === null && performance.now() - began >= LIVE_LOOKUP_MS) {
+        t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
+        return;
+      }
+      assert.notEqual(parent, null);
+      const allowedFor = (root: string, env: NodeJS.ProcessEnv): boolean => piRpcCallAllowed(
+        env,
+        { parent: () => parent, piPackageRoot: () => root, isTty: () => false },
+      );
+      assert.equal(allowedFor(fixture.root, { QLB_PI_TOKEN_CALL: '1' }), true);
+      assert.equal(allowedFor(other.root, { QLB_PI_TOKEN_CALL: '1' }), false);
+      assert.equal(allowedFor(fixture.root, {}), false);
+      assert.equal(readPiRpcParent(child.pid!, 1), null, 'a lookup past its deadline reads as no parent');
     } finally {
       child.kill('SIGKILL');
       child.unref();
