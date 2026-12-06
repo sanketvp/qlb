@@ -510,7 +510,7 @@ describe('auto once failover (G11)', () => {
       now: () => 100,
       log: () => {},
     });
-    assert.deepEqual(AUTO_BINDINGS, ['anthropic']);
+    assert.deepEqual(AUTO_BINDINGS, ['anthropic', 'openai-codex']);
     assert.deepEqual(binding.writes, [['auto.heartbeatAt', '100']]);
   });
 
