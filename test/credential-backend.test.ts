@@ -39,6 +39,7 @@ import {
   keychainRequestFromArgv,
   runKeychainClientSync,
 } from '../src/keychain-client';
+import { waitForOwnPid } from '../test-support/own-pid';
 import { portableLockf } from '../test-support/portable-lockf';
 
 const deadPid = () => childProcess.spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
@@ -88,8 +89,8 @@ function noKillFake(dir: string, body: string, name = 'security-fake'): string {
 }
 
 function waitForOwnExit(path: string, timeoutMs = 20_000): void {
-  if (!existsSync(path)) return;
-  const pid = Number(readFileSync(path, 'utf8'));
+  const pid = waitForOwnPid(path);
+  if (pid === undefined) return;
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
     try { process.kill(pid, 0); } catch { return; }
@@ -101,8 +102,9 @@ function waitForOwnExit(path: string, timeoutMs = 20_000): void {
 }
 
 function stopOwnFake(pidPath: string): void {
-  if (!existsSync(pidPath)) return;
-  try { process.kill(Number(readFileSync(pidPath, 'utf8')), 'SIGKILL'); } catch { /* own fake already exited */ }
+  const pid = waitForOwnPid(pidPath);
+  if (pid === undefined) return;
+  try { process.kill(pid, 'SIGKILL'); } catch { /* own fake already exited */ }
 }
 
 function noKillExecutor(fake: string, lockfPath: string): ExecFileSyncFn {

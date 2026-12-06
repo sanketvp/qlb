@@ -2,9 +2,12 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { startCollecting } from '../test-support/child-output';
+import { waitForOwnPid } from '../test-support/own-pid';
 
 const GUARD = join(__dirname, '..', 'test-support', 'runtime-guard.js');
 
@@ -41,5 +44,35 @@ describe('the runtime guard keeps tests from signalling the runner', () => {
     process.kill(-sleeper.pid!, 'SIGKILL');
     const [code, signal] = await exited;
     assert.deepEqual({ code, signal }, { code: null, signal: 'SIGKILL' });
+  });
+});
+
+describe('waitForOwnPid', () => {
+  const pidFile = (text?: string): string => {
+    const path = join(mkdtempSync(join(tmpdir(), 'qlb-own-pid-')), 'pid');
+    if (text !== undefined) writeFileSync(path, text);
+    return path;
+  };
+
+  it('returns nothing at once for a fixture that never wrote its pid file', () => {
+    const started = performance.now();
+    assert.equal(waitForOwnPid(pidFile(), 1_000), undefined);
+    assert.ok(performance.now() - started < 500);
+  });
+
+  for (const text of ['', '\n', ' \n', '0\n', '1\n', '-5\n', 'abc\n', '12', '12\n13\n', '99999999999999999999\n']) {
+    it(`never returns a pid for ${JSON.stringify(text)}`, () => {
+      assert.equal(waitForOwnPid(pidFile(text), 100), undefined);
+    });
+  }
+
+  it('returns the pid once the whole line is there', () => {
+    assert.equal(waitForOwnPid(pidFile('4242\n'), 100), 4242);
+  });
+
+  it('waits out a pid file the shell created but has not written yet', () => {
+    const path = pidFile('');
+    spawn('/bin/sh', ['-c', 'sleep 0.2; echo 4242 > "$1"', 'sh', path], { stdio: 'ignore' });
+    assert.equal(waitForOwnPid(path, 5_000), 4242);
   });
 });
