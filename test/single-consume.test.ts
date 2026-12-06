@@ -26,7 +26,9 @@ import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/k
 import { refreshXaiCredential, XAI_CLIENT_ID, XAI_REFRESH_URL } from '../src/oauth/xai-refresh';
 import { KIMI_CODING_CLIENT_ID, refreshKimiCodingCredential } from '../src/oauth/kimi-coding-refresh';
 import { listStashes, recordStash } from '../src/unclaimed-index';
-import { ADAPTER_ACCOUNT_IDS } from '../src/migration';
+import { ADAPTER_ACCOUNT_IDS, ADAPTER_ACCOUNT_LABELS } from '../src/migration';
+import { bindDetectAndResync } from '../src/native-resync';
+import type { Grant } from '../src/types';
 import { sharedSingleGrantCoords } from '../src/single-grant-ownership';
 import { refreshLeaseName, Store } from '../src/store';
 
@@ -1521,4 +1523,173 @@ describe('P13 refresh lease failure handling (D-OD6-12a round 1)', () => {
       } finally { writer.close(); store.close(); await rm(home, { recursive: true, force: true }); }
     }
   });
+});
+
+describe('SAN-339 a generation move before the POST re-reads instead of failing', () => {
+  const MAX_STALE_REREADS = 3;
+
+  async function genericHeld(provider: 'xai' | 'kimi-coding') {
+    const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
+    const keychain = new MockKeychain();
+    const store = new Store(':memory:');
+    const accountId = ADAPTER_ACCOUNT_IDS[provider];
+    const label = ADAPTER_ACCOUNT_LABELS[provider];
+    const service = qlbKeychainService(provider, 'default');
+    store.upsertAccount(accountId, provider, label);
+    store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({
+      accounts: [{ id: accountId, provider, label, fingerprint: 'fixture', keychain: sharedSingleGrantCoords(provider) }],
+    }));
+    const before = JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 });
+    keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, before);
+    const cleanup = async (): Promise<void> => { store.close(); await rm(home, { recursive: true, force: true }); };
+    return { home, keychain, store, accountId, service, before, cleanup };
+  }
+
+  type Fixture = Awaited<ReturnType<typeof genericHeld>>;
+
+  /**
+   * Actor 2 is the real `qlb native-resync` path. It commits G 0 -> 1 and the
+   * native grant; the consumer's first reads then replay what it saw before
+   * that commit, so its next step (the G read or the lease attempt) runs after it.
+   */
+  async function resyncAfterConsumerRead(
+    provider: 'xai' | 'kimi-coding',
+    fixture: Fixture,
+    native: OAuthCredential,
+    staleReads: { item: boolean; generation: boolean },
+  ): Promise<void> {
+    const { keychain, store, accountId, service, before } = fixture;
+    const resync = bindDetectAndResync({
+      store, keychain, readNativeCredential: async () => ({ ...native, generation: 0 }) as Grant,
+    });
+    const resynced = await resync(accountId, provider);
+    assert.equal(resynced.resynced, true, resynced.reason);
+    assert.equal(store.getGrantGeneration(accountId), 1);
+    const getSync = keychain.getSync.bind(keychain);
+    let itemReplayed = !staleReads.item;
+    keychain.getSync = (s: string, a: string): string => {
+      if (!itemReplayed && s === service && a === QLB_KEYCHAIN_ACCOUNT) { itemReplayed = true; return before; }
+      return getSync(s, a);
+    };
+    const getGrantGeneration = store.getGrantGeneration.bind(store);
+    let generationReplayed = !staleReads.generation;
+    store.getGrantGeneration = (id: string): number | null => {
+      if (!generationReplayed && id === accountId) { generationReplayed = true; return 0; }
+      return getGrantGeneration(id);
+    };
+  }
+
+  for (const provider of ['xai', 'kimi-coding'] as const) {
+    it(`returns the resynced grant when native-resync commits between the read and the lease attempt [${provider}]`, async () => {
+      const fixture = await genericHeld(provider);
+      const { home, keychain, store, accountId } = fixture;
+      let posts = 0;
+      try {
+        await resyncAfterConsumerRead(provider, fixture, oauthCredential('native', 'refresh-native', NOW + 3_600_000), { item: true, generation: true });
+        const result = await consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => { posts += 1; return { kind: 'success', credential: oauthCredential('spent', 'refresh-spent', NOW + 3_600_000) }; },
+        });
+        assert.equal(result.outcome, 'winner');
+        assert.equal(result.credential.access, 'native');
+        assert.equal(posts, 0);
+        assert.equal(store.getGrantGeneration(accountId), 1);
+        assert.equal(store.getLease(refreshLeaseName(accountId)), null);
+      } finally { await fixture.cleanup(); }
+    });
+
+    it(`refreshes the resynced grant, never the pre-bump one, when it is also due [${provider}]`, async () => {
+      const fixture = await genericHeld(provider);
+      const { home, keychain, store, accountId, service } = fixture;
+      const posted: string[] = [];
+      try {
+        await resyncAfterConsumerRead(provider, fixture, oauthCredential('native', 'refresh-native', NOW - 1), { item: true, generation: true });
+        const result = await consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async (credential) => {
+            posted.push(credential.refresh);
+            return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) };
+          },
+        });
+        assert.deepEqual(posted, ['refresh-native']);
+        assert.equal(result.outcome, 'refreshed');
+        assert.equal(result.credential.access, 'after');
+        assert.equal(store.getGrantGeneration(accountId), 2);
+        assert.equal(JSON.parse(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT)).refresh, 'refresh-after');
+        assert.equal(store.getLease(refreshLeaseName(accountId)), null);
+      } finally { await fixture.cleanup(); }
+    });
+
+    it(`re-reads when native-resync commits between the item read and the generation read [${provider}]`, async () => {
+      const fixture = await genericHeld(provider);
+      const { home, keychain, store } = fixture;
+      let posts = 0;
+      try {
+        await resyncAfterConsumerRead(provider, fixture, oauthCredential('native', 'refresh-native', NOW + 3_600_000), { item: true, generation: false });
+        const result = await consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => { posts += 1; return { kind: 'success', credential: oauthCredential('spent', 'refresh-spent', NOW + 3_600_000) }; },
+        });
+        assert.equal(result.outcome, 'winner');
+        assert.equal(result.credential.access, 'native');
+        assert.equal(posts, 0);
+      } finally { await fixture.cleanup(); }
+    });
+
+    it(`stops re-reading after ${MAX_STALE_REREADS} generation moves and refuses with cas-conflict [${provider}]`, async () => {
+      const fixture = await genericHeld(provider);
+      const { home, keychain, store, accountId, service } = fixture;
+      const acquire = store.acquireRefreshLease.bind(store);
+      let attempts = 0;
+      store.acquireRefreshLease = (...args) => {
+        attempts += 1;
+        // A writer moves G before every lease attempt; it gives up after ten so an unbounded loop ends.
+        if (attempts <= 10) {
+          store.runImmediate(() => {
+            const generation = store.getGrantGeneration(accountId) ?? assert.fail('generation row');
+            assert.equal(store.bumpGrantGeneration(accountId, generation), 1);
+            keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({
+              ...oauthCredential(`moved-${attempts}`, `refresh-moved-${attempts}`, NOW - 1), generation: generation + 1,
+            }));
+          });
+        }
+        return acquire(...args);
+      };
+      let posts = 0;
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => { posts += 1; return { kind: 'success', credential: oauthCredential('after', 'refresh-after', NOW + 3_600_000) }; },
+        }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'cas-conflict');
+        assert.equal(attempts, MAX_STALE_REREADS + 1);
+        assert.equal(posts, 0);
+        assert.equal(store.getLease(refreshLeaseName(accountId)), null);
+      } finally { await fixture.cleanup(); }
+    });
+
+    it(`refuses a restored item behind the journal after ${MAX_STALE_REREADS} re-reads [${provider}]`, async () => {
+      const fixture = await genericHeld(provider);
+      const { home, keychain, store, accountId, service } = fixture;
+      assert.equal(store.bumpGrantGeneration(accountId, 0), 1);
+      const getSync = keychain.getSync.bind(keychain);
+      let itemReads = 0;
+      keychain.getSync = (s: string, a: string): string => {
+        if (s === service && a === QLB_KEYCHAIN_ACCOUNT) {
+          itemReads += 1;
+          // An unbounded re-read loops without awaiting; failing the read ends it as a wrong refusal instead of a hang.
+          if (itemReads > 10) throw new Error('unbounded re-read');
+        }
+        return getSync(s, a);
+      };
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail('a Keychain behind the journal refuses before the POST'),
+        }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'cas-conflict');
+        assert.equal(itemReads, MAX_STALE_REREADS + 1);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), fixture.before);
+        assert.equal(store.getGrantGeneration(accountId), 1);
+      } finally { await fixture.cleanup(); }
+    });
+  }
 });
