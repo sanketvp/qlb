@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -161,6 +161,80 @@ describe('test runtime guard', () => {
     assert.deepEqual(launch([fixture(body, `${REAL_KEYCHAIN_SUITE}.js`)], optIn), { status: 0, output: fakeHome });
     assert.notEqual(launch([fixture(body, `${REAL_KEYCHAIN_SUITE}.js`)]).status, 0);
     assert.notEqual(launch([fixture(body, 'other.test.js')], optIn).status, 0);
+  });
+});
+
+describe('hang watchdog (SAN-360)', () => {
+  const LIMIT_MS = 2000;
+  const pidFile = (): string => join(dir, 'reader.pid');
+  const prelude = (): string => `const test = require('node:test');
+const { execFileSync, spawn } = require('node:child_process');
+const { readFileSync, writeFileSync } = require('node:fs');
+const FIFO = ${JSON.stringify(join(dir, 'fifo'))};
+const PID_FILE = ${JSON.stringify(pidFile())};
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+`;
+
+  // Output goes to a file: a pipe held open by a stray grandchild would block spawnSync even after its timeout.
+  function runFixture(body: string): { status: number | null; output: string; elapsedMs: number } {
+    const log = join(dir, 'run.log');
+    const out = openSync(log, 'w');
+    const started = performance.now();
+    try {
+      const child = spawnSync(process.execPath, ['--test', fixture(guarded(prelude() + body))], {
+        cwd: dir,
+        stdio: ['ignore', out, out],
+        timeout: 30_000,
+        killSignal: 'SIGKILL',
+        env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: fakeHome, USERPROFILE: fakeHome,
+          QLB_TEST_MODE: '1', QLB_HOME: isolatedHome(), QLB_TEST_WATCHDOG_MS: String(LIMIT_MS) },
+      });
+      return { status: child.status, output: readFileSync(log, 'utf8'), elapsedMs: performance.now() - started };
+    } finally {
+      closeSync(out);
+    }
+  }
+
+  function assertKilledFast(body: string, doing: string): void {
+    const run = runFixture(body);
+    assert.notEqual(run.status, 0, run.output);
+    assert.ok(run.elapsedMs < 15_000, `took ${run.elapsedMs} ms`);
+    assert.ok(run.output.includes(`fixture.test.js made no progress for 2 s while ${doing};`), run.output);
+  }
+
+  const isAlive = (pid: number): boolean => {
+    try { return process.kill(pid, 0); } catch { return false; }
+  };
+
+  it('fails a file whose test blocks on a FIFO nobody opens, naming that test', () => {
+    assertKilledFast(`test('finishes', () => {});
+test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readFileSync(FIFO); });
+`, 'running "reads a FIFO nobody writes"');
+  });
+
+  it('kills a blocked child that holds the runner output open, and the file with it', () => {
+    assertKilledFast(`test('waits on a child blocked on a FIFO', async () => {
+  execFileSync('mkfifo', [FIFO]);
+  const child = spawn(process.execPath, ['-e', 'require("fs").readFileSync(process.argv[1])', FIFO], { stdio: 'inherit' });
+  writeFileSync(PID_FILE, String(child.pid));
+  await new Promise((resolve) => child.on('close', resolve));
+});
+`, 'running "waits on a child blocked on a FIFO"');
+    const reader = Number(readFileSync(pidFile(), 'utf8'));
+    const deadline = performance.now() + 5000;
+    while (isAlive(reader) && performance.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    assert.equal(isAlive(reader), false, `blocked reader ${reader} survived`);
+  });
+
+  it('fails a file that stays alive after its last test', () => {
+    assertKilledFast("test('leaves a timer running', () => { setInterval(() => {}, 1000); });\n", 'exiting after the last test');
+  });
+
+  it('lets a file run past the limit while each test finishes within it', () => {
+    const run = runFixture(`for (const n of [1, 2, 3]) test(\`sleeps \${n}\`, () => sleep(${LIMIT_MS * 0.4}));\n`);
+    assert.equal(run.status, 0, run.output);
+    assert.ok(run.elapsedMs > LIMIT_MS, `took ${run.elapsedMs} ms`);
+    assert.doesNotMatch(run.output, /test watchdog/);
   });
 });
 
