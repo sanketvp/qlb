@@ -681,6 +681,15 @@ describe('single-account consume gate', () => {
       store.upsertMigration(`pi-${provider}`, 'QLB_OWNED', JSON.stringify({ accounts: [{ id: accountId, provider, label: provider, keychain: sharedSingleGrantCoords(provider) }] }));
       keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('before', 'refresh-before'), generation: 0 }));
       assert.equal(store.acquireRefreshLease(accountId, 'other-holder', process.pid, 0, 15_000), 'acquired');
+      // The holder commits only once the waiter has found its lease busy; a commit before that is a different race.
+      let foundBusy!: () => void;
+      const waiting = new Promise<void>((resolve) => { foundBusy = resolve; });
+      const acquire = store.acquireRefreshLease.bind(store);
+      store.acquireRefreshLease = (...args) => {
+        const acquired = acquire(...args);
+        if (acquired === 'busy') foundBusy();
+        return acquired;
+      };
       let posts = 0;
       try {
         const pending = consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
@@ -690,7 +699,7 @@ describe('single-account consume gate', () => {
             return { kind: 'success', credential: oauthCredential('spent-twice', 'refresh-spent-twice', NOW + 3_600_000) };
           },
         });
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        await Promise.race([waiting, pending.then(() => assert.fail('the consume settled before it found the lease busy'))]);
         keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ ...oauthCredential('winner', 'refresh-winner', NOW + 3_600_000), generation: 1 }));
         assert.equal(store.bumpGrantGeneration(accountId, 0), 1);
         const result = await pending;
