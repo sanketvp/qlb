@@ -1,10 +1,12 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { closeSync, copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { sightProcess, startTime } from '../src/process-sighting';
+import { descendantsIn, outputHolders, parsePs, stillRunning, type Sighted } from '../test-support/hang-watchdog';
 
 const ROOT = join(__dirname, '..', '..');
 const GUARD = join(__dirname, '..', 'test-support', 'runtime-guard.js');
@@ -161,6 +163,138 @@ describe('test runtime guard', () => {
     assert.deepEqual(launch([fixture(body, `${REAL_KEYCHAIN_SUITE}.js`)], optIn), { status: 0, output: fakeHome });
     assert.notEqual(launch([fixture(body, `${REAL_KEYCHAIN_SUITE}.js`)]).status, 0);
     assert.notEqual(launch([fixture(body, 'other.test.js')], optIn).status, 0);
+  });
+});
+
+describe('hang watchdog (SAN-360)', () => {
+  const LIMIT_MS = 2000;
+  const pidFile = (): string => join(dir, 'reader.pid');
+  const prelude = (): string => `const test = require('node:test');
+const { execFileSync, spawn } = require('node:child_process');
+const { readFileSync, writeFileSync } = require('node:fs');
+const FIFO = ${JSON.stringify(join(dir, 'fifo'))};
+const PID_FILE = ${JSON.stringify(pidFile())};
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+`;
+
+  // Output goes to a file: a pipe held open by a stray grandchild would block spawnSync even after its timeout.
+  function runFixture(body: string): { status: number | null; output: string; elapsedMs: number } {
+    const log = join(dir, 'run.log');
+    const out = openSync(log, 'w');
+    const started = performance.now();
+    try {
+      const child = spawnSync(process.execPath, ['--test', fixture(guarded(prelude() + body))], {
+        cwd: dir,
+        stdio: ['ignore', out, out],
+        timeout: 30_000,
+        killSignal: 'SIGKILL',
+        env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: fakeHome, USERPROFILE: fakeHome,
+          QLB_TEST_MODE: '1', QLB_HOME: isolatedHome(), QLB_TEST_WATCHDOG_MS: String(LIMIT_MS) },
+      });
+      return { status: child.status, output: readFileSync(log, 'utf8'), elapsedMs: performance.now() - started };
+    } finally {
+      closeSync(out);
+    }
+  }
+
+  function assertKilledFast(body: string, doing: string): void {
+    const run = runFixture(body);
+    assert.notEqual(run.status, 0, run.output);
+    assert.ok(run.elapsedMs < 15_000, `took ${run.elapsedMs} ms`);
+    assert.ok(run.output.includes(`fixture.test.js made no progress for 2 s while ${doing};`), run.output);
+  }
+
+  const isAlive = (pid: number): boolean => {
+    try { return process.kill(pid, 0); } catch { return false; }
+  };
+
+  function assertGone(pid: number): void {
+    const deadline = performance.now() + 5000;
+    while (isAlive(pid) && performance.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    assert.equal(isAlive(pid), false, `process ${pid} survived`);
+  }
+
+  /** `ps` lstart (C locale, UTC) of a moment. */
+  function lstartAt(ms: number): string {
+    const [weekday, day, month, year, time] = new Date(ms).toUTCString().replace(',', '').split(' ');
+    return `${weekday} ${month} ${Number(day)} ${time} ${year}`;
+  }
+
+  it('fails a file whose test blocks on a FIFO nobody opens, naming that test', () => {
+    assertKilledFast(`test('finishes', () => {});
+test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readFileSync(FIFO); });
+`, 'running "reads a FIFO nobody writes"');
+  });
+
+  it('kills a blocked child that holds the runner output open, and the file with it', () => {
+    assertKilledFast(`test('waits on a child blocked on a FIFO', async () => {
+  execFileSync('mkfifo', [FIFO]);
+  const child = spawn(process.execPath, ['-e', 'require("fs").readFileSync(process.argv[1])', FIFO], { stdio: 'inherit' });
+  writeFileSync(PID_FILE, String(child.pid));
+  await new Promise((resolve) => child.on('close', resolve));
+});
+`, 'running "waits on a child blocked on a FIFO"');
+    assertGone(Number(readFileSync(pidFile(), 'utf8')));
+  });
+
+  it('kills a grandchild that left the file\'s process tree but still holds the runner output open', () => {
+    const helper = "const g = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], "
+      + "{ detached: true, stdio: 'inherit' }); require('node:fs').writeFileSync(process.argv[1], String(g.pid)); g.unref();";
+    assertKilledFast(`test('leaves a detached grandchild holding its output', async () => {
+  const helper = spawn(process.execPath, ['-e', ${JSON.stringify(helper)}, PID_FILE], { stdio: 'inherit' });
+  await new Promise((resolve) => helper.on('exit', resolve));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});
+`, 'running "leaves a detached grandchild holding its output"');
+    assertGone(Number(readFileSync(pidFile(), 'utf8')));
+  });
+
+  it('finds the processes sharing the file\'s output end by lsof inode, or by address where there is none', () => {
+    const lsof = (rows: string[][]): string => rows.map(([pid, ...fds]) => [`p${pid}`, ...fds.flatMap((fd) => fd.split(' '))].join('\n')).join('\n');
+    const zero = 'd0x0000000000000000';
+    const linux = lsof([
+      ['100', `f1 tunix ${zero} i5551`, `f2 tunix ${zero} i5552`, `f3 tunix ${zero} i9`],
+      ['200', `f20 tunix ${zero} i5550`],
+      ['300', `f1 tunix ${zero} i5551`],
+      ['400', `f2 tunix ${zero} i5552`, 'f5 tREG d0x1000004 i5551'],
+      ['500', `f3 tunix ${zero}`, `f4 tunix ${zero} i9`],
+    ]);
+    assert.deepEqual(outputHolders(linux, 100), [300, 400]);
+    const macos = lsof([
+      ['100', 'f1 tunix d0x8a49', 'f2 tPIPE d0x35c9'],
+      ['200', 'f30 tunix d0xacd6'],
+      ['300', 'f1 tunix d0x8a49', 'f2 tunix d0x0'],
+      ['400', 'f9 tPIPE d0x35c9'],
+    ]);
+    assert.deepEqual(outputHolders(macos, 100), [300, 400]);
+    assert.deepEqual(outputHolders(lsof([['100', 'f1 tunix d0x0'], ['300', 'f1 tunix d0x0']]), 100), []);
+  });
+
+  it('never kills a process that a stale ps row names', async () => {
+    const sibling = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      const pid = sibling.pid!;
+      const seen = await sightProcess(pid);
+      assert.equal(seen.state, 'running');
+      const { lstart } = seen as { lstart: string };
+      const listedAsChild = (start: string): Sighted[] => descendantsIn(parsePs(`${pid} ${process.pid} ${start}\n`), process.pid);
+      assert.deepEqual(await stillRunning(listedAsChild(lstartAt(startTime(lstart)! - 60_000))), []);
+      assert.deepEqual(await stillRunning(listedAsChild(lstart)), [{ pid, lstart }]);
+    } finally {
+      sibling.kill('SIGKILL');
+    }
+  });
+
+  it('fails a file that stays alive after its last test', () => {
+    assertKilledFast("test('leaves a timer running', () => { setInterval(() => {}, 1000); });\n", 'exiting after the last test');
+  });
+
+  it('lets a file run past the limit while each test finishes within it', () => {
+    const run = runFixture(`for (const n of [1, 2, 3]) test(\`sleeps \${n}\`, () => sleep(${LIMIT_MS * 0.4}));\n`);
+    assert.equal(run.status, 0, run.output);
+    assert.ok(run.elapsedMs > LIMIT_MS, `took ${run.elapsedMs} ms`);
+    assert.doesNotMatch(run.output, /test watchdog/);
   });
 });
 
