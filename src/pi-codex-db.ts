@@ -56,14 +56,14 @@ export function readCodexBackoffUntilS(db: DatabaseSync, slotId: string): number
   return typeof until === 'number' && Number.isFinite(until) ? Math.ceil(until) : null;
 }
 
-/** Upserts one of the two Pi Codex config keys, and writes nothing else (plan §3.4). */
-export function writePiCodexKey(dbPath: string, key: PiCodexKey, value: string): PiCodexDbRefusal | { kind: 'written' } {
+/** Upserts one of the two Pi Codex config keys, or deletes it for `null`, and writes nothing else (plan §3.4). */
+export function writePiCodexKey(dbPath: string, key: PiCodexKey, value: string | null): PiCodexDbRefusal | { kind: 'written' } {
   if (!KEYS.includes(key)) throw new Error('pi-codex-db writes only its own keys');
   const opened = openChecked(dbPath, false);
   if (opened.kind !== 'open') return opened;
   try {
-    opened.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, value);
+    if (value === null) opened.db.prepare('DELETE FROM config WHERE key = ?').run(key);
+    else opened.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
     return { kind: 'written' };
   } finally {
     opened.db.close();
