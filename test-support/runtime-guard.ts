@@ -81,9 +81,11 @@ function refusedTarget(pid: number): string | undefined {
 // A group signal from a test also kills node --test and everything that started it, with no summary or exit code.
 const signalProcess = process.kill.bind(process);
 process.kill = ((pid: number, signal?: string | number) => {
-  const reason = signal === 0 ? undefined : refusedTarget(pid);
+  // Node converts the pid with ToInt32, so '' and '0' from an unread pid file also reach group 0.
+  const target = pid | 0;
+  const reason = signal === 0 ? undefined : refusedTarget(target);
   if (reason !== undefined) {
-    const message = `QLB tests refuse process.kill(${pid}, ${signal ?? 'SIGTERM'}): ${reason}`;
+    const message = `QLB tests refuse process.kill(${target}, ${signal ?? 'SIGTERM'}): ${reason}`;
     // Fails the file even when the caller swallows the throw.
     process.exitCode = 1;
     process.stderr.write(`${message}\n`);
