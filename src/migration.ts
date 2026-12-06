@@ -665,6 +665,10 @@ export function distinctAnthropicStageAccounts(members: readonly AdmittedAnthrop
   return accounts;
 }
 
+/**
+ * A pool entry without string `access` and `refresh` is present but unreadable,
+ * never absent: callers must not treat its account as removed.
+ */
 export function parsePoolFile(raw: string): {
   parsed: PoolFileInput;
   accounts: Array<{
@@ -674,6 +678,7 @@ export function parsePoolFile(raw: string): {
     grant: Grant;
     fingerprint: string;
   }>;
+  unreadable: Array<{ index: number; id: string }>;
 } {
   const parsed: unknown = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object') {
@@ -690,13 +695,15 @@ export function parsePoolFile(raw: string): {
     grant: Grant;
     fingerprint: string;
   }> = [];
+  const unreadable: Array<{ index: number; id: string }> = [];
   for (let i = 0; i < file.accounts.length; i++) {
     const a = file.accounts[i] ?? {};
+    const id = a.id || a.email || a.name || `account-${i + 1}`;
     const creds = a.credentials;
     if (!creds || typeof creds.access !== 'string' || typeof creds.refresh !== 'string') {
+      unreadable.push({ index: i, id });
       continue;
     }
-    const id = a.id || a.email || a.name || `account-${i + 1}`;
     const label = a.email || a.name || id;
     const grant: Grant = {
       access: creds.access,
@@ -714,10 +721,10 @@ export function parsePoolFile(raw: string): {
       fingerprint: fingerprintRefresh(grant.refresh),
     });
   }
-  if (accounts.length === 0) {
+  if (file.accounts.length === 0) {
     throw new Error('pool file has no importable OAuth accounts');
   }
-  return { parsed: file, accounts };
+  return { parsed: file, accounts, unreadable };
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
