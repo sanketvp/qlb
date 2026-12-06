@@ -305,8 +305,8 @@ function globalFetchLines(source: string, code: string): number[] {
   const lines: number[] = [];
   let reporting = false;
   const judge = (key: Key, at: Token, reference?: { start: number; end: number }) => {
-    const line = lineOf(source, at.start);
     if (!reporting) return;
+    const line = lineOf(source, at.start);
     if (key === 'fetch' && (reference === undefined || followsRedirects(code, reference.start, reference.end, false))) lines.push(line);
     if (key === undefined && !allowed(sourceLines, line)) lines.push(line);
   };
