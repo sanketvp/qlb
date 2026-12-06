@@ -595,13 +595,18 @@ describe('T2b drill commands end in an observed agent state', () => {
       recordDrillFacts(f, f.machine.wall);
       resetCalls(f);
       // A second connection inside drill-done's write transaction (N11) sits out busy_timeout and ends in SQLITE_BUSY.
+      // The recorders see that only in this process; the ceiling catches a child process's 5 s wait, and sits above
+      // the 2.6 s drill-done takes under full-suite load.
       const contention = recordSqliteContention();
       const waits = recordTimerWaits();
+      const started = performance.now();
       let exitCode: number;
       try { exitCode = await done(f); } finally { contention.restore(); waits.restore(); }
+      const elapsedMs = performance.now() - started;
       assert.equal(exitCode, 0, f.stderr.join('\n'));
       assert.equal(contention.count(), 0, 'drill-done contended for the store lock');
       assert.equal(waits.waitedMs(), 0, 'drill-done waited on a real timer instead of the injected clock');
+      assert.ok(elapsedMs < 4_000, `drill-done took ${Math.round(elapsedMs)} ms, as long as a 5 s busy_timeout wait`);
       const out = lastJson(f);
       assert.equal(out.ok, true);
       assert.equal(out.agent.state, 'ready');
