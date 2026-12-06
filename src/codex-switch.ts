@@ -865,12 +865,12 @@ export async function freshenCodexTarget(
   };
   const initial = readTarget();
   if (typeof initial === 'string') return { kind: 'refused', reason: `target-freshen-${initial}` };
-  // A held spend may have a stashed successor; the consume below adopts it, however fresh the slot looks (SAN-309).
+  // A held spend may have a stashed successor. The consume below adopts it before it checks holders, so a held
+  // target goes there however fresh the slot looks (SAN-309) and whoever holds it (SAN-362).
   const spendHeld = (): boolean => {
     const fingerprint = deps.store.getCodexSlot(target)?.fingerprint;
     return fingerprint != null && codexSpendHeld((key) => deps.store.getConfig(key), target, fingerprint);
   };
-  if (!spendHeld() && expiresAfter(initial, now + 10 * 60_000)) return { kind: 'go' };
 
   const holders = async (document: CodexAuthDocument): Promise<CodexProcess[]> => {
     const identity = codexIdentity(document);
@@ -884,13 +884,17 @@ export async function freshenCodexTarget(
       ? { kind: 'go' }
       : { kind: 'refused', reason: 'target-held-by-session', pids: [...pids] };
 
-  const initialHolders = await holders(initial);
-  if (initialHolders.length > 0) return holderResult(initial, initialHolders.map(({ pid }) => pid));
+  if (!spendHeld()) {
+    if (expiresAfter(initial, now + 10 * 60_000)) return { kind: 'go' };
+    const initialHolders = await holders(initial);
+    if (initialHolders.length > 0) return holderResult(initial, initialHolders.map(({ pid }) => pid));
+  }
 
   let outcome: CodexConsumeResult | undefined;
   const fromConsume = (result: CodexConsumeResult, snapshot: CodexAuthDocument): CodexTargetFreshenResult => {
     if (result.status === 'refreshed' || result.status === 'fresh') return { kind: 'go' };
-    if (result.status === 'held') return holderResult(snapshot, result.holders ?? []);
+    // A held spend outlasts the sessions that hold the target: only a new fingerprint ends it.
+    if (result.status === 'held') return spendHeld() ? { kind: 'refused', reason: 'target-freshen-spend-held' } : holderResult(snapshot, result.holders ?? []);
     if (result.status === 'stop-latched') return { kind: 'not-admitted', refusal: 'codex-stop-latched' };
     return { kind: 'refused', reason: `target-freshen-${result.status}` };
   };

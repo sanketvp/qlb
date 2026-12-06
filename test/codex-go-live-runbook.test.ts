@@ -649,7 +649,7 @@ const SCENARIOS: Record<string, (line: string) => Promise<Answer>> = {
     latch(m.h);
     return runLine(m, line, B);
   }),
-  'qlb switch openai-codex <slot-id> | The target\'s refresh token is held, no successor is stashed and no Codex session holds it': (line) => inManualHome(async (m) => {
+  'qlb switch openai-codex <slot-id> | The target\'s refresh token is held and no successor is stashed': (line) => inManualHome(async (m) => {
     liveOnB(m.h);
     await holdA(m.h, false);
     return runLine(m, line, A);
