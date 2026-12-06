@@ -1061,6 +1061,9 @@ export const CLAUDE_SLOT_WRITES = [
 
 const deadSlotAcceptsIdentity = async (slot: ClaudeSlot): Promise<boolean> => slot.dead === true;
 
+/** restore-unclaimed refusing a stash it could read; any other error is a failed read. */
+class StashRestoreRefused extends Error {}
+
 /**
  * Slot/keychain coordinator. Every effect is injectable: tests use an
  * in-memory credential backend, in-memory repository, clock, and temp files.
@@ -1527,9 +1530,11 @@ export class ClaudeSlots {
         try {
           await this.restoreEvidence(entry, await this.readUnclaimed(entry.stashId), accountId, deadSlotAcceptsIdentity);
           return entry.stashId;
-        } catch { /* restore would refuse this stash */ }
+        } catch (error) {
+          if (!(error instanceof StashRestoreRefused)) throw error;
+        }
       }
-    } catch { /* an unreadable index proves nothing */ }
+    } catch { /* a failed read leaves the newest login unknown */ }
     return null;
   }
 
@@ -1663,16 +1668,16 @@ export class ClaudeSlots {
     acceptsIdentity: (slot: ClaudeSlot) => Promise<boolean>,
   ): Promise<'lineage' | 'identity'> {
     if (record.accountId != null && record.accountId !== accountId) {
-      throw new Error('unclaimed stash belongs to a different account');
+      throw new StashRestoreRefused('unclaimed stash belongs to a different account');
     }
     if (entry?.accountId != null && entry.accountId !== accountId) {
-      throw new Error('unclaimed stash belongs to a different account');
+      throw new StashRestoreRefused('unclaimed stash belongs to a different account');
     }
     const slot = this.options.repository.getSlot(accountId);
-    if (!slot) throw new Error('Claude slot not found');
+    if (!slot) throw new StashRestoreRefused('Claude slot not found');
     if (record.consumedFp && record.consumedFp === slot.fingerprint) return 'lineage';
     if (entry && this.unusedIdentityStash(record, entry.createdAt, accountId) && await acceptsIdentity(slot)) return 'identity';
-    throw new Error('unclaimed lineage mismatch');
+    throw new StashRestoreRefused('unclaimed lineage mismatch');
   }
 
   private async recoverUnclaimedEntries(): Promise<UnclaimedIndexEntry[]> {
