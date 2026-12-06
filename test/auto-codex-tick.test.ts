@@ -832,6 +832,32 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     assert.equal(stopped, true);
   });
 
+  it('a run that ends while a codex tick is in flight stops it, and a SIGTERM during that wait still arms the exit cut', { timeout: 30_000 }, async () => {
+    const signals = term();
+    let passes = 0;
+    let cut = false;
+    const codex = fakeCodex([], async (input) => {
+      await new Promise((resolve) => input.cancel.stop.addEventListener('abort', resolve));
+      signals.emit();
+      await new Promise((resolve) => input.cancel.exit.addEventListener('abort', resolve));
+      cut = true;
+      return { scope: 'stopped', reason: 'stopping' };
+    });
+    await assert.rejects(runAuto({}, {
+      ...base([], []),
+      // The second pass is refused, so the loop ends with the first pass's Codex tick still running.
+      assertAdmitted: () => (++passes === 1 ? { ok: true } : { ok: false, code: 'phase=rollback' }),
+      makeLiveBinding: () => fakeLive([]).binding,
+      codexFlagEnabled: true,
+      makeCodexBinding: codex.make,
+      signals,
+      setTimeout: nextTurn(),
+      codexExitAfterMs: 50,
+    }), /auto refused: phase=rollback/);
+    assert.equal(cut, true);
+    assert.equal(codex.closed(), 1);
+  });
+
   it('dry-run makes 0 POSTs and 0 DB writes for codex', async () => {
     for (const flag of [true, false]) {
       const lines: string[] = [];
