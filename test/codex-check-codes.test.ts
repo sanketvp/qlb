@@ -76,7 +76,7 @@ function outcomes(): Array<{ outcome: string; result: HealthCheck; level: string
     {
       outcome: 'first-switch: receipt overdue',
       result: codexFirstSwitchCheck(freshDb(lifecycle(NOW - 4 * DAY)), cutover, NOW),
-      level: 'WARN', message: /records the C9 receipt \(X2 step 4b\) — overdue$/,
+      level: 'WARN', message: /cannot record the C9 receipt \(D33 none\); manual switching needs no receipt — overdue$/,
     },
     {
       outcome: 'first-switch: check threw',
