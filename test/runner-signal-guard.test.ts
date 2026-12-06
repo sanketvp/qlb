@@ -23,6 +23,10 @@ describe('the runtime guard keeps tests from signalling the runner', () => {
   for (const [name, body] of [
     ['process group 0 (the caller\'s own group)', "process.kill(0, 'SIGKILL');"],
     ['the caller\'s own group by its negative id', "process.kill(-process.pid, 'SIGKILL');"],
+    ['process group 0 named by an unread pid file', "process.kill('', 'SIGKILL');"],
+    ['process group 0 named by a string', "process.kill('0', 'SIGKILL');"],
+    ['process group 0 named by false', "process.kill(false, 'SIGKILL');"],
+    ['the caller\'s own group named by a string', "process.kill(String(-process.pid), 'SIGKILL');"],
   ]) {
     it(`refuses a signal to ${name}, and fails the test file even when the caller swallows the error`, async () => {
       const outcome = await guardedChild(body);
