@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { observePiCodex } from '../src/pi-codex-observe';
 import {
   admitPiCodexProbe,
   piCodexPreSend,
@@ -11,6 +12,8 @@ import {
   type PiCodexGateState,
   type PiCodexProbeResult,
 } from '../src/pi-codex-observation';
+import { openStoreConnection } from '../src/store';
+import { ACCOUNT_A, ACCOUNT_B, SLOT_A, inFixture, piEntry, seedDb, writePiAuth, type PiCodexFixture } from '../test-support/pi-codex-fixtures';
 
 type Variant = 'open' | 'nonAttributable' | 'expired' | 'expNull' | 'nonAttributableExpNull';
 type Decision = 'send' | 'identity' | 'expired' | 'spacing' | 'retryAfter' | 'cliBackoff';
@@ -83,3 +86,66 @@ test('every Lean trace gives the same decisions and gate state in the shipped fu
 test('a fractional Retry-After rounds up to the whole seconds the model uses', () => {
   for (const entry of cases) replay(entry, true);
 });
+
+const CLOSED_STATUS: Record<Exclude<Decision, 'send'>, string> = {
+  identity: 'unattributed', expired: 'pi-login-expired', spacing: 'deferred-spacing',
+  retryAfter: 'deferred-retry-after', cliBackoff: 'deferred-cli-backoff',
+};
+
+/** How replay (b) realizes each fixture response on the wire (plan §3.6). */
+function reply(response: Response, f: PiCodexFixture): { status: number; body?: unknown } {
+  if (response.status === 'http-429') {
+    return response.retryAfterS === null ? { status: 429 } : { status: 429, body: { retry_after: response.retryAfterS === 120 ? 119.25 : response.retryAfterS } };
+  }
+  if (response.status === 'rejected') return { status: 401 };
+  if (response.status === 'usage-unknown') return { status: 500 };
+  if (response.status === 'discarded-account-changed') writePiAuth(f, piEntry(ACCOUNT_B, ACCOUNT_B));
+  return { status: 200, body: { primary: { used_percent: 12, window_minutes: 300 } } };
+}
+
+test('every Lean trace gives the same sends and persisted gate state through observePiCodex', { timeout: 300_000 }, () => inFixture(async (f) => {
+  seedDb(f, [SLOT_A]);
+  const db = openStoreConnection(f.dbPath);
+  try {
+    for (const entry of cases) {
+      const start = entry.start.lastAttemptAtMs === null && entry.start.retryAfterUntilMs === null ? null : JSON.stringify({
+        v: 1, slotId: SLOT_A, managedSlot: true, status: 'ok', observedAtMs: 0, nextEligibleAtMs: null, lastOk: null, ...entry.start,
+      });
+      db.prepare("DELETE FROM config WHERE key = 'pi.codex.observation'").run();
+      if (start !== null) db.prepare("INSERT INTO config (key, value) VALUES ('pi.codex.observation', ?)").run(start);
+      for (const [index, step] of entry.steps.entries()) {
+        const label = `${JSON.stringify(entry)} step ${index}`;
+        const attributable = step.variant !== 'nonAttributable' && step.variant !== 'nonAttributableExpNull';
+        const expS = step.expMs === null ? null : step.expMs / 1000;
+        writePiAuth(f, piEntry(ACCOUNT_A, attributable ? ACCOUNT_A : ACCOUNT_B, { expS }));
+        db.prepare("DELETE FROM usage_polls WHERE provider = 'openai-codex'").run();
+        if (step.cliBackoffUntilS !== null) {
+          db.prepare("INSERT INTO usage_polls (provider, account_id, backoff_until) VALUES ('openai-codex', ?, ?)").run(SLOT_A, step.cliBackoffUntilS);
+        }
+        let nowMs = step.nowMs;
+        let calls = 0;
+        let called!: () => void;
+        const sent = new Promise<void>((resolve) => { called = resolve; });
+        const fetchFn = async (): Promise<globalThis.Response> => {
+          calls += 1;
+          called();
+          if (step.outcome === null || step.outcome.kind === 'crash') return new Promise<globalThis.Response>(() => {});
+          nowMs = step.outcome.responseAtMs;
+          const { status, body } = reply(step.outcome, f);
+          return new globalThis.Response(body === undefined ? null : JSON.stringify(body), { status });
+        };
+        const run = observePiCodex({ piAuthJsonPath: f.piPath, dbPath: f.dbPath }, { now: () => nowMs, fetchFn });
+        // A crashed run never settles: the replay abandons it once its GET has started.
+        await Promise.race([run, sent]);
+        if (step.outcome?.kind === 'response') await run;
+        assert.equal(calls, step.decision === 'send' ? 1 : 0, label);
+        const stored = JSON.parse((db.prepare("SELECT value FROM config WHERE key = 'pi.codex.observation'").get() as { value: string }).value) as Record<string, unknown>;
+        assert.deepEqual({ lastAttemptAtMs: stored.lastAttemptAtMs, retryAfterUntilMs: stored.retryAfterUntilMs }, step.after, label);
+        if (step.decision !== 'send') assert.equal(stored.status, CLOSED_STATUS[step.decision], label);
+        else if (step.outcome?.kind === 'response') assert.equal(stored.status, step.outcome.status, label);
+      }
+    }
+  } finally {
+    db.close();
+  }
+}));

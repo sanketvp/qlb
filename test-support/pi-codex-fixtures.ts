@@ -1,11 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import type { CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
 
 export const USER = 'user-fixtureUserIdAAAAAAAA';
+export const USER_2 = 'user-fixtureUserIdBBBBBBBB';
 export const ACCOUNT_A = 'aaaaaaaa-1111-4111-8111-111111111111';
 export const ACCOUNT_B = 'bbbbbbbb-2222-4222-8222-222222222222';
 export const SLOT_A = `${USER}:${ACCOUNT_A}`;
@@ -16,14 +18,18 @@ export const EMAIL = 'owner@example.test';
 export const REFRESH_MARKER = 'refresh-marker-never-printed';
 export const PLACEHOLDER = { type: 'oauth', access: 'qlb-managed', refresh: '', expires: 1_900_000_000_000 };
 
-export function accessToken(accountId: string | undefined): string {
-  const auth = { chatgpt_user_id: USER, ...(accountId === undefined ? {} : { chatgpt_account_id: accountId }) };
-  const payload = { exp: 1_900_000_000, email: EMAIL, 'https://api.openai.com/auth': auth };
+/** The access token's user (default `USER`) and `exp` in seconds (default 1,900,000,000; null for none). */
+export type TokenClaims = { user?: string; expS?: number | null };
+
+export function accessToken(accountId: string | undefined, claims: TokenClaims = {}): string {
+  const auth = { chatgpt_user_id: claims.user ?? USER, ...(accountId === undefined ? {} : { chatgpt_account_id: accountId }) };
+  const expS = claims.expS === undefined ? 1_900_000_000 : claims.expS;
+  const payload = { ...(expS === null ? {} : { exp: expS }), email: EMAIL, 'https://api.openai.com/auth': auth };
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.access-marker`;
 }
 
-export function piEntry(accountId: string | undefined, stored?: string): Record<string, unknown> {
-  const entry = { type: 'oauth', access: accessToken(accountId), refresh: REFRESH_MARKER, expires: 1_900_000_000_000 };
+export function piEntry(accountId: string | undefined, stored?: string, claims: TokenClaims = {}): Record<string, unknown> {
+  const entry = { type: 'oauth', access: accessToken(accountId, claims), refresh: REFRESH_MARKER, expires: 1_900_000_000_000 };
   return stored === undefined ? entry : { ...entry, accountId: stored };
 }
 
@@ -78,4 +84,15 @@ export function context(f: PiCodexFixture): CommandContext {
     deliverSecret: () => undefined,
     knownSecrets: () => [],
   };
+}
+
+/** Every row of every table, in rowid order, keyed by table name. */
+export function dumpTables(dbPath: string): Record<string, unknown[]> {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>;
+    return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all().map((row) => ({ ...row }))]));
+  } finally {
+    db.close();
+  }
 }

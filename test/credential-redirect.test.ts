@@ -257,6 +257,23 @@ describe('a returned 3xx whose body never ends', { concurrency: true }, () => {
 });
 
 describe('fetchWithinOrigin', () => {
+  it('with redirects: refuse returns a same-origin 302 after one call; by default it follows it', async () => {
+    const run = async (redirects?: 'refuse') => {
+      const seen: string[] = [];
+      const fetchFn = async (url: string) => {
+        seen.push(url);
+        return url.endsWith('/landed') ? new Response('{}', { status: 200 }) : new Response(null, { status: 302, headers: { Location: '/landed' } });
+      };
+      const response = await fetchWithinOrigin(fetchFn, {
+        url: 'https://provider.invalid/start', method: 'GET', headers: { Authorization: 'Bearer fixture' }, signal: AbortSignal.timeout(5_000),
+        ...(redirects === undefined ? {} : { redirects }),
+      });
+      return { status: response.status, seen };
+    };
+    assert.deepEqual(await run('refuse'), { status: 302, seen: ['https://provider.invalid/start'] });
+    assert.deepEqual(await run(), { status: 200, seen: ['https://provider.invalid/start', 'https://provider.invalid/landed'] });
+  });
+
   it('returns a same-origin 302 whose Location carries userinfo instead of throwing', async () => {
     const seen: string[] = [];
     const server = createServer((request, response) => {

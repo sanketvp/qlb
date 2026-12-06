@@ -31,10 +31,10 @@ const run = (f: PiCodexFixture, args: string[] = []) => runCodexPiStatusCommand(
 
 async function scenario(pi: unknown, slots: string[], settings: Record<string, string>): Promise<{ code: number; out: string }> {
   let result = { code: -1, out: '' };
-  await inFixture((f) => {
+  await inFixture(async (f) => {
     writePiAuth(f, pi);
     seedDb(f, slots, settings);
-    const code = run(f);
+    const code = await run(f);
     result = { code, out: [...f.out, ...f.err.map((line) => `ERR:${line}`)].join('\n') };
   });
   return result;
@@ -110,41 +110,62 @@ describe('qlb codex pi-status: report', () => {
     }
   });
 
-  it('with no qlb.db prints Pi\'s account and exits 0 without creating one; arguments exit 2', () => inFixture((f) => {
+  it('with no qlb.db prints Pi\'s account and exits 0 without creating one; other arguments exit 2', () => inFixture(async (f) => {
     writePiAuth(f, piEntry(ACCOUNT_A));
-    assert.equal(run(f, ['--probe']), 2);
-    assert.equal(run(f), 0);
+    assert.equal(await run(f, ['--bogus']), 2);
+    assert.equal(await run(f, ['--probe', '--probe']), 2);
+    assert.equal(await run(f), 0);
     assert.deepEqual(f.out, [`pi account: ${PREFIX_A}`, 'no QLB database']);
     assert.deepEqual(readdirSync(dirname(f.dbPath)), []);
   }));
 
-  it('refuses an older schema with exit 1 and leaves the database unchanged', () => inFixture((f) => {
+  it('refuses an older schema with exit 1 and leaves the database unchanged', () => inFixture(async (f) => {
     writePiAuth(f, piEntry(ACCOUNT_A));
     seedDb(f, [SLOT_A], config(SLOT_A, SLOT_A));
     const db = openStoreConnection(f.dbPath);
     db.exec('PRAGMA user_version = 5');
     db.close();
     const before = dbState(f);
-    assert.equal(run(f), 1);
+    assert.equal(await run(f), 1);
     assert.match(f.err.join('\n'), /schema/);
     assert.deepEqual(dbState(f), before);
   }));
 
-  it('a corrupt database exits 1 with a fixed message', () => inFixture((f) => {
+  it('a corrupt database exits 1 with a fixed message', () => inFixture(async (f) => {
     writePiAuth(f, piEntry(ACCOUNT_A));
     writeFileSync(f.dbPath, `not sqlite ${REFRESH_MARKER}`);
-    assert.equal(run(f), 1);
+    assert.equal(await run(f), 1);
     assert.deepEqual(f.err, ['qlb codex pi-status: input unavailable']);
   }));
 });
 
+describe('qlb codex pi-status: the Codex CLI backoff (r5.1 §6.1, C3)', () => {
+  it('shows the shared backoff for Pi\'s key, rounded up, and the later of it and the next eligible time', () => inFixture(async (f) => {
+    writePiAuth(f, piEntry(ACCOUNT_A));
+    seedDb(f, [SLOT_A], config(SLOT_A, SLOT_A));
+    const db = openStoreConnection(f.dbPath);
+    db.prepare("INSERT INTO usage_polls (provider, account_id, backoff_until) VALUES ('openai-codex', ?, ?)").run(SLOT_A, NOW / 1000 + 120.25);
+    db.prepare("INSERT INTO usage_polls (provider, account_id, backoff_until) VALUES ('anthropic', ?, ?)").run(SLOT_A, NOW / 1000 + 9_000);
+    db.close();
+    assert.equal(await run(f), 0);
+    assert.match(f.out.join('\n'), new RegExp(`^codex cli backoff until: ${new Date(NOW + 121_000).toISOString()}$`, 'm'));
+    assert.match(f.out.join('\n'), new RegExp(`^eligible at: ${new Date(NOW + 121_000).toISOString()}$`, 'm'));
+  }));
+
+  it('with no backoff for Pi\'s key the eligible time is the observation\'s', async () => {
+    const { out } = await scenario(piEntry(ACCOUNT_A), [SLOT_A], config(SLOT_A, SLOT_A));
+    assert.doesNotMatch(out, /^codex cli backoff until:/m);
+    assert.match(out, new RegExp(`^eligible at: ${new Date(NOW - 1_000).toISOString()}$`, 'm'));
+  });
+});
+
 describe('qlb codex pi-status: read-only and redacted (plan S1, P6)', () => {
-  it('leaves qlb.db, its directory and Pi auth unchanged', () => inFixture((f) => {
+  it('leaves qlb.db, its directory and Pi auth unchanged', () => inFixture(async (f) => {
     writePiAuth(f, piEntry(ACCOUNT_A));
     seedDb(f, [SLOT_A], config(SLOT_A, SLOT_A));
     const piState = () => ({ bytes: readFileSync(f.piPath), mtimeMs: statSync(f.piPath).mtimeMs });
     const before = { db: dbState(f), pi: piState() };
-    assert.equal(run(f), 0);
+    assert.equal(await run(f), 0);
     assert.deepEqual({ db: dbState(f), pi: piState() }, before);
   }));
 
@@ -157,14 +178,14 @@ describe('qlb codex pi-status: read-only and redacted (plan S1, P6)', () => {
     }
   });
 
-  it('Pi auth that changes between reads is pi-auth-unreadable', () => inFixture((f) => {
+  it('Pi auth that changes between reads is pi-auth-unreadable', () => inFixture(async (f) => {
     execFileSync('mkfifo', [f.piPath]);
     const writer = 'const fs = require("fs"); for (let i = 0; ; i++) fs.writeFileSync(process.argv[1], process.argv[2 + (i % 2)]);';
     const contents = [ACCOUNT_A, ACCOUNT_B].map((account) => JSON.stringify({ 'openai-codex': piEntry(account) }));
     const child = spawn(process.execPath, ['-e', writer, f.piPath, ...contents], { stdio: 'ignore' });
     try {
       seedDb(f, [SLOT_A], {});
-      assert.equal(run(f), 0);
+      assert.equal(await run(f), 0);
       assert.equal(f.out[0], 'pi account: none (pi-auth-unreadable)');
     } finally {
       child.kill('SIGKILL');
