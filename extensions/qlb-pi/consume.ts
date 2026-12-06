@@ -408,8 +408,11 @@ export function canSkipJournal(input: Omit<PiModeInput, "journal"> & { dbExists:
     && !input.marker && !input.dbExists;
 }
 
-/** User-facing reason for a `conflict` decision. */
-// TODO(P2): make this provider-aware before any v2 provider uses this remediation text.
+/**
+ * User-facing reason for Anthropic's `conflict` decision. Other providers reach
+ * `conflict` only through a malformed owner file and report it with their own
+ * provider-named text.
+ */
 export function conflictMessage(input: PiModeInput): string {
   if (input.owner === "malformed") return CONSUME_ERRORS.conflict; // the owner file is the problem
   if ((input.journal ?? "unknown") === "unknown") return CONSUME_ERRORS.stateUnknown;
