@@ -18,7 +18,7 @@ jobs:
       # Lean release tarball for linux x86_64 (matches the GitHub asset digest).
       # Must match the version in proofs/*/lean-toolchain.
       LEAN_VERSION: 4.35.0
-      LEAN_SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6e
+      LEAN_SHA256: 7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
     steps:
       - uses: actions/checkout@v4
       - name: Check proofs pin the verified Lean toolchain
