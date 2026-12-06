@@ -39,11 +39,21 @@ def main() -> None:
         timeout_s = 60.0  # the wait must stay bounded: helpers ignore TERM
     fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + timeout_s
+    # Test seam: append this pid once the lock is busy, so a test knows the
+    # signals above are already ignored and this process is waiting.
+    waiting_marker = os.environ.get("QLB_PROXY_MUTEX_WAITING_MARKER")
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except BlockingIOError:
+            if waiting_marker:
+                try:
+                    with open(waiting_marker, "a") as marker:
+                        marker.write(f"{os.getpid()}\n")
+                except OSError:
+                    pass
+                waiting_marker = None
             if time.monotonic() >= deadline:
                 sys.stderr.write(f"qlb-proxy-mutex: timed out after {timeout_s:g}s waiting for {lock}\n")
                 sys.exit(75)
