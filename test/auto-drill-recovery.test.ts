@@ -20,7 +20,9 @@ import type { CommandContext } from '../src/registry';
 import { openStore, type Store } from '../src/store';
 import { FAIL_STEP_8_STEPS, recordDrillFacts as recordBoundDrillFacts, recordUndoMarker } from '../test-support/drill-facts';
 import { freshDrillReadings, seedDrillFailoverReady } from '../test-support/drill-failover';
+import { recordSqliteContention } from '../test-support/sqlite-contention';
 import { switchLockDir, takeOverSwitchLock } from '../test-support/switch-lock-takeover';
+import { recordTimerWaits } from '../test-support/timer-waits';
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -586,15 +588,20 @@ describe('T2b drill commands end in an observed agent state', () => {
     } finally { f.cleanup(); }
   });
 
-  it('test 9: drill-done records a done attempt and bootstraps once, on a file-backed store, in under 1 s', async () => {
+  it('test 9: drill-done records a done attempt and bootstraps once, on a file-backed store, without waiting on a lock or a timer', async () => {
     const f = fresh();
     try {
       await begun(f);
       recordDrillFacts(f, f.machine.wall);
       resetCalls(f);
-      const started = performance.now();
-      assert.equal(await done(f), 0, f.stderr.join('\n'));
-      assert.ok(performance.now() - started < 1_000);
+      // A second connection inside drill-done's write transaction (N11) sits out busy_timeout and ends in SQLITE_BUSY.
+      const contention = recordSqliteContention();
+      const waits = recordTimerWaits();
+      let exitCode: number;
+      try { exitCode = await done(f); } finally { contention.restore(); waits.restore(); }
+      assert.equal(exitCode, 0, f.stderr.join('\n'));
+      assert.equal(contention.count(), 0, 'drill-done contended for the store lock');
+      assert.equal(waits.waitedMs(), 0, 'drill-done waited on a real timer instead of the injected clock');
       const out = lastJson(f);
       assert.equal(out.ok, true);
       assert.equal(out.agent.state, 'ready');
