@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { AUTO_BINDINGS, runAuto, type AutoDependencies, type LiveBinding } from '../src/auto';
+import { AGENT_TICK_KEY } from '../src/auto-agent-control';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
 import {
   codexPollGate, productionCodexTickBinding,
@@ -112,7 +113,7 @@ type CodexHome = ReturnType<typeof codexHome>;
 /** The production Codex tick binding on the harness's engine deps; `options` adds step seams. */
 function harnessBinding(h: CodexHome, options: Partial<CodexTickBindingOptions> = {}): CodexTickBinding {
   return productionCodexTickBinding(h.ctx, {
-    now: () => NOW, log: () => {}, flagEnabled: true,
+    now: () => NOW, flagEnabled: true,
     makeEngineDeps: async (store) => h.engineDeps(store),
     ...options,
   });
@@ -566,9 +567,10 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       const signals = term();
       const steps: string[] = [];
       const lines: string[] = [];
+      const live = fakeLive([]);
       const output = await runAuto({}, {
         ...base([], lines),
-        makeLiveBinding: () => fakeLive([]).binding,
+        makeLiveBinding: () => live.binding,
         codexFlagEnabled: true,
         signals,
         makeCodexBinding: () => harnessBinding(h, {
@@ -589,6 +591,8 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       assert.equal(output.ticks, 1);
       assert.deepEqual(steps, ['reconcile:start', 'reconcile:end']);
       assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex(stopped)']);
+      // Only the Anthropic tick's heartbeat: a stopped Codex tick writes none.
+      assert.deepEqual(live.writes.map(([key]) => key), ['auto.heartbeatAt', AGENT_TICK_KEY]);
       assert.deepEqual(h.posts, []);
       assert.equal(existsSync(join(h.journalDir, 'switch-openai-codex.json')), false);
     } finally { h.close(); }
@@ -656,6 +660,128 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     assert.equal(codex.built(), 0);
   });
 
+  it('a stop seen during the due watches starts no usage poll and no refresh', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    let stop = false;
+    const binding = harnessBinding(h, { steps: { runDueWatches: async () => { stop = true; } } });
+    try {
+      h.stageStart(1);
+      await countingFetch(async (calls) => {
+        assert.deepEqual(await binding.tick({ cswapAlive: false, stopRequested: () => stop }), { scope: 'stopped' });
+        assert.deepEqual(calls, []);
+      });
+      assert.deepEqual(h.posts, []);
+    } finally { binding.close(); h.close(); }
+  });
+
+  it('a stop seen inside the poll, before the scheduled refresh, sends no refresh', async () => {
+    const h = codexHome({ activeExpiresAt: NOW + 60_000 });
+    let stop = false;
+    const binding = harnessBinding(h, {
+      makeEngineDeps: async (store) => h.engineDeps(store, {
+        readLive: () => { stop = true; return readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }); },
+      }),
+      steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
+    });
+    try {
+      h.stageStart(1);
+      await countingFetch(async (calls) => {
+        const report = await binding.tick({ cswapAlive: false, stopRequested: () => stop });
+        assert.equal(report.scope === 'full' ? report.poll.refresh : 'not-full', undefined);
+        assert.deepEqual(calls, []);
+      });
+      assert.equal(stop, true);
+      assert.deepEqual(h.posts, []);
+    } finally { binding.close(); h.close(); }
+  });
+
+  it('a stop seen during the usage probe sends no 401 refresh', async () => {
+    const h = codexHome();
+    let stop = false;
+    const binding = harnessBinding(h, {
+      steps: {
+        reconcileRecovery: async () => ({ state: 'clear' }),
+        runDueWatches: async () => {},
+        probeUsage: async () => { stop = true; return { status: 401, source: 'unknown', keys: [] }; },
+      },
+    });
+    try {
+      h.stageStart(1);
+      const report = await binding.tick({ cswapAlive: false, stopRequested: () => stop });
+      assert.equal(report.scope === 'full' ? report.poll.refresh : 'not-full', undefined);
+      assert.deepEqual(h.posts, []);
+    } finally { binding.close(); h.close(); }
+  });
+
+  it('the production tick writes the engine lines to auto.log beside the store', async () => {
+    const h = codexHome();
+    try {
+      h.stageStart(1);
+      const binding = productionCodexTickBinding(h.ctx, {
+        now: () => NOW, flagEnabled: true,
+        steps: {
+          reconcileRecovery: async () => ({ state: 'clear' }),
+          runDueWatches: async () => {},
+          probeUsage: async () => ({ status: 401, source: 'unknown', keys: [] }),
+          refreshActive: async () => ({ status: 'refused', reason: 'codex-stop-latched' }),
+        },
+      });
+      try {
+        const report = await binding.tick({ cswapAlive: false, stopRequested: () => false });
+        assert.deepEqual(report.scope === 'full' ? report.poll.refresh : 'not-full', { status: 'refused', reason: 'codex-stop-latched' });
+      } finally { binding.close(); }
+      const autoLog = readFileSync(join(dirname(h.config.dbPath), 'auto.log'), 'utf8');
+      assert.match(autoLog, /^codex:poll-ended status=refused reason=codex-stop-latched$/m);
+    } finally { h.close(); }
+  });
+
+  it('a stop seen while the engine deps are built runs no step', async () => {
+    const h = codexHome();
+    let stop = false;
+    const steps: string[] = [];
+    const binding = harnessBinding(h, {
+      makeEngineDeps: async (store) => { stop = true; return h.engineDeps(store); },
+      steps: {
+        reconcileRecovery: async (deps) => { steps.push('reconcile'); return reconcileCodexRecovery(deps); },
+        runDueWatches: async () => { steps.push('watches'); },
+      },
+    });
+    try {
+      assert.deepEqual(await binding.tick({ cswapAlive: false, stopRequested: () => stop }), { scope: 'stopped' });
+      assert.deepEqual(steps, []);
+    } finally { binding.close(); h.close(); }
+  });
+
+  it('an anthropic tick error writes no heartbeat, even when the codex tick runs', async () => {
+    const events: string[] = [];
+    const live = fakeLive(events, { poll: async () => { throw new Error('anthropic poll broken'); } });
+    await runAuto({ once: true }, {
+      ...base(events, []),
+      makeLiveBinding: () => live.binding,
+      codexFlagEnabled: true,
+      makeCodexBinding: fakeCodex(events).make,
+    });
+    assert.equal(events.includes('codex:tick'), true);
+    assert.deepEqual(live.writes, []);
+  });
+
+  it('a codex binding that cannot close is logged and does not change the run result', async () => {
+    const lines: string[] = [];
+    let liveClosed = 0;
+    const live = Object.assign(fakeLive([]).binding, { close: () => { liveClosed += 1; } });
+    const output = await runAuto({ once: true }, {
+      ...base([], lines),
+      makeLiveBinding: () => live,
+      codexFlagEnabled: true,
+      makeCodexBinding: () => ({ ...fakeCodex([]).make(), close: () => { throw new Error('close failed sk-abcdefghijklmnopqrstuvwxyz123456'); } }),
+    });
+    assert.equal(output.ticks, 1);
+    assert.equal(liveClosed, 1);
+    assert.deepEqual(lines.slice(0, 2), ['auto: stay(unknown)', 'auto: codex(maintenance,no-stage-start)']);
+    assert.equal(lines[2]?.startsWith('auto: codex close error: close failed'), true, lines[2]);
+    assert.equal(lines.join('\n').includes('sk-abcdefghijklmnopqrstuvwxyz123456'), false);
+  });
+
   it('the heartbeat is written after the codex tick', async () => {
     const events: string[] = [];
     await runAuto({ once: true }, {
@@ -675,7 +801,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     try {
       const seen: unknown[] = [];
       const binding = productionCodexTickBinding(h.ctx, {
-        now: () => NOW, log: () => {}, flagEnabled: true,
+        now: () => NOW, flagEnabled: true,
         steps: {
           reconcileRecovery: async (deps) => { seen.push(deps); return { state: 'clear' }; },
           runDueWatches: async (deps) => { seen.push(deps); },

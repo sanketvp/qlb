@@ -194,8 +194,11 @@ describe('the production Codex switch binding (CX4)', () => {
     for (const file of consumers) assert.equal(raw.exec(source(file))?.[0], undefined, `${file} builds a switch dependency itself`);
 
     // A copy of the binding's deps never replaces the attempt or the journal directory it minted.
-    const override = /\.\.\.\s*[\w.]*(?:deps|Deps)\s*,[^}]*\b(?:attempt|journalDir)\s*:/;
-    assert.equal(override.test('{ ...deps, store, attempt: next }'), true);
+    const override = /\.\.\.\s*[\w.]*(?:deps|Deps|engine|Engine)\s*,[^}]*\b(?:attempt|journalDir)\s*[:,}]/;
+    for (const copy of ['{ ...deps, store, attempt: next }', '{ ...deps, attempt }', '{ ...engine, journalDir: dir }', '{ ...this.switchDeps, journalDir }']) {
+      assert.equal(override.test(copy), true, copy);
+    }
+    assert.equal(override.test('{ ...deps.journalOptions, journalDir: deps.journalDir }'), false);
     const overriders = files.filter((file) => file !== 'src/codex-switch-binding.ts' && override.test(source(file)));
     assert.deepEqual(overriders, []);
   });

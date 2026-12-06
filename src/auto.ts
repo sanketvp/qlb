@@ -365,12 +365,13 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
   const codexTickEnabled = codexFlagEnabled && options.inject === undefined;
   let codex: CodexTickBinding | undefined;
   const stopRequested = (): boolean => observeStop() !== undefined || stopping;
-  const runCodexTick = async (cswapAlive: boolean): Promise<void> => {
+  const runCodexTick = async (cswapAlive: boolean, anthropicTicked: boolean): Promise<void> => {
     try {
       codex ??= await (dependencies.makeCodexBinding?.()
-        ?? productionCodexTickBinding({ env, config }, { now, log: (line) => redactedLog(log, line), flagEnabled: codexFlagEnabled }));
+        ?? productionCodexTickBinding({ env, config }, { now, flagEnabled: codexFlagEnabled }));
       const report = await codex.tick({ cswapAlive, stopRequested });
-      if (report.scope !== 'stopped') recordTick();
+      // A healthy Codex tick must not keep auto:agent passing while the Anthropic tick fails.
+      if (report.scope !== 'stopped' && anthropicTicked) recordTick();
       redactedLog(log, `auto: ${codexReportText(report)}`);
     } catch (error) {
       redactedLog(log, `auto: codex tick error: ${redactError(error, [])}`);
@@ -385,6 +386,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
       if (observeStop() !== undefined) break;
       // Until the check below runs, a C-swap process counts as alive.
       let cswapAlive = true;
+      const ticksBefore = result.ticks;
       try {
         const admission = (dependencies.assertAdmitted ?? assertAdmitted)(binding.store as Store, 'switch:auto');
         if (!admission.ok) throw new AutoAdmissionRefused(admission.code ?? 'not-admitted');
@@ -434,7 +436,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         if (isInstanceOf(error, AutoAdmissionRefused)) throw error;
         redactedLog(log, `auto: tick error: ${redactError(error, [])}`);
       }
-      if (codexTickEnabled && !stopRequested()) await runCodexTick(cswapAlive);
+      if (codexTickEnabled && !stopRequested()) await runCodexTick(cswapAlive, result.ticks > ticksBefore);
       if (options.once || stopping) break;
       await new Promise<void>((resolve) => {
         wakeSleep = resolve;
@@ -449,6 +451,12 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     return result;
   } finally {
     signals.removeListener('SIGTERM', onTerm);
-    try { codex?.close(); } finally { binding.close(); }
+    try {
+      codex?.close();
+    } catch (error) {
+      redactedLog(log, `auto: codex close error: ${redactError(error, [])}`);
+    } finally {
+      binding.close();
+    }
   }
 }

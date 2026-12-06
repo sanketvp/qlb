@@ -29,7 +29,7 @@ export interface CodexSwitchBindingOptions {
   now?: () => number;
   randomUUID?: () => string;
   processLstart?: typeof processLstart;
-  /** Where the engine's stop and refresh lines go; unset, the engine appends them to `auto.log` beside the store. */
+  /** Where the engine's stop and refresh lines go. Unset, the stop sweep appends its lines to `auto.log` beside the store and the active refresh writes none. */
   autoLog?: (line: string) => void;
 }
 

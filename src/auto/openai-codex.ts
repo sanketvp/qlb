@@ -4,6 +4,7 @@ import { CodexProcessCheckFailed, accessFingerprint, activeCodexRenewers, classi
 import { codexIdentity, type CodexAuthDocument } from '../codex-auth';
 import { reconcileCodexRecovery, runDueCodexWatches, type CodexSwitchDeps } from '../codex-switch';
 import { codexSwitchBinding } from '../codex-switch-binding';
+import { appendAutoLog } from '../codex-stop';
 import { dueCandidate, planAfterFetch, RECENT_429_WINDOW_S, type Usage } from '../poll-policy';
 import type { CommandContext } from '../registry';
 import { failedProviderAttemptAfterReadings, isProviderAuthoritativeReading } from '../routing-authority';
@@ -137,7 +138,7 @@ function shouldStopAfterRefresh(outcome: CodexActiveOutcome): boolean {
  * Poll the active Codex login. The usage adapter deliberately returns metadata
  * only; this module persists just its parsed primary/secondary readings.
  */
-export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPollResult> {
+export async function pollOpenAiCodex(deps: CodexAutoDeps, stopRequested: () => boolean = () => false): Promise<CodexAutoPollResult> {
   const store = deps.active.store;
   const accountId = store.getCodexActiveLogin();
   if (accountId === null) return { accountId: null, readings: {}, activeCredentialExpired: false, idleHoldSinceMs: null };
@@ -271,6 +272,8 @@ export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPol
   heldSinceMs = undefined;
   let refresh: CodexActiveOutcome | undefined;
   if (isDueForRefresh(live.doc, nowMs, 'scheduled')) {
+    // An agent that is stopping sends no refresh it might not live to persist.
+    if (stopRequested()) return base(expiry.state === 'expired');
     const trigger = expiry.state === 'near-expiry' || expiry.state === 'expired' ? 'proactive-expiry' : 'scheduled';
     refresh = await (deps.refreshActive ?? refreshActiveCodexLogin)(deps.active, { trigger });
     const afterRefresh = await stillOwns();
@@ -291,6 +294,7 @@ export async function pollOpenAiCodex(deps: CodexAutoDeps): Promise<CodexAutoPol
   const usage = await (deps.probeUsage ?? probeCodexUsage)({ auth: live.doc, authPath: deps.active.authPath });
   // A 401 is authoritative even when a passive rollout snapshot has windows.
   if (usage.status === 401) {
+    if (stopRequested()) return base(false, null, refresh, false);
     refresh = await (deps.refreshActive ?? refreshActiveCodexLogin)(deps.active, {
       trigger: 'unauthorized', accessFp: accessFingerprint(live.doc),
     });
@@ -371,7 +375,7 @@ export async function codexAutoTick(
   const gate = codexPollGate(input.cswapAlive, input.readStageLog());
   if (gate !== 'poll') return { scope: 'maintenance', reason: gate };
   if (input.stopRequested()) return { scope: 'stopped' };
-  return { scope: 'full', poll: await pollOpenAiCodex(deps) };
+  return { scope: 'full', poll: await pollOpenAiCodex(deps, input.stopRequested) };
 }
 
 /** The engine deps one tick runs on: the switch engine's and the active refresh's, in one set. */
@@ -384,7 +388,6 @@ export interface CodexTickBinding {
 
 export interface CodexTickBindingOptions {
   now: () => number;
-  log: (line: string) => void;
   flagEnabled: boolean;
   /** Test-only: engine deps with their complete test topology. Production takes them from `codexSwitchBinding`. */
   makeEngineDeps?: (store: Store) => Promise<CodexTickEngineDeps>;
@@ -392,11 +395,13 @@ export interface CodexTickBindingOptions {
   steps?: Partial<Pick<CodexAutoDeps, 'reconcileRecovery' | 'runDueWatches' | 'probeUsage' | 'refreshActive' | 'activeRenewers'>>;
 }
 
-/** The `qlb auto` Codex binding: its own store connection, and one set of engine deps per tick. */
+/** The `qlb auto` Codex binding: its own store connection, one set of engine deps per tick, and the engine's lines in `auto.log`. */
 export function productionCodexTickBinding(ctx: Pick<CommandContext, 'env' | 'config'>, options: CodexTickBindingOptions): CodexTickBinding {
   const store = openStore(ctx.config.dbPath);
+  // A log line that cannot be written must not fail the refresh that wrote it.
+  const autoLog = (line: string): void => { try { appendAutoLog(store, line); } catch { /* diagnostic only */ } };
   const engineDeps = options.makeEngineDeps
-    ?? codexSwitchBinding(ctx, { enabled: options.flagEnabled, now: options.now, autoLog: options.log }).switchDeps;
+    ?? codexSwitchBinding(ctx, { enabled: options.flagEnabled, now: options.now, autoLog }).switchDeps;
   return {
     close: () => store.close(),
     tick: async (input) => {
