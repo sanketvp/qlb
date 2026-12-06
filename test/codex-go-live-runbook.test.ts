@@ -1,23 +1,33 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
+import { runAuto, type LiveBinding } from '../src/auto';
+import { agentTickValue, autoAgentPlistPath, describeAgent } from '../src/auto-agent-control';
+import { productionCodexTickBinding } from '../src/auto/openai-codex';
+import { AUTO_AGENT_KICKSTART, autoAgentCheck } from '../src/checks/auto-agent';
+import { codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
 import { addCodexAccount, productionCodexAddDeps } from '../src/codex-add';
 import { codexFingerprint, parseCodexAuth, type CodexAuthDocument } from '../src/codex-auth';
-import { consumeCodexSlot } from '../src/codex-consume';
+import { codexSpendHeld, consumeCodexSlot } from '../src/codex-consume';
 import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
+import { evaluateStages, type StageSwitchRow } from '../src/codex-stage';
 import { readCodexLatch } from '../src/codex-stop';
 import { runCodexAddCommand } from '../src/commands/codex-add';
+import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
+import { createCodexStageCommand } from '../src/commands/codex-stage';
+import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
 import { MockKeychain } from '../src/keychain';
 import { PHASE_RULES } from '../src/lifecycle';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
+import { A, B, codexHome, login as homeLogin, NOW as HOME_NOW, type CodexHome } from '../test-support/codex-auto-home';
 
 /**
  * U15: the back-to-dark runbook names only commands that exist, and the ones it
@@ -99,19 +109,23 @@ function latchedHome(phase: 'cutover' | 'retired'): Home {
   } finally {
     store.close();
   }
-  const env: NodeJS.ProcessEnv = {
+  return { root, dbPath, env: cliEnv(root, dbPath, join(root, 'codex')), stopId };
+}
+
+/** The environment of a `node dist/cli.js` run against the test home at `root`. */
+function cliEnv(root: string, dbPath: string, codexHomeDir: string): NodeJS.ProcessEnv {
+  return {
     PATH: process.env.PATH,
-    QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, QLB_DB_PATH: dbPath, CODEX_HOME: join(root, 'codex'),
+    QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, QLB_DB_PATH: dbPath, CODEX_HOME: codexHomeDir,
     QLB_PLUGINS_DIR: join(root, 'plugins'), QLB_CONFIG_PATH: join(root, 'config.json'),
     QLB_ANTHROPIC_POOL_PATH: join(root, 'missing-anthropic.json'), QLB_PI_AUTH_JSON_PATH: join(root, 'missing-pi-auth.json'),
-    QLB_CODEX_AUTH_JSON_PATH: join(root, 'codex', 'auth.json'), QLB_KIMI_CREDENTIALS_FILE: join(root, 'missing-kimi.md'),
+    QLB_CODEX_AUTH_JSON_PATH: join(codexHomeDir, 'auth.json'), QLB_KIMI_CREDENTIALS_FILE: join(root, 'missing-kimi.md'),
     QLB_CLAUDE_CODE_CREDENTIALS_PATH: join(root, 'missing-claude-credentials'),
     QLB_CSWAP_SEQUENCE_PATH: join(root, 'cswap', 'sequence.json'), QLB_CSWAP_USAGE_PATH: join(root, 'missing-usage.json'),
   };
-  return { root, dbPath, env, stopId };
 }
 
-function qlb(home: Home, args: string[]): { status: number | null; stdout: string; stderr: string } {
+function qlb(home: Pick<Home, 'env'>, args: string[]): { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', CLI, ...args], { encoding: 'utf8', env: home.env, timeout: 120_000 });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
@@ -146,9 +160,11 @@ function addContext(home: Home, output: string[]): CommandContext {
 }
 
 /** `qlb codex add`, with the isolated native `codex login` replaced by one that writes `added`. */
-async function codexAdd(home: Home, added: CodexAuthDocument, args: string[] = [], keychain = new MockKeychain()): Promise<{ code: number; output: string[] }> {
+async function codexAdd(
+  context: (output: string[]) => CommandContext, added: CodexAuthDocument, args: string[] = [], keychain = new MockKeychain(),
+): Promise<{ code: number; output: string[] }> {
   const output: string[] = [];
-  const code = await runCodexAddCommand(args, addContext(home, output), {
+  const code = await runCodexAddCommand(args, context(output), {
     openStore,
     add: addCodexAccount,
     productionDeps: (store, _platformKeychain, env) => {
@@ -255,12 +271,12 @@ describe('Codex go-live runbook (U15)', () => {
       assert.match(imported.stderr, /phase=retired/);
 
       const keychain = new MockKeychain();
-      const added = await codexAdd(home, login('native', 'runbook-retired-add'), [], keychain);
+      const added = await codexAdd((output) => addContext(home, output), login('native', 'runbook-retired-add'), [], keychain);
       assert.equal(added.code, 0, added.output.join('\n'));
       assert.deepEqual(added.output, ['added native:fixture-account']);
       assert.equal(latchState(home), 'set');
       // A replace records an identity-replaced relogin, which the probe's sweep records as a newer stop.
-      const replaced = await codexAdd(home, login('native', 'runbook-retired-replace'), ['--replace', 'native:fixture-account'], keychain);
+      const replaced = await codexAdd((output) => addContext(home, output), login('native', 'runbook-retired-replace'), ['--replace', 'native:fixture-account'], keychain);
       assert.equal(replaced.code, 0, replaced.output.join('\n'));
       assert.match(replaced.output[0]!, /^replaced native:fixture-account/);
 
@@ -349,7 +365,7 @@ describe('Codex go-live runbook (U15)', () => {
   it('cutover: qlb codex add succeeds while latched', async () => {
     const home = latchedHome('cutover');
     try {
-      const added = await codexAdd(home, login('second', 'runbook-cutover-add'));
+      const added = await codexAdd((output) => addContext(home, output), login('second', 'runbook-cutover-add'));
       assert.equal(added.code, 0, added.output.join('\n'));
       assert.match(added.output[0]!, /^added second:fixture-account/);
       assert.equal(latchState(home), 'set');
@@ -401,5 +417,356 @@ describe('Codex go-live runbook (U15)', () => {
     } finally {
       rmSync(home.root, { recursive: true, force: true });
     }
+  });
+});
+
+/**
+ * CX18: the manual-switching runbook (D33 none). Every `| Command | When | Prints | Exit |` row is run
+ * against a test home, and each run must print exactly one row's line with that row's exit code.
+ */
+
+interface AnswerRow { command: string; when: string; prints: string; exit: number }
+interface Answer { command: string; lines: string[]; exit: number }
+
+const ANSWER_HEADER = '| Command | When | Prints | Exit |';
+
+/** The rows of every answer table in `text`. */
+function answerRows(text: string): AnswerRow[] {
+  const lines = text.split('\n');
+  const rows: AnswerRow[] = [];
+  const code = (cell: string): string => {
+    const match = /^`([^`]+)`$/.exec(cell);
+    assert.ok(match, `answer cell is not one code span: ${cell}`);
+    return match[1]!;
+  };
+  lines.forEach((line, index) => {
+    if (line.trim() !== ANSWER_HEADER) return;
+    for (let row = index + 2; row < lines.length && lines[row]!.startsWith('|'); row += 1) {
+      const cells = lines[row]!.slice(1, -1).split(' | ').map((cell) => cell.trim());
+      assert.equal(cells.length, 4, lines[row]);
+      rows.push({ command: code(cells[0]!), when: cells[1]!, prints: code(cells[2]!), exit: Number(code(cells[3]!)) });
+    }
+  });
+  return rows;
+}
+
+/** A documented line with `<placeholder>`s, as a whole-line pattern. */
+function documented(line: string): RegExp {
+  return new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/<[a-z-]+>/g, '\\S+')}$`);
+}
+
+/** The lines inside the bash blocks of `text`, trimmed. */
+function shellLines(text: string): string[] {
+  return [...text.matchAll(/```bash\n([\s\S]*?)```/g)].flatMap((block) => block[1]!.split('\n').map((line) => line.trim()).filter(Boolean));
+}
+
+function homeContext(h: CodexHome, output: string[]): CommandContext {
+  return {
+    stdout: (line) => output.push(line), stderr: (line) => output.push(line),
+    env: h.ctx.env, config: h.config, loadConfig: () => h.config, home: h.root,
+    registerSecret: () => undefined, deliverSecret: () => undefined, knownSecrets: () => [],
+  };
+}
+
+/** `qlb switch openai-codex <target>` in a flag-on build, on the harness's engine deps (its transport counts POSTs in `h.posts`). */
+async function switchTo(h: CodexHome, target: string): Promise<Answer> {
+  const lines: string[] = [];
+  const command = createSwitchOpenAiCodexCommand({ enabled: true, makeSwitchDeps: (_ctx, store) => h.engineDeps(store) });
+  const exit = await command.execute!([target], homeContext(h, lines));
+  return { command: 'qlb switch openai-codex <slot-id>', lines, exit };
+}
+
+/** `qlb codex refresh <account> --force`: the command boundary over the real consume, wired as the production command wires it. */
+async function refresh(h: CodexHome, accountId: string): Promise<Answer> {
+  const lines: string[] = [];
+  const exit = await runCodexRefreshCommand([accountId, '--force'], {
+    getConfig: (key) => h.store.getConfig(key),
+    isActive: (id) => h.store.getCodexActiveLogin() === id,
+    write: (line) => lines.push(line),
+    error: (line) => lines.push(line),
+    consume: ({ accountId: id, force, allowHeld }) => consumeUnderCodexLocks(h.store.dbPath, id, async (assertHeld) => {
+      if (h.store.getCodexActiveLogin() === id) return { status: 'active-slot' as const };
+      return consumeCodexSlot({
+        accountId: id, snapshot: h.slots.readSlot(id, { fresh: true }).document, trigger: 'force', force, allowHeld,
+        slots: h.slots, store: h.store, holders: async () => [], assertHeld, now: () => HOME_NOW,
+        transport: async (request) => {
+          h.posts.push(request.url);
+          throw new Error('no runbook step sends this refresh');
+        },
+      });
+    }),
+  });
+  return { command: 'qlb codex refresh <slot-id> --force', lines, exit };
+}
+
+async function replace(h: CodexHome, keychain: MockKeychain, accountId: string, document: CodexAuthDocument): Promise<Answer> {
+  const { code, output } = await codexAdd((lines) => homeContext(h, lines), document, ['--replace', accountId], keychain);
+  return { command: 'qlb codex add --replace <slot-id>', lines: output, exit: code };
+}
+
+async function stageStart(h: CodexHome): Promise<Answer> {
+  const lines: string[] = [];
+  const exit = await createCodexStageCommand({ flagEnabled: true }).execute!(['start', '--stage', '1'], homeContext(h, lines));
+  return { command: 'qlb codex stage start --stage 1', lines, exit };
+}
+
+/** A `node dist/cli.js` run of the shipped build against `h`. */
+function shipped(h: CodexHome, command: string, args: string[]): Answer {
+  const run = qlb({ env: cliEnv(h.root, h.config.dbPath, join(h.root, '.codex')) }, args);
+  return { command, lines: [...run.stdout.split('\n'), ...run.stderr.split('\n')].filter(Boolean), exit: run.status ?? -1 };
+}
+
+/** A cutover home with A and B, A live; `keychain` is its slot store. */
+function manualHome(): { h: CodexHome; keychain: MockKeychain } {
+  const keychain = new MockKeychain();
+  return { h: codexHome({ keychain }), keychain };
+}
+
+/** Makes B the live login, so A is an inactive slot. */
+function liveOnB(h: CodexHome): void {
+  writeFileSync(h.authPath, JSON.stringify(h.slots.readSlot(B, { fresh: true }).document));
+  h.store.setActiveLogin('openai-codex', B, 'import', HOME_NOW);
+}
+
+/** Holds A's current refresh token, as an earlier POST whose answer was lost leaves it; with `stash`, a successor waits. */
+async function holdA(h: CodexHome, stash: boolean): Promise<CodexAuthDocument | null> {
+  const fingerprint = h.slots.readSlot(A, { fresh: true }).fingerprint;
+  h.store.setConfig(`codex.spend.${A}.${fingerprint}`, String(HOME_NOW - 1_000));
+  assert.equal(codexSpendHeld((key) => h.store.getConfig(key), A, fingerprint), true);
+  if (!stash) return null;
+  const successor = homeLogin('a', 'runbook-a-successor', HOME_NOW + 10 * 3_600_000, HOME_NOW);
+  await h.slots.stashUnclaimedDurably('runbook-a-stash', successor, fingerprint, A);
+  return successor;
+}
+
+/** Records a stage start and one stop, so the latch is set. */
+function latch(h: CodexHome): void {
+  h.store.appendCodexStageEvent({ kind: 'stage-start', now: HOME_NOW - 5_000, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true, stage: 1, detail: { allow: [] } });
+  h.store.recordRelogin({ ts: HOME_NOW - 4_000, provider: 'openai-codex', accountId: B, kind: 'wiped' });
+  const reloginId = (h.db.prepare('SELECT MAX(id) AS id FROM relogin_events').get() as { id: number }).id;
+  h.store.appendCodexStageEvent({ kind: 'latch-set', now: HOME_NOW - 3_000, lifecycleId: 1, buildStamp: 'build-abc', flagEnabled: true,
+    evidence: `relogin_events:${reloginId}`, detail: { rule: 'forced-relogin' } });
+  assert.equal(readCodexLatch(h.store).state, 'set');
+}
+
+const liveFingerprint = (h: CodexHome): string => codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument);
+
+describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => {
+  const text = readFileSync(RUNBOOK, 'utf8');
+
+  it('says automatic switching stays off and why, and marks each held section not available', () => {
+    const build = section(text, 'What this build does');
+    assert.match(build, /automatic switching stays off/i);
+    assert.match(build, /D33 none/);
+    for (const heading of ['Before Stage 1: the C9 rehearsal', 'An L13 finding or proof-gap', 'Starting a stage']) {
+      assert.match(section(text, heading), /Not available in this build \(D33 none\)/, heading);
+    }
+    // No step runs a command this build cannot complete.
+    assert.doesNotMatch(shellLines(text).join('\n'), /verify-l13 --(begin|launch|mark-message|watch|complete)/);
+  });
+
+  it('every answer the runbook documents is what the command prints, latched and unlatched, and every answer is documented', async () => {
+    const rows = answerRows(text);
+    assert.ok(rows.length >= 10, `found only ${rows.length} answer rows`);
+    const registry = discoverCommands();
+    for (const row of rows) assert.ok(resolveCommand(row.command.split(/\s+/).slice(1), registry) !== null, `not a qlb command: ${row.command}`);
+
+    const answers: Answer[] = [];
+    const run = async (fn: (home: ReturnType<typeof manualHome>) => Promise<void>): Promise<void> => {
+      const home = manualHome();
+      try { await fn(home); } finally { home.h.close(); }
+    };
+    await run(async ({ h }) => {
+      answers.push(await refresh(h, A));
+      answers.push(await switchTo(h, B));
+      assert.deepEqual(h.posts, []);
+    });
+    await run(async ({ h }) => {
+      latch(h);
+      answers.push(await switchTo(h, B));
+      answers.push(await refresh(h, B));
+      assert.deepEqual(h.posts, []);
+    });
+    await run(async ({ h, keychain }) => {
+      liveOnB(h);
+      await holdA(h, false);
+      answers.push(await refresh(h, A));
+      answers.push(await switchTo(h, A));
+      answers.push(await replace(h, keychain, A, homeLogin('a', 'runbook-a-relogin', HOME_NOW + 10 * 3_600_000, HOME_NOW)));
+      assert.deepEqual(h.posts, []);
+    });
+    await run(async ({ h }) => {
+      liveOnB(h);
+      await holdA(h, true);
+      answers.push(await refresh(h, A));
+      assert.deepEqual(h.posts, []);
+    });
+    await run(async ({ h }) => {
+      answers.push(await stageStart(h));
+      answers.push(shipped(h, 'qlb switch openai-codex <slot-id>', ['switch', 'openai-codex', B]));
+      answers.push(shipped(h, 'qlb codex stage start --stage 1', ['codex', 'stage', 'start', '--stage', '1']));
+      answers.push(shipped(h, 'qlb codex verify-l13 --watch', ['codex', 'verify-l13', '--watch']));
+      answers.push(shipped(h, 'qlb codex verify-l13 --complete', ['codex', 'verify-l13', '--complete']));
+    });
+
+    const matches = (row: AnswerRow, answer: Answer): boolean =>
+      row.command === answer.command && row.exit === answer.exit && answer.lines.some((line) => documented(row.prints).test(line));
+    for (const answer of answers) {
+      const matched = rows.filter((row) => matches(row, answer));
+      assert.equal(matched.length, 1, `${answer.command} printed ${JSON.stringify(answer.lines)} with exit ${answer.exit}; documented rows matched: ${JSON.stringify(matched)}`);
+    }
+    for (const row of rows) {
+      assert.ok(answers.some((answer) => matches(row, answer)), `no run prints the documented answer: ${JSON.stringify(row)}`);
+    }
+  });
+
+  it('a spend-held A with a stash recovers through codex refresh with 0 POSTs', async () => {
+    const { h } = manualHome();
+    try {
+      liveOnB(h);
+      const successor = await holdA(h, true);
+      const recovered = await refresh(h, A);
+      assert.equal(recovered.exit, 0, recovered.lines.join('\n'));
+      assert.deepEqual(recovered.lines, [`${A}: fresh`]);
+      assert.equal(h.slots.readSlot(A, { fresh: true }).fingerprint, codexFingerprint(successor!));
+      const switched = await switchTo(h, A);
+      assert.equal(switched.exit, 0, switched.lines.join('\n'));
+      assert.equal(liveFingerprint(h), codexFingerprint(successor!));
+      assert.deepEqual(h.posts, []);
+    } finally { h.close(); }
+  });
+
+  it('a spend-held A without a stash answers spend-held with 0 POSTs, then add --replace admits a switch to A', async () => {
+    const { h, keychain } = manualHome();
+    try {
+      liveOnB(h);
+      await holdA(h, false);
+      const held = await refresh(h, A);
+      assert.equal(held.exit, 1);
+      assert.equal(held.lines[0], `${A}: spend-held`);
+      assert.match(held.lines[1]!, new RegExp(`qlb codex add --replace ${A}$`));
+      const refused = await switchTo(h, A);
+      assert.equal(refused.exit, 3);
+      assert.match(refused.lines[0]!, /refused: target-freshen-spend-held$/);
+      assert.equal(h.store.getCodexActiveLogin(), B);
+
+      const relogin = homeLogin('a', 'runbook-a-relogin', HOME_NOW + 10 * 3_600_000, HOME_NOW);
+      const replaced = await replace(h, keychain, A, relogin);
+      assert.equal(replaced.exit, 0, replaced.lines.join('\n'));
+      const switched = await switchTo(h, A);
+      assert.equal(switched.exit, 0, switched.lines.join('\n'));
+      assert.equal(h.store.getCodexActiveLogin(), A);
+      assert.equal(liveFingerprint(h), codexFingerprint(relogin));
+      assert.deepEqual(h.posts, []);
+    } finally { h.close(); }
+  });
+
+  it('Install a build stops the agent before it installs and ends on auto:agent', () => {
+    const install = section(text, 'Install a build');
+    const steps = shellLines(install);
+    const label = /gui\/\$\(id -u\)\/([\w.-]+)$/.exec(AUTO_AGENT_KICKSTART)![1]!;
+    const service = `gui/$(id -u)/${label}`;
+    const plist = autoAgentPlistPath({}, '~');
+    const first = (line: string): number => {
+      const index = steps.indexOf(line);
+      assert.ok(index >= 0, `Install a build has no step: ${line}`);
+      return index;
+    };
+    const order = [
+      first(`launchctl kill SIGTERM ${service}`),
+      first(`launchctl print ${service}`),
+      first(`launchctl bootout ${service}`),
+      first('node dist/cli.js release install'),
+      first(`launchctl bootstrap gui/$(id -u) ${plist}`),
+      first('qlb auto ready'),
+      steps.lastIndexOf('qlb doctor'),
+    ];
+    assert.deepEqual(order, [...order].sort((x, y) => x - y), `steps out of order: ${JSON.stringify(steps)}`);
+    assert.equal(order.at(-1), steps.length - 1, 'Install a build must end on qlb doctor');
+    assert.doesNotMatch(steps.join('\n'), /SIGKILL|kill -9|kickstart/);
+    assert.match(install.slice(install.lastIndexOf('qlb auto ready')), /`auto:agent` PASS/);
+    for (const heading of ['Turning on manual switching', 'Back to dark after a stop']) {
+      assert.match(section(text, heading), /"Install a build"/, heading);
+    }
+  });
+
+  it('the documented stale-build failure is what doctor prints for a heartbeat from another build', () => {
+    const quoted = /`(\[FAIL\] auto:agent: [^`]+)`/.exec(section(text, 'Install a build'));
+    assert.ok(quoted, 'Install a build quotes no auto:agent FAIL line');
+    assert.match(section(text, 'Install a build'), /`stale-build`/);
+    const root = mkdtempSync(join(tmpdir(), 'qlb-runbook-agent-'));
+    try {
+      const appDir = join(root, 'app');
+      for (const sha of ['rel-old', 'rel-new']) mkdirSync(join(appDir, sha, 'dist'), { recursive: true });
+      symlinkSync('rel-new', join(appDir, 'current'));
+      const dbPath = join(root, 'qlb.db');
+      const store = openStore(dbPath);
+      try {
+        (store as unknown as { db: DatabaseSync }).db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)").run(HOME_NOW);
+        store.setConfig('auto.heartbeatAt', String(HOME_NOW));
+        store.setConfig('auto.agentTick', agentTickValue(4242, 3, HOME_NOW, { sha: 'rel-old', dist: realpathSync(join(appDir, 'rel-old', 'dist')) }));
+      } finally { store.close(); }
+      const check = autoAgentCheck(dbPath, { available: true, phase: 'cutover' } as const, HOME_NOW, appDir);
+      assert.equal(check.code, 'stale-build');
+      assert.match(`[${check.level}] ${check.name}: ${check.message}`, documented(quoted[1]!));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('the documented auto ready line is what qlb auto ready prints for a ready agent', () => {
+    const quoted = /`(agent ready: [^`]+)`/.exec(section(text, 'Install a build'));
+    assert.ok(quoted, 'Install a build quotes no auto ready line');
+    assert.match(describeAgent({ state: 'ready', pid: 4242, tickAt: HOME_NOW }), documented(quoted[1]!));
+  });
+
+  it('with the flag on and no stage started, qlb-auto logs the documented maintenance line and sends no request', async () => {
+    const quoted = /`(auto: codex\([^`]+\))`/.exec(section(text, 'What qlb-auto does once the flag is on'));
+    assert.ok(quoted, 'the section quotes no codex tick line');
+    const { h } = manualHome();
+    const lines: string[] = [];
+    const original = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = (async () => { requests += 1; throw new Error('no usage request before a stage start'); }) as typeof fetch;
+    try {
+      const live = {
+        store: { setConfig: () => undefined }, close: () => undefined,
+        reconcile: async () => undefined, poll: async () => [],
+        tick: async () => ({ decision: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } }),
+      } as unknown as LiveBinding;
+      await runAuto({ once: true }, {
+        assertAdmitted: () => ({ ok: true }), listCswapProcesses: () => [], now: () => HOME_NOW, log: (line) => lines.push(line),
+        makeLiveBinding: () => live,
+        codexFlagEnabled: true,
+        makeCodexBinding: () => productionCodexTickBinding(h.ctx, {
+          now: () => HOME_NOW, flagEnabled: true, makeEngineDeps: async (store, cancel) => h.engineDeps(store, {}, cancel),
+        }),
+      });
+    } finally {
+      globalThis.fetch = original;
+      h.close();
+    }
+    assert.ok(lines.includes(quoted[1]!), JSON.stringify(lines));
+    assert.equal(requests, 0);
+    assert.deepEqual(h.posts, []);
+  });
+
+  it('names the receipt-overdue WARN that codex:first-switch keeps giving with the flag on and no receipt', () => {
+    const named = /`codex:first-switch` WARN `([a-z-]+)`/.exec(section(text, 'What this build does'));
+    assert.ok(named, 'the section names no codex:first-switch WARN code');
+    const { h } = manualHome();
+    try {
+      const check = codexFirstSwitchDoctorCheck(h.config.dbPath, { available: true, phase: 'cutover' } as const, HOME_NOW + 4 * 86_400_000, true);
+      assert.deepEqual({ level: check.level, code: check.code }, { level: 'WARN', code: named[1] });
+    } finally { h.close(); }
+  });
+
+  it('the report section says a late verdict does not count toward a stage bar', () => {
+    assert.match(section(text, 'Reading the stage report'), /`late`/);
+    const late: StageSwitchRow = { id: 2, ts: HOME_NOW + 1_000, committedAt: HOME_NOW + 1_000, trigger: 'manual', outcome: 'ok', detail: null, toAccount: B };
+    const result = evaluateStages({
+      events: [{ id: 1, kind: 'stage-start', recordedAt: HOME_NOW, stage: 1, throughId: null, frozenStatus: null }],
+      switches: [late], relogins: [], lineage: [], rules: { namedRefusals: new Set<string>() },
+      verdicts: [{ switchId: late.id, verdict: 'late', recordedAt: HOME_NOW + 400_000 }],
+    });
+    assert.deepEqual(result.stage1.confirmed, []);
   });
 });
