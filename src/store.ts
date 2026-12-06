@@ -3169,7 +3169,7 @@ export class Store {
         trigger: input.trigger,
         outcome: input.outcome,
         stepsJson: JSON.stringify({ attempt: input.attempt, via: input.via, publishedFp: input.published?.fp ?? null,
-          ...(input.published?.adoptedExternal ? { adoptedExternal: true } : {}) }),
+          ...(input.published?.adoptedExternal ? { adoptedExternal: true } : {}), lifecycle: this.lifecycleMarkIn() }),
         openSessionsJson: input.openSessionsJson,
         publishedAt: input.publishedAt,
         committedAt: input.committedAt,
@@ -3294,28 +3294,39 @@ export class Store {
     });
   }
 
-  /** Rows that supersede a watch: another publication or a recorded reversion. */
-  codexPublishingRowsAfter(switchId: number): Array<{ id: number; outcome: string; detail: string | null; stepsJson: string | null }> {
-    return this.db.prepare(`SELECT id, outcome, detail, steps_json FROM switch_log
-      WHERE provider = 'openai-codex' AND id > ?
-        AND (published_at IS NOT NULL OR outcome = 'reverted-by-codex') ORDER BY id`).all(switchId)
-      .map((row) => {
-        const typed = row as { id: number; outcome: string; detail: string | null; steps_json: string | null };
-        return { id: typed.id, outcome: typed.outcome, detail: typed.detail, stepsJson: typed.steps_json };
-      });
+  /**
+   * The lifecycle a Codex commit lands in, read inside its own transaction: the newest lifecycle row and whether
+   * it was closed, or `none`. Two commits carry equal marks exactly when no lifecycle began or closed between them.
+   */
+  private lifecycleMarkIn(): string {
+    const newest = this.db.prepare('SELECT id, closed_at FROM lifecycle ORDER BY id DESC LIMIT 1').get() as
+      { id: number; closed_at: number | null } | undefined;
+    return newest === undefined ? 'none' : `${newest.id}:${newest.closed_at === null ? 'open' : 'closed'}`;
+  }
+
+  /** The latest row that resolved this watch's own recovery fence (`via` fence, the watch's attempt). */
+  codexWatchFenceResolution(switchId: number, attempt: string): { outcome: string; detail: string | null } | null {
+    const row = this.db.prepare(`SELECT outcome, detail FROM switch_log
+      WHERE provider = 'openai-codex' AND id > ? AND published_at IS NOT NULL
+        AND CASE WHEN json_valid(steps_json) THEN json_extract(steps_json, '$.via') = 'fence' AND json_extract(steps_json, '$.attempt') = ? END
+      ORDER BY id DESC LIMIT 1`).get(switchId, attempt) as { outcome: string; detail: string | null } | undefined;
+    return row ?? null;
   }
 
   /**
-   * Whether a later committed switch supersedes an overdue watch the switch lock holder could not observe: an
-   * `ok`, published Codex switch away from the watched target, with no lifecycle beginning or closing between the two commits.
+   * Whether a later committed switch supersedes a watch: an `ok`, published Codex switch away from the watched
+   * target, with no lifecycle beginning or closing between the two commits. Both commits' lifecycle marks decide
+   * that; rows written before the marks existed fall back to the commit times.
    */
   codexWatchSupersededByCommit(switchId: number, target: string): boolean {
+    const mark = (row: string): string => `CASE WHEN json_valid(${row}.steps_json) THEN json_extract(${row}.steps_json, '$.lifecycle') END`;
     return this.db.prepare(`SELECT 1 FROM switch_log watched JOIN switch_log later ON later.id > watched.id
       WHERE watched.id = ? AND later.provider = 'openai-codex' AND later.from_account = ? AND later.outcome = 'ok'
         AND later.published_at IS NOT NULL AND later.committed_at IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM lifecycle
-          WHERE (began_at > watched.committed_at AND began_at <= later.committed_at)
-            OR (closed_at > watched.committed_at AND closed_at <= later.committed_at))
+        AND CASE WHEN ${mark('watched')} IS NOT NULL AND ${mark('later')} IS NOT NULL THEN ${mark('watched')} = ${mark('later')}
+          ELSE NOT EXISTS (SELECT 1 FROM lifecycle
+            WHERE (began_at > watched.committed_at AND began_at <= later.committed_at)
+              OR (closed_at > watched.committed_at AND closed_at <= later.committed_at)) END
       LIMIT 1`).get(switchId, target) !== undefined;
   }
 

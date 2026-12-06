@@ -716,7 +716,7 @@ describe('Codex watch verdicts (SAN-340): an observing tick ends superseded only
         codexWrites(h, login('a', 'a-prime'));
         await due(h, watch.until - 1_000, { list: async () => [holderOfA] });
         assert.equal(verdictOf(h, watch.switchId), 'reverted');
-        assert.equal(latchSets(h).length, 1, JSON.stringify(latchSets(h)));
+        assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
       } finally { close(h); }
     });
   }

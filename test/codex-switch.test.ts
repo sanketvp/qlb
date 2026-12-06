@@ -2755,7 +2755,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
     landed: string | null = outcome === 'ok' ? j.target.fingerprint : null) => ({
     from_account: j.from, to_account: j.to, trigger: j.trigger, outcome, detail, published_at: publishedAt,
     steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: landed,
-      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}) }),
+      ...(landed !== null && landed !== j.target.fingerprint ? { adoptedExternal: true } : {}), lifecycle: 'none' }),
   });
 
   it('kill before the rename ⇒ recovery records failed not-published and holderSets open no era for B', async () => {
@@ -3204,7 +3204,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       writeFileSync(h.authPath, JSON.stringify(h.b));
       assert.deepEqual(await Promise.all([h.recover(), h.recover()]), [{ state: 'clear' }, { state: 'clear' }]);
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, lifecycle: 'none' }) }]);
       assert.equal(onDisk(h).state, 'absent');
     } finally { close(h); }
   });
@@ -3221,7 +3221,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       finishCodexSwitchAttempt(successor.attemptId);
       assert.deepEqual(result, { state: 'clear' });
       assert.deepEqual(switchRows(h.db).map(({ outcome, steps_json }) => ({ outcome, steps_json })),
-        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint }) }]);
+        [{ outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, lifecycle: 'none' }) }]);
       assert.deepEqual(onDisk(h), { state: 'ok', journal: successor });
     } finally { close(h); }
   });
@@ -3360,7 +3360,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       assert.deepEqual(await h.recover(), { state: 'clear' });
       // Both were resolved by the one call: the journal as ok, then the fence (live = B's head ⇒ ok).
       assert.deepEqual(switchRows(h.db).slice(-2).map(({ outcome, steps_json }) => ({ outcome, steps_json })), [
-        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint }) },
+        { outcome: 'ok', steps_json: JSON.stringify({ attempt: j.attemptId, via: 'journal', publishedFp: j.target.fingerprint, lifecycle: 'none' }) },
         { outcome: 'ok', steps_json: JSON.stringify({ attempt: fence.attempt, via: 'fence' }) }]);
       assert.equal(onDisk(h).state, 'absent');
       assert.equal(h.store.hasConfig('codex.recoveryFence'), false);
@@ -4368,24 +4368,24 @@ describe('Codex watch tick — C6-21', () => {
     }
   });
 
-  it('a later publishing row whose steps_json is not JSON supersedes the watch instead of failing the tick', async () => {
+  it('a later commit whose steps_json is not JSON supersedes the watch instead of failing the tick', async () => {
     const h = switchHarness();
     try {
       const watch = await committedWatch(h);
       h.store.recordSwitch({ ts: watch.publishedAt + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-        outcome: 'ok', stepsJson: 'not json', publishedAt: watch.publishedAt + 1 });
+        outcome: 'ok', stepsJson: 'not json', publishedAt: watch.publishedAt + 1, committedAt: watch.publishedAt + 1 });
       assert.equal((h.db.prepare('SELECT steps_json FROM switch_log ORDER BY id DESC LIMIT 1').get() as { steps_json: string }).steps_json, 'not json');
       assert.deepEqual(await tick(h, watch, 30_000), { state: 'stopped', reason: 'superseded' });
     } finally { close(h); }
   });
 
-  it('a later publishing row whose steps_json is JSON but not an object supersedes the watch instead of failing the tick (C6-21 r2)', async () => {
+  it('a later commit whose steps_json is JSON but not an object supersedes the watch instead of failing the tick (C6-21 r2)', async () => {
     for (const stepsJson of ['null', '1', '"text"', '[]']) {
       const h = switchHarness();
       try {
         const watch = await committedWatch(h);
         h.store.recordSwitch({ ts: watch.publishedAt + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-          outcome: 'ok', stepsJson, publishedAt: watch.publishedAt + 1 });
+          outcome: 'ok', stepsJson, publishedAt: watch.publishedAt + 1, committedAt: watch.publishedAt + 1 });
         assert.deepEqual(await tick(h, watch, 30_000), { state: 'stopped', reason: 'superseded' }, stepsJson);
       } finally { close(h); }
     }
@@ -4595,7 +4595,7 @@ describe('Codex watch tick — C6-21', () => {
               clock += ms;
               if (terminal === 'superseded' && clock === 1_700_000_001_000) {
                 h.store.recordSwitch({ ts: clock, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-                  outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock });
+                  outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock, committedAt: clock });
               }
             },
           });
@@ -4694,7 +4694,7 @@ describe('Codex watch tick — C6-21', () => {
           clock += ms;
           if (clock === 1_700_000_001_000) {
             h.store.recordSwitch({ ts: clock, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-              outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock });
+              outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: clock, committedAt: clock });
           }
         } });
         assert.equal(result.outcome, 'ok');
@@ -4856,7 +4856,8 @@ describe('Codex watch tick — C6-21', () => {
         const row = h.db.prepare('SELECT published_at FROM switch_log ORDER BY id DESC LIMIT 1').get() as { published_at: number };
         const due = (h.db.prepare('SELECT next_at FROM codex_watch').get() as { next_at: number }).next_at;
         h.store.recordSwitch({ ts: row.published_at + 1, provider: 'openai-codex', fromAccount: 'b:account', toAccount: 'a:account', trigger: 'manual',
-          outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: row.published_at + 1 });
+          outcome: 'ok', stepsJson: JSON.stringify({ attempt: 'later', via: 'switch' }), publishedAt: row.published_at + 1,
+          committedAt: row.published_at + 1 });
         const before = switchRows(h.db);
         await runDueCodexWatches(h.deps({ authPath: h.authPath, dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'), keychain: h.keychain,
           slots: h.slots as never, list: async () => [], readLive: () => readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }),
@@ -5255,7 +5256,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.equal(liveFp(h), fp);
       assert.equal(h.slots.readSlot('b:account').fingerprint, fp);
       // The row holds the fingerprint and nothing else new: no token.
-      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, lifecycle: 'none' }]);
     } finally { close(h); }
   });
 
@@ -5292,7 +5293,7 @@ describe('published fingerprint on switch rows — CX3 (SAN-327)', () => {
       assert.deepEqual({ live: liveFp(h), db: h.store.getCodexSlot('b:account')?.fingerprint, keychain: h.slots.readSlot('b:account').fingerprint },
         { live: fp, db: fp, keychain: fp });
       assert.deepEqual(published(h), [{ outcome: 'ok', publishedFp: fp, adoptedExternal: true }]);
-      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true }]);
+      assert.deepEqual(steps(h), [{ attempt: 'switch-attempt', via: 'switch', publishedFp: fp, adoptedExternal: true, lifecycle: 'none' }]);
     } finally { close(h); }
   });
 
