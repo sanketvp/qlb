@@ -502,9 +502,9 @@ const admittedPhases = (operation: string): string[] =>
 interface Manual { h: CodexHome; keychain: MockKeychain; sessions: CodexProcess[] }
 
 /** A cutover home with A and B, A live and no Codex session open; no runbook step may send a refresh in it. */
-async function inManualHome<T>(fn: (m: Manual) => Promise<T>): Promise<T> {
+async function inManualHome<T>(fn: (m: Manual) => Promise<T>, { aExpiresAt }: { aExpiresAt?: number } = {}): Promise<T> {
   const keychain = new MockKeychain();
-  const m: Manual = { h: codexHome({ keychain }), keychain, sessions: [] };
+  const m: Manual = { h: codexHome({ keychain, activeExpiresAt: aExpiresAt }), keychain, sessions: [] };
   try {
     const result = await fn(m);
     assert.deepEqual(m.h.posts, [], 'a runbook step sent a refresh');
@@ -610,13 +610,13 @@ async function holdA(h: CodexHome, stash: boolean): Promise<CodexAuthDocument | 
 /** A Codex session started a minute before the harness clock, while A was live. */
 const SESSION_STARTED = 'Tue Nov 14 22:12:20 2023';
 
-/** A spend-held A with no stash that a session started while A was live still holds; B is live through a real switch. */
-async function heldBySession(m: Manual): Promise<void> {
+/** A spend-held A that a session started while A was live still holds; B is live through a real switch. With `stash`, a successor waits. */
+async function heldBySession(m: Manual, stash = false): Promise<CodexAuthDocument | null> {
   assert.equal(startTime(SESSION_STARTED), HOME_NOW - 60_000);
   m.sessions.push({ pid: 4242, lstart: SESSION_STARTED, host: 'codex' });
   const away = await runLine(m, 'qlb switch openai-codex <slot-id>', B);
   assert.equal(away.exit, 0, away.lines.join('\n'));
-  await holdA(m.h, false);
+  return holdA(m.h, stash);
 }
 
 /** Codex renewing the live login on use, or a native `codex login`: a new grant of A in auth.json. */
@@ -649,7 +649,7 @@ const SCENARIOS: Record<string, (line: string) => Promise<Answer>> = {
     latch(m.h);
     return runLine(m, line, B);
   }),
-  'qlb switch openai-codex <slot-id> | The target\'s refresh token is held, no successor is stashed and no Codex session holds it': (line) => inManualHome(async (m) => {
+  'qlb switch openai-codex <slot-id> | The target\'s refresh token is held and no successor is stashed': (line) => inManualHome(async (m) => {
     liveOnB(m.h);
     await holdA(m.h, false);
     return runLine(m, line, A);
@@ -769,6 +769,28 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
     m.sessions.length = 0;
     const unheld = await runLine(m, refresh, A);
     assert.equal(unheld.lines[0], `${A}: spend-held`);
+  }));
+
+  it('a switch to a spend-held A that an open Codex session holds refuses target-freshen-spend-held with 0 POSTs, however long A lasts', async () => {
+    for (const aExpiresAt of [HOME_NOW + 10 * 3_600_000, HOME_NOW + 4 * 60_000]) {
+      await inManualHome(async (m) => {
+        await heldBySession(m);
+        const refused = await runLine(m, lineStarting(shellLines(subsection(spendHeld, 'Not the live login')), 'qlb switch openai-codex '), A);
+        assert.deepEqual(refused, { lines: [`Codex switch ${B} → ${A}: refused: target-freshen-spend-held`], exit: 3 }, `A expires in ${aExpiresAt - HOME_NOW} ms`);
+        assert.equal(m.h.store.getCodexActiveLogin(), B);
+        assert.equal(liveFingerprint(m.h), m.h.slots.readSlot(B, { fresh: true }).fingerprint);
+      }, { aExpiresAt });
+    }
+  });
+
+  it('a switch to a spend-held A that an open Codex session holds adopts its stashed successor and publishes it with 0 POSTs', () => inManualHome(async (m) => {
+    const successor = await heldBySession(m, true);
+    const switched = await runLine(m, lineStarting(shellLines(subsection(spendHeld, 'Not the live login')), 'qlb switch openai-codex '), A);
+    assert.equal(switched.exit, 0, switched.lines.join('\n'));
+    assert.equal(switched.lines[0], `Codex switch ${B} → ${A}: ok`);
+    assert.equal(m.h.store.getCodexActiveLogin(), A);
+    assert.equal(liveFingerprint(m.h), codexFingerprint(successor!));
+    assert.deepEqual(codexSpendHeldSlots(m.h.db), []);
   }));
 
   it('a spend-held live A ends its hold through import-active where the lifecycle admits it, never through codex refresh', () => inManualHome(async (m) => {

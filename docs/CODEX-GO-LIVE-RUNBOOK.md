@@ -95,7 +95,7 @@ The table lists what each command prints in this build, and its exit code. `<fro
 |---|---|---|---|
 | `qlb switch openai-codex <slot-id>` | The switch commits | `Codex switch <from> → <slot-id>: ok` | `0` |
 | `qlb switch openai-codex <slot-id>` | The stop latch is set | `Codex switch <from> → <slot-id>: refused: codex-stop-latched` | `3` |
-| `qlb switch openai-codex <slot-id>` | The target's refresh token is held, no successor is stashed and no Codex session holds it | `Codex switch <from> → <slot-id>: refused: target-freshen-spend-held` | `3` |
+| `qlb switch openai-codex <slot-id>` | The target's refresh token is held and no successor is stashed | `Codex switch <from> → <slot-id>: refused: target-freshen-spend-held` | `3` |
 | `qlb switch openai-codex <slot-id>` | A dark build is installed | `qlb switch openai-codex is not enabled yet: it turns on together with QLB's background checks (C8).` | `3` |
 | `qlb codex refresh <slot-id> --force` | The slot is the live login | `codex refresh refused: active-slot` | `3` |
 | `qlb codex refresh <slot-id> --force` | The stop latch is set and no successor is stashed | `codex refresh refused: codex-stop-latched; see qlb codex stage report` | `3` |
