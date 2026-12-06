@@ -376,6 +376,65 @@ describe('single-grant stash store', () => {
     }
   });
 
+  describe('ranking a stash by expiry, as Claude does (SAN-345)', () => {
+    const noExpiry = (access: string, refresh: string): OAuthCredential => ({ type: 'oauth', access, refresh });
+
+    async function stage(home: string, keychain: MockKeychain, provider: 'xai' | 'kimi-coding', stashId: string, credential: OAuthCredential, consumedFp: string): Promise<void> {
+      await recordStash(root(home), { provider, accountId: 'default', stashId, consumedFp, location: 'keychain', createdAt: NOW });
+      keychain.setSync(qlbKeychainService(provider, `unclaimed:${stashId}`), QLB_KEYCHAIN_ACCOUNT, JSON.stringify({ credential, consumedFp }));
+    }
+
+    for (const provider of ['xai', 'kimi-coding'] as const) {
+      for (const { name, current } of [
+        { name: 'the primary has an expiry', current: oauthCredential('primary', 'same-refresh', NOW + 60_000) },
+        { name: 'neither has an expiry', current: noExpiry('primary', 'same-refresh') },
+      ]) {
+        it(`keeps a same-token stash with no expiry, never installs it, when ${name} [${provider}]`, async () => {
+          const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+          const keychain = new StashFailingKeychain();
+          const primary = qlbKeychainService(provider, 'default');
+          const stashId = 'unranked-stash';
+          const warnings: string[] = [];
+          keychain.setSync(primary, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(current));
+          try {
+            await stage(home, keychain, provider, stashId, noExpiry('copy', 'same-refresh'), lineage('same-refresh'));
+            for (let pass = 0; pass < 2; pass += 1) {
+              assert.equal(await adoptStashedSuccessor(provider, current, keychain, { home, warn: (message) => warnings.push(message) }), null);
+            }
+            assert.deepEqual(JSON.parse(keychain.getSync(primary, QLB_KEYCHAIN_ACCOUNT)), current);
+            assert.deepEqual((await listStashes(root(home), provider, 'default')).map((entry) => entry.stashId), [stashId]);
+            assert.equal(JSON.parse(keychain.getSync(qlbKeychainService(provider, `unclaimed:${stashId}`), QLB_KEYCHAIN_ACCOUNT)).credential.access, 'copy');
+            assert.deepEqual(keychain.deletes, []);
+            assert.deepEqual(warnings, [`stash-unranked ${stashId} no-expiry`, `stash-unranked ${stashId} no-expiry`]);
+          } finally {
+            await rm(home, { recursive: true, force: true });
+          }
+        });
+      }
+
+      for (const { name, current, copy } of [
+        { name: 'the primary has no expiry', current: noExpiry('primary', 'same-refresh'), copy: oauthCredential('copy', 'same-refresh', NOW + 60_000) },
+        { name: 'its expiry is later than the primary\'s', current: oauthCredential('primary', 'same-refresh', NOW + 30_000), copy: oauthCredential('copy', 'same-refresh', NOW + 60_000) },
+        { name: 'the refresh token rotated, even with no expiry', current: oauthCredential('primary', 'same-refresh', NOW + 60_000), copy: noExpiry('copy', 'next-refresh') },
+      ]) {
+        it(`adopts a stash when ${name} [${provider}]`, async () => {
+          const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
+          const keychain = new StashFailingKeychain();
+          const primary = qlbKeychainService(provider, 'default');
+          keychain.setSync(primary, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(current));
+          try {
+            await stage(home, keychain, provider, 'newer-stash', copy, lineage('same-refresh'));
+            assert.deepEqual(await adoptStashedSuccessor(provider, current, keychain, { home }), copy);
+            assert.deepEqual(JSON.parse(keychain.getSync(primary, QLB_KEYCHAIN_ACCOUNT)), copy);
+            assert.deepEqual(await listStashes(root(home), provider, 'default'), []);
+          } finally {
+            await rm(home, { recursive: true, force: true });
+          }
+        });
+      }
+    }
+  });
+
   it('a stash that is not newer than the installed primary is removed, never re-installed', async () => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-stash-'));
     const keychain = new StashFailingKeychain();
