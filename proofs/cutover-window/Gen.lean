@@ -43,6 +43,7 @@ private def codeName : Code → String
   | .windowChanged => "window-changed"
   | .drillAttemptChanged => "drill-attempt-changed"
   | .drillNotRecorded => "drill-not-recorded"
+  | .windowStateInvalid => "window-state-invalid"
 
 private def obsName : Obs → String
   | .ready => "ready"
@@ -462,12 +463,205 @@ private def factCases : List String :=
     factGrid .done MID ++ factGrid .done STOP ++ baseOnly .done (STOP + HOUR) ++
     factGrid .abort MID ++ factGrid .abort STOP ++ factGrid .abort (STOP + HOUR)).map factCase
 
-private def cases : List String := traceCases ++ membershipCases ++ factCases
+/-! ## Report-level cases (T8)
+
+Each case seeds a dated state the way `test/cutover-window-report.test.ts` seeds its store, then runs its steps through
+`reportStep`. Every report that finishes carries the model's verdict for each window row. -/
+
+inductive DrillSeed where
+  | absent | complete | missingBreaker
+  /-- Every fact, but drill-done recorded an hour after the window end. -/
+  | doneAfterEnd
+  deriving DecidableEq
+
+/-- A gen-1 case seeds this lifecycle's replaced window `[CUTOVER_AT, CUTOVER_AT + W7]`, replaced at `replacedAt`, after
+`pre` was committed. `foreign` entries belong to another lifecycle. The floor is set after the history, then the drill
+is seeded at the current start, then `writes`. -/
+private structure ReportCase where
+  name : String
+  generation : Nat
+  replacedAt : Nat
+  foreign : List Entry
+  pre : List (RowKind × Nat)
+  floor : Nat
+  drill : DrillSeed
+  writes : List (RowKind × Nat)
+  steps : List Template
+
+private def inserted (s : State) (rows : List (RowKind × Nat)) : State :=
+  rows.foldl (fun s (kind, captured) => insert s kind captured) s
+
+private def withPre (c : ReportCase) : State := inserted START c.pre
+
+private def ownEntries (c : ReportCase) : List Entry :=
+  if c.generation = 0 then [] else [⟨true, 0, CUTOVER_AT, CUTOVER_AT + W7, c.replacedAt⟩]
+
+private def entries (c : ReportCase) : List Entry := ownEntries c ++ c.foreign
+
+private def floored (c : ReportCase) : State :=
+  let pre := withPre c
+  let windowed :=
+    if c.generation = 0 then pre
+    else { pre with history := [⟨CUTOVER_AT, CUTOVER_AT + W7, c.replacedAt, pre.ids⟩], windowEnd := c.replacedAt + W7 }
+  { windowed with floor := c.floor }
+
+private def drillFacts : DrillSeed → List RowKind
+  | .absent => []
+  | .complete => [.usage5xx, .failStep8, .breakerRows]
+  | .missingBreaker => [.usage5xx, .failStep8]
+  | .doneAfterEnd => [.usage5xx, .failStep8, .breakerRows]
+
+private def doneAt (seed : DrillSeed) (w : Window) : Nat :=
+  if seed = .doneAfterEnd then w.stop + HOUR else w.start + 3 * HOUR
+
+/-- The drill: bound after every switch row so far, begun at start + 1 h, facts and the undo marker at start + 2 h, done
+at `doneAt`. -/
+private def seeded (c : ReportCase) : State :=
+  let f := floored c
+  let start := f.window.start
+  let drilled :=
+    if c.drill = .absent then f
+    else
+      let bound := { f with binding := some ⟨1, f.ids.switch⟩, nextToken := 2, drillBeganAt := some (start + HOUR) }
+      { inserted bound ((drillFacts c.drill).map (·, start + 2 * HOUR)) with
+        marker := some ⟨f.window.generation, 1, start + 2 * HOUR⟩, drillDoneAt := some (doneAt c.drill f.window) }
+  { inserted drilled c.writes with now := start }
+
+private def statusOf (v : Verdict) (c : Check) : String :=
+  if c == .coverage && v.extend then "EXTEND" else if v.failing.contains c then "FAIL" else "PASS"
+
+/-- The window rows `reportRows` prints. `AC21:dead-slots` passes because no modelled health row records a dead slot;
+`injected:switches` always passes. Codex, Pi and receipt rows are fixed by the replay's environment, not the window. -/
+private def verdictJson (s : State) (v : Verdict) : String :=
+  jobj [("rows", jobj [("AC19:anthropic-switches", jstr (statusOf v .ac19)), ("AC21:health-log", jstr (statusOf v .ac21Health)),
+      ("AC21:dead-slots", jstr "PASS"), ("AC18:relogins", jstr (statusOf v .ac18)),
+      ("anthropic:automatic-switches", jstr (statusOf v .coverage)), ("drill:four-facts", jstr (statusOf v .drill)),
+      ("injected:switches", jstr "PASS")]),
+    ("history", jarr ((List.range s.history.length).map jnum)), ("receiptFails", jbool v.receiptFails),
+    ("outcome", jstr (outcomeName v.outcome))]
+
+/-- The verdict a report finishing at this event publishes, read in the state `reportFinish` reads it in. -/
+private def finishingVerdict (es : List Entry) (s : State) : Event → Option String
+  | .report hold doctorFails =>
+    if !historyValid s.cutoverAt es || canHold s hold then none
+    else match reportStart s doctorFails with
+      | .inl _ => none
+      | .inr (p, r) => if (reportFinish p r).2.code.isNone then some (verdictJson p (verdict p doctorFails)) else none
+  | .resume =>
+    match s.pending with
+    | .report r =>
+      let p := { s with pending := .none }
+      if (reportFinish p r).2.code.isNone then some (verdictJson p (verdict p r.doctorFails)) else none
+    | _ => none
+  | _ => none
+
+private def boundJson (s : State) : String :=
+  jopt (fun b => jobj [("generation", jnum b.generation), ("end", jnum b.stop), ("outcome", jstr (outcomeName b.outcome)),
+    ("windowFailing", jarr (b.windowFailing.map (jstr ∘ checkName)))]) s.bound
+
+private def pairsJson (items : List (RowKind × Nat)) : String :=
+  jarr (items.map fun (kind, captured) => jobj [("kind", jstr (kindName kind)), ("captured", jnum captured)])
+
+private def idsJson (ids : Ids) : String :=
+  jobj [("switchLog", jnum ids.switch), ("healthLog", jnum ids.health), ("reloginEvents", jnum ids.relogin)]
+
+private def reportCase (c : ReportCase) : String :=
+  let es := entries c
+  let s0 := seeded c
+  let f := floored c
+  let (final, events, outs) := c.steps.foldl (fun (acc : State × List Event × List String) t =>
+    let (s, events, outs) := acc
+    let e := resolve s t
+    let (s', out) := reportStep es s e
+    let outJson := jopt (fun (o : Out) => jobj [("exit", jnum o.exit), ("code", jopt (jstr ∘ codeName) o.code),
+      ("receipt", jbool s'.receipt), ("verdict", (finishingVerdict es s e).getD "null")]) out
+    (s', events ++ [e], outs ++ [outJson])) (s0, [], [])
+  let valid := historyValid CUTOVER_AT es
+  let w := final.window
+  let entryJson := fun (e : Entry) => jobj [("own", jbool e.own), ("generation", jnum e.generation), ("start", jnum e.start),
+    ("end", jnum e.stop), ("replacedAt", jnum e.replacedAt), ("lastRowIds", idsJson (if e.own then (withPre c).ids else Ids.zero))]
+  let drill := if c.drill = .absent then "null"
+    else jobj [("afterSwitchId", jnum f.ids.switch), ("beganAt", jnum (f.window.start + HOUR)),
+      ("factsAt", jnum (f.window.start + 2 * HOUR)), ("facts", jarr ((drillFacts c.drill).map (jstr ∘ kindName))),
+      ("markerAt", jnum (f.window.start + 2 * HOUR)), ("doneAt", jnum (doneAt c.drill f.window))]
+  jobj [("family", jstr "report"), ("name", jstr c.name),
+    ("input", jobj [("history", jarr (es.map entryJson)), ("windowEnd", jnum f.windowEnd), ("pre", pairsJson c.pre),
+      ("floor", jnum c.floor), ("drill", drill), ("writes", pairsJson c.writes), ("now", jnum s0.now),
+      ("events", jarr (events.map eventJson))]),
+    ("expected", jobj [("outs", jarr outs),
+      ("final", jobj [("window", if valid then jobj [("generation", jnum w.generation), ("start", jnum w.start),
+          ("end", jnum w.stop), ("extendedAt", jopt jnum final.extendedAt)] else "null"),
+        ("floor", jnum final.floor), ("receipt", jbool final.receipt), ("bound", boundJson final),
+        ("rows", jarr (final.rows.map rowJson))])])]
+
+private def E0 : Nat := CUTOVER_AT + W7
+private def MINUTE : Nat := 60000
+
+private def dated (name : String) (generation : Nat) (steps : List Template) : ReportCase :=
+  { name := name, generation := generation, replacedAt := REPLACED_AT, foreign := [], pre := [], floor := if generation = 0 then 0 else REPLACED_AT,
+    drill := .complete, writes := [], steps }
+
+/-- `autos` automatic switches and one health row at start + 4 h. -/
+private def good (start autos : Nat) : List (RowKind × Nat) :=
+  List.replicate autos (.auto, start + 4 * HOUR) ++ [(.health, start + 4 * HOUR)]
+
+private def ended : List Template := [.toEnd 1, report]
+
+private def reportScenarios : List ReportCase := [
+  { dated "a passing window" 0 ended with writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "P8 a late relogin and a late failed switch after a PASS: the rerun still passes" 0
+      (ended ++ [.late .relogin 1, .late .bad 0, adv HOUR, report]) with writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "coverage short: EXTEND, then PASS in the extension" 0 (ended ++ [.row .auto, .toEnd 1, report]) with
+      writes := good CUTOVER_AT (COVERAGE_MIN - 1) },
+  { dated "coverage short after the extension: FAIL extended-once" 0 (ended ++ [.toEnd 1, report]) with
+      writes := good CUTOVER_AT (COVERAGE_MIN - 1) },
+  { dated "a receipt-only FAIL" 0 [.toEnd 1, e (.report false true)] with writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "T3 a late injected breaker row never supplies the drill fact on a rerun" 0
+      (ended ++ [.late .breakerRows 0, adv HOUR, report]) with drill := .missingBreaker, writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "T3 a drill fact dated after drill-done, inside the window, does not count" 0 ended with
+      drill := .missingBreaker, writes := (.breakerRows, CUTOVER_AT + 4 * HOUR) :: good CUTOVER_AT COVERAGE_MIN },
+  { dated "a drill done after the window end is not recorded" 0 ended with
+      drill := .doneAfterEnd, writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "T4d a remeasure fences a health row committed before it but dated after it (clock stepped back)" 0
+      (ended ++ [.ahead .health MINUTE, remeasure, .toEnd 1, report]) with
+      writes := (.relogin, CUTOVER_AT + HOUR) :: good CUTOVER_AT COVERAGE_MIN },
+  { dated "T4b replacedAt equal to the replaced end is refused" 1 ended with
+      replacedAt := E0, pre := [(.relogin, E0)], floor := E0, writes := good E0 COVERAGE_MIN },
+  { dated "T4b another lifecycle's invalid entry is refused" 0 ended with
+      foreign := [⟨false, 0, CUTOVER_AT, CUTOVER_AT + 9 * DAY, CUTOVER_AT + 10 * DAY⟩], writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "T4d an automatic switch committed at the remeasure's instant does not count" 1 ended with
+      pre := [(.auto, REPLACED_AT)], writes := good REPLACED_AT (COVERAGE_MIN - 1) },
+  { dated "T4d a health row committed before the remeasure but dated after it (clock stepped back)" 1 ended with
+      pre := [(.health, REPLACED_AT + MINUTE)], writes := List.replicate COVERAGE_MIN (.auto, REPLACED_AT + 4 * HOUR) },
+  { dated "T4b a relogin dated before generation 1's start does not count" 1 ended with
+      floor := 0, writes := (.relogin, REPLACED_AT - 1) :: good REPLACED_AT COVERAGE_MIN },
+  { dated "P6 an extension during the report's doctor: the stale finalize writes nothing" 0
+      [.toEnd 1, e (.report true false), report, resume] with writes := good CUTOVER_AT (COVERAGE_MIN - 1) },
+  { dated "P6 a remeasure during the report's doctor: the stale finalize writes nothing" 0
+      (ended ++ [adv HOUR, e (.report true false), remeasure, resume]) with
+      writes := (.relogin, CUTOVER_AT + HOUR) :: good CUTOVER_AT COVERAGE_MIN }
+]
+
+/-- Every `membership` case, run as a report over a complete drill, which the floor may push past the end. -/
+private def membershipReports : List ReportCase :=
+  [0, 1].flatMap fun generation =>
+    let (start, stop) := windowOf generation
+    let captures := [("start-1", start - 1), ("start", start), ("end", stop), ("end+1", stop + 1)]
+    [("0", 0), ("start", start), ("end+1", stop + 1)].flatMap fun (floorName, floor) =>
+      let one := fun (label : String) (writes : List (RowKind × Nat)) =>
+        { dated s!"dated: generation {generation}, floor at {floorName}, {label}" generation ended with
+            pre := committedBeforeRemeasure generation, floor := floor, drill := .complete, writes := writes }
+      (countedKinds.flatMap fun kind => captures.map fun (label, captured) => one s!"{kindName kind} at {label}" [(kind, captured)]) ++
+        [one "every kind at every date" (countedKinds.flatMap fun kind => captures.map fun (_, captured) => (kind, captured))]
+
+private def reportCases : List String := (reportScenarios ++ membershipReports).map reportCase
+
+private def cases : List String := traceCases ++ membershipCases ++ factCases ++ reportCases
 
 private def fixture : String := "[\n" ++ String.intercalate ",\n" cases ++ "\n]\n"
 
 def main (args : List String) : IO UInt32 := do
   let output := args.getD 0 "../../test/fixtures/cutover-window-model-cases.json"
   IO.FS.writeFile output fixture
-  IO.println s!"generated {cases.length} fixed cases ({traceCases.length} traces, {membershipCases.length} membership, {factCases.length} drill facts)"
+  IO.println s!"generated {cases.length} fixed cases ({traceCases.length} traces, {membershipCases.length} membership, {factCases.length} drill facts, {reportCases.length} report)"
   return 0

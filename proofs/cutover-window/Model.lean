@@ -2,7 +2,8 @@
 Executable model of the cutover window, the fire drill, the agent's readiness and the row floor
 (cutover trial plan rev 4.3 §4.8), as shipped in src/lifecycle.ts, src/row-floor.ts,
 src/auto-agent-control.ts and the drill, remeasure and report commands. The generated cases
-replay through those functions (test/cutover-window-model.test.ts), which ties the model to the code.
+replay through those functions (test/cutover-window-model.test.ts), and the report-level cases through
+`report cutover` and `buildCutoverReport` (test/cutover-window-report.test.ts), which ties the model to the code.
 -/
 
 namespace CutoverWindow
@@ -131,7 +132,7 @@ inductive Code where
   | autoLockStillHeld | agentStillLoaded | switchLockHeld | agentNotReady
   | drillActive | retirementJournalPresent | windowNotEnded | replacementUsed
   | lastOutcomeMissing | lastOutcomeNotFail | lastOutcomeReceiptOnly
-  | rollbackRecorded | windowChanged | drillAttemptChanged | drillNotRecorded
+  | rollbackRecorded | windowChanged | drillAttemptChanged | drillNotRecorded | windowStateInvalid
   deriving Repr, DecidableEq
 
 inductive Fact where
@@ -694,5 +695,36 @@ def step (s : State) : Event → State × Option Out
 
 def run (s : State) (events : List Event) : State × List (Option Out) :=
   events.foldl (fun (acc : State × List (Option Out)) e => let r := step acc.1 e; (r.1, acc.2 ++ [r.2])) (s, [])
+
+/-! ## The stored history (`readRemeasureHistory`, `measureWindow`) -/
+
+/-- One `cutover.remeasures` entry as stored, of this lifecycle (`own`) or of another. -/
+structure Entry where
+  own : Bool
+  generation : Nat
+  start : Nat
+  stop : Nat
+  replacedAt : Nat
+  deriving Repr, DecidableEq
+
+/-- `readRemeasureHistory` checks every entry, of any lifecycle: it spans 7 or 14 days and was replaced after its end. -/
+def Entry.valid (e : Entry) : Bool :=
+  (decide (e.start + W7 = e.stop) || decide (e.start + W14 = e.stop)) && decide (e.stop < e.replacedAt)
+
+/-- `cutoverWindow` accepts a history iff every entry is valid and this lifecycle's entries, at most one, chain from
+`cutoverAt` in generation order. The current window's width holds in every state the model reaches. -/
+def historyValid (cutoverAt : Nat) (entries : List Entry) : Bool :=
+  entries.all Entry.valid &&
+    match entries.filter (·.own) with
+    | [] => true
+    | [e] => e.generation == 0 && e.start == cutoverAt
+    | _ => false
+
+/-- `report cutover` over a stored history: it reads the window before its doctor runs, so over an invalid history it
+refuses `window-state-invalid` and writes nothing. Every other event is `step`. -/
+def reportStep (entries : List Entry) (s : State) (e : Event) : State × Option Out :=
+  match e with
+  | .report _ _ => if historyValid s.cutoverAt entries then step s e else (s, some (refuse .windowStateInvalid))
+  | _ => step s e
 
 end CutoverWindow
