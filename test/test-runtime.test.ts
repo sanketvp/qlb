@@ -7,7 +7,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { sightProcess, startTime } from '../src/process-sighting';
-import { descendantsIn, killVerified, parsePs, type Sighted } from '../test-support/hang-watchdog';
+import { descendantsIn, killVerified, outputHolders, parsePs, type Sighted } from '../test-support/hang-watchdog';
 
 const ROOT = join(__dirname, '..', '..');
 const GUARD = join(__dirname, '..', 'test-support', 'runtime-guard.js');
@@ -249,6 +249,27 @@ test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readF
 });
 `, 'running "leaves a detached grandchild holding its output"');
     assertGone(Number(readFileSync(pidFile(), 'utf8')));
+  });
+
+  it('finds the processes sharing the file\'s output end by lsof inode, or by address where there is none', () => {
+    const lsof = (rows: string[][]): string => rows.map(([pid, ...fds]) => [`p${pid}`, ...fds.flatMap((fd) => fd.split(' '))].join('\n')).join('\n');
+    const zero = 'd0x0000000000000000';
+    const linux = lsof([
+      ['100', `f1 tunix ${zero} i5551`, `f2 tunix ${zero} i5552`, `f3 tunix ${zero} i9`],
+      ['200', `f20 tunix ${zero} i5550`],
+      ['300', `f1 tunix ${zero} i5551`],
+      ['400', `f2 tunix ${zero} i5552`, 'f5 tREG d0x1000004 i5551'],
+      ['500', `f3 tunix ${zero}`, `f4 tunix ${zero} i9`],
+    ]);
+    assert.deepEqual(outputHolders(linux, 100), [300, 400]);
+    const macos = lsof([
+      ['100', 'f1 tunix d0x8a49', 'f2 tPIPE d0x35c9'],
+      ['200', 'f30 tunix d0xacd6'],
+      ['300', 'f1 tunix d0x8a49', 'f2 tunix d0x0'],
+      ['400', 'f9 tPIPE d0x35c9'],
+    ]);
+    assert.deepEqual(outputHolders(macos, 100), [300, 400]);
+    assert.deepEqual(outputHolders(lsof([['100', 'f1 tunix d0x0'], ['300', 'f1 tunix d0x0']]), 100), []);
   });
 
   it('never kills a process that a stale ps row names', async () => {
