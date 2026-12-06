@@ -128,6 +128,46 @@ describe('every fetch in src/ and extensions/ refuses to follow redirects on its
     assert.deepEqual(followingFetchLines("const fetchFn = deps.fetchFn ?? (fetch as unknown as G);\nawait sendClaudeRequest(fetch, d);\nawait fetchWithinOrigin(deps.fetchFn ?? fetch, r);"), []);
   });
 
+  it('flags the global fetch reached by a computed name, destructuring, alias or Reflect.get', () => {
+    assert.deepEqual(followingFetchLines('await globalThis[`fetch`](url, { headers: h });'), [1]);
+    assert.deepEqual(followingFetchLines("await globalThis['fe' + 'tch'](url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines('await globalThis["fetch"](url, { headers: h });'), [1]);
+    assert.deepEqual(followingFetchLines("await globalThis['fe\\x74ch'](url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines("await (globalThis as any)[('fe') + `tch`](url, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines('await globalThis?.[`fetch`](url, { headers: h });'), [1]);
+    assert.deepEqual(followingFetchLines("await self['fetch'](u, { headers: h });\nawait global[`fetch`](u, {});\nawait window['fe' + 'tch'](u, {});"), [1, 2, 3]);
+    assert.deepEqual(followingFetchLines("await globalThis.self['fe' + 'tch'](u, { headers: h });"), [1]);
+    assert.deepEqual(followingFetchLines('const f = globalThis.fetch;\nconst g = self.fetch;\nconst w = window.fetch;'), [1, 2, 3]);
+    assert.deepEqual(followingFetchLines('const { fetch: f } = globalThis;'), [1]);
+    assert.deepEqual(followingFetchLines("const { 'fetch': f } = self;"), [1]);
+    assert.deepEqual(followingFetchLines("const {\n  x,\n  ['fe' + 'tch']: f,\n} = (window as any);"), [3]);
+    assert.deepEqual(followingFetchLines('const { setTimeout, ...rest } = global;'), [1]);
+    assert.deepEqual(followingFetchLines("const f = Reflect.get(globalThis, 'fetch');"), [1]);
+    assert.deepEqual(followingFetchLines("const g = globalThis as any;\nawait g['fe' + 'tch'](url, { headers: h });"), [2]);
+    assert.deepEqual(followingFetchLines("const K = 'fe' + 'tch';\nawait globalThis[K](url, { headers: h });"), [2]);
+    assert.deepEqual(followingFetchLines("const s = `a${globalThis['fe' + 'tch']}b`;"), [1]);
+    assert.deepEqual(followingFetchLines("const half = a / 2; await globalThis['fe' + 'tch'](u, {}); const b = c / 3;"), [1]);
+    assert.deepEqual(followingFetchLines("const re = /'/;\nawait globalThis['fe' + 'tch'](u, {});"), [2]);
+  });
+
+  it('flags any non-constant key on a global object unless the line carries an allow comment', () => {
+    assert.deepEqual(followingFetchLines('const k = name();\nawait globalThis[k](url, { headers: h });'), [2]);
+    assert.deepEqual(followingFetchLines("let K = 'x';\nK = 'fetch';\nglobalThis[K](url, {});"), [3]);
+    assert.deepEqual(followingFetchLines('const f = Reflect.get(self, `fe${part}`);'), [1]);
+    assert.deepEqual(followingFetchLines('const { [key]: v } = globalThis;'), [1]);
+    assert.deepEqual(followingFetchLines('const v = globalThis[key]; // redirect-guard: allow'), [1]);
+    assert.deepEqual(followingFetchLines('// redirect-guard: allow test hook keyed by caller\nconst v = globalThis[key];'), []);
+    assert.deepEqual(followingFetchLines('const v = globalThis[key]; // redirect-guard: allow test hook keyed by caller'), []);
+  });
+
+  it('accepts a manual-redirect call, symbol keys and other global properties', () => {
+    assert.deepEqual(followingFetchLines("await globalThis['fe' + 'tch'](url, { headers: h, redirect: 'manual' });"), []);
+    assert.deepEqual(followingFetchLines("const f = Reflect.get(globalThis, 'fetch')(url, { redirect: 'manual' });"), []);
+    assert.deepEqual(followingFetchLines("const KEY = Symbol.for('qlb.marker');\n(globalThis as Record<PropertyKey, unknown>)[KEY] = true;\nconst m = globalThis as Record<PropertyKey, unknown>;\ndelete m[KEY];"), []);
+    assert.deepEqual(followingFetchLines("const t = globalThis['setTimeout'];\nconst { clearTimeout } = globalThis;\nconst v = Reflect.get(globalThis, 'process');"), []);
+    assert.deepEqual(followingFetchLines('const window = rows[i];\nconst minutes = window.duration * 60;\nreturn global;'), []);
+  });
+
   it('finds no such fetch: credentialed requests go through fetchWithinOrigin or set redirect: manual', () => {
     const files = execFileSync('git', ['ls-files', 'src/*.ts', 'extensions/*.ts'], { encoding: 'utf8' }).split('\n').filter(Boolean);
     const offenders = files.flatMap((file) => followingFetchLines(readFileSync(file, 'utf8')).map((line) => `${file}:${line}`));
