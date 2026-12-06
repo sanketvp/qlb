@@ -612,6 +612,8 @@ private def reportScenarios : List ReportCase := [
   { dated "a receipt-only FAIL" 0 [.toEnd 1, e (.report false true)] with writes := good CUTOVER_AT COVERAGE_MIN },
   { dated "T3 a late injected breaker row never supplies the drill fact on a rerun" 0
       (ended ++ [.late .breakerRows 0, adv HOUR, report]) with drill := .missingBreaker, writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "T3 a drill fact dated after drill-done, inside the window, does not count" 0 ended with
+      drill := .missingBreaker, writes := (.breakerRows, CUTOVER_AT + 4 * HOUR) :: good CUTOVER_AT COVERAGE_MIN },
   { dated "T4b replacedAt equal to the replaced end is refused" 1 ended with
       replacedAt := E0, pre := [(.relogin, E0)], floor := E0, writes := good E0 COVERAGE_MIN },
   { dated "T4b another lifecycle's invalid entry is refused" 0 ended with
@@ -629,7 +631,7 @@ private def reportScenarios : List ReportCase := [
       writes := (.relogin, CUTOVER_AT + HOUR) :: good CUTOVER_AT COVERAGE_MIN }
 ]
 
-/-- Every `membership` case, run as a report. -/
+/-- Every `membership` case, run as a report over a complete drill, which the floor may push past the end. -/
 private def membershipReports : List ReportCase :=
   [0, 1].flatMap fun generation =>
     let (start, stop) := windowOf generation
@@ -637,7 +639,7 @@ private def membershipReports : List ReportCase :=
     [("0", 0), ("start", start), ("end+1", stop + 1)].flatMap fun (floorName, floor) =>
       let one := fun (label : String) (writes : List (RowKind × Nat)) =>
         { dated s!"dated: generation {generation}, floor at {floorName}, {label}" generation ended with
-            pre := committedBeforeRemeasure generation, floor := floor, drill := .absent, writes := writes }
+            pre := committedBeforeRemeasure generation, floor := floor, drill := .complete, writes := writes }
       (countedKinds.flatMap fun kind => captures.map fun (label, captured) => one s!"{kindName kind} at {label}" [(kind, captured)]) ++
         [one "every kind at every date" (countedKinds.flatMap fun kind => captures.map fun (_, captured) => (kind, captured))]
 
