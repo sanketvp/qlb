@@ -235,7 +235,11 @@ Codex multi-account switching ships dark: `CODEX_SWITCH_COMMAND_ENABLED` (`src/c
 
 The rules live in one pure module, `src/codex-stage.ts`: which rows are stops, what the latch admits, and whether a stage passed. The stop sweep (`src/codex-stop.ts`) runs those rules over the evidence and records each new stop once as a `latch-set` row. A recorded stop latches qlb: every new Codex switch and every refresh qlb starts of an owned Codex token is refused with `codex-stop-latched`, while the owner's recovery commands stay admitted. A latch log that cannot be read counts as set. Only the owner clears it, through the newest stop they reviewed (`qlb codex latch clear --through`). `qlb codex stage report` reads the same rules read-only. The Lean model in `proofs/codex-stop-latch/` states the latch properties, and its replayed cases run against `src/codex-stage.ts`.
 
-The owner's steps, including the return to dark after a stop, are [CODEX-GO-LIVE-RUNBOOK.md](CODEX-GO-LIVE-RUNBOOK.md).
+Both stages need the L13 receipt (`codex.l13VerifiedAt`, read by `src/codex-l13-receipt.ts`), which only `qlb codex verify-l13 --complete` may write. That step is not built. Under decision D33 none, the receipt needs a record that Codex itself writes of one session refusing a stale refresh, and Codex CLI 0.174.0 writes none (`src/codex-session-refusal.ts`). So a flag-on build switches Codex by hand only: no stage can start, the stop sweep stays unarmed, and the Codex tick stays in maintenance (recovery and due watches, no usage read and no refresh, `codexPollGate` in `src/auto/openai-codex.ts`).
+
+`qlb release install` swaps `~/.qlb/app/current`, but a running `qlb-auto` keeps the build it loaded. Every Codex install therefore stops the agent with SIGTERM before the install and ends on doctor `auto:agent` PASS, which compares the agent's recorded build with the installed release.
+
+The owner's steps, including "Install a build", manual switching and the return to dark, are in [CODEX-GO-LIVE-RUNBOOK.md](CODEX-GO-LIVE-RUNBOOK.md).
 
 ## Storage
 

@@ -678,16 +678,30 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
       first(`launchctl bootout ${service}`),
       first('node dist/cli.js release install'),
       first(`launchctl bootstrap gui/$(id -u) ${plist}`),
-      first('qlb auto ready'),
+      // The first `qlb auto ready` notes the old agent's pid; the last waits for the new agent.
+      steps.lastIndexOf('qlb auto ready'),
       steps.lastIndexOf('qlb doctor'),
     ];
     assert.deepEqual(order, [...order].sort((x, y) => x - y), `steps out of order: ${JSON.stringify(steps)}`);
     assert.equal(order.at(-1), steps.length - 1, 'Install a build must end on qlb doctor');
     assert.doesNotMatch(steps.join('\n'), /SIGKILL|kill -9|kickstart/);
-    assert.match(install.slice(install.lastIndexOf('qlb auto ready')), /`auto:agent` PASS/);
+    assert.match(install, /Run `qlb doctor` and check for `auto:agent` PASS/);
     for (const heading of ['Turning on manual switching', 'Back to dark after a stop']) {
       assert.match(section(text, heading), /"Install a build"/, heading);
     }
+  });
+
+  it('the preconditions the flag-flip PR shows failing are the ones the stage report fails', () => {
+    const named = /shows ((?:`[a-z0-9-]+`(?:, | and )?)+) as `FAIL`/.exec(section(text, 'Turning on manual switching'));
+    assert.ok(named, 'Turning on manual switching names no failing preconditions');
+    const documentedFailing = [...named[1]!.matchAll(/`([a-z0-9-]+)`/g)].map((match) => match[1]!).sort();
+    const { h } = manualHome();
+    try {
+      const run = qlb({ env: cliEnv(h.root, h.config.dbPath, join(h.root, '.codex')) }, ['codex', 'stage', 'report', '--json']);
+      assert.equal(run.status, 0, run.stderr);
+      const report = JSON.parse(run.stdout) as { preconditions: Array<{ name: string; status: string }> };
+      assert.deepEqual(report.preconditions.filter((row) => row.status === 'fail').map((row) => row.name).sort(), documentedFailing);
+    } finally { h.close(); }
   });
 
   it('the documented stale-build failure is what doctor prints for a heartbeat from another build', () => {
