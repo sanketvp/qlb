@@ -353,16 +353,17 @@ describe('qlb claude add (K11 / AC32)', () => {
 
 describe('qlb claude add --replace after qlb auto switched accounts (SAN-343)', () => {
   const STASH = '2026-12-06T00-40-00Z';
+  const NEWER = '2026-12-06T00-41-00Z';
   const RESTORE = `qlb claude restore-unclaimed ${STASH} account-x`;
   const DOCTOR = /if qlb auto switched accounts before you ran it, run qlb doctor; it names the restore-unclaimed command/;
 
-  async function race(options: { stashFor?: string; xDead?: boolean } = {}) {
+  async function race(options: { stashFor?: string; xDead?: boolean; newerUnreadable?: boolean } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'qlb-cc-add-race-'));
     const dbPath = join(root, 'qlb.db');
     const store = openStore(dbPath);
     beginCutover(store);
     store.close();
-    const { slots, repository } = fixture();
+    const { slots, repository, backend } = fixture();
     await slots.createSlot({ accountId: 'account-x', credential: credential('x-expiring'), source: 'cswap-import' });
     await slots.createSlot({ accountId: 'account-y', credential: credential('y'), source: 'cswap-import' });
     if (options.xDead ?? true) {
@@ -371,6 +372,10 @@ describe('qlb claude add --replace after qlb auto switched accounts (SAN-343)', 
     }
     // The switch away from X's fresh login stashed it, tagged with X.
     await slots.stashUnclaimed(STASH, credential('x-fresh'), undefined, options.stashFor ?? 'account-x');
+    if (options.newerUnreadable) {
+      await slots.stashUnclaimed(NEWER, credential('x-newest'), undefined, 'account-x');
+      await backend.set(`qlb:anthropic:unclaimed:${NEWER}`, 'qlb', '{not json');
+    }
     const stashDir = (slots as unknown as { options: { stashDir: string } }).options.stashDir;
     const transitions = repository.transitions.length;
     const output: string[] = [];
@@ -401,15 +406,16 @@ describe('qlb claude add --replace after qlb auto switched accounts (SAN-343)', 
   for (const [name, options] of [
     ['a stash tagged for another account', { stashFor: 'account-z' }],
     ['a stash restore-unclaimed would refuse because the slot is not dead', { xDead: false }],
+    ['an older valid stash when a newer stash for the account cannot be read', { newerUnreadable: true }],
   ] as const) {
     it(`names no restore command for ${name}, and points at qlb doctor`, async () => {
       const { code, output, stashDir } = await race(options);
 
       assert.equal(code, 3);
       assert.match(output[0]!, /different identity/);
-      assert.ok(!output.some((line) => line.includes('restore-unclaimed ' + STASH)), output.join('\n'));
+      assert.ok(!output.some((line) => line.includes('qlb claude restore-unclaimed')), output.join('\n'));
       assert.ok(output.some((line) => DOCTOR.test(line)), output.join('\n'));
-      assert.equal((await listStashes(stashDir, 'anthropic')).length, 1);
+      assert.equal((await listStashes(stashDir, 'anthropic')).length, 'newerUnreadable' in options ? 2 : 1);
     });
   }
 });
