@@ -3,11 +3,11 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { AUTO_HEARTBEAT_FUTURE_SKEW_MS } from './checks/auto-agent';
 import type { CswapLockRelease } from './cswap-agent';
 import { openStoreConnection, readConfig } from './store';
 
 export const AGENT_TICK_KEY = 'auto.agentTick';
+export const AUTO_HEARTBEAT_FUTURE_SKEW_MS = 60 * 1_000;
 const AUTO_AGENT_LABEL = 'com.modus.qlb-auto';
 const NO_SUCH_SERVICE = 113;
 const ROOT_UID = 0;
@@ -31,6 +31,9 @@ export type AgentState =
 
 export interface AgentTick { pid: number; seq: number; at: number }
 
+/** The build an agent loaded at start: its stamp's sha (null when unreadable) and the real path of its compiled modules. */
+export interface AgentBuild { sha: string | null; dist: string }
+
 type StartRecordProblem = 'start-record-unreadable' | 'start-record-malformed';
 
 /** The record read before waiting. Only `absent`, proven by a successful read, lets any pid's first tick count. */
@@ -50,8 +53,8 @@ export function readStartRecord(readTick: () => string | null): StartRecord {
   return { kind: 'tick', tick };
 }
 
-export function agentTickValue(pid: number, seq: number, at: number): string {
-  return JSON.stringify({ pid, seq, at });
+export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild): string {
+  return JSON.stringify(build === undefined ? { pid, seq, at } : { pid, seq, at, build });
 }
 
 const isSafeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);
@@ -63,6 +66,19 @@ function parseAgentTick(raw: string | null): AgentTick | null {
   if (typeof value !== 'object' || value === null) return null;
   const { pid, seq, at } = value as Record<string, unknown>;
   return isSafeInteger(pid) && isSafeInteger(seq) && isSafeInteger(at) ? { pid, seq, at } : null;
+}
+
+function parseAgentBuild(value: unknown): AgentBuild | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { sha, dist } = value as Record<string, unknown>;
+  return (sha === null || typeof sha === 'string') && typeof dist === 'string' && dist !== '' ? { sha, dist } : null;
+}
+
+/** A tick record with its build, which is null for a record from an agent that predates build identity. */
+export function agentTickBuild(raw: string | null): (AgentTick & { build: AgentBuild | null }) | null {
+  const tick = parseAgentTick(raw);
+  if (tick === null) return null;
+  return { ...tick, build: parseAgentBuild((JSON.parse(raw!) as { build?: unknown }).build) };
 }
 
 /** Only a write after `before` was read can change the record, and one process never repeats a seq. */

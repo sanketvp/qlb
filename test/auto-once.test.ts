@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, fstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, fstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -75,6 +75,14 @@ function waitForOutput(child: ChildProcess, marker: string): Promise<void> {
     child.stderr?.on('data', onData);
     child.once('close', (code, signal) => reject(new Error(`first loop ended before ${marker}: ${code ?? signal}`)));
   });
+}
+
+/** A compiled-output directory `<root>/dist` whose build stamp names `sha`. */
+function stampedDist(root: string, sha: string): string {
+  const dist = join(root, 'dist');
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(join(dist, '.build-sha'), `${JSON.stringify({ sha, dirty: false, buildDigest: '0'.repeat(64) })}\n`);
+  return dist;
 }
 
 function close(root: string): void {
@@ -299,13 +307,16 @@ describe('qlb auto --once (G12)', () => {
     }
   });
 
-  it('only the agent loop writes auto.agentTick with its pid and a per-process sequence, after each tick in the normal and C-swap-alive branches (T2a)', async () => {
+  it('only the agent loop writes auto.agentTick with its pid, a per-process sequence and its build, after each tick in the normal and C-swap-alive branches (T2a, CX20)', async () => {
+    const buildDir = stampedDist(mkdtempSync(join(tmpdir(), 'qlb-auto-tick-build-')), 'stamp-sha');
+    const build = { sha: 'stamp-sha', dist: realpathSync(buildDir) };
     const run = async (options: { once?: boolean }, cswapAliveFrom: number, pid?: number) => {
       const writes: Array<[string, unknown]> = [];
       const signals = new EventEmitter();
       let clock = 1_000;
       let iterations = 0;
       await runAuto(options, {
+        buildDir,
         ...(pid === undefined ? {} : { pid }),
         makeLiveBinding: () => ({
           store: { setConfig: (key: string, value: string) => { writes.push([key, key === 'auto.agentTick' ? JSON.parse(value) : value]); } },
@@ -328,16 +339,75 @@ describe('qlb auto --once (G12)', () => {
     const normal = await run({}, 1, 4242);
     const seq = (normal[1]![1] as { seq: number }).seq;
     assert.deepEqual(normal, [
-      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, seq, at: 1_000 }],
-      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, seq: seq + 1, at: 61_000 }],
+      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, seq, at: 1_000, build }],
+      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, seq: seq + 1, at: 61_000, build }],
     ]);
     assert.deepEqual(await run({}, 0, 4242), [
-      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, seq: seq + 2, at: 1_000 }],
-      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, seq: seq + 3, at: 61_000 }],
+      ['auto.heartbeatAt', '1000'], ['auto.agentTick', { pid: 4242, seq: seq + 2, at: 1_000, build }],
+      ['auto.heartbeatAt', '61000'], ['auto.agentTick', { pid: 4242, seq: seq + 3, at: 61_000, build }],
     ], 'the sequence counts every tick this process writes, so it never repeats');
     assert.deepEqual((await run({}, 1)).filter(([key]) => key === 'auto.agentTick').map(([, value]) => (value as { pid: number }).pid), [process.pid, process.pid]);
     assert.deepEqual(await run({ once: true }, 1, 4242), [['auto.heartbeatAt', '1000']]);
     assert.deepEqual(await run({ once: true }, 0, 4242), [['auto.heartbeatAt', '1000']]);
+  });
+
+  it('a release swap under a running agent does not change the build it reports (CX20)', async () => {
+    const appDir = join(mkdtempSync(join(tmpdir(), 'qlb-auto-swap-')), 'app');
+    stampedDist(join(appDir, 'rel-a'), 'rel-a');
+    stampedDist(join(appDir, 'rel-b'), 'rel-b');
+    symlinkSync('rel-a', join(appDir, 'current'));
+    const ticks: unknown[] = [];
+    const signals = new EventEmitter();
+    let sleeps = 0;
+    await runAuto({}, {
+      buildDir: join(appDir, 'current', 'dist'),
+      pid: 4242,
+      makeLiveBinding: () => ({
+        store: { setConfig: (key: string, value: string) => { if (key === 'auto.agentTick') ticks.push(JSON.parse(value).build); } },
+        close: () => {}, reconcile: async () => {}, poll: async () => [],
+        tick: async () => ({ decision: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } }),
+      }),
+      assertAdmitted: () => ({ ok: true }),
+      listCswapProcesses: () => [], log: () => {}, signals: signals as unknown as NodeJS.Process,
+      setTimeout: (callback) => {
+        sleeps += 1;
+        if (sleeps === 1) {
+          // What `release install` does: an atomic swap of the relative current link.
+          symlinkSync('rel-b', join(appDir, 'current.tmp'));
+          renameSync(join(appDir, 'current.tmp'), join(appDir, 'current'));
+        } else {
+          signals.emit('SIGTERM');
+        }
+        callback();
+        return undefined as unknown as ReturnType<typeof setTimeout>;
+      },
+    });
+    const loaded = { sha: 'rel-a', dist: realpathSync(join(appDir, 'rel-a', 'dist')) };
+    assert.deepEqual(ticks, [loaded, loaded]);
+  });
+
+  it('SIGTERM during a tick lets the tick finish, starts no further tick and exits 0 (CX20)', async () => {
+    const signals = new EventEmitter();
+    const events: string[] = [];
+    const result = await runAuto({}, {
+      pid: 4242,
+      makeLiveBinding: () => ({
+        store: { setConfig: (key: string) => { events.push(`write ${key}`); } },
+        close: () => { events.push('close'); }, reconcile: async () => {}, poll: async () => [],
+        tick: async () => {
+          events.push('tick start');
+          signals.emit('SIGTERM');
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          events.push('tick end');
+          return { decision: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } };
+        },
+      }),
+      assertAdmitted: () => ({ ok: true }),
+      listCswapProcesses: () => [], log: () => {}, signals: signals as unknown as NodeJS.Process,
+      setTimeout: () => { throw new Error('a stopping agent must not sleep for another tick'); },
+    });
+    assert.equal(result.ticks, 1);
+    assert.deepEqual(events, ['tick start', 'tick end', 'write auto.heartbeatAt', 'write auto.agentTick', 'close']);
   });
 
   it('auto --dry-run never writes auto.agentTick (T2a)', async () => {

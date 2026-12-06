@@ -134,7 +134,7 @@ launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/com.modus.qlb-auto.plist
 Confirm the agent:
 
 - `~/.qlb/auto.log` grows with lines `auto: stay(…)`, `auto: switch(…)`, or `auto: parked(…)`. An `auto: slot-dead(…)` line means that Claude account needs a new login.
-- In lifecycle phase `cutover` or `retired`, `qlb doctor` includes `[PASS] auto:agent: automatic agent heartbeat is current`. The check reads config key `auto.heartbeatAt`. It fails when that value is missing, more than 60 seconds in the future, or older than 5 minutes (`src/checks/auto-agent.ts`).
+- In lifecycle phase `cutover` or `retired`, `qlb doctor` includes `[PASS] auto:agent: automatic agent heartbeat is current`. The check reads config key `auto.heartbeatAt`. It fails when that value is missing, more than 60 seconds in the future, or older than 5 minutes (`src/checks/auto-agent.ts`). With a release installed under `~/.qlb/app/current`, it also reads the `build` in `auto.agentTick` and fails `stale-build` when the agent's compiled modules are not that release's `dist`, or `build-unknown` when the last tick records no build or is older than 5 minutes; both name the fix, `launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto`. A `current` link naming a release with no `dist` fails `build-unknown` and asks for `qlb release install`.
 - `qlb consume status --provider anthropic` prints `cswap-anthropic: NATIVE`.
 - `qlb doctor` exits 0. Exit 1 means overall is `FAIL` (`src/app.ts`). `WARN` still exits 0.
 
