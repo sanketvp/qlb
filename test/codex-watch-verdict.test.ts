@@ -14,6 +14,7 @@ import { importActiveCodexSlot } from '../src/codex-slots';
 import {
   CODEX_WATCH_OVERDUE_MS,
   codexWatchTick,
+  reconcileCodexRecovery,
   runDueCodexWatches,
   switchCodex,
   type CodexSwitchDeps,
@@ -571,56 +572,114 @@ describe('Codex watch verdicts (CX19): written under the switch lock', () => {
   });
 });
 
+
+const latchSets = (h: Harness) => h.store.readCodexStageLog().events.filter((event) => event.kind === 'latch-set');
+
+function openStageOne(h: Harness): void {
+  h.store.appendCodexStageEvent({ kind: 'stage-start', now: NOW, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 1,
+    detail: { allow: [] } });
+}
+
+/** The two overdue paths that cannot observe the live file, each run once at the overdue clock. */
+const unobservedOverduePaths: ReadonlyArray<readonly [string, (h: Harness, watch: CodexWatch) => Promise<void>]> = [
+  ['while another process holds the auth lock', async (h, watch) => {
+    let release!: () => void;
+    const releasing = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const holding = new Promise<void>((resolve) => { entered = resolve; });
+    const holder = withCodexAuthLock({ home: h.root, retryMinMs: 1, retryJitterMs: 0 }, async () => { entered(); await releasing; });
+    await holding;
+    let failure: unknown = null;
+    try {
+      await due(h, watch.until + CODEX_WATCH_OVERDUE_MS);
+    } catch (error) {
+      failure = error;
+    } finally {
+      release();
+      await holder;
+    }
+    assert.ok(failure === null || failure instanceof ClaudeCodeLockTimeout, String(failure));
+  }],
+  ['when its tick threw', async (h, watch) => {
+    let failure: unknown = null;
+    try {
+      await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, { hooks: { afterWatchLock: () => { throw new Error('slot read failed'); } } });
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure === null || (failure instanceof Error && failure.message === 'slot read failed'), String(failure));
+  }],
+];
+
 describe('Codex watch verdicts (CX19): an overdue watch a later switch superseded', () => {
   async function supersededPair(h: Harness): Promise<CodexWatch> {
     const watch = await committedWatch(h);
     const later = await switchCodex(h.deps({ sleep: async () => { throw new Error('skip foreground checks'); } }), { target: 'a:account', trigger: 'manual' });
     assert.equal(later.outcome, 'ok', JSON.stringify(later));
-    h.store.appendCodexStageEvent({ kind: 'stage-start', now: NOW, lifecycleId: null, buildStamp: null, flagEnabled: true, stage: 1,
-      detail: { allow: [] } });
+    openStageOne(h);
     return watch;
   }
 
-  const latchSets = (h: Harness) => h.store.readCodexStageLog().events.filter((event) => event.kind === 'latch-set');
-
-  it('ends superseded, not inconclusive, while another process holds the auth lock', async () => {
-    const h = harness();
-    try {
-      const watch = await supersededPair(h);
-      let release!: () => void;
-      const releasing = new Promise<void>((resolve) => { release = resolve; });
-      let entered!: () => void;
-      const holding = new Promise<void>((resolve) => { entered = resolve; });
-      const holder = withCodexAuthLock({ home: h.root, retryMinMs: 1, retryJitterMs: 0 }, async () => { entered(); await releasing; });
-      await holding;
-      let failure: unknown = null;
+  for (const [path, runOverdue] of unobservedOverduePaths) {
+    it(`ends superseded, not inconclusive, ${path}`, async () => {
+      const h = harness();
       try {
-        await due(h, watch.until + CODEX_WATCH_OVERDUE_MS);
-      } catch (error) {
-        failure = error;
-      } finally {
-        release();
-        await holder;
-      }
-      assert.ok(failure === null || failure instanceof ClaudeCodeLockTimeout, String(failure));
-      assert.equal(verdictOf(h, watch.switchId), 'superseded');
-      assert.deepEqual(latchSets(h), []);
-    } finally { close(h); }
-  });
+        const watch = await supersededPair(h);
+        await runOverdue(h, watch);
+        assert.equal(verdictOf(h, watch.switchId), 'superseded');
+        assert.deepEqual(latchSets(h), []);
+      } finally { close(h); }
+    });
+  }
+});
 
-  it('ends superseded, not inconclusive, when its tick threw', async () => {
-    const h = harness();
-    try {
-      const watch = await supersededPair(h);
-      let failure: unknown = null;
-      try {
-        await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, { hooks: { afterWatchLock: () => { throw new Error('slot read failed'); } } });
-      } catch (error) {
-        failure = error;
-      }
-      assert.ok(failure === null || (failure instanceof Error && failure.message === 'slot read failed'), String(failure));
-      assert.equal(verdictOf(h, watch.switchId), 'superseded');
-      assert.deepEqual(latchSets(h), []);
-    } finally { close(h); }
-  });
+describe('Codex watch verdicts (CX19): an overdue watch with no later ok switch away from its target in its lifecycle', () => {
+  const committedAtOf = (h: Harness, switchId: number): number =>
+    (h.db.prepare('SELECT committed_at FROM switch_log WHERE id = ?').get(switchId) as { committed_at: number }).committed_at;
+  const okPublication = (h: Harness, fromAccount: string, at: number): number => h.store.recordSwitch({ ts: at, provider: 'openai-codex',
+    fromAccount, toAccount: 'a:account', trigger: 'manual', outcome: 'ok', stepsJson: JSON.stringify({ attempt: `fixture-${at}`, via: 'switch' }),
+    publishedAt: at, committedAt: at });
+
+  const fixtures: ReadonlyArray<readonly [string, (h: Harness, watch: CodexWatch) => Promise<void>]> = [
+    ['a later attempt recovery records failed/target-changed with published_at while B stays live', async (h, watch) => {
+      const stopped = await switchCodex(h.deps({ attempt: 'later-attempt', hooks: { beforeRename: () => { throw new Error('stopped before rename'); } } }),
+        { target: 'a:account', trigger: 'manual' }).then(() => null, (error: unknown) => error);
+      assert.ok(stopped instanceof Error && stopped.message === 'stopped before rename', String(stopped));
+      h.slots.writeSlot('a:account', login('a', 'verdict-a-moved'));
+      codexWrites(h, h.b);
+      await reconcileCodexRecovery(h.deps({ attempt: 'recovery-attempt' }));
+      const row = h.db.prepare('SELECT from_account, outcome, detail, published_at FROM switch_log WHERE id > ? ORDER BY id DESC LIMIT 1')
+        .get(watch.switchId) as { from_account: string; outcome: string; detail: string | null; published_at: number | null };
+      assert.deepEqual({ from: row.from_account, outcome: row.outcome, detail: row.detail, published: row.published_at !== null },
+        { from: 'b:account', outcome: 'failed', detail: 'target-changed', published: true });
+      assert.equal(readFileSync(h.authPath, 'utf8'), JSON.stringify(h.b));
+    }],
+    ['an ok publication away from a different slot', async (h, watch) => {
+      okPublication(h, 'c:account', committedAtOf(h, watch.switchId) + 10);
+    }],
+    ['an ok publication away from its target in a later lifecycle', async (h, watch) => {
+      const committedAt = committedAtOf(h, watch.switchId);
+      h.db.prepare("INSERT INTO lifecycle (state, began_at, closed_at) VALUES ('closed', ?, ?)").run(NOW - 100, committedAt + 3);
+      h.db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)").run(committedAt + 5);
+      okPublication(h, 'b:account', committedAt + 10);
+    }],
+  ];
+
+  for (const [fixture, apply] of fixtures) {
+    for (const [path, runOverdue] of unobservedOverduePaths) {
+      it(`${fixture}: ends inconclusive and latches ${path}`, async () => {
+        const h = harness();
+        try {
+          const watch = await committedWatch(h);
+          await apply(h, watch);
+          openStageOne(h);
+          await runOverdue(h, watch);
+          assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+          const latches = latchSets(h);
+          assert.equal(latches.length, 1, JSON.stringify(latches));
+          assert.match(latches[0]?.evidence ?? '', /^codex_watch_verdicts:\d+$/);
+        } finally { close(h); }
+      });
+    }
+  }
 });
