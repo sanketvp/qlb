@@ -108,15 +108,19 @@ export async function sightProcess(pid: number, options: PsRunnerOptions = {}): 
   return /^[DIRSTUW][A-Za-z<>+]*$/.test(match[1]) ? { state: 'running', lstart } : { state: 'unknown' };
 }
 
-let ownStart: Promise<string> | undefined;
+let ownStart: string | undefined;
 
 /**
- * This process's `ps` start time, read once. '' when `ps` cannot tell: a lock token or journal that records it then names
- * this process by pid alone, and `provenLiveness` reads it as gone only once signal 0 finds that pid gone.
+ * This process's `ps` start time, kept once `ps` shows it. '' while `ps` cannot, and read again on the next call: a lock
+ * token or journal that records '' names this process by pid alone, and `provenLiveness` reads it as gone only once
+ * signal 0 finds that pid gone.
  */
-export function ownStartTime(): Promise<string> {
-  ownStart ??= sightProcess(process.pid).then((sighting) => sighting.state === 'running' ? sighting.lstart : '');
-  return ownStart;
+export async function ownStartTime(): Promise<string> {
+  if (ownStart === undefined) {
+    const sighting = await sightProcess(process.pid);
+    if (sighting.state === 'running') ownStart = sighting.lstart;
+  }
+  return ownStart ?? '';
 }
 
 /** Whether a process recorded by its pid and start time still runs. */

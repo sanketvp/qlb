@@ -90,17 +90,13 @@ export async function claudeSwitchJournalCheck(
   }
 
   if (owner === 'alive') return { name: 'claude:switch-journal', level: 'PASS', message: 'in progress' };
-  const unfinished = `unfinished Claude switch journal ${path}: attemptId=${read.journal.attemptId} step=${read.journal.step} from=${read.journal.from} to=${read.journal.to}`;
-  if (owner === 'unknown') {
-    return {
-      name: 'claude:switch-journal',
-      level: 'WARN',
-      message: `${unfinished}; QLB cannot tell whether process ${read.journal.owner.pid}, which wrote it, still runs, so it is left alone`,
-    };
-  }
+  // Unfinished either way, so both block the S64 gate; only a provably gone owner can be resolved.
+  const next = owner === 'dead'
+    ? 'run qlb claude journal resolve --forward or qlb claude journal resolve --back'
+    : `QLB cannot tell whether process ${read.journal.owner.pid}, which wrote it, still runs, so it is left alone`;
   return {
     name: 'claude:switch-journal',
     level: 'FAIL',
-    message: `${unfinished}; run qlb claude journal resolve --forward or qlb claude journal resolve --back`,
+    message: `unfinished Claude switch journal ${path}: attemptId=${read.journal.attemptId} step=${read.journal.step} from=${read.journal.from} to=${read.journal.to}; ${next}`,
   };
 }

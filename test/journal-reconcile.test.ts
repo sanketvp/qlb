@@ -37,6 +37,7 @@ import { claudeSwitchJournalCheck } from '../src/checks/claude-switch-journal';
 import { journalInProgressCheck } from '../src/checks/journal-in-progress';
 import { runPiGate } from '../src/pi-gate';
 import type { CommandContext } from '../src/registry';
+import type { ProcessLiveness } from '../src/process-sighting';
 import { openStore } from '../src/store';
 
 const NOW = 1_000_000;
@@ -1094,7 +1095,33 @@ describe('a Claude switch journal whose owner QLB cannot prove gone (SAN-344)', 
     assert.deepEqual(subject.rows, []);
   });
 
-  it('doctor claude:switch-journal warns instead of sending the operator to journal resolve', async () => {
+  // The owner reads as gone before the locks and as unknown under them: the second check alone decides.
+  function goneThenUnknown(): NonNullable<ClaudeSwitchDeps['ownerLiveness']> {
+    const answers: ProcessLiveness[] = ['dead', 'unknown'];
+    return async () => answers.shift() ?? 'unknown';
+  }
+
+  it('crash recovery checks the owner again under the locks and leaves it when ps cannot tell', async () => {
+    const { subject, entry } = await orphan(unproven);
+    subject.deps.ownerLiveness = goneThenUnknown();
+    await reconcileClaudeSwitch(subject.deps);
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+    assert.equal(journalExists(subject), true);
+    assert.equal(await readStagedRollback(subject.backend, entry.stagedBlobService), subject.outgoing);
+    assert.deepEqual(subject.rows, []);
+  });
+
+  it('qlb claude journal resolve checks the owner again under the locks and refuses owner-liveness-unknown', async () => {
+    const { subject } = await orphan(unproven);
+    for (const direction of ['forward', 'back'] as const) {
+      subject.deps.ownerLiveness = goneThenUnknown();
+      assert.deepEqual(await resolveClaudeSwitchJournal(subject.deps, direction), { outcome: 'refused', reason: 'owner-liveness-unknown' });
+    }
+    assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
+    assert.equal(journalExists(subject), true);
+  });
+
+  it('doctor claude:switch-journal fails without sending the operator to journal resolve', async () => {
     const { subject, entry } = await orphan(unproven);
     const dbPath = join(subject.root, 'qlb.sqlite');
     openStore(dbPath).close();
@@ -1102,7 +1129,7 @@ describe('a Claude switch journal whose owner QLB cannot prove gone (SAN-344)', 
     const journalOptions = { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService };
     const path = claudeSwitchJournalPath({ journalDir: subject.deps.journalDir });
     assert.deepEqual(await claudeSwitchJournalCheck(dbPath, 'cutover', { journal: journalOptions }), {
-      name: 'claude:switch-journal', level: 'WARN',
+      name: 'claude:switch-journal', level: 'FAIL',
       message: `unfinished Claude switch journal ${path}: attemptId=${entry.attemptId} step=${entry.step} from=${entry.from} to=${entry.to}; QLB cannot tell whether process ${process.pid}, which wrote it, still runs, so it is left alone`,
     });
   });

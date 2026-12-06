@@ -12,6 +12,7 @@ import { sightProcess } from '../src/process-sighting';
 const LONG_AGO = 'Mon Jan 1 00:00:00 2001';
 const LATER = 'Tue Jan  2 00:00:00 2024';
 const REFUSED = "echo 'ps: permission denied' >&2; exit 1";
+const LEFT_ALONE = /QLB cannot tell whether process \d+, which wrote it, still runs, so it is left alone/;
 
 interface Decisions {
   probe: string;
@@ -32,30 +33,42 @@ async function ownLstart(): Promise<string> {
   return sighting.lstart;
 }
 
-/** What the Codex journal probe, the Codex old-account scan and the Claude doctor row decide about `owner` when `ps` runs `script`. */
-async function decide(script: string, owner: { pid: number; lstart: string }): Promise<Decisions> {
+/** Runs `test-support/<child>` with `script` as the only `ps` on its PATH, a fresh root as its first argument, and returns its stdout. */
+async function underFakePs(script: string, child: string, args: string[] = []): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), 'qlb-owner-liveness-'));
   try {
     const bin = join(root, 'bin');
     mkdirSync(bin);
     writeFileSync(join(bin, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-    const child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'owner-liveness-child.js'), root, String(owner.pid), owner.lstart], {
+    const running = spawn(process.execPath, [join(__dirname, '..', 'test-support', child), root, ...args], {
       env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, PATH: bin }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
-    const code = await new Promise((resolve) => child.once('close', resolve));
+    running.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    running.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    const code = await new Promise((resolve) => running.once('close', resolve));
     assert.equal(code, 0, stderr);
-    return JSON.parse(stdout) as Decisions;
+    return stdout;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
+/** What the Codex journal probe, the Codex old-account scan and the Claude doctor row decide about `owner` when `ps` runs `script`. */
+async function decide(script: string, owner: { pid: number; lstart: string }): Promise<Decisions> {
+  return JSON.parse(await underFakePs(script, 'owner-liveness-child.js', [String(owner.pid), owner.lstart])) as Decisions;
+}
+
 function level(decisions: Decisions): string {
   return typeof decisions.doctor === 'string' ? decisions.doctor : decisions.doctor.level;
+}
+
+/** The Claude doctor row still fails the unfinished journal, but leaves it to its owner instead of sending the operator to resolve. */
+function assertLeftAlone(decisions: Decisions): void {
+  assert.equal(level(decisions), 'FAIL', JSON.stringify(decisions.doctor));
+  assert.match(JSON.stringify(decisions.doctor), LEFT_ALONE);
+  assert.doesNotMatch(JSON.stringify(decisions.doctor), /journal resolve/);
 }
 
 describe('a journal or session owner is gone only when signal 0 finds no such pid, or ps cleanly shows a later start (SAN-344)', () => {
@@ -71,8 +84,7 @@ describe('a journal or session owner is gone only when signal 0 finds no such pi
       const decisions = await decide(script, { pid: process.pid, lstart: await ownLstart() });
       assert.equal(decisions.probe, 'in-progress', 'the Codex journal is not handed to recovery');
       assert.equal(decisions.sessions, 1, 'the Codex session is still reported on the old account');
-      assert.equal(level(decisions), 'WARN', JSON.stringify(decisions.doctor));
-      assert.doesNotMatch(JSON.stringify(decisions.doctor), /journal resolve/);
+      assertLeftAlone(decisions);
     });
   }
 
@@ -81,7 +93,7 @@ describe('a journal or session owner is gone only when signal 0 finds no such pi
     const decisions = await decide(`echo '${lstart}'; echo 'ps: warning' >&2`, { pid: process.pid, lstart });
     assert.equal(decisions.probe, 'in-progress');
     assert.equal(decisions.sessions, 1);
-    assert.equal(level(decisions), 'WARN', JSON.stringify(decisions.doctor));
+    assertLeftAlone(decisions);
   });
 
   for (const [name, script] of [...unproven, ['prints a later start', `echo '${LATER}'`]] as const) {
@@ -100,5 +112,17 @@ describe('a journal or session owner is gone only when signal 0 finds no such pi
     assert.deepEqual([same.probe, same.sessions, level(same)], ['in-progress', 1, 'PASS']);
     const reused = await decide(`echo '${LATER}'`, { pid: process.pid, lstart: LONG_AGO });
     assert.deepEqual([reused.probe, reused.sessions, level(reused)], ['orphaned', 0, 'FAIL']);
+    assert.match(JSON.stringify(reused.doctor), /journal resolve/);
+  });
+});
+
+describe('this process\'s own start time (SAN-344)', () => {
+  it('is empty while ps cannot show it, and read again on the next call', async () => {
+    const failsOnce = [
+      `if [ -f "$0.ran" ]; then echo 'S    ${LATER}'; exit 0; fi`,
+      ': > "$0.ran"',
+      REFUSED,
+    ].join('\n');
+    assert.deepEqual(JSON.parse(await underFakePs(failsOnce, 'own-start-child.js')), ['', 'Tue Jan 2 00:00:00 2024']);
   });
 });
