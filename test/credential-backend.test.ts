@@ -865,16 +865,36 @@ describe('Linux credential key creation (SAN-269)', () => {
     return seen;
   };
 
+  const KEY_UNSYNCED = /credential key .*\.credkey is on disk, but its directory could not be synced after 3 tries \(EIO\), so the key may not survive a crash; the credential was not saved\. Keep .*\.credkey: a retry reuses it, and any credential already saved needs it\. Retry once .* can be synced/;
+  const keyUnsyncedError = (backend: LinuxEncryptedFileBackend): Error => {
+    try {
+      backend.setSync(SERVICE, 'acct', 'credential');
+    } catch (err) {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, KEY_UNSYNCED);
+      assert.doesNotMatch(err.message, /nothing was saved/);
+      const key = readFileSync(backend.keyPath);
+      assert.equal(err.message.includes(key.toString('hex')), false);
+      assert.equal(err.message.includes(key.toString('base64')), false);
+      return err;
+    }
+    assert.fail('the save should be refused while the key directory cannot be synced');
+  };
+
   it('a save is refused before any credential is written while the new key directory cannot be synced, and succeeds once it can', (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'qlb-credkey-dirsync-'));
     const backend = new LinuxEncryptedFileBackend({ dir });
     failDirectorySyncs(t);
     t.mock.method(console, 'warn', () => {});
 
-    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), /credential key .*\.credkey is not durable yet: its directory could not be synced \(EIO\)/);
+    keyUnsyncedError(backend);
     assert.equal(existsSync(backend.filePath), false);
     const key = readFileSync(backend.keyPath);
     assert.equal(key.length, 32);
+
+    keyUnsyncedError(backend);
+    assert.equal(existsSync(backend.filePath), false);
+    assert.deepEqual(readFileSync(backend.keyPath), key, 'a retry reuses the key on disk');
 
     t.mock.restoreAll();
     backend.setSync(SERVICE, 'acct', 'credential');
@@ -890,8 +910,10 @@ describe('Linux credential key creation (SAN-269)', () => {
     failDirectorySyncs(t);
     t.mock.method(console, 'warn', () => {});
 
-    assert.throws(() => backend.setSync(SERVICE, 'acct', 'credential'), /is not durable yet/);
+    const key = readFileSync(backend.keyPath);
+    keyUnsyncedError(backend);
     assert.deepEqual(readFileSync(backend.filePath), store);
+    assert.deepEqual(readFileSync(backend.keyPath), key);
     assert.equal(backend.getSync(SERVICE, 'saved'), 'saved-credential');
   });
 

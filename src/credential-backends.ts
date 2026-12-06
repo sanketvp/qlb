@@ -772,7 +772,8 @@ function syncKeyDirectory(keyPath: string): void {
     }
   }
   throw new Error(
-    `credential key ${keyPath} is not durable yet: its directory could not be synced (${errno(failure) ?? 'unknown error'}); nothing was saved`,
+    `credential key ${keyPath} is on disk, but its directory could not be synced after ${KEY_DIR_SYNC_ATTEMPTS} tries (${errno(failure) ?? 'unknown error'}), so the key may not survive a crash; the credential was not saved. `
+    + `Keep ${keyPath}: a retry reuses it, and any credential already saved needs it. Retry once ${dirname(keyPath)} can be synced`,
     { cause: failure },
   );
 }
