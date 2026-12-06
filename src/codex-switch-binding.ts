@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import type { CodexAuthLockOptions } from './cc-locks';
 import type { CodexActiveDeps } from './codex-active';
 import { readCodexAuthStableWithStat } from './codex-auth';
-import { sendCodexRefresh } from './codex-consume';
+import { CODEX_REFRESH_DEADLINE_MS, sendCodexRefresh } from './codex-consume';
 import { list as listCodexSessions, processLstart, stillTheSameProcess } from './codex-sessions';
 import { CodexSlots } from './codex-slots';
 import { readBuildStamp } from './codex-stop';
@@ -36,6 +36,14 @@ export interface CodexSwitchBindingOptions {
 /** One set of engine deps: the switch engine's and the active refresh's, frozen so no caller can replace a field. */
 export type CodexProductionDeps = Readonly<CodexSwitchDeps & CodexActiveDeps & { store: Store }>;
 
+/** How a caller that may be stopped ends its Codex work. */
+export interface CodexEngineCancel {
+  /** Aborted when the caller is stopping: no lock is waited for, and no refresh is sent, after it. */
+  stop: AbortSignal;
+  /** Aborted when a refresh already sent must end so the locks are released before the process is killed. */
+  exit: AbortSignal;
+}
+
 export interface CodexSwitchBinding {
   readonly flagEnabled: boolean;
   readonly now: () => number;
@@ -44,7 +52,7 @@ export interface CodexSwitchBinding {
   /** The Codex switch and auth locks, in the order every switch takes them. */
   readonly withLocks: <T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T> | T) => Promise<T>;
   /** The engine deps for one `switchCodex` call or one auto tick: a fresh attempt id and this process's incarnation. */
-  readonly switchDeps: (store: Store) => Promise<CodexProductionDeps>;
+  readonly switchDeps: (store: Store, cancel?: CodexEngineCancel) => Promise<CodexProductionDeps>;
 }
 
 const produced = new WeakSet<object>();
@@ -69,7 +77,7 @@ export function codexSwitchBinding(
   const authLockOptions: CodexAuthLockOptions = { env: ctx.env };
   const withLocks = mark(<T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T> | T): Promise<T> =>
     withCodexSwitchLocks({ dbPath, authLockOptions }, fn));
-  const switchDeps = async (store: Store): Promise<CodexProductionDeps> => {
+  const switchDeps = async (store: Store, cancel?: CodexEngineCancel): Promise<CodexProductionDeps> => {
     const authPath = resolveCodexAuthPath(ctx.env, ctx.config);
     // Captured before the engine can write a journal, so recovery can tell this process from a recycled pid.
     const lstart = await (options.processLstart ?? processLstart)(process.pid) ?? '';
@@ -83,10 +91,11 @@ export function codexSwitchBinding(
       slots: new CodexSlots({ keychain: platformKeychain }),
       keychain: platformKeychain,
       authPath,
-      authLockOptions,
+      authLockOptions: cancel ? { ...authLockOptions, signal: cancel.stop } : authLockOptions,
       list: listCodexSessions,
       sameProcess: stillTheSameProcess,
-      transport: sendCodexRefresh,
+      transport: cancel ? (request) => sendCodexRefresh(request, CODEX_REFRESH_DEADLINE_MS, cancel.exit) : sendCodexRefresh,
+      stop: cancel?.stop,
       journalDir,
       admitted: (trigger) => {
         const admission = assertAdmitted(store, trigger === 'manual' ? 'switch:manual' : 'switch:auto');

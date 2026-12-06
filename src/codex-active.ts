@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 
 import { accessExpiry, codexAuthFileSha256, codexAuthFileText, codexFingerprint, codexIdentity, needsRefresh, type CodexAuthDocument, type CodexAuthStableWithStatResult } from './codex-auth';
-import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, ProperLockfileCompromised } from './cc-locks';
-import { consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
+import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, LockWaitAborted, ProperLockfileCompromised } from './cc-locks';
+import { CodexRefreshNotSent, consumeCodexSlot, withCodexSlotLocks, type CodexConsumeResult } from './codex-consume';
 import { holderSets, readCodexSwitchHistory, renewers, type CodexProcess } from './codex-sessions';
 import { CodexLiveChanged, attributeForPhase, codexRecoveryFenceState, observeLiveCodex, publishCodexAuth, stashUnclaimedAndClearActive, type CodexPhaseAttribution, type CodexRecoveryFenceState, type CodexSwitchDeps } from './codex-switch';
 
@@ -26,6 +26,8 @@ export type CodexActiveDeps = Pick<CodexSwitchDeps,
   /** Production signal deferral seam; it is not a test barrier. */
   signalWindow?: { enter(): void; exit(): void };
   hooks?: CodexActiveHooks;
+  /** Aborted when the caller is stopping: no lock is waited for, and no refresh is sent, after it. */
+  stop?: AbortSignal;
 };
 
 export interface CodexActiveHooks {
@@ -83,7 +85,7 @@ export type CodexActiveOutcome =
   | { status: 'posted-live-unverified'; document: CodexAuthDocument; read: CodexLiveReadFailure; cause: CodexLiveWriteCause }
   | { status: 'stashed'; stashId?: string }
   | { status: 'unpersisted' }
-  | { status: 'deferred'; reason: 'codex-writing' | 'locks-held' }
+  | { status: 'deferred'; reason: 'codex-writing' | 'locks-held' | 'stopping' }
   | { status: 'drift'; accountId: string | null; republish?: CodexRepublishResult }
   | { status: 'fenced'; reason: string; message: string; accounts: Extract<CodexRecoveryFenceState, { state: 'fenced' }>['accounts'] }
   | { status: 'refused'; reason: CodexActiveRefusalReason };
@@ -178,7 +180,7 @@ export async function withActiveCodexLocks<T>(
   fn: (assertHeld: () => void) => Promise<T> | T,
 ): Promise<T> {
   if (deps.withLocks) return deps.withLocks(accountId, fn);
-  return withCodexSlotLocks(deps.dbPath, accountId, deps.authLockOptions ?? {}, fn, { timeoutMs: deps.lockTimeoutMs });
+  return withCodexSlotLocks(deps.dbPath, accountId, deps.authLockOptions ?? {}, fn, { timeoutMs: deps.lockTimeoutMs, signal: deps.stop });
 }
 
 type SettledRepublishClass = CodexRepublishResult;
@@ -424,6 +426,8 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
   try {
     return await withActiveCodexLocks(deps, active, async (assertHeld) => {
       await deps.hooks?.afterLock?.();
+      // A stop that came while the locks were taken: release them before any write or POST.
+      if (deps.stop?.aborted) return { status: 'deferred', reason: 'stopping' };
       const fence = codexRecoveryFenceState(deps.journalDir, deps.store);
       const inFlightSlots = fence.state === 'fenced' ? fence.accounts : undefined;
       if (isFence(fence)) {
@@ -544,6 +548,8 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
       try {
         consumed = await (async () => {
           const guardedTransport: CodexActiveDeps['transport'] = async (request) => {
+            // Not sent, so consume releases the spend it just recorded.
+            if (deps.stop?.aborted) throw new CodexRefreshNotSent();
             postIssued = true;
             deps.signalWindow?.enter();
             const response = await deps.transport(request);
@@ -652,6 +658,8 @@ export async function refreshActiveCodexLogin(deps: CodexActiveDeps, input: Code
       }
     });
   } catch (error) {
+    // Every lock is taken before the callback runs, so a wait given up took none and sent nothing.
+    if (error instanceof LockWaitAborted) return { status: 'deferred', reason: 'stopping' };
     if (error instanceof ClaudeCodeLockTimeout || error instanceof ProperLockfileCompromised || error instanceof CodexAuthLockCompromised) {
       return postOutcome ?? { status: 'deferred', reason: 'locks-held' };
     }

@@ -35,7 +35,7 @@ void runAuto({}, {
     now: () => NOW,
     flagEnabled: true,
     makeEngineDeps: async (store, cancel) => h.engineDeps(store, {
-      transport: (request) => sendCodexRefresh({ ...request, url }, CODEX_REFRESH_DEADLINE_MS, cancel?.exit),
+      transport: (request) => sendCodexRefresh({ ...request, url }, CODEX_REFRESH_DEADLINE_MS, cancel.exit),
       hooks: { afterCheck: () => { process.stdout.write('codex:waiting-for-locks\n'); } },
     }, cancel),
     steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },

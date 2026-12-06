@@ -53,16 +53,20 @@ export function codexLockPaths(dbPath: string, id: string): CodexLockPaths {
 
 export interface CodexSwitchLockOptions {
   timeoutMs?: number;
+  /** Once aborted, no lock is taken: the wait ends with `LockWaitAborted`. */
+  signal?: AbortSignal;
 }
 
 async function withCodexOwnerTokenLock<T>(
   lockPath: string,
   fn: (held: HeldProperLockfile) => Promise<T> | T,
   timeoutMs: number,
+  signal: AbortSignal | undefined,
 ): Promise<T> {
   let compromised: ProperLockfileCompromised | undefined;
   const result = await withProperLockfile(lockPath, {
     timeoutMs,
+    signal,
     stalenessMs: CODEX_SWITCH_LOCK_STALE_MS,
     onCompromised: (error) => { compromised ??= error; },
   }, (properLock) => fn(properLock));
@@ -74,9 +78,9 @@ async function withCodexOwnerTokenLock<T>(
 export async function withCodexSwitchLock<T>(
   dbPath: string,
   fn: (held: HeldProperLockfile) => Promise<T> | T,
-  { timeoutMs = 10_000 }: CodexSwitchLockOptions = {},
+  { timeoutMs = 10_000, signal }: CodexSwitchLockOptions = {},
 ): Promise<T> {
-  return withCodexOwnerTokenLock(codexLockPaths(dbPath, '').switch, fn, timeoutMs);
+  return withCodexOwnerTokenLock(codexLockPaths(dbPath, '').switch, fn, timeoutMs, signal);
 }
 
 /** Hold a Codex slot's consume lock, then the shared switch lock (I4). */
@@ -84,11 +88,11 @@ export async function withCodexConsumeThenSwitchLocks<T>(
   dbPath: string,
   id: string,
   fn: (heldConsume: HeldProperLockfile, heldSwitch: HeldProperLockfile) => Promise<T> | T,
-  { timeoutMs = 10_000 }: CodexSwitchLockOptions = {},
+  { timeoutMs = 10_000, signal }: CodexSwitchLockOptions = {},
 ): Promise<T> {
   const paths = codexLockPaths(dbPath, id);
   return withCodexOwnerTokenLock(paths.consume, (heldConsume) =>
-    withCodexOwnerTokenLock(paths.switch, (heldSwitch) => fn(heldConsume, heldSwitch), timeoutMs), timeoutMs);
+    withCodexOwnerTokenLock(paths.switch, (heldSwitch) => fn(heldConsume, heldSwitch), timeoutMs, signal), timeoutMs, signal);
 }
 
 export async function withCodexSlotLocks<T>(
@@ -96,14 +100,14 @@ export async function withCodexSlotLocks<T>(
   id: string,
   authLock: CodexAuthLockOptions,
   fn: (assertHeld: () => void) => Promise<T> | T,
-  { timeoutMs }: CodexSwitchLockOptions = {},
+  { timeoutMs, signal }: CodexSwitchLockOptions = {},
 ): Promise<T> {
   return withCodexConsumeThenSwitchLocks(dbPath, id, (heldConsume, heldSwitch) =>
-    withCodexAuthLock({ ...authLock, ...(timeoutMs === undefined ? {} : { timeoutMs }) }, (heldAuth) => fn(() => {
+    withCodexAuthLock({ ...authLock, ...(timeoutMs === undefined ? {} : { timeoutMs }), ...(signal === undefined ? {} : { signal }) }, (heldAuth) => fn(() => {
       heldConsume.assertNotCompromised();
       heldSwitch.assertNotCompromised();
       heldAuth.assertNotCompromised();
-    })), { timeoutMs });
+    })), { timeoutMs, signal });
 }
 
 type SqlStore = Pick<Store, 'dbPath'>;
@@ -241,13 +245,17 @@ async function wholeBody(incoming: IncomingMessage, raw: Buffer, signal: AbortSi
   return body;
 }
 
-export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS): Promise<CodexRefreshResponse> {
+/**
+ * POST one refresh. It ends at `deadlineMs`, or earlier when `cut` aborts. Ended before the connection opened, it throws
+ * `CodexRefreshNotSent`; ended after, the token may be spent and the caller keeps its spend held.
+ */
+export async function sendCodexRefresh(request: RequestDescription, deadlineMs = CODEX_REFRESH_DEADLINE_MS, cut?: AbortSignal): Promise<CodexRefreshResponse> {
   const url = new URL(request.url);
   const secure = url.protocol === 'https:';
   return new Promise((resolve, reject) => {
     let connected = false;
     let response: IncomingMessage | undefined;
-    const deadline = AbortSignal.timeout(deadlineMs);
+    const deadline = cut ? AbortSignal.any([AbortSignal.timeout(deadlineMs), cut]) : AbortSignal.timeout(deadlineMs);
     const outgoing = (secure ? httpsRequest : httpRequest)(url, {
       method: request.method,
       headers: { ...REFRESH_HEADERS, ...request.headers },

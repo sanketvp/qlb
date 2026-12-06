@@ -279,14 +279,20 @@ const PS_ENV: PsOptions['env'] = {
   ...(process.env.PATH === undefined ? {} : { PATH: process.env.PATH }),
 };
 
-async function runPsDefault(
+/** How long one `ps` or `lsof` may run. Past it the process is killed and the call fails, which every caller reads as unknown. */
+export const PS_DEADLINE_MS = 5_000;
+
+export async function runPsDefault(
   command: string,
   args: string[],
   options: PsOptions,
+  deadlineMs = PS_DEADLINE_MS,
 ): Promise<string> {
   const { stdout } = await execFileAsync(command, args, {
     encoding: 'utf8',
     env: options.env,
+    timeout: deadlineMs,
+    killSignal: 'SIGKILL',
   });
   return stdout;
 }

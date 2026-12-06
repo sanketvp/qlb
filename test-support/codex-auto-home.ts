@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import type { CodexTickCancel, CodexTickEngineDeps } from '../src/auto/openai-codex';
+import type { CodexTickEngineDeps } from '../src/auto/openai-codex';
+import type { CodexEngineCancel } from '../src/codex-switch-binding';
 import { readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
 import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
 import { defaultConfig } from '../src/config';
@@ -64,7 +65,7 @@ export function codexHome(options: CodexHomeOptions = {}) {
   const posts: string[] = [];
   let clock = NOW;
   let attempts = 0;
-  const engineDeps = (store: Store, overrides: Partial<CodexTickEngineDeps> = {}, cancel?: CodexTickCancel): CodexTickEngineDeps => ({
+  const engineDeps = (store: Store, overrides: Partial<CodexTickEngineDeps> = {}, cancel?: CodexEngineCancel): CodexTickEngineDeps => ({
     store,
     authPath,
     dbPath: store.dbPath,

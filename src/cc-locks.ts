@@ -46,6 +46,15 @@ export class ClaudeCodeLockTimeout extends Error {
   }
 }
 
+/** The caller gave up its wait for a lock: its `signal` was aborted. It holds nothing. */
+export class LockWaitAborted extends ClaudeCodeLockTimeout {
+  constructor(lockDir: string) {
+    super(lockDir);
+    this.message = `Stopped waiting for ${basename(lockDir)}.`;
+    this.name = 'LockWaitAborted';
+  }
+}
+
 const credentialLocksHandle = Symbol('credential-locks-handle');
 const configLockHandle = Symbol('config-lock-handle');
 
@@ -123,6 +132,8 @@ export interface ClaudeLockOptions {
   retryJitterMs?: number;
   /** The clock a lock waits by; tests pass one that counts only requested sleeps. */
   clock?: LockClock;
+  /** Once aborted, the lock is not taken: the wait ends with `LockWaitAborted`. */
+  signal?: AbortSignal;
 }
 
 /** Times a lock's wait budget (`now`, monotonic milliseconds) and makes its retry sleeps. */
@@ -262,6 +273,8 @@ export interface CodexAuthLockOptions {
   touchIntervalMs?: number;
   retryMinMs?: number;
   retryJitterMs?: number;
+  /** Once aborted, the lock is not taken: the wait ends with `LockWaitAborted`. */
+  signal?: AbortSignal;
 }
 
 /** QLB-owned, inter-process lock location for the one live Codex credential. */
@@ -458,6 +471,7 @@ export async function withProperLockfile<T>(
 
   await mkdir(join(lockDir, '..'), { recursive: true });
   for (;;) {
+    if (options.signal?.aborted) throw new LockWaitAborted(lockDir);
     try {
       await mkdir(lockDir);
     } catch (error: unknown) {
@@ -607,6 +621,7 @@ export async function withCodexAuthLock<T>(
     touchIntervalMs: options.touchIntervalMs,
     retryMinMs: options.retryMinMs,
     retryJitterMs: options.retryJitterMs,
+    signal: options.signal,
     onCompromised: () => { failClosed(); },
   }, (properLock) => fn({
     assertNotCompromised: () => {

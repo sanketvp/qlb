@@ -14,19 +14,19 @@ import { AGENT_TICK_KEY } from '../src/auto-agent-control';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
 import {
   CODEX_TICK_BUDGET_MS, codexPollGate, productionCodexTickBinding,
-  type CodexTickBinding, type CodexTickBindingOptions, type CodexTickCancel, type CodexTickEngineDeps, type CodexTickInput, type CodexTickReport,
+  type CodexTickBinding, type CodexTickBindingOptions, type CodexTickEngineDeps, type CodexTickInput, type CodexTickReport,
 } from '../src/auto/openai-codex';
 import { needsRefresh, readCodexAuthStableWithStat, type CodexAuthDocument } from '../src/codex-auth';
 import { CODEX_REFRESH_DEADLINE_MS, CodexRefreshNotSent, codexLockPaths, sendCodexRefresh, withCodexConsumeThenSwitchLocks, withCodexSlotLocks } from '../src/codex-consume';
 import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { list as listCodexSessions, processLstart, PS_DEADLINE_MS, runPsDefault, sightProcess, type PsRunner } from '../src/codex-sessions';
 import { reconcileCodexRecovery, runDueCodexWatches, switchCodex, withCodexSwitchLocks } from '../src/codex-switch';
-import { codexSwitchBinding, producedByCodexSwitchBinding } from '../src/codex-switch-binding';
+import { codexSwitchBinding, producedByCodexSwitchBinding, type CodexEngineCancel } from '../src/codex-switch-binding';
 import { renderAutoLaunchAgent } from '../src/commands/auto';
 import { defaultConfig } from '../src/config';
 import { type CodexStageEvent, type CodexStageLog } from '../src/store';
 import { startCollecting } from '../test-support/child-output';
-import { A, codexHome, NOW, type CodexHome } from '../test-support/codex-auto-home';
+import { A, B, codexHome, NOW, type CodexHome } from '../test-support/codex-auto-home';
 
 const stay = { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } as const;
 
@@ -43,12 +43,12 @@ function harnessBinding(h: CodexHome, options: Partial<CodexTickBindingOptions> 
 function cancellation() {
   const stop = new AbortController();
   const exit = new AbortController();
-  const signals: CodexTickCancel = { stop: stop.signal, exit: exit.signal };
+  const signals: CodexEngineCancel = { stop: stop.signal, exit: exit.signal };
   return { signals, stop: () => stop.abort('stopping'), exit: () => exit.abort('exit') };
 }
 
 /** A cancellation nothing aborts. */
-const idle = (): CodexTickCancel => cancellation().signals;
+const idle = (): CodexEngineCancel => cancellation().signals;
 
 /** A sleep the loop asks for runs on the next turn, after any work already queued; the ask is recorded. */
 function nextTurn(sleeps: number[] = []): NonNullable<AutoDependencies['setTimeout']> {
@@ -581,7 +581,9 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     try {
       h.stageStart(1);
       const ps = hungPs(dir);
-      const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 3_000);
+      let psStarted!: () => void;
+      const inPs = new Promise<void>((resolve) => { psStarted = resolve; });
+      const hung: PsRunner = (_command, args, options) => { psStarted(); return runPsDefault(ps, args, options, 3_000); };
       const events: string[] = [];
       const lines: string[] = [];
       const sleeps: number[] = [];
@@ -596,7 +598,8 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         setTimeout: (callback, ms) => {
           sleeps.push(ms);
           if (sleeps.length === 3) signals.emit();
-          setImmediate(callback);
+          // Each next pass starts only once the Codex tick is stuck in ps.
+          void inPs.then(() => setImmediate(callback));
           return {} as ReturnType<typeof setTimeout>;
         },
         makeCodexBinding: () => {
@@ -635,7 +638,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       const ps = hungPs(dir);
       assert.equal(PS_DEADLINE_MS, 5_000);
       const started = Date.now();
-      await assert.rejects(runPsDefault(ps, [], { env: {} }, 200));
+      await assert.rejects(runPsDefault(ps, [], { env: { LC_ALL: 'C', TZ: 'UTC' } }, 200));
       assert.ok(Date.now() - started < 3_000, `took ${Date.now() - started} ms`);
       const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 200);
       await assert.rejects(processLstart(process.pid, { runPs: hung }));

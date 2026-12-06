@@ -32,6 +32,10 @@ import {
 } from './store';
 
 const INTERVAL_MS = 60_000;
+/** launchd's `ExitTimeOut` for the agent: SIGTERM, then SIGKILL this many seconds later. */
+export const AUTO_EXIT_TIMEOUT_S = 60;
+/** After SIGTERM, a Codex refresh still in flight is cut here, leaving 15 s to release its locks before the SIGKILL. */
+export const CODEX_EXIT_CUT_MS = AUTO_EXIT_TIMEOUT_S * 1_000 - 15_000;
 /** This process's agent ticks, so a reader can tell a new tick from one it already read. */
 let agentTicksWritten = 0;
 export const AUTO_BINDINGS = ['anthropic', 'openai-codex'] as const;
@@ -98,6 +102,8 @@ export interface AutoDependencies {
   codexFlagEnabled?: boolean;
   /** Built at the first Codex tick, and only while the Codex flag is on. */
   makeCodexBinding?: () => Promise<CodexTickBinding> | CodexTickBinding;
+  /** Test-only; defaults to `CODEX_EXIT_CUT_MS`. */
+  codexExitAfterMs?: number;
 }
 
 /** Read once at start, so a later `release install` swapping `current` cannot change what this agent reports. */
@@ -127,7 +133,7 @@ function codexReportText(report: CodexTickReport): string {
   switch (report.scope) {
     case 'full': return report.poll.refresh ? `codex(full,refresh=${report.poll.refresh.status})` : 'codex(full)';
     case 'maintenance': return `codex(maintenance,${report.reason})`;
-    case 'stopped': return 'codex(stopped)';
+    case 'stopped': return `codex(stopped,${report.reason})`;
   }
 }
 
@@ -293,8 +299,9 @@ function productionDryBinding(config: QlbConfig, now: () => number): DryBinding 
 }
 
 /**
- * Runs the Anthropic binding and, while the Codex flag is on, the Codex tick after it. Per-tick failures
- * are logged and retried; a Codex failure never reaches the Anthropic tick.
+ * Runs the Anthropic binding and, while the Codex flag is on, starts the Codex tick after it. The Codex tick runs on its own:
+ * the Anthropic passes keep their interval whatever it does, and a pass that finds one still running starts none. Per-tick
+ * failures are logged and retried; a Codex failure never reaches the Anthropic tick.
  */
 export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDependencies = {}): Promise<AutoRunResult> {
   if (options.inject !== undefined && (!options.once || options.dryRun)) {
@@ -328,12 +335,23 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
 
   const build = loadedBuild(dependencies.buildDir ?? __dirname);
   const binding = await (dependencies.makeLiveBinding?.() ?? productionLiveBinding({ env, home, config, now, log }));
+  // A fault-injection run is an Anthropic drill: it does no Codex work.
+  const codexTickEnabled = codexFlagEnabled && options.inject === undefined;
+  const codexStop = new AbortController();
+  const codexExit = new AbortController();
+  let codexExitArmed = false;
   let stopping = false;
   let sleepTimer: ReturnType<typeof setTimeout> | undefined;
   let wakeSleep: (() => void) | undefined;
   const clearSleep = dependencies.clearTimeout ?? globalThis.clearTimeout;
   const onTerm = (): void => {
     stopping = true;
+    if (codexTickEnabled && !codexExitArmed) {
+      codexExitArmed = true;
+      codexStop.abort('stopping');
+      // Real time, whatever the loop's sleep uses: the cut must come before launchd's SIGKILL.
+      globalThis.setTimeout(() => codexExit.abort('exit'), dependencies.codexExitAfterMs ?? CODEX_EXIT_CUT_MS).unref();
+    }
     if (sleepTimer !== undefined) {
       clearSleep(sleepTimer);
       sleepTimer = undefined;
@@ -361,21 +379,24 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     agentTicksWritten += 1;
     binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build));
   };
-  // A fault-injection run is an Anthropic drill: it does no Codex work.
-  const codexTickEnabled = codexFlagEnabled && options.inject === undefined;
   let codex: CodexTickBinding | undefined;
-  const stopRequested = (): boolean => observeStop() !== undefined || stopping;
-  const runCodexTick = async (cswapAlive: boolean, anthropicTicked: boolean): Promise<void> => {
+  let codexInFlight: Promise<void> | undefined;
+  const runCodexTick = async (cswapAlive: boolean): Promise<void> => {
     try {
       codex ??= await (dependencies.makeCodexBinding?.()
         ?? productionCodexTickBinding({ env, config }, { now, flagEnabled: codexFlagEnabled }));
-      const report = await codex.tick({ cswapAlive, stopRequested });
-      // A healthy Codex tick must not keep auto:agent passing while the Anthropic tick fails.
-      if (report.scope !== 'stopped' && anthropicTicked) recordTick();
+      const report = await codex.tick({ cswapAlive, cancel: { stop: codexStop.signal, exit: codexExit.signal } });
       redactedLog(log, `auto: ${codexReportText(report)}`);
     } catch (error) {
       redactedLog(log, `auto: codex tick error: ${redactError(error, [])}`);
     }
+  };
+  const startCodexTick = (cswapAlive: boolean): void => {
+    if (codexInFlight !== undefined) {
+      redactedLog(log, 'auto: codex skipped (previous tick still running)');
+      return;
+    }
+    codexInFlight = runCodexTick(cswapAlive).finally(() => { codexInFlight = undefined; });
   };
   const signals = dependencies.signals ?? process;
   signals.on('SIGTERM', onTerm);
@@ -386,7 +407,6 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
       if (observeStop() !== undefined) break;
       // Until the check below runs, a C-swap process counts as alive.
       let cswapAlive = true;
-      const ticksBefore = result.ticks;
       try {
         const admission = (dependencies.assertAdmitted ?? assertAdmitted)(binding.store as Store, 'switch:auto');
         if (!admission.ok) throw new AutoAdmissionRefused(admission.code ?? 'not-admitted');
@@ -436,7 +456,9 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         if (isInstanceOf(error, AutoAdmissionRefused)) throw error;
         redactedLog(log, `auto: tick error: ${redactError(error, [])}`);
       }
-      if (codexTickEnabled && !stopRequested()) await runCodexTick(cswapAlive, result.ticks > ticksBefore);
+      if (codexTickEnabled && observeStop() === undefined && !stopping) startCodexTick(cswapAlive);
+      // A single pass has no next pass to keep on time.
+      if (options.once) await codexInFlight;
       if (options.once || stopping) break;
       await new Promise<void>((resolve) => {
         wakeSleep = resolve;
@@ -450,6 +472,10 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     if (stopError !== undefined) throw stopError;
     return result;
   } finally {
+    // Leaving for any reason stops the Codex tick at its next check; its store closes only once it has ended. SIGTERM
+    // stays handled until then, so a second one still arms the exit cut rather than killing a tick that holds locks.
+    codexStop.abort('stopping');
+    await codexInFlight;
     signals.removeListener('SIGTERM', onTerm);
     try {
       codex?.close();
