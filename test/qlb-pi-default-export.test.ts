@@ -17,11 +17,14 @@ const PI_GLOBAL_ROOT = process.env.QLB_TEST_PI_ROOT ?? resolvePiPackageRoot() ??
 const FIXTURES = join(ROOT, 'test-support', 'fixtures', 'qlb-pi-smoke');
 const piAvailable = existsSync(join(PI_GLOBAL_ROOT, 'node_modules', 'jiti', 'lib', 'jiti.mjs'));
 
+type SmokeEvent = { type?: string; error?: { errorMessage?: string } };
+
 interface SmokeResult {
+  providerEvents: Record<string, SmokeEvent[]>;
   calls: string[];
   poolStillRegistered: boolean;
   xaiStillRegistered: boolean;
-  events: Array<{ type?: string; error?: { errorMessage?: string } }>;
+  events: SmokeEvent[];
   outcomes: Array<Record<string, unknown>>;
   qlbCalls: number;
   gateCalls: number;
@@ -126,6 +129,23 @@ describe('qlb-pi production default export (Pi jiti loader)', { skip: piAvailabl
       const r = load({ owner, states, call: true });
       assert.equal(r.poolStillRegistered, false, `${owner}/${states}`);
       assert.equal(r.events[0]!.error?.errorMessage, message);
+    }
+  });
+
+  it('Anthropic is the only provider whose conflict text comes from the consume remediation messages', () => {
+    // A malformed owner file is the only state in which decidePiMode returns
+    // `conflict` for a provider other than Anthropic.
+    const r = load({ owner: '{not json', states: 'NATIVE', call: true, env: { SMOKE_STREAM_PROVIDERS: '*' } });
+    assert.equal(r.events[0]!.error?.errorMessage, CONSUME_ERRORS.conflict);
+    const consumeMessages = new Set<string>(Object.values(CONSUME_ERRORS));
+    assert.deepEqual(Object.keys(r.providerEvents).sort(), ['kimi-coding', 'openai-codex', 'openrouter', 'xai']);
+    for (const [provider, events] of Object.entries(r.providerEvents)) {
+      const messages = events.map((event) => event.error?.errorMessage);
+      assert.ok(messages.length > 0 && messages.every((message) => typeof message === 'string'), provider);
+      for (const message of messages) {
+        assert.equal(consumeMessages.has(message!), false, `${provider}: ${message}`);
+        assert.doesNotMatch(message!, /anthropic/i, provider);
+      }
     }
   });
 
