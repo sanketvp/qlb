@@ -1,10 +1,13 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { closeSync, copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, parse, relative, sep } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { sightProcess, startTime } from '../src/process-sighting';
+import { descendantsIn, killVerified, parsePs, type Sighted } from '../test-support/hang-watchdog';
 
 const ROOT = join(__dirname, '..', '..');
 const GUARD = join(__dirname, '..', 'test-support', 'runtime-guard.js');
@@ -206,6 +209,18 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
     try { return process.kill(pid, 0); } catch { return false; }
   };
 
+  function assertGone(pid: number): void {
+    const deadline = performance.now() + 5000;
+    while (isAlive(pid) && performance.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    assert.equal(isAlive(pid), false, `process ${pid} survived`);
+  }
+
+  /** `ps` lstart (C locale, UTC) of a moment. */
+  function lstartAt(ms: number): string {
+    const [weekday, day, month, year, time] = new Date(ms).toUTCString().replace(',', '').split(' ');
+    return `${weekday} ${month} ${Number(day)} ${time} ${year}`;
+  }
+
   it('fails a file whose test blocks on a FIFO nobody opens, naming that test', () => {
     assertKilledFast(`test('finishes', () => {});
 test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readFileSync(FIFO); });
@@ -220,10 +235,38 @@ test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readF
   await new Promise((resolve) => child.on('close', resolve));
 });
 `, 'running "waits on a child blocked on a FIFO"');
-    const reader = Number(readFileSync(pidFile(), 'utf8'));
-    const deadline = performance.now() + 5000;
-    while (isAlive(reader) && performance.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    assert.equal(isAlive(reader), false, `blocked reader ${reader} survived`);
+    assertGone(Number(readFileSync(pidFile(), 'utf8')));
+  });
+
+  it('kills a grandchild that left the file\'s process tree but still holds the runner output open', () => {
+    const helper = "const g = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], "
+      + "{ detached: true, stdio: 'inherit' }); require('node:fs').writeFileSync(process.argv[1], String(g.pid)); g.unref();";
+    assertKilledFast(`test('leaves a detached grandchild holding its output', async () => {
+  const helper = spawn(process.execPath, ['-e', ${JSON.stringify(helper)}, PID_FILE], { stdio: 'inherit' });
+  await new Promise((resolve) => helper.on('exit', resolve));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+});
+`, 'running "leaves a detached grandchild holding its output"');
+    assertGone(Number(readFileSync(pidFile(), 'utf8')));
+  });
+
+  it('never kills a process that a stale ps row names', async () => {
+    const sibling = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      const pid = sibling.pid!;
+      const seen = await sightProcess(pid);
+      assert.equal(seen.state, 'running');
+      const { lstart } = seen as { lstart: string };
+      const listedAsChild = (start: string): Sighted[] => descendantsIn(parsePs(`${pid} ${process.pid} ${start}\n`), process.pid);
+      assert.deepEqual(await killVerified(listedAsChild(lstartAt(startTime(lstart)! - 60_000))), []);
+      assert.equal(isAlive(pid), true, 'the process a stale row named was killed');
+      const exited = once(sibling, 'exit');
+      assert.deepEqual(await killVerified(listedAsChild(lstart)), [{ pid, lstart }]);
+      await exited;
+    } finally {
+      sibling.kill('SIGKILL');
+    }
   });
 
   it('fails a file that stays alive after its last test', () => {
