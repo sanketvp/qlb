@@ -1775,4 +1775,58 @@ describe('an unreadable native store is not an absent one', () => {
       assert.match(absent?.message ?? '', /native store not present/);
     });
   });
+
+  it('reads a pool entry with broken credentials as unreadable, not absent', async () => {
+    await withFixture(async (dir) => {
+      const good = { id: 'acct-b', credentials: { type: 'oauth', access: 'good-access', refresh: 'good-refresh', expires: 9 } };
+      const brokenEntries: Array<[string, unknown]> = [
+        ['no credentials', { id: 'acct-a' }],
+        ['numeric access', { id: 'acct-a', credentials: { access: 7, refresh: secret } }],
+        ['numeric refresh', { id: 'acct-a', credentials: { access: secret, refresh: 7 } }],
+        ['null entry', null],
+      ];
+      for (const [shape, broken] of brokenEntries) {
+        const pool = join(dir, 'pool.json');
+        writeFileSync(pool, JSON.stringify({ accounts: [broken, good] }));
+        const read = createNativeCredentialReader({ poolFilePath: pool, authJsonPath: join(dir, 'auth.json') });
+
+        const accounts = [
+          { id: 'acct-a', provider: 'anthropic', label: 'a@example.com' },
+          { id: 'acct-b', provider: 'anthropic', label: 'b@example.com' },
+        ];
+        const reports = await inspectOwnedNativeDrift({
+          accounts,
+          migrations: [{ store: 'pi-pool', state: 'QLB_OWNED', detail_json: journalInventory(accounts) }],
+          readNativeCredential: read,
+          readOwnedCredential: async (_provider, accountId) => grant(accountId === 'acct-b' ? 'good-access' : 'owned'),
+        });
+        const brokenRow = reports.find((report) => report.accountId === 'acct-a');
+        assert.equal(brokenRow?.level, 'WARN', shape);
+        assert.equal(brokenRow?.message, 'QLB_OWNED account acct-a (anthropic): native store unreadable: pool-entry-unreadable', shape);
+        assert.equal(reports.find((report) => report.accountId === 'acct-b')?.matches, true, shape);
+        assert.equal(JSON.stringify(reports).includes(secret), false, shape);
+
+        assert.equal(accessOfGrant(await read('anthropic', 'acct-b')), 'good-access', shape);
+        await assert.rejects(read('anthropic', 'acct-z'), /native store unreadable: pool-entry-unreadable/, shape);
+
+        let writes = 0;
+        const resync = await detectAndResyncFromNative('anthropic', 'acct-a', {
+          keychain: new MockKeychain(),
+          readNativeCredential: () => read('anthropic', 'acct-a'),
+          readOwnedCredential: async () => grant('owned'),
+          writeOwnedCredential: async () => {
+            writes += 1;
+          },
+        });
+        assert.equal(resync.resynced, false, shape);
+        assert.equal(writes, 0, shape);
+        assert.match(resync.reason, /native credential unreadable for anthropic\/acct-a: native store unreadable: pool-entry-unreadable/, shape);
+        assert.equal(resync.reason.includes(secret), false, shape);
+      }
+    });
+  });
 });
+
+function accessOfGrant(credential: ResyncCredential | null): string | undefined {
+  return credential && 'access' in credential ? credential.access : undefined;
+}
