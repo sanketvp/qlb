@@ -470,6 +470,8 @@ Each case seeds a dated state the way `test/cutover-window-report.test.ts` seeds
 
 inductive DrillSeed where
   | absent | complete | missingBreaker
+  /-- Every fact, but drill-done recorded an hour after the window end. -/
+  | doneAfterEnd
   deriving DecidableEq
 
 /-- A gen-1 case seeds this lifecycle's replaced window `[CUTOVER_AT, CUTOVER_AT + W7]`, replaced at `replacedAt`, after
@@ -507,9 +509,13 @@ private def drillFacts : DrillSeed → List RowKind
   | .absent => []
   | .complete => [.usage5xx, .failStep8, .breakerRows]
   | .missingBreaker => [.usage5xx, .failStep8]
+  | .doneAfterEnd => [.usage5xx, .failStep8, .breakerRows]
+
+private def doneAt (seed : DrillSeed) (w : Window) : Nat :=
+  if seed = .doneAfterEnd then w.stop + HOUR else w.start + 3 * HOUR
 
 /-- The drill: bound after every switch row so far, begun at start + 1 h, facts and the undo marker at start + 2 h, done
-at start + 3 h. -/
+at `doneAt`. -/
 private def seeded (c : ReportCase) : State :=
   let f := floored c
   let start := f.window.start
@@ -518,7 +524,7 @@ private def seeded (c : ReportCase) : State :=
     else
       let bound := { f with binding := some ⟨1, f.ids.switch⟩, nextToken := 2, drillBeganAt := some (start + HOUR) }
       { inserted bound ((drillFacts c.drill).map (·, start + 2 * HOUR)) with
-        marker := some ⟨f.window.generation, 1, start + 2 * HOUR⟩, drillDoneAt := some (start + 3 * HOUR) }
+        marker := some ⟨f.window.generation, 1, start + 2 * HOUR⟩, drillDoneAt := some (doneAt c.drill f.window) }
   { inserted drilled c.writes with now := start }
 
 private def statusOf (v : Verdict) (c : Check) : String :=
@@ -577,7 +583,7 @@ private def reportCase (c : ReportCase) : String :=
   let drill := if c.drill = .absent then "null"
     else jobj [("afterSwitchId", jnum f.ids.switch), ("beganAt", jnum (f.window.start + HOUR)),
       ("factsAt", jnum (f.window.start + 2 * HOUR)), ("facts", jarr ((drillFacts c.drill).map (jstr ∘ kindName))),
-      ("markerAt", jnum (f.window.start + 2 * HOUR)), ("doneAt", jnum (f.window.start + 3 * HOUR))]
+      ("markerAt", jnum (f.window.start + 2 * HOUR)), ("doneAt", jnum (doneAt c.drill f.window))]
   jobj [("family", jstr "report"), ("name", jstr c.name),
     ("input", jobj [("history", jarr (es.map entryJson)), ("windowEnd", jnum f.windowEnd), ("pre", pairsJson c.pre),
       ("floor", jnum c.floor), ("drill", drill), ("writes", pairsJson c.writes), ("now", jnum s0.now),
@@ -614,6 +620,11 @@ private def reportScenarios : List ReportCase := [
       (ended ++ [.late .breakerRows 0, adv HOUR, report]) with drill := .missingBreaker, writes := good CUTOVER_AT COVERAGE_MIN },
   { dated "T3 a drill fact dated after drill-done, inside the window, does not count" 0 ended with
       drill := .missingBreaker, writes := (.breakerRows, CUTOVER_AT + 4 * HOUR) :: good CUTOVER_AT COVERAGE_MIN },
+  { dated "a drill done after the window end is not recorded" 0 ended with
+      drill := .doneAfterEnd, writes := good CUTOVER_AT COVERAGE_MIN },
+  { dated "T4d a remeasure fences a health row committed before it but dated after it (clock stepped back)" 0
+      (ended ++ [.ahead .health MINUTE, remeasure, .toEnd 1, report]) with
+      writes := (.relogin, CUTOVER_AT + HOUR) :: good CUTOVER_AT COVERAGE_MIN },
   { dated "T4b replacedAt equal to the replaced end is refused" 1 ended with
       replacedAt := E0, pre := [(.relogin, E0)], floor := E0, writes := good E0 COVERAGE_MIN },
   { dated "T4b another lifecycle's invalid entry is refused" 0 ended with
