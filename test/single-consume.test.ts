@@ -1651,5 +1651,30 @@ describe('SAN-339 a generation move before the POST re-reads instead of failing'
         assert.equal(store.getLease(refreshLeaseName(accountId)), null);
       } finally { await fixture.cleanup(); }
     });
+
+    it(`refuses a restored item behind the journal after ${MAX_STALE_REREADS} re-reads [${provider}]`, async () => {
+      const fixture = await genericHeld(provider);
+      const { home, keychain, store, accountId, service } = fixture;
+      assert.equal(store.bumpGrantGeneration(accountId, 0), 1);
+      const getSync = keychain.getSync.bind(keychain);
+      let itemReads = 0;
+      keychain.getSync = (s: string, a: string): string => {
+        if (s === service && a === QLB_KEYCHAIN_ACCOUNT) {
+          itemReads += 1;
+          // An unbounded re-read loops without awaiting; failing the read ends it as a wrong refusal instead of a hang.
+          if (itemReads > 10) throw new Error('unbounded re-read');
+        }
+        return getSync(s, a);
+      };
+      try {
+        await assert.rejects(consumeSingleCredential(provider, oauthCredential('before', 'refresh-before'), {
+          keychain, home, store, lock: createInMemorySingleConsumeLock(), now: () => NOW,
+          refresh: async () => assert.fail('a Keychain behind the journal refuses before the POST'),
+        }), (error: unknown) => error instanceof SingleConsumeFailure && error.code === 'cas-conflict');
+        assert.equal(itemReads, MAX_STALE_REREADS + 1);
+        assert.equal(keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT), fixture.before);
+        assert.equal(store.getGrantGeneration(accountId), 1);
+      } finally { await fixture.cleanup(); }
+    });
   }
 });
