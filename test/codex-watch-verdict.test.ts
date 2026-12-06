@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -109,6 +109,11 @@ async function committedWatch(h: Harness, trigger = 'manual', list: () => Promis
   }
   const result = await switchCodex(h.deps({ list, sleep: async () => { throw new Error('skip foreground checks'); }, ...overrides }), { target: 'b:account', trigger });
   assert.equal(result.outcome, 'ok');
+  return loadWatch(h);
+}
+
+/** The one pending watch, as the due runner's join supplies it. */
+function loadWatch(h: Harness): CodexWatch {
   const row = h.db.prepare(`SELECT w.switch_id, w.outgoing, w.target, w.until, s.trigger, json_extract(s.steps_json, '$.attempt') AS attempt,
     s.published_at, s.open_sessions_json FROM codex_watch w JOIN switch_log s ON s.id = w.switch_id`).get() as {
     switch_id: number; outgoing: string; target: string; until: number; trigger: string; attempt: string; published_at: number; open_sessions_json: string;
@@ -934,6 +939,98 @@ describe('Codex watch verdicts (SAN-340, Sol P1): a watch judges only the auth.j
       assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
       assert.deepEqual(watchWrittenRows(h), []);
       assert.deepEqual(activeLogin(h), loginBefore);
+    } finally { close(h); }
+  });
+});
+
+describe('Codex watch verdicts (SAN-340, Kimi P1): the watched auth.json is the file publication wrote, from the journal', () => {
+  /** A Codex home whose auth.json is a symlink to targets/published.json, holding A. */
+  function symlinkedHome(h: Harness): { home: string; authPath: string; targets: string; deps: Partial<CodexSwitchDeps> } {
+    const home = join(h.root, 'linked-home');
+    const targets = join(h.root, 'targets');
+    mkdirSync(home);
+    mkdirSync(targets);
+    writeFileSync(join(targets, 'published.json'), JSON.stringify(h.a));
+    const authPath = join(home, 'auth.json');
+    symlinkSync(join(targets, 'published.json'), authPath);
+    return { home, authPath, targets,
+      deps: { authPath, readLive: () => readCodexAuthStableWithStat(authPath, { delayMs: 0 }), list: async () => [holderOfA] } };
+  }
+
+  it('P1-a: auth.json repointed to another target holding A: no revert, active_login unchanged, the published target still holds B', async () => {
+    const h = harness();
+    try {
+      const linked = symlinkedHome(h);
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA], linked.deps);
+      assert.equal(codexFingerprint(JSON.parse(readFileSync(join(linked.targets, 'published.json'), 'utf8')) as CodexAuthDocument), codexFingerprint(h.b));
+      writeFileSync(join(linked.targets, 'other.json'), JSON.stringify(login('a', 'a-prime')));
+      unlinkSync(linked.authPath);
+      symlinkSync(join(linked.targets, 'other.json'), linked.authPath);
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until - 1_000, linked.deps);
+      assert.equal(verdictOf(h, watch.switchId), null);
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+      assert.deepEqual(latchSets(h), []);
+    } finally { close(h); }
+  });
+
+  it('P1-a: Codex renaming over a symlinked auth.json replaces the symlink, so the file is another one: no verdict, then inconclusive once overdue', async () => {
+    const h = harness();
+    try {
+      const linked = symlinkedHome(h);
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA], linked.deps);
+      const temp = join(linked.home, 'auth.json.codex-save');
+      writeFileSync(temp, JSON.stringify(login('a', 'a-prime')));
+      renameSync(temp, linked.authPath);
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until - 1_000, linked.deps);
+      assert.equal(verdictOf(h, watch.switchId), null);
+      assert.deepEqual(watchWrittenRows(h), []);
+      await due(h, watch.until + CODEX_WATCH_OVERDUE_MS, linked.deps);
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+    } finally { close(h); }
+  });
+
+  it('P1-a: in a symlinked home, a write-back through the unchanged symlink is still reverted', async () => {
+    const h = harness();
+    try {
+      const linked = symlinkedHome(h);
+      const watch = await committedWatch(h, 'auto', async () => [holderOfA], linked.deps);
+      writeFileSync(join(linked.targets, 'published.json'), JSON.stringify(login('a', 'a-prime')));
+      await due(h, watch.until - 1_000, linked.deps);
+      assert.equal(verdictOf(h, watch.switchId), 'reverted');
+    } finally { close(h); }
+  });
+
+  it('P1-b: recovery from a second home commits the watch on the journal\'s home: no revert from the second home, confirmed in the first', async () => {
+    const h = harness();
+    try {
+      openStageOne(h);
+      const crashed = await switchCodex(h.deps({ attempt: 'home-one-switch', list: async () => [holderOfA],
+        hooks: { afterRename: () => { throw new Error('crash after publish'); } } }), { target: 'b:account', trigger: 'manual' })
+        .then(() => null, (error: unknown) => error);
+      assert.ok(crashed instanceof Error && crashed.message === 'crash after publish', String(crashed));
+      assert.equal(codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument), codexFingerprint(h.b));
+      const homeTwo = mkdtempSync(join(h.root, 'home-two-'));
+      const homeTwoAuth = join(homeTwo, 'auth.json');
+      writeFileSync(homeTwoAuth, JSON.stringify(h.b));
+      const inHomeTwo: Partial<CodexSwitchDeps> = { authPath: homeTwoAuth,
+        readLive: () => readCodexAuthStableWithStat(homeTwoAuth, { delayMs: 0 }), list: async () => [holderOfA] };
+      assert.deepEqual(await reconcileCodexRecovery(h.deps({ attempt: 'home-two-recovery', ...inHomeTwo })), { state: 'clear' });
+      const watch = loadWatch(h);
+      const temp = join(homeTwo, 'auth.json.codex-save');
+      writeFileSync(temp, JSON.stringify(login('a', 'a-prime')));
+      renameSync(temp, homeTwoAuth);
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until - 1_000, inHomeTwo);
+      assert.equal(verdictOf(h, watch.switchId), null);
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+      await due(h, watch.until, { list: async () => [holderOfA] });
+      assert.equal(verdictOf(h, watch.switchId), 'confirmed');
     } finally { close(h); }
   });
 });
