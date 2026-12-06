@@ -672,56 +672,39 @@ const notSupersedingRows: ReadonlyArray<readonly [string, (h: Harness, watch: Co
   }],
 ];
 
-describe('Codex watch verdicts (CX19): an overdue watch with no later ok switch away from its target in its lifecycle', () => {
-  for (const [fixture, apply] of notSupersedingRows.slice(0, 3)) {
-    for (const [path, runOverdue] of unobservedOverduePaths) {
-      it(`${fixture}: ends inconclusive and latches ${path}`, async () => {
+const activeLogin = (h: Harness): unknown => h.db.prepare("SELECT * FROM active_login WHERE provider = 'openai-codex'").get();
+const watchWrittenRows = (h: Harness): unknown[] => h.db.prepare(`SELECT id, outcome FROM switch_log
+  WHERE CASE WHEN json_valid(steps_json) THEN json_extract(steps_json, '$.via') END = 'watch'`).all();
+
+/** Every way a watch can end without observing a later row's effect: the two unobserved overdue paths and an observing tick before until. */
+const notSupersededPaths: ReadonlyArray<readonly [string, (h: Harness, watch: CodexWatch) => Promise<void>]> = [
+  ...unobservedOverduePaths,
+  ['on an observing tick', async (h, watch) => { await due(h, watch.until - 1_000); }],
+];
+
+describe('Codex watch verdicts (CX19, SAN-340): a later publication that is no ok switch away from its target in its lifecycle', () => {
+  for (const [fixture, apply] of notSupersedingRows) {
+    for (const [path, run] of notSupersededPaths) {
+      it(`${fixture}: ends inconclusive and latches ${path}, writing nothing else`, async () => {
         const h = harness();
         try {
           const watch = await committedWatch(h);
           await apply(h, watch);
           openStageOne(h);
-          await runOverdue(h, watch);
+          const loginBefore = activeLogin(h);
+          await run(h, watch);
           assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
-          const latches = latchSets(h);
-          assert.equal(latches.length, 1, JSON.stringify(latches));
-          assert.match(latches[0]?.evidence ?? '', /^codex_watch_verdicts:\d+$/);
+          assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
+          assert.deepEqual(watchWrittenRows(h), []);
+          assert.deepEqual(activeLogin(h), loginBefore);
         } finally { close(h); }
       });
     }
   }
 });
 
-describe('Codex watch verdicts (SAN-340): an observing tick ends superseded only for a later ok switch away from its target in its lifecycle', () => {
-  for (const [fixture, apply] of notSupersedingRows) {
-    it(`${fixture}, target still live: the tick at until observes and confirms`, async () => {
-      const h = harness();
-      try {
-        const watch = await committedWatch(h);
-        await apply(h, watch);
-        openStageOne(h);
-        await due(h, watch.until);
-        assert.equal(verdictOf(h, watch.switchId), 'confirmed');
-        assert.deepEqual(latchSets(h).filter((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), []);
-      } finally { close(h); }
-    });
-  }
-
-  for (const [fixture, apply] of notSupersedingRows.slice(1)) {
-    it(`${fixture}, then Codex writes back its own login: reverted, and the latch is set`, async () => {
-      const h = harness();
-      try {
-        const watch = await committedWatch(h, 'auto', async () => [holderOfA]);
-        await apply(h, watch);
-        codexWrites(h, login('a', 'a-prime'));
-        await due(h, watch.until - 1_000, { list: async () => [holderOfA] });
-        assert.equal(verdictOf(h, watch.switchId), 'reverted');
-        assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
-      } finally { close(h); }
-    });
-  }
-
-  it('a real later B→A commit: the observing tick ends superseded and the latch stays clear', async () => {
+describe('Codex watch verdicts (SAN-340): an observing tick', () => {
+  it('a real later B→A commit: superseded, and the latch stays clear', async () => {
     const h = harness();
     try {
       const watch = await committedWatch(h);
@@ -731,6 +714,77 @@ describe('Codex watch verdicts (SAN-340): an observing tick ends superseded only
       await due(h, watch.until - 1_000);
       assert.equal(verdictOf(h, watch.switchId), 'superseded');
       assert.deepEqual(latchSets(h), []);
+    } finally { close(h); }
+  });
+
+  it('a real B→A commit after the watched lifecycle closed: inconclusive and latched, never a Codex revert of QLB\'s own write', async () => {
+    const h = harness();
+    try {
+      const lifecycleId = Number(h.db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('retired', ?)").run(NOW - 100).lastInsertRowid);
+      const watch = await committedWatch(h);
+      assert.equal(closeLifecycle(h.store, lifecycleId, 'fixture close', committedAtOf(h, watch.switchId) + 10).ok, true);
+      const later = await switchCodex(h.deps({ sleep: async () => { throw new Error('skip foreground checks'); } }), { target: 'a:account', trigger: 'manual' });
+      assert.equal(later.outcome, 'ok', JSON.stringify(later));
+      openStageOne(h);
+      const loginBefore = activeLogin(h);
+      await due(h, watch.until - 1_000);
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
+      assert.deepEqual(watchWrittenRows(h), []);
+      assert.deepEqual(activeLogin(h), loginBefore);
+    } finally { close(h); }
+  });
+
+  it('Codex writes back A, then QLB switches A→B again: the first watch ends inconclusive and latched, not confirmed', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      codexWrites(h, h.a);
+      h.store.setActiveLogin('openai-codex', 'a:account', 'adopt', committedAtOf(h, watch.switchId) + 5);
+      const again = await switchCodex(h.deps({ attempt: 'again', sleep: async () => { throw new Error('skip foreground checks'); } }),
+        { target: 'b:account', trigger: 'manual' });
+      assert.equal(again.outcome, 'ok', JSON.stringify(again));
+      openStageOne(h);
+      await due(h, watch.until);
+      assert.equal(verdictOf(h, watch.switchId), 'inconclusive');
+      assert.ok(latchSets(h).some((event) => event.evidence === `codex_watch_verdicts:${watch.switchId}`), JSON.stringify(latchSets(h)));
+    } finally { close(h); }
+  });
+
+  it('another watch\'s unpublished reverted-by-codex row is no publication: the tick observes, and confirms with B live', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      h.store.recordSwitch({ ts: committedAtOf(h, watch.switchId) + 10, provider: 'openai-codex', fromAccount: 'c:account', toAccount: 'a:account',
+        trigger: 'manual', outcome: 'reverted-by-codex', stepsJson: JSON.stringify({ attempt: 'other-watch', via: 'watch' }), publishedAt: null });
+      openStageOne(h);
+      await due(h, watch.until);
+      assert.equal(verdictOf(h, watch.switchId), 'confirmed');
+    } finally { close(h); }
+  });
+
+  it('its own fence resolved reverted-by-codex: the tick reports reverted', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      const fence = fenceFor(watch);
+      h.store.setRecoveryFence(fence);
+      h.store.commitFenceResolution({ fence, effect: { outcome: 'reverted-by-codex', accountId: 'a:account' }, attempt: watch.attempt,
+        now: watch.publishedAt + 10_000 });
+      assert.deepEqual(await codexWatchTick(h.deps({ now: () => watch.publishedAt + 30_000 }), watch), { state: 'reverted' });
+      assert.equal(verdictOf(h, watch.switchId), 'reverted');
+    } finally { close(h); }
+  });
+
+  it('its own fence resolved ok after until: the tick reports quiet', async () => {
+    const h = harness();
+    try {
+      const watch = await committedWatch(h);
+      const fence = fenceFor(watch);
+      h.store.setRecoveryFence(fence);
+      h.store.commitFenceResolution({ fence, effect: { outcome: 'quiet' }, attempt: watch.attempt, now: watch.until + 1 });
+      assert.deepEqual(await codexWatchTick(h.deps({ now: () => watch.until + 2 }), watch), { state: 'quiet' });
+      assert.equal(verdictOf(h, watch.switchId), 'confirmed');
     } finally { close(h); }
   });
 });
