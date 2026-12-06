@@ -274,8 +274,14 @@ describe('codex add', () => {
       const realNow = performance.now.bind(performance);
       let elapsed = 0;
       t.mock.method(performance, 'now', () => realNow() + elapsed);
-      const replacing = addCodexAccount({ home, nativeAuthPath, replace: slotId }, depsFor(document('switch-lock-replacement')));
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      const replaceDeps = depsFor(document('switch-lock-replacement'));
+      const productionSwitchLock = replaceDeps.withSwitchLock;
+      let waiting!: () => void;
+      const waitingForSwitchLock = new Promise<void>((resolve) => { waiting = resolve; });
+      replaceDeps.withSwitchLock = (fn) => { const wait = productionSwitchLock(fn); waiting(); return wait; };
+      const replacing = addCodexAccount({ home, nativeAuthPath, replace: slotId }, replaceDeps);
+      // The wait's start is read when it begins, so the clock moves only once the add is waiting.
+      await waitingForSwitchLock;
       elapsed = CODEX_REFRESH_DEADLINE_MS + 5_000;
       await new Promise((resolve) => setTimeout(resolve, 700));
       assert.deepEqual(rows(store).relogins, [], 'no identity-replaced row while the freshen holds the switch lock');
