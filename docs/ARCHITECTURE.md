@@ -237,7 +237,7 @@ The rules live in one pure module, `src/codex-stage.ts`: which rows are stops, w
 
 Both stages need the L13 receipt (`codex.l13VerifiedAt`, read by `src/codex-l13-receipt.ts`), which only `qlb codex verify-l13 --complete` may write. That step is not built. Under decision D33 none, the receipt needs a record that Codex itself writes of one session refusing a stale refresh, and Codex CLI 0.174.0 writes none (`src/codex-session-refusal.ts`). So a flag-on build switches Codex by hand only: no stage can start, the stop sweep stays unarmed, and the Codex tick stays in maintenance (recovery and due watches, no usage read and no refresh, `codexPollGate` in `src/auto/openai-codex.ts`).
 
-`qlb release install` swaps `~/.qlb/app/current`, but a running `qlb-auto` keeps the build it loaded. Every Codex install therefore stops the agent with SIGTERM before the install and ends on doctor `auto:agent` PASS, which compares the agent's recorded build with the installed release.
+`qlb release install` swaps `~/.qlb/app/current`, but a running `qlb-auto` keeps the build it loaded. Every Codex install in `cutover` or `retired` therefore stops the agent with SIGTERM before the install and ends on doctor `auto:agent` PASS, which compares the agent's recorded build with the installed release. In `cutting-over` the lifecycle refuses the agent before its first tick (`switch:auto` is not admitted there), so the install ends when `qlb codex stage report` names the installed build and its flag.
 
 The owner's steps, including "Install a build", manual switching and the return to dark, are in [CODEX-GO-LIVE-RUNBOOK.md](CODEX-GO-LIVE-RUNBOOK.md).
 

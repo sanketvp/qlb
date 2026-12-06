@@ -15,7 +15,7 @@ What that means for you:
 - Use `qlb switch openai-codex <slot-id>` to switch. "Switching manually" lists what it answers.
 - `qlb codex stage start` refuses every stage. A dark build answers `flag-off`, and a flag-on build answers `precondition-failing`. "Starting a stage" shows both refusals.
 - No stage run means the stop sweep is not armed, so a failed or reverted manual switch records no stop and sets no latch. Read `qlb doctor` instead. On any `codex:*` FAIL, follow steps 1 to 4 of "Back to dark after a stop".
-- With the flag on, `codex:first-switch` WARN `receipt-overdue` appears three days after cutover and stays. It is expected in this build. Its message names `qlb codex verify-l13 --complete`, which this build does not have.
+- With the flag on in `cutover`, `codex:first-switch` WARN `receipt-overdue` appears three days after cutover and stays, because no receipt can be written. It is expected in this build. Its message names `qlb codex verify-l13 --complete`, which this build does not have.
 - These sections are not available in this build: "Before Stage 1: the C9 rehearsal", "Starting a stage", and "An L13 finding or proof-gap".
 
 ## How the stages work
@@ -41,19 +41,20 @@ qlb codex latch clear --initialize --reason "first install of the stop latch"
 
 ## Install a build
 
-Use these steps for every Codex build you install: the flag flip in "Turning on manual switching", the flag revert in "Back to dark after a stop", and each restart. `qlb release install` only swaps `~/.qlb/app/current`. A running `qlb-auto` keeps the build it loaded until it exits. These steps stop the agent first, and they end only when doctor shows that the agent runs the installed build.
+Use these steps for every Codex build you install: the flag flip in "Turning on manual switching", the flag revert in "Back to dark after a stop", and each restart. `qlb release install` only swaps `~/.qlb/app/current`. A running `qlb-auto` keeps the build it loaded until it exits. These steps stop the agent first, and they end only when the installed build is the one that runs.
 
-Run the steps from a clean checkout of `main`.
+Run the steps from a clean checkout of `main`. The first line of `qlb codex stage report` names the lifecycle phase. In `cutover` and `retired`, run every step. In `cutting-over`, skip steps 2, 3, 4, 5, 7 and 8. The lifecycle admits the agent only in `cutover` and `retired`, so in `cutting-over` it exits before its first tick, whichever build it runs. It does no Codex work, `qlb auto ready` never reports it ready, and doctor shows `auto:agent` as N/A.
 
 1. Build: `npm ci`, `npm run build` and `npm run build:helper`. On macOS, `release install` refuses a checkout without the signed Keychain helper.
 2. Run `qlb auto ready`. It waits up to 180 seconds for a tick and prints `agent ready: pid <pid>, ticked at <time>`. Note the pid. If it prints `agent not ready: unloaded`, no agent is loaded. Go to step 6.
 3. Stop the agent with `launchctl kill SIGTERM`. The agent finishes the tick in flight, starts no other tick, and exits 0. A Codex refresh still in flight is cut 45 seconds after the SIGTERM (`CODEX_EXIT_CUT_MS`), and its token stays held. launchd does not restart a clean exit, because the plist sets `KeepAlive` `SuccessfulExit` to `false`.
 4. Wait until `launchctl print` shows no `pid =` line. Allow up to 10 minutes. Do not send SIGKILL: launchd restarts a killed job from the old build while the job is loaded. If the agent still runs after 10 minutes, go on to step 5. `bootout` unloads the job first, so nothing restarts it, and launchd kills it after `ExitTimeOut` (60 seconds).
 5. Unload the job with `launchctl bootout`.
-6. Install with `node dist/cli.js release install`. It ends with a hint to run `launchctl kickstart -k`. Do not run it. Step 7 starts the agent on the new build.
+6. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Note the sha. It ends with a hint to run `launchctl kickstart -k`. Do not run it. Step 7 starts the agent on the new build.
 7. Wait until `launchctl print` fails, because `bootout` can return before the job is gone. Then load the job with `launchctl bootstrap`. The plist runs `~/.qlb/app/current`, so it needs no change.
 8. Run `qlb auto ready` again. Check that it prints a pid other than the one from step 2.
-9. Run `qlb doctor` and check for `auto:agent` PASS. Then read `codex:refresh-hold`. For each account it names, follow "A spend-held account".
+9. Run `qlb codex stage report`. Check that its first line names the sha from step 6 and the flag this build sets, for example `codex stage report (build <sha>, flag off, phase cutting-over)`.
+10. Run `qlb doctor` and check for `auto:agent` PASS. In `cutting-over`, doctor shows `[N/A] auto:agent: not applicable in phase=cutting-over` instead. Then read `codex:refresh-hold`. For each account it names, follow "A spend-held account".
 
 ```bash
 npm ci
@@ -67,6 +68,7 @@ node dist/cli.js release install
 launchctl print gui/$(id -u)/com.modus.qlb-auto
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.modus.qlb-auto.plist
 qlb auto ready
+qlb codex stage report
 qlb doctor
 ```
 
@@ -74,7 +76,7 @@ If `auto:agent` FAILs with code `stale-build`, an agent from another build is st
 
 `[FAIL] auto:agent: automatic agent pid <pid> runs build <sha> from <dist>, not installed release <release>; restart it: launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto`
 
-If it FAILs with code `build-unknown`, no recent tick names a build. Run `qlb auto ready` again, then `qlb doctor`.
+If it FAILs with code `build-unknown` and says `the installed release has no dist directory`, the install is incomplete, and waiting does not fix it. Run the steps again from step 1. Any other `build-unknown` means no recent tick names a build. Run `qlb auto ready` again, then `qlb doctor`. If it repeats, go back to step 3.
 
 ## Turning on manual switching
 
@@ -93,28 +95,51 @@ The table lists what each command prints in this build, and its exit code. `<fro
 |---|---|---|---|
 | `qlb switch openai-codex <slot-id>` | The switch commits | `Codex switch <from> → <slot-id>: ok` | `0` |
 | `qlb switch openai-codex <slot-id>` | The stop latch is set | `Codex switch <from> → <slot-id>: refused: codex-stop-latched` | `3` |
-| `qlb switch openai-codex <slot-id>` | The target's refresh token is held and no successor is stashed | `Codex switch <from> → <slot-id>: refused: target-freshen-spend-held` | `3` |
+| `qlb switch openai-codex <slot-id>` | The target's refresh token is held, no successor is stashed and no Codex session holds it | `Codex switch <from> → <slot-id>: refused: target-freshen-spend-held` | `3` |
 | `qlb switch openai-codex <slot-id>` | A dark build is installed | `qlb switch openai-codex is not enabled yet: it turns on together with QLB's background checks (C8).` | `3` |
 | `qlb codex refresh <slot-id> --force` | The slot is the live login | `codex refresh refused: active-slot` | `3` |
 | `qlb codex refresh <slot-id> --force` | The stop latch is set and no successor is stashed | `codex refresh refused: codex-stop-latched; see qlb codex stage report` | `3` |
 | `qlb codex refresh <slot-id> --force` | The refresh token is held and a successor is stashed | `<slot-id>: fresh` | `0` |
-| `qlb codex refresh <slot-id> --force` | The refresh token is held and no successor is stashed | `<slot-id>: spend-held` | `1` |
+| `qlb codex refresh <slot-id> --force` | The refresh token is held, no successor is stashed and a Codex session that started while the slot was live is still open | `<slot-id>: held` | `1` |
+| `qlb codex refresh <slot-id> --force` | The refresh token is held, no successor is stashed and no Codex session holds it | `<slot-id>: spend-held` | `1` |
 | `qlb codex add --replace <slot-id>` | The new login is the same account | `replaced <slot-id>` | `0` |
+| `qlb codex import-active` | The live login is a renewed login of the active slot | `adopt <slot-id>` | `0` |
+| `qlb codex import-active` | The lifecycle phase is `retired` | `codex import-active refused: phase=retired` | `3` |
 
 ## A spend-held account
 
-When QLB sends a refresh token and the answer is lost, for example after a timeout, QLB keeps a spend row for that token and never sends the token again. The account is then spend-held. `qlb doctor` names it in `codex:refresh-hold`, and a switch to it refuses `target-freshen-spend-held`.
+When QLB sends a refresh token and the answer is lost, for example after a timeout, QLB keeps a spend row for that token and never sends the token again. The account is then spend-held. `qlb doctor` names it in `codex:refresh-hold`. `codex:refresh-hold` can name the live login too, and the steps differ for it.
+
+### Not the live login
+
+A switch to the account refuses `target-freshen-spend-held` until one of these steps ends the hold.
 
 1. Run `qlb codex refresh <slot-id> --force`. If a successor login is stashed, the command adopts it, prints `<slot-id>: fresh`, and sends no request. Then switch as usual.
-2. If it prints `<slot-id>: spend-held`, no successor is stashed. The command sent no request. Log in to that account again with `qlb codex add --replace <slot-id>`. Then switch as usual.
+2. If it prints `<slot-id>: held`, a Codex session that started while that account was live is still open, and it can renew the login itself. The command sent no request. Close every Codex session you started while that account was live, then run step 1 again.
+3. If it prints `<slot-id>: spend-held`, no successor is stashed. The command sent no request. Log in to that account again with `qlb codex add --replace <slot-id>`. Then switch as usual.
 
 A switch to a spend-held account adopts a stashed successor by itself, so step 1 matters only when you want to check the account before you switch.
 
 ```bash
-qlb doctor
 qlb codex refresh <slot-id> --force
 qlb codex add --replace <slot-id>
 qlb switch openai-codex <slot-id>
+```
+
+### The live login
+
+`qlb codex refresh` refuses the live login with `active-slot` before it looks for a stash, so it cannot end this hold.
+
+1. Use Codex on that account, so that Codex renews its own login. If Codex says the token was already used, log in natively with `codex login`.
+2. In `cutting-over` or `cutover`, run `qlb codex import-active`. It records the renewed login in the slot, which ends the hold. In `retired`, `qlb codex import-active` is refused: the next `qlb switch openai-codex <other-slot-id>` records the renewed login first, which ends the hold.
+3. Run `qlb doctor` and check that `codex:refresh-hold` no longer names the account.
+
+Do not use `qlb codex add --replace` for the live login. It logs in to a separate Codex home and never changes the live `auth.json`.
+
+```bash
+codex login
+qlb codex import-active
+qlb doctor
 ```
 
 ## What qlb-auto does once the flag is on
@@ -201,7 +226,7 @@ Use this path in the `cutting-over` or `cutover` lifecycle phase. In the `retire
 In this build no stop can be recorded. To turn manual switching off, for example after a `codex:*` FAIL in `qlb doctor`, follow steps 1 to 4. With no stop, there is nothing to clear.
 
 1. **Revert the flag.** Open and merge a PR that sets `CODEX_SWITCH_COMMAND_ENABLED = false` in `src/codex-flag.ts`. Attach the `qlb codex stage report` output. This is a forward PR on `main`; never reinstall an older release, because a build without the stage tables ignores a set latch.
-2. **Install that build** with "Install a build". The agent is dark only once doctor shows `auto:agent` PASS for that build.
+2. **Install that build** with "Install a build". In `cutover`, the agent is dark only once doctor shows `auto:agent` PASS for that build. In `cutting-over`, the install is complete once `qlb codex stage report` shows `flag off` and the sha `release install` printed, because the agent never ticks in that phase.
 3. **Log in natively if the live login is not working.** Run `codex login` (the Codex CLI's own login) so Codex runs on a native login while you fix the cause. Codex refreshes its own login; qlb's refresh stays latched.
 4. **Import the live login** so qlb records it as the active slot. The import sends no refresh request, so the latch admits it.
 5. **Probe the latch** once without `--through`. It runs recovery and the due-watch runner, sweeps, and prints the latch state, the newest stop id and anything else that blocks a clear, as `blocked by: open-watch:<until>` or `fence-set:<reason>`. It records no clear. It can record what recovery, the watch runner or the sweep settle, including a newer stop, which is why you read the newest stop id from the probe rather than from the first refusal.
