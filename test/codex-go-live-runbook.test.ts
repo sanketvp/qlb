@@ -787,11 +787,11 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
     const successor = await heldBySession(m, true);
     const switched = await runLine(m, lineStarting(shellLines(subsection(spendHeld, 'Not the live login')), 'qlb switch openai-codex '), A);
     assert.equal(switched.exit, 0, switched.lines.join('\n'));
+    assert.equal(switched.lines[0], `Codex switch ${B} → ${A}: ok`);
     assert.equal(m.h.store.getCodexActiveLogin(), A);
     assert.equal(liveFingerprint(m.h), codexFingerprint(successor!));
     assert.deepEqual(codexSpendHeldSlots(m.h.db), []);
   }));
-
 
   it('a spend-held live A ends its hold through import-active where the lifecycle admits it, never through codex refresh', () => inManualHome(async (m) => {
     const part = subsection(spendHeld, 'The live login');

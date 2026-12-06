@@ -840,10 +840,6 @@ function freshenDeps(deps: CodexSwitchDeps): {
   };
 }
 
-/**
- * Freshens an inactive switch target only when its near expiry is not held by
- * a Codex session. The consume lock is acquired before the shared switch lock.
- */
 function automaticSwitchStageRefusal(deps: CodexSwitchDeps, trigger: string): AdmissionRefusal | null {
   if (trigger === 'manual') return null;
   const admission = admitCodexAction({ log: toStageLog(deps.store.readCodexStageLog()),
@@ -851,6 +847,11 @@ function automaticSwitchStageRefusal(deps: CodexSwitchDeps, trigger: string): Ad
   return admission.admitted ? null : admission.refusal;
 }
 
+/**
+ * Freshens an inactive switch target only when its near expiry is not held by
+ * a Codex session. A spend-held target always reaches the consume, which adopts
+ * a stashed successor or refuses. The consume lock is acquired before the shared switch lock.
+ */
 export async function freshenCodexTarget(
   deps: CodexSwitchDeps,
   { target, now, trigger, lifecycleId }: { target: string; now: number; trigger: string; lifecycleId?: number | null },
