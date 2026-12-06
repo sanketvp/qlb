@@ -2477,6 +2477,35 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
+  it('a publishing switch reads its owner start time when it writes the journal', async () => {
+    const h = switchHarness();
+    try {
+      const lstart = 'Mon Nov 13 10:00:00 2023';
+      const order: string[] = [];
+      let owner: CodexSwitchJournal['owner'] | undefined;
+      const result = await h.runWith({ journalOwner: undefined, ownStartTime: async () => { order.push('owner'); return lstart; },
+        list: async () => { order.push('list'); return []; }, hooks: {
+          beforeJournal: () => { order.push('journal'); },
+          afterRename: () => { const read = journalState(h.root); if (read.state === 'ok') owner = read.journal.owner; },
+        } });
+      assert.equal(result.outcome, 'ok');
+      assert.deepEqual(owner, { pid: process.pid, lstart, state: 'active' });
+      // Read once, before the last live observation (its session list), so no `ps` runs between it and the rename.
+      assert.deepEqual(order.slice(-3), ['owner', 'list', 'journal']);
+      assert.equal(order.filter((step) => step === 'owner').length, 1);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
+  it('a publishing switch whose owner start time ps cannot show writes no journal and publishes nothing', async () => {
+    const h = switchHarness();
+    try {
+      const before = readFileSync(h.authPath, 'utf8');
+      await assert.rejects(h.runWith({ journalOwner: undefined, ownStartTime: async () => '' }), /Invalid Codex switch journal/);
+      assert.equal(journalState(h.root).state, 'absent');
+      assert.equal(readFileSync(h.authPath, 'utf8'), before);
+    } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
+  });
+
   it('a lost lock after the rename keeps the journal and does not commit', async () => {
     const h = switchHarness();
     try {
