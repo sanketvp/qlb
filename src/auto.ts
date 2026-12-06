@@ -339,18 +339,18 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
   const codexTickEnabled = codexFlagEnabled && options.inject === undefined;
   const codexStop = new AbortController();
   const codexExit = new AbortController();
-  let codexExitArmed = false;
+  let codexExitTimer: ReturnType<typeof setTimeout> | undefined;
   let stopping = false;
   let sleepTimer: ReturnType<typeof setTimeout> | undefined;
   let wakeSleep: (() => void) | undefined;
   const clearSleep = dependencies.clearTimeout ?? globalThis.clearTimeout;
   const onTerm = (): void => {
     stopping = true;
-    if (codexTickEnabled && !codexExitArmed) {
-      codexExitArmed = true;
+    if (codexTickEnabled && codexExitTimer === undefined) {
       codexStop.abort('stopping');
-      // Real time, whatever the loop's sleep uses: the cut must come before launchd's SIGKILL.
-      globalThis.setTimeout(() => codexExit.abort('exit'), dependencies.codexExitAfterMs ?? CODEX_EXIT_CUT_MS).unref();
+      // Real time, whatever the loop's sleep uses: the cut must come before launchd's SIGKILL. The timer keeps the
+      // process alive while a tick still runs; `finally` clears it once the tick has ended.
+      codexExitTimer = globalThis.setTimeout(() => codexExit.abort('exit'), dependencies.codexExitAfterMs ?? CODEX_EXIT_CUT_MS);
     }
     if (sleepTimer !== undefined) {
       clearSleep(sleepTimer);
@@ -477,6 +477,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     codexStop.abort('stopping');
     await codexInFlight;
     signals.removeListener('SIGTERM', onTerm);
+    globalThis.clearTimeout(codexExitTimer);
     try {
       codex?.close();
     } catch (error) {

@@ -422,7 +422,6 @@ export function productionCodexTickBinding(ctx: Pick<CommandContext, 'env' | 'co
     tick: async ({ cswapAlive, cancel }) => {
       const budget = new AbortController();
       const timer = setTimeout(() => budget.abort(BUDGET), options.budgetMs ?? CODEX_TICK_BUDGET_MS);
-      timer.unref();
       try {
         const stop = AbortSignal.any([cancel.stop, budget.signal]);
         const deps = await engineDeps(store, { stop, exit: cancel.exit });
