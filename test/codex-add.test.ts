@@ -367,7 +367,7 @@ describe('codex add', () => {
 
       await assert.rejects(
         addCodexAccount({ home: '/fixture-home', nativeAuthPath: '/native-auth', replace: 'fixture-user:fixture-account' }, f.deps),
-        /is not durable yet/,
+        /\.credkey is on disk, but its directory could not be synced .*the credential was not saved/,
       );
       assert.deepEqual(readFileSync(backend.filePath), beforeFile);
       t.mock.restoreAll();
