@@ -3,7 +3,8 @@
 # committed fixture against the generator, and replays it through the shipped
 # code. Usage: scripts/check-lean-model.sh [model]; with no model, every model.
 # A model's fixture is test/fixtures/<model>-model-cases.json and its replay
-# test is test/<model>-model.test.ts.
+# test is test/<model>-model.test.ts, plus test/<model>-report.test.ts when the
+# model has report-level cases.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -52,5 +53,7 @@ npm run build
 node scripts/clean-registry-output.cjs dist-test/src
 ./node_modules/.bin/tsc -p tsconfig.test.json
 for model in "${models[@]}"; do
-  QLB_TEST_MODE=1 QLB_HOME="$test_home" HOME="$test_home" node --test "dist-test/test/$model-model.test.js"
+  replays=("dist-test/test/$model-model.test.js")
+  [ -f "dist-test/test/$model-report.test.js" ] && replays+=("dist-test/test/$model-report.test.js")
+  QLB_TEST_MODE=1 QLB_HOME="$test_home" HOME="$test_home" node --test "${replays[@]}"
 done
