@@ -111,7 +111,7 @@ async function runSwitches(scenario: Scenario) {
     let slotAfterFirst: string | null = null;
     let liveAfterFirst: string | null = null;
     for (const input of scenario.switches ?? AWAY_AND_BACK) {
-      const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, (message) => warnings.push(message));
+      const resources = await makeProductionSwitchDeps({ ownStartTime: async () => '', now: () => NOW, fetchFn, randomUUID: () => `attempt-${++attempt}` }, context, store, (message) => warnings.push(message));
       const step5Read = results.length === 0 ? scenario.outgoingReadAtStep5 : undefined;
       let armed = false;
       if (step5Read) {

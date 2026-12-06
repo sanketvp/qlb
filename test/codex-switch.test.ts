@@ -15,7 +15,8 @@ import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, rea
 import { repairCodexSlot } from '../src/codex-repair';
 import { CodexStashUnverifiable, importActiveCodexSlot } from '../src/codex-slots';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { holderSets, processLstart, readCodexSwitchHistory, startTime, stillTheSameProcess, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
+import { holderSets, provenLiveness, readCodexSwitchHistory, startTime, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
+import { ownStartTime } from '../src/process-sighting';
 import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
 import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
@@ -49,7 +50,7 @@ function fixture() {
 }
 
 const psReportsLstart = (lstart: string) => (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) =>
-  stillTheSameProcess(recorded, { runPs: async () => `${lstart}\n` });
+  provenLiveness(recorded, { runPs: async () => `${lstart}\n`, probePid: () => 'present' });
 
 function lstartShiftedBy(lstart: string, ms: number): string {
   const [, weekday, day, month, year, time] = /^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\S+) GMT$/.exec(new Date(startTime(lstart)! + ms).toUTCString())!;
@@ -1424,7 +1425,7 @@ function journalHarness() {
   const journalDir = join(root, 'qlb', '.qlb', 'journal');
   const options = {
     journalDir, now: () => 1_700_000_000_000,
-    sameProcess: async () => false,
+    liveness: async () => 'dead' as const,
     ownerLockTimeoutMs: 20, ownerLockRetryMinMs: 1, ownerLockRetryJitterMs: 0,
   };
   return { root, journalDir, options };
@@ -1731,11 +1732,11 @@ describe('Codex switch journal v2', () => {
     try {
       writeCodexSwitchJournal(journalFixture(h.root, { owner: { pid: process.pid, lstart: 'fixture', state: 'active' } }), h.options);
       finishCodexSwitchAttempt('attempt-1');
-      const probe = await probeCodexSwitchJournal({ ...h.options, sameProcess: async () => true },
+      const probe = await probeCodexSwitchJournal({ ...h.options, liveness: async () => 'alive' },
         ({ held }) => markCodexSwitchJournalUnresolved(held, 'attempt-1', 'slot-split', ['from:account'], h.options));
       assert.equal(probe.state === 'orphaned' ? probe.result : undefined, true);
       assert.equal(executingCodexAttempts.has('attempt-1'), false);
-      assert.equal((await probeCodexSwitchJournal({ ...h.options, sameProcess: async () => true })).state, 'orphaned');
+      assert.equal((await probeCodexSwitchJournal({ ...h.options, liveness: async () => 'alive' })).state, 'orphaned');
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
@@ -1754,7 +1755,7 @@ describe('Codex switch journal v2', () => {
     const h = journalHarness();
     try {
       writeCodexSwitchJournal(journalFixture(h.root), h.options);
-      const options = { ...h.options, ownerLockTimeoutMs: 5_000, sameProcess: async (owner: { pid: number }) => owner.pid === 4242 };
+      const options = { ...h.options, ownerLockTimeoutMs: 5_000, liveness: async (owner: { pid: number }) => owner.pid === 4242 ? 'alive' as const : 'dead' as const };
       let probe: ReturnType<typeof probeCodexSwitchJournal> | undefined;
       await withCodexSwitchJournalOwner(options, async () => {
         probe = probeCodexSwitchJournal(options, () => assert.fail('a live successor must not be handed over'));
@@ -1780,7 +1781,7 @@ describe('Codex switch journal v2', () => {
     const h = journalHarness();
     try {
       writeCodexSwitchJournal(journalFixture(h.root), h.options);
-      const options = { ...h.options, ownerLockTimeoutMs: 5_000, sameProcess: async (owner: { pid: number }) => owner.pid === 4242 };
+      const options = { ...h.options, ownerLockTimeoutMs: 5_000, liveness: async (owner: { pid: number }) => owner.pid === 4242 ? 'alive' as const : 'dead' as const };
       const result = await withCodexSwitchJournalOwner(options, async () => {
         // The probe's first read sees the dead owner; the successor then writes and keeps the lock.
         const probe = probeCodexSwitchJournal({ ...options, ownerLockTimeoutMs: 20 });
@@ -1823,7 +1824,7 @@ describe('Codex switch journal v2', () => {
       writeCodexSwitchJournal(journalFixture(h.root), h.options);
       mkdirSync(codexSwitchJournalOwnerLockPath(h.options), { recursive: true });
       utimesSync(codexSwitchJournalOwnerLockPath(h.options), new Date(Date.now() - 600_000), new Date(Date.now() - 600_000));
-      const result = await probeCodexSwitchJournal({ ...h.options, sameProcess: async () => true });
+      const result = await probeCodexSwitchJournal({ ...h.options, liveness: async () => 'alive' });
       assert.equal(result.state, 'in-progress');
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
   });
@@ -1832,7 +1833,7 @@ describe('Codex switch journal v2', () => {
     const h = journalHarness();
     try {
       writeCodexSwitchJournal(journalFixture(h.root, { owner: { pid: 4101, lstart: 'Wed Oct 28 10:00:00 2026', state: 'released' } }), h.options);
-      assert.equal((await probeCodexSwitchJournal({ ...h.options, sameProcess: async () => true })).state, 'orphaned');
+      assert.equal((await probeCodexSwitchJournal({ ...h.options, liveness: async () => 'alive' })).state, 'orphaned');
       assert.equal(await releaseCodexSwitchJournal('attempt-1', h.options), true);
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
   });
@@ -1842,7 +1843,7 @@ describe('Codex switch journal v2', () => {
     try {
       writeCodexSwitchJournal(journalFixture(h.root, { owner: { pid: process.pid, lstart: 'fixture', state: 'active' } }), h.options);
       finishCodexSwitchAttempt('attempt-1');
-      assert.equal((await probeCodexSwitchJournal({ ...h.options, sameProcess: async () => true })).state, 'orphaned');
+      assert.equal((await probeCodexSwitchJournal({ ...h.options, liveness: async () => 'alive' })).state, 'orphaned');
     } finally { executingCodexAttempts.clear(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
@@ -2463,7 +2464,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     }
   });
 
-  it('a journal written without an injected owner records this process\'s ps start so stillTheSameProcess recognises it', async () => {
+  it('a journal written without an injected owner records this process\'s ps start so provenLiveness recognises it', async () => {
     const h = switchHarness();
     try {
       let owner: CodexSwitchJournal['owner'] | undefined;
@@ -2472,7 +2473,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
       } } });
       assert.equal(result.outcome, 'ok');
       assert.equal(owner?.pid, process.pid);
-      assert.equal(await stillTheSameProcess(owner!), true);
+      assert.equal(await provenLiveness(owner!), 'alive');
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
@@ -3101,7 +3102,7 @@ describe('reconcileCodexRecovery — C6-20', () => {
       importActiveCodexSlot(observedDocument('b', 'b-head'), { store: h.store, keychain: h.keychain, now: () => 2 });
       h.store.setActiveLogin('openai-codex', 'a:account', 'import', 3);
       // The long-lived owner is still running: its pid and lstart match.
-      const stillRunning = { sameProcess: async () => true };
+      const stillRunning = { liveness: async () => 'alive' as const };
       // Codex writes B's older lineage right after the rename: target-ancestor, unresolved.
       const returned = await h.runWith({ ...stillRunning, hooks: { afterRename: () => { codexWrites(h, h.b); } } });
       assert.deepEqual(returned, { outcome: 'failed', reason: 'target-ancestor', message: recoveryMessage('target-ancestor'), attemptId: 'switch-attempt', from: 'a:account' });
@@ -3327,31 +3328,31 @@ describe('reconcileCodexRecovery — C6-20', () => {
       j.owner = { pid: 4101, lstart: 'Wed Oct 28 10:00:00 2026', state: 'active' };
       install(h, j);
       // A live, active owner: the switch is still running.
-      assert.deepEqual(await h.runWith({ sameProcess: async () => true }),
+      assert.deepEqual(await h.runWith({ liveness: async () => 'alive' }),
         { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress'), from: 'a:account' });
       // A dead owner whose owner lock is still fresh: it goes stale on its own.
       mkdirSync(codexSwitchJournalOwnerLockPath({ journalDir: journalDir(h) }), { recursive: true });
-      assert.deepEqual(await h.runWith({ sameProcess: async () => false, journalOptions: { ownerLockTimeoutMs: 20 } }),
+      assert.deepEqual(await h.runWith({ liveness: async () => 'dead', journalOptions: { ownerLockTimeoutMs: 20 } }),
         { outcome: 'refused', reason: 'journal-owner-lock-not-yet-stale', message: inFlightMessage('journal-owner-lock-not-yet-stale'), from: 'a:account' });
       assert.deepEqual(switchRows(h.db), []);
     } finally { executingCodexAttempts.clear(); close(h); }
   });
 
-  it('one sameProcess seam drives journal and session checks', async () => {
+  it('one liveness seam drives journal and session checks', async () => {
     const h = switchHarness();
     try {
       const lstart = 'Wed Oct 28 10:00:00 2026';
       const j = recoveryJournal(h);
       j.owner = { pid: 4101, lstart, state: 'active' };
       install(h, j);
-      const sameProcess = psReportsLstart(lstart);
-      assert.deepEqual(await h.runWith({ sameProcess }),
+      const liveness = psReportsLstart(lstart);
+      assert.deepEqual(await h.runWith({ liveness }),
         { outcome: 'refused', reason: 'journal-in-progress', message: inFlightMessage('journal-in-progress'), from: 'a:account' });
       const revertedAt = Date.parse(`${lstart} UTC`) + 60_000;
       h.store.recordSwitch({ ts: revertedAt, provider: 'openai-codex', fromAccount: 'a:account', toAccount: 'b:account',
         trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: revertedAt });
       const sessions = await listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: journalDir(h),
-        list: async () => [{ pid: 4101, lstart, host: 'codex' }], sameProcess }), { from: 'a:account' });
+        list: async () => [{ pid: 4101, lstart, host: 'codex' }], liveness }), { from: 'a:account' });
       assert.deepEqual(sessions.map(({ pid }) => pid), [4101]);
     } finally { executingCodexAttempts.clear(); close(h); }
   });
@@ -4930,9 +4931,9 @@ describe('Codex old-account sessions — C6-23', () => {
     ts: switchedAt, provider: 'openai-codex', fromAccount: old, toAccount: current,
     trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: switchedAt,
   });
-  const find = (h: ReturnType<typeof fixture>, processes: CodexProcess[], sameProcess: CodexSwitchDeps['sameProcess'] = async () => true) =>
+  const find = (h: ReturnType<typeof fixture>, processes: CodexProcess[], liveness: CodexSwitchDeps['liveness'] = async () => 'alive') =>
     listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'),
-      list: async () => processes, sameProcess }), { from: old });
+      list: async () => processes, liveness }), { from: old });
 
   it('after a revert the holder pid of the old account is reported', async () => {
     const h = fixture();
@@ -4960,8 +4961,8 @@ describe('Codex old-account sessions — C6-23', () => {
     try {
       h.store.recordSwitch({ ts: Date.now() + 86_400_000, provider: 'openai-codex', fromAccount: old, toAccount: current,
         trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: Date.now() + 86_400_000 });
-      const lstart = await processLstart(process.pid);
-      assert.ok(lstart !== null && startTime(lstart) !== null, `unparseable ps lstart: ${lstart}`);
+      const lstart = await ownStartTime();
+      assert.ok(startTime(lstart) !== null, `unparseable ps lstart: ${lstart}`);
       const listed = (at: string) => listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'),
         list: async () => [{ pid: process.pid, lstart: at, host: 'node' }] }), { from: old });
       assert.deepEqual((await listed(lstart)).map(({ pid }) => pid), [process.pid]);
@@ -5018,7 +5019,7 @@ describe('scenario 6 end to end and command contract — C6-26', () => {
       const revertStdout: string[] = [];
       const revertStderr: string[] = [];
       const scenarioDeps = () => h.deps({ authPath: h.authPath, dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'), keychain: h.keychain,
-        slots: h.slots as never, list: async () => [holder], sameProcess: async () => true, readLive: () => readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }),
+        slots: h.slots as never, list: async () => [holder], liveness: async () => 'alive', readLive: () => readCodexAuthStableWithStat(h.authPath, { delayMs: 0 }),
         transport: async () => { throw new Error('unexpected transport'); }, authLockOptions: { home: h.root, timeoutMs: 50, retryMinMs: 1, retryJitterMs: 1 },
         journalOwner: { pid: process.pid, lstart: 'fixture-owner' }, hooks: { afterRename: () => {
           const journal = readCodexSwitchJournal({ journalDir: join(h.root, 'journal') });

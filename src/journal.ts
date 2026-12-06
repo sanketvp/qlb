@@ -16,10 +16,10 @@ import {
   type ClaudeSwitchJournalOptions,
 } from './cc-switch-journal';
 import { checkClaudeCswapProcessPrecondition, fenceClaudeSwitchDeps, restoreConfigFromJournal, restoreLiveFromStaged, sameAccountCredential, targetOauthAccount, type ClaudeSwitchDeps } from './cc-switch';
-import { stillTheSameProcess } from './codex-sessions';
 import { CLAUDE_RELOGIN_FALLBACK } from './claude-login-expiry';
 import { isCredentialNotFound } from './credential-backends';
 import { atomicWriteText } from './fsutil';
+import { provenLiveness, type ProcessLiveness } from './process-sighting';
 
 function optionsFor(deps: ClaudeSwitchDeps): ClaudeSwitchJournalOptions {
   const paths = deps.live.paths ?? claudePaths({ home: deps.live.home ?? deps.home, env: deps.live.env ?? deps.env });
@@ -40,8 +40,14 @@ function finished(deps: ClaudeSwitchDeps, journal: ClaudeSwitchJournal): boolean
     || deps.store.findCommittedSwitchByAttempt('anthropic', journal.attemptId) !== null;
 }
 
-async function ownerIsLive(deps: ClaudeSwitchDeps, journal: ClaudeSwitchJournal): Promise<boolean> {
-  return (deps.stillTheSameProcess ?? stillTheSameProcess)(journal.owner);
+function ownerLiveness(deps: ClaudeSwitchDeps, journal: ClaudeSwitchJournal): Promise<ProcessLiveness> {
+  return (deps.ownerLiveness ?? provenLiveness)(journal.owner);
+}
+
+/** Why resolve leaves a journal to its owner: the owner still runs, or `ps` cannot show that it has stopped. */
+function ownerRefusal(liveness: ProcessLiveness): string | null {
+  if (liveness === 'dead') return null;
+  return liveness === 'alive' ? 'owner-alive' : 'owner-liveness-unknown';
 }
 
 function journalIdentityValid(deps: ClaudeSwitchDeps, journal: ClaudeSwitchJournal): boolean {
@@ -77,7 +83,9 @@ export async function resolveClaudeSwitchJournal(
   if (initial.state !== 'ok') return { outcome: 'refused', reason: initial.state === 'absent' ? 'journal-absent' : 'journal-malformed' };
   if (!journalIdentityValid(deps, initial.journal)) return { outcome: 'refused', reason: 'journal-identity-invalid' };
   if (finished(deps, initial.journal)) return { outcome: 'refused', reason: 'journal-finished' };
-  if (probeClaudeSwitchJournalOwner(options) === 'held' || await ownerIsLive(deps, initial.journal)) return { outcome: 'refused', reason: 'owner-alive' };
+  if (probeClaudeSwitchJournalOwner(options) === 'held') return { outcome: 'refused', reason: 'owner-alive' };
+  const leftToOwner = ownerRefusal(await ownerLiveness(deps, initial.journal));
+  if (leftToOwner !== null) return { outcome: 'refused', reason: leftToOwner };
   const paths = deps.live.paths ?? claudePaths({ home: deps.live.home ?? deps.home, env: deps.live.env ?? deps.env });
   const switchLock = deps.locks?.switch ?? withClaudeSwitchLock;
   const credentialLock = deps.locks?.credential ?? withClaudeCredentialLocks;
@@ -98,7 +106,8 @@ export async function resolveClaudeSwitchJournal(
     const journal = reread.journal;
     if (!journalIdentityValid(deps, journal)) return { outcome: 'refused', reason: 'journal-identity-invalid' };
     if (finished(deps, journal)) return { outcome: 'refused', reason: 'journal-finished' };
-    if (await ownerIsLive(deps, journal)) return { outcome: 'refused', reason: 'owner-alive' };
+    const leftToOwner = ownerRefusal(await ownerLiveness(deps, journal));
+    if (leftToOwner !== null) return { outcome: 'refused', reason: leftToOwner };
     const lockedCswap = checkClaudeCswapProcessPrecondition(deps);
     if (lockedCswap !== null) return { outcome: 'refused', reason: lockedCswap };
 
@@ -216,11 +225,11 @@ export async function reconcileClaudeSwitch(deps: ClaudeSwitchDeps): Promise<voi
 
   const options = optionsFor(deps);
   const initial = readClaudeSwitchJournal(options);
-  // An absent, malformed, completed, or live-owned journal is left for the
-  // normal switch path. In particular, malformed journals remain fail-closed.
+  // An absent, malformed or completed journal, or one whose owner is not provably
+  // gone, is left for the normal switch path. Malformed journals stay fail-closed.
   if (initial.state !== 'ok' || !journalIdentityValid(deps, initial.journal) || finished(deps, initial.journal)
     || probeClaudeSwitchJournalOwner(options) === 'held'
-    || await ownerIsLive(deps, initial.journal)) return;
+    || await ownerLiveness(deps, initial.journal) !== 'dead') return;
 
   const paths = deps.live.paths ?? claudePaths({ home: deps.live.home ?? deps.home, env: deps.live.env ?? deps.env });
   const switchLock = deps.locks?.switch ?? withClaudeSwitchLock;
@@ -239,7 +248,7 @@ export async function reconcileClaudeSwitch(deps: ClaudeSwitchDeps): Promise<voi
       await ownerLock(options, async (ownerHeld) => {
         const reread = readClaudeSwitchJournal(options);
         if (reread.state !== 'ok' || !journalIdentityValid(deps, reread.journal)
-          || finished(deps, reread.journal) || await ownerIsLive(deps, reread.journal)) return;
+          || finished(deps, reread.journal) || await ownerLiveness(deps, reread.journal) !== 'dead') return;
         const journal = reread.journal;
         const lockedCswapProcessReason = checkClaudeCswapProcessPrecondition(deps);
         if (lockedCswapProcessReason !== null) {

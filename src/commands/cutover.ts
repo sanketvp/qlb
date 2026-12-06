@@ -6,7 +6,7 @@ import {
   agentClock, agentObserver, launchctlExec, readStartRecord, stillConfirmedAgent, tryAcquireDrillLock, waitForLoadedAgentTick,
   type AcquireFlock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
-import { processLstart, provenLiveness, startTime } from '../codex-sessions';
+import { ownStartTime, provenLiveness, startTime } from '../process-sighting';
 import {
   CSWAP_AGENT_ROOT, productionLaunchctlCswapAgent, productionTryAcquireLock, unavailableCswapAgent, type CswapAgent, type CswapAgentResult,
 } from '../cswap-agent';
@@ -80,8 +80,8 @@ const OWNER_UNREADABLE = {
 };
 
 async function ownProcess(boot: string | null): Promise<CutoverBeginOwner | null> {
-  const lstart = await processLstart(process.pid).catch(() => null);
-  if (lstart === null || startTime(lstart) === null) return null;
+  const lstart = await ownStartTime();
+  if (startTime(lstart) === null) return null;
   return { pid: process.pid, lstart, seenInBoot: isBootSession(boot) ? boot : undefined };
 }
 

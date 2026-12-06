@@ -724,7 +724,7 @@ describe('qlb auto --once (G12)', () => {
       slots: {} as ClaudeSwitchDeps['slots'], live: { backend: new MockKeychain(), paths, account: 'fixture' },
       readConfig: () => ({}), resolveProfile: async () => null,
       consume: { postRefresh: async () => ({ status: 500, body: '' }) }, cswapProcesses: () => [], env, home,
-      now: () => 1, by: 'qlb-auto', attempt: 'fixture', stillTheSameProcess: async () => false,
+      now: () => 1, by: 'qlb-auto', attempt: 'fixture', ownerLiveness: async () => 'dead',
     };
     try {
       const output = await runAuto({ once: true, dryRun: true }, {

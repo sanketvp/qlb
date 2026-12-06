@@ -281,40 +281,6 @@ export async function list(options: CodexSessionsOptions = {}): Promise<CodexPro
     .filter((process): process is CodexProcess => process !== null);
 }
 
-/**
- * A PID can be recycled. `lstart` is therefore part of a process identity.
- * This mirrors the same-account reload guard in Codex's auth manager
- * (rust-v0.164.0: codex-rs/login/src/auth/manager.rs:1932-1938).
- */
-export async function stillTheSameProcess(
-  recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
-  options: CodexSessionsOptions = {},
-): Promise<boolean> {
-  const currentLstart = await processLstart(recorded.pid, options);
-  return currentLstart !== null && currentLstart.length > 0 && currentLstart === recorded.lstart.replace(/\s+/g, ' ');
-}
-
-/**
- * A process's `ps lstart` in the exact form stillTheSameProcess compares, so a
- * recorded owner (C6-10) is recognised while it lives. Null when it is absent.
- */
-export async function processLstart(pid: number, options: CodexSessionsOptions = {}): Promise<string | null> {
-  const runPs = options.runPs ?? runPsDefault;
-  try {
-    const output = await runPs('ps', ['-p', String(pid), '-o', 'lstart='], {
-      env: PS_ENV,
-    });
-    return output.trim().replace(/\s+/g, ' ');
-  } catch (error) {
-    // `ps -p <pid>` exits 1 exactly when that PID is absent. Permission,
-    // spawn, and other failures leave liveness unknown and must reach callers.
-    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 1) {
-      return null;
-    }
-    throw error;
-  }
-}
-
 /** Whether a process recorded by its pid and start time still runs. */
 export type Liveness = 'alive' | 'exited' | 'unknown';
 

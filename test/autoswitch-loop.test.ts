@@ -349,7 +349,7 @@ describe('autoswitch loop (G9)', () => {
     const store = openStore(join(home, 'qlb.db'));
     const ctx = { home, env: { HOME: home, QLB_HOME: join(home, 'qlb'), QLB_TEST_MODE: '1' }, config: { dbPath: join(home, 'qlb.db') } };
     try {
-      const commandDeps = { randomUUID: (() => { let value = 0; return () => `attempt-${++value}`; })(), processLstart: async () => '' };
+      const commandDeps = { randomUUID: (() => { let value = 0; return () => `attempt-${++value}`; })(), ownStartTime: async () => '' };
       const manual = await makeProductionSwitchDeps(commandDeps, ctx as never, store, () => {});
       const automatic = await makeProductionSwitchDeps(commandDeps, ctx as never, store, () => {}, 'qlb-auto');
       assert.equal(manual.deps.by, 'qlb-cli');

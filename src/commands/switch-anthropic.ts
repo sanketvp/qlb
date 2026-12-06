@@ -8,7 +8,7 @@ import { claudePaths } from '../cc-paths';
 import { ProbeVerdictMemo, defaultAutoLog, fetchActiveUsage, type RefreshHttpResponse } from '../cc-resync';
 import { ClaudeSlots, SqliteClaudeSlotRepository } from '../cc-slots';
 import { AdmissionRefused, switchClaude, type ClaudeSwitchDeps, type ClaudeSwitchResult } from '../cc-switch';
-import { processLstart } from '../codex-sessions';
+import { ownStartTime } from '../process-sighting';
 import { parseInjectFlag } from '../fault-injection';
 import { qlbHomeDir } from '../home';
 import { platformKeychain } from '../keychain';
@@ -35,7 +35,7 @@ export interface SwitchAnthropicCommandDeps {
   makeSwitchDeps?: (ctx: CommandContext, store: Store, warn: (message: string) => void) => Promise<SwitchResources | ClaudeSwitchDeps>;
   claudePaths?: typeof claudePaths;
   randomUUID?: () => string;
-  processLstart?: typeof processLstart;
+  ownStartTime?: typeof ownStartTime;
   fetchFn?: ClaudeFetch;
   fetchActiveUsage?: typeof fetchActiveUsage;
   now?: () => number;
@@ -108,7 +108,7 @@ async function request(fetchFn: ClaudeFetch, description: HttpRequestDescription
  * Callers own the per-attempt lifecycle, including closing the returned slot
  * repository after the switch attempt.
  */
-export function makeProductionSwitchDeps(commandDeps: Pick<SwitchAnthropicCommandDeps, 'claudePaths' | 'fetchFn' | 'fetchActiveUsage' | 'now' | 'randomUUID' | 'processLstart'>, ctx: CommandContext, store: Store, warn: (message: string) => void, by: ClaudeSwitchDeps['by'] = 'qlb-cli'): Promise<SwitchResources> {
+export function makeProductionSwitchDeps(commandDeps: Pick<SwitchAnthropicCommandDeps, 'claudePaths' | 'fetchFn' | 'fetchActiveUsage' | 'now' | 'randomUUID' | 'ownStartTime'>, ctx: CommandContext, store: Store, warn: (message: string) => void, by: ClaudeSwitchDeps['by'] = 'qlb-cli'): Promise<SwitchResources> {
   const paths = (commandDeps.claudePaths ?? claudePaths)({ home: ctx.home, env: ctx.env });
   const repository = SqliteClaudeSlotRepository.open(ctx.config.dbPath);
   const slots = new ClaudeSlots({
@@ -164,8 +164,8 @@ export function makeProductionSwitchDeps(commandDeps: Pick<SwitchAnthropicComman
       if (result.error !== undefined) throw new Error('usage fetch failed');
     },
   };
-  return (commandDeps.processLstart ?? processLstart)(process.pid).then((lstart) => {
-    deps.journalOwner = { pid: process.pid, lstart: lstart ?? '' };
+  return (commandDeps.ownStartTime ?? ownStartTime)().then((lstart) => {
+    deps.journalOwner = { pid: process.pid, lstart };
     return { deps, close: () => repository.close() };
   }, (error: unknown) => {
     repository.close();

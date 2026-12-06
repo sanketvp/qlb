@@ -83,7 +83,7 @@ async function fixture(repository: ClaudeSlotRepository = new InMemoryClaudeSlot
     consume: { postRefresh: async () => ({ status: 500, body: '' }), withConsumeLock: async (fn) => fn(), withSwitchLock: async (fn) => fn() },
     env, home, now: () => NOW, by: 'qlb-cli', attempt: 'next-switch', journalDir: join(root, 'journal'),
     journalOwner: { pid: process.pid, lstart: 'fixture' },
-    stillTheSameProcess: async () => false,
+    ownerLiveness: async () => 'dead',
     warn: (message) => warnings.push(message),
   };
   return { root, home, env, paths, backend, slots, outgoing, target, configText, deps, rows, commits, committed, warnings, active: () => active };
@@ -159,7 +159,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     seedDoctorSlotInventory(dbPath);
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     };
     await withClaudeSwitchJournalOwner(options.journal, async () => {
       assert.deepEqual(await claudeSwitchJournalCheck(dbPath, 'cutover', options), {
@@ -177,7 +177,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     seedDoctorSlotInventory(dbPath);
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => true,
+      ownerLiveness: async () => 'alive' as const,
     };
     assert.deepEqual(await claudeSwitchJournalCheck(dbPath, 'cutover', options), {
       name: 'claude:switch-journal', level: 'PASS', message: 'in progress',
@@ -234,7 +234,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     const before = createHash('sha256').update(readFileSync(path)).digest('hex');
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     };
     const result = await claudeSwitchJournalCheck(dbPath, 'cutover', options);
     assert.equal(result.level, 'FAIL');
@@ -832,7 +832,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
   it('a live owner is left alone', async () => {
     const subject = await fixture();
     const entry = await install(subject);
-    subject.deps.stillTheSameProcess = async () => true;
+    subject.deps.ownerLiveness = async () => 'alive';
     await subject.backend.set(subject.paths.keychainService, 'fixture-user', subject.target);
     await reconcileClaudeSwitch(subject.deps);
     assert.equal(await subject.backend.get(subject.paths.keychainService, 'fixture-user'), subject.target);
@@ -889,7 +889,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     try { store.close(); } catch { /* test cleanup only */ }
     const options = {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     };
 
     await withClaudeSwitchJournalOwner(options.journal, async () => {
@@ -924,7 +924,7 @@ describe('Claude switch journal reconciliation (G10)', () => {
     assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), before);
     assert.equal((await claudeSwitchJournalCheck(dbPath, 'cutover', {
       journal: { journalDir: subject.deps.journalDir, home: subject.home, env: subject.env, configPath: subject.paths.globalConfigPath, keychainService: subject.paths.keychainService },
-      ownerIsLive: async () => false,
+      ownerLiveness: async () => 'dead' as const,
     })).level, 'FAIL');
     assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), before);
 
@@ -1056,7 +1056,7 @@ describe('a Claude switch journal whose owner QLB cannot prove gone (SAN-344)', 
   /** A journal owned by `owner`, checked by the production owner check, with the target credential already live. */
   async function orphan(owner: ClaudeSwitchJournal['owner']) {
     const subject = await fixture();
-    delete subject.deps.stillTheSameProcess;
+    delete subject.deps.ownerLiveness;
     const entry = await install(subject, journal(subject, { owner }));
     await subject.backend.set(subject.paths.keychainService, 'fixture-user', subject.target);
     return { subject, entry };

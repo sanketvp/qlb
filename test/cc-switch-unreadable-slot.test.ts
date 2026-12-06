@@ -43,7 +43,7 @@ async function switchAwayWithOtherSlot(options: { otherSlotUnreadable: boolean }
     return reply(500, {});
   };
 
-  const setup = await makeProductionSwitchDeps({ processLstart: async () => '' }, context, store, () => {});
+  const setup = await makeProductionSwitchDeps({ ownStartTime: async () => '' }, context, store, () => {});
   const { slots } = setup.deps;
   const outgoingSlot = credential('outgoing', { expiresAt: NOW + 2 * 60 * 60_000 });
   try {
@@ -59,7 +59,7 @@ async function switchAwayWithOtherSlot(options: { otherSlotUnreadable: boolean }
     store.setActiveLogin('anthropic', OUTGOING, 'fixture', NOW);
     await platformKeychain.set(...liveItem, otherLogin);
 
-    const resources = await makeProductionSwitchDeps({ processLstart: async () => '', now: () => NOW, fetchFn, randomUUID: () => 'attempt-1' }, context, store, () => {});
+    const resources = await makeProductionSwitchDeps({ ownStartTime: async () => '', now: () => NOW, fetchFn, randomUUID: () => 'attempt-1' }, context, store, () => {});
     if (options.otherSlotUnreadable) {
       const switchSlots: ClaudeSlots = resources.deps.slots;
       const readSlot = switchSlots.readSlot.bind(switchSlots);
