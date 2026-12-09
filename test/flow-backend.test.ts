@@ -49,10 +49,11 @@ describe('production and the flow backend variable', () => {
       platform: 'linux' as const,
       homedir: () => '/nonexistent-flow-home',
       execFileSync: () => { throw new Error('no command runs'); },
-      commandExists: (name: string) => name === 'secret-tool',
     };
     const forced = { [FLOW_BACKEND_ENV]: 'linux-file' };
-    assert.equal(createRawCredentialBackend(host, { env: forced }).kind, 'linux-libsecret');
+    const production = createRawCredentialBackend(host, { env: forced });
+    assert.equal(production.kind, 'linux-file');
+    assert.throws(() => production.getSync('qlb:anthropic:flow-account', 'qlb'), { code: 'credential-backend-unpinned' }, 'production still runs the pin check');
     assert.equal(createRawCredentialBackend(host, { env: { ...forced, QLB_TEST_MODE: '1' } }).kind, 'test-memory');
   });
 });

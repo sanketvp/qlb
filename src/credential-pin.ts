@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import type { CredentialBackendKind } from './credential-backends';
 
@@ -14,6 +15,46 @@ export interface CredentialPin {
 }
 
 export type PinComparison = 'match' | 'credential-backend-changed' | 'credential-host-changed' | 'credential-key-foreign';
+
+export type CredentialPinRefusal = 'credential-backend-unpinned' | Exclude<PinComparison, 'match'> | 'credential-backend-unverified';
+
+/** A Linux credential call refused by the pin check (plan r3, C3). It exits 3 and never reads as an absent item. */
+export class CredentialPinRefused extends Error {
+  readonly exitCode = 3;
+
+  constructor(readonly code: CredentialPinRefusal, detail: string) {
+    super(`${code}: ${detail}`);
+    this.name = 'CredentialPinRefused';
+  }
+}
+
+export type StoredPin = { kind: 'absent' } | { kind: 'unreadable'; reason: string } | { kind: 'present'; value: unknown };
+
+function reasonOf(error: unknown): string {
+  return (error as NodeJS.ErrnoException | undefined)?.code ?? (error instanceof Error ? error.message : String(error));
+}
+
+/** The pin row of the store at `dbPath`, read without creating or migrating it: absent with no store or no row. */
+export function readStoredPin(dbPath: string): StoredPin {
+  try {
+    lstatSync(dbPath);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable', reason: reasonOf(error) };
+  }
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'").get() === undefined) return { kind: 'absent' };
+      const row = db.prepare('SELECT value FROM config WHERE key = ?').get(CREDENTIAL_PIN_KEY) as { value: unknown } | undefined;
+      return row === undefined ? { kind: 'absent' } : { kind: 'present', value: row.value };
+    } finally {
+      db.close();
+    }
+  } catch (error) {
+    return { kind: 'unreadable', reason: reasonOf(error) };
+  }
+}
 
 const MACHINE_ID = /^[0-9a-f]{32}$/;
 const KEY_ID = /^[0-9a-f]{32}$/;

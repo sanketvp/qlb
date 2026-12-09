@@ -10,10 +10,23 @@ QLB-owned grants (the `qlb:<provider>:<accountId>` items written by `qlb migrate
 |---|---|---|
 | macOS | Keychain via the `security` CLI | The macOS Keychain, unlocked with your login keychain. Strongest of the three. |
 | Windows | DPAPI via PowerShell (`ConvertTo-SecureString` / `ConvertFrom-SecureString`), blobs in `%USERPROFILE%\.qlb\credentials-windows.json` | Data Protection API, bound to the Windows user login. Comparable in intent to Keychain: another logged-in user on the same machine cannot decrypt the blobs. |
-| Linux (preferred) | `secret-tool` (libsecret / GNOME Keyring) when `secret-tool` is on `PATH` | The session keyring. Similar idea to Keychain, but only if a libsecret daemon is actually running. |
-| Linux (fallback) | AES-256-GCM file at `~/.qlb/credentials-linux.json`, key in `~/.qlb/.credkey` (both mode 0600) | **Encrypted at rest, not OS-keychain-protected.** The key is a random 32-byte file created on first use. Anyone who can read both files — the same user, root, or a copied home directory — can decrypt the secrets. There is no passphrase, TPM, or login-session binding. Prefer `secret-tool` when you can install it. |
+| Linux | AES-256-GCM file at `~/.qlb/credentials-linux.json`, key in `~/.qlb/.credkey` (both mode 0600), whether or not `secret-tool` is installed | **Encrypted at rest, not OS-keychain-protected.** The key is a random 32-byte file that `qlb lifecycle init-greenfield` creates. Anyone who can read both files — the same user, root, or a copied home directory — can decrypt the secrets. There is no passphrase, TPM, or login-session binding. |
 
-The Linux file fallback exists so QLB still runs on servers and distros without GNOME Keyring. Do not treat it as equivalent to Keychain or DPAPI. Native (non-QLB) OpenRouter keys are looked up in the same backend (macOS: Keychain service `pi-openrouter`; Linux/Windows: service `pi-openrouter`, account `qlb`). QLB never writes that native item.
+The Linux file store runs on servers and distros without GNOME Keyring. Do not treat it as equivalent to Keychain or DPAPI. QLB does not use libsecret on Linux: `init-greenfield` cannot prove a keyring holds no QLB items it did not make. Native (non-QLB) OpenRouter keys are looked up in the same backend (macOS: Keychain service `pi-openrouter`; Linux/Windows: service `pi-openrouter`, account `qlb`). QLB never writes that native item.
+
+### The Linux credential pin
+
+`qlb lifecycle init-greenfield` pins the store to its credentials: config `credentials.backend` records the backend (`linux-file`), this host's machine id and the id of `.credkey` (an HMAC that does not reveal the key). Every Linux credential read, write and delete first checks that pin against the store, `/etc/machine-id` (the D-Bus copy only when that file is missing or empty) and the `.credkey` on disk. Only that check hands out the file store, bound to the key it verified, so a refused call reads, writes and creates nothing. Each refusal exits `3`:
+
+| Refusal | Meaning |
+|---|---|
+| `credential-backend-unpinned` | The store has no pin (a new host before `init-greenfield`, or a store copied from a Mac), or the pin cannot be read. |
+| `credential-backend-changed` | The pin names a backend other than the Linux file store, or does not parse. |
+| `credential-host-changed` | The pin was written on another host, or this host's machine id cannot be read. |
+| `credential-key-foreign` | `.credkey` is missing or is not the key the pin names: a restored or copied credential file and key. |
+| `credential-backend-unverified` | Code reached the file store without the check. Only a QLB bug can cause this. |
+
+Do not copy a store, a credential file or a key between hosts: each host makes its own logins. The pin does not detect a full clone of a virtual machine, which copies the machine id with the files; the Linux port runbook's clone procedure covers that case.
 
 ## The default is read-only
 

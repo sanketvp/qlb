@@ -1,7 +1,7 @@
 // Platform credential backends for QLB-owned secrets.
 //
-// macOS uses the `security` CLI (Keychain). Linux prefers `secret-tool`
-// (libsecret / GNOME Keyring) and falls back to an AES-256-GCM file.
+// macOS uses the `security` CLI (Keychain). Linux uses an AES-256-GCM file,
+// reached only through the credential pin check (plan r3, C3).
 // Windows stores DPAPI-encrypted blobs via PowerShell.
 //
 // These classes do NOT enforce the service-name allowlist; the facade in
@@ -9,7 +9,7 @@
 // (OpenRouter's `pi-openrouter` item) go through that facade, not these
 // classes directly.
 
-import { execFileSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
+import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import {
   createCipheriv,
@@ -33,6 +33,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteBytes, atomicWriteText, chmodBestEffort, errno, fsyncDirIfSupported, fsyncDirOrWarn, isAtomicTempOf, mkdirDurable, processIsAlive } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
+import { comparePin, CredentialPinRefused, parseCredentialPin, readMachineId, readStoredPin } from './credential-pin';
 import {
   inspectHelperSigning,
   verifyHelperIdentity,
@@ -120,49 +121,6 @@ export interface CredentialBackendHost {
   platform: NodeJS.Platform;
   homedir: () => string;
   execFileSync: ExecFileSyncFn;
-  commandExists: (name: string) => boolean;
-}
-
-export function defaultCommandExists(
-  name: string,
-  exec: ExecFileSyncFn = execFileUtf8,
-): boolean {
-  if (!/^[A-Za-z0-9_.-]+$/.test(name)) return false;
-  try {
-    if (process.platform === 'win32') {
-      exec('where.exe', [name], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-    } else {
-      exec('/bin/sh', ['-c', `command -v ${name} >/dev/null 2>&1`], {
-        encoding: 'utf8',
-      });
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export type CommandPresence = 'present' | 'absent' | 'unknown';
-export type CommandLookup = (file: string, args: string[], options: SpawnSyncOptions) => Pick<SpawnSyncReturns<Buffer>, 'error' | 'status' | 'signal'>;
-
-const COMMAND_LOOKUP_TIMEOUT_MS = 5_000;
-
-/**
- * Whether `/bin/sh` finds `name` on the PATH. Unlike `defaultCommandExists`, a lookup that failed is not an answer:
- * status 0 is present, 1 or 127 (bash and dash for a missing command) is absent, and a spawn error, a signal,
- * a timeout or any other status is unknown.
- */
-export function commandPresence(name: string, lookup: CommandLookup = spawnSync): CommandPresence {
-  const result = lookup('/bin/sh', ['-c', 'command -v "$1" >/dev/null 2>&1', 'sh', name], {
-    stdio: 'ignore',
-    timeout: COMMAND_LOOKUP_TIMEOUT_MS,
-  });
-  if (result.error !== undefined || result.signal !== null) return 'unknown';
-  if (result.status === 0) return 'present';
-  return result.status === 1 || result.status === 127 ? 'absent' : 'unknown';
 }
 
 export function defaultCredentialBackendHost(): CredentialBackendHost {
@@ -170,7 +128,6 @@ export function defaultCredentialBackendHost(): CredentialBackendHost {
     platform: process.platform,
     homedir: qlbHomeDir,
     execFileSync: execFileUtf8,
-    commandExists: (name) => defaultCommandExists(name, execFileUtf8),
   };
 }
 
@@ -263,7 +220,7 @@ abstract class SyncCredentialBackend implements CredentialBackend {
 // --- macOS Keychain (`security` CLI) ---------------------------------------
 
 export const MACOS_SECURITY_BIN = '/usr/bin/security';
-const KEYCHAIN_CLIS: readonly string[] = [MACOS_SECURITY_BIN, 'secret-tool'];
+const KEYCHAIN_CLIS: readonly string[] = [MACOS_SECURITY_BIN];
 /** Bound every macOS Keychain spawn so a locked Keychain cannot hang the CLI. */
 export const MACOS_SECURITY_TIMEOUT_MS = 5_000;
 /** Location of the signed helper in both source and compiled executions. */
@@ -576,102 +533,13 @@ export class InMemoryCredentialBackend extends SyncCredentialBackend {
   }
 }
 
-// --- Linux libsecret (`secret-tool`) ---------------------------------------
-//
-// Documented CLI (libsecret-tools):
-//   secret-tool store --label <label> attribute value ...
-//     password is read from stdin
-//   secret-tool lookup attribute value ...
-//   secret-tool clear attribute value ...
-
-/** Bound every Linux libsecret spawn so a hung keyring daemon cannot hang the CLI. */
-export const LINUX_SECRET_TOOL_TIMEOUT_MS = 5_000;
-
-export function isLinuxSecretToolTimeout(err: unknown): boolean {
-  return !!err && typeof err === 'object' && (err as { code?: unknown }).code === 'ETIMEDOUT';
-}
-
-export function linuxSecretToolTimeoutError(command: string): Error {
-  return Object.assign(
-    new Error(`secret-tool ${command} timed out after ${LINUX_SECRET_TOOL_TIMEOUT_MS / 1_000}s`),
-    { code: 'ETIMEDOUT' },
-  );
-}
-
-export function linuxSecretToolStoreArgs(service: string, account: string): string[] {
-  return ['store', '--label', service, 'service', service, 'account', account];
-}
-
-export function linuxSecretToolLookupArgs(service: string, account: string): string[] {
-  return ['lookup', 'service', service, 'account', account];
-}
-
-export function linuxSecretToolClearArgs(service: string, account: string): string[] {
-  return ['clear', 'service', service, 'account', account];
-}
-
-export class LinuxLibsecretBackend extends SyncCredentialBackend {
-  readonly kind = 'linux-libsecret' as const;
-  private readonly exec: ExecFileSyncFn;
-
-  constructor(opts: { execFileSync?: ExecFileSyncFn } = {}) {
-    super();
-    this.exec = opts.execFileSync ?? execFileUtf8;
-  }
-
-  setSync(service: string, account: string, jsonValue: string): void {
-    try {
-      this.exec('secret-tool', linuxSecretToolStoreArgs(service, account), {
-        encoding: 'utf8',
-        input: jsonValue,
-        timeout: LINUX_SECRET_TOOL_TIMEOUT_MS,
-      });
-    } catch (err) {
-      if (isLinuxSecretToolTimeout(err)) {
-        throw wrapCredentialError('set', service, account, linuxSecretToolTimeoutError('store'));
-      }
-      throw wrapCredentialError('set', service, account, err);
-    }
-  }
-
-  getSync(service: string, account: string): string {
-    try {
-      const stdout = this.exec('secret-tool', linuxSecretToolLookupArgs(service, account), {
-        encoding: 'utf8',
-        timeout: LINUX_SECRET_TOOL_TIMEOUT_MS,
-      });
-      return stdout.replace(/\n$/, '');
-    } catch (err) {
-      if (isLinuxSecretToolTimeout(err)) {
-        throw wrapCredentialError('get', service, account, linuxSecretToolTimeoutError('lookup'));
-      }
-      throw wrapCredentialError('get', service, account, err);
-    }
-  }
-
-  deleteSync(service: string, account: string): void {
-    try {
-      this.exec('secret-tool', linuxSecretToolClearArgs(service, account), {
-        encoding: 'utf8',
-        timeout: LINUX_SECRET_TOOL_TIMEOUT_MS,
-      });
-    } catch (err) {
-      if (isLinuxSecretToolTimeout(err)) {
-        throw wrapCredentialError('delete', service, account, linuxSecretToolTimeoutError('clear'));
-      }
-      throw wrapCredentialError('delete', service, account, err);
-    }
-  }
-}
-
-// --- Linux encrypted-file fallback -----------------------------------------
+// --- Linux encrypted file store -------------------------------------------
 //
 // TRADEOFF: encrypted at rest, NOT secured by an OS keychain. A random
-// 32-byte AES-256-GCM key is generated on first use and stored in
-// `~/.qlb/.credkey` (mode 0600). Anyone who can read both that key file
-// and `~/.qlb/credentials-linux.json` (the same user, root, a copied home
-// directory) can decrypt the secrets. There is no passphrase, TPM, or
-// login-session binding. Prefer `secret-tool` / libsecret when available.
+// 32-byte AES-256-GCM key is stored in `~/.qlb/.credkey` (mode 0600).
+// Anyone who can read both that key file and `~/.qlb/credentials-linux.json`
+// (the same user, root, a copied home directory) can decrypt the secrets.
+// There is no passphrase, TPM, or login-session binding.
 
 export const LINUX_CREDENTIALS_FILENAME = 'credentials-linux.json';
 export const LINUX_CRED_KEY_FILENAME = '.credkey';
@@ -688,11 +556,26 @@ interface LinuxFileStore {
   items: Record<string, EncryptedItem>;
 }
 
+let pinnedLinuxStore: (dir: string, key: Buffer) => LinuxEncryptedFileBackend;
+
+/**
+ * The Linux file store. Only `openPinnedLinuxStore` hands out one bound to the key the pin names; any other instance
+ * refuses `credential-backend-unverified` outside test mode, where tests keep the store's own key (made when missing).
+ */
 export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   readonly kind = 'linux-file' as const;
   readonly filePath: string;
   readonly keyPath: string;
   private readonly dir: string;
+  #pinnedKey: Buffer | null = null;
+
+  static {
+    pinnedLinuxStore = (dir, key) => {
+      const store = new LinuxEncryptedFileBackend({ dir });
+      store.#pinnedKey = key;
+      return store;
+    };
+  }
 
   constructor(opts: { dir: string; filePath?: string; keyPath?: string }) {
     super();
@@ -702,9 +585,10 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   }
 
   setSync(service: string, account: string, jsonValue: string): void {
+    const pinned = this.verifiedKey();
     try {
       this.locked(() => {
-        const key = loadKeyUnderLock(this.keyPath, this.filePath);
+        const key = pinned ?? loadKeyUnderLock(this.keyPath, this.filePath);
         syncKeyDirectory(this.keyPath);
         const store = readLinuxStore(this.filePath);
         store.items[credentialItemKey(service, account)] = encryptAesGcm(key, jsonValue);
@@ -716,9 +600,10 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   }
 
   getSync(service: string, account: string): string {
+    const pinned = this.verifiedKey();
     try {
       ensurePrivateDir(this.dir);
-      const key = this.loadOrCreateKey();
+      const key = pinned ?? this.loadOrCreateKey();
       const store = readLinuxStore(this.filePath);
       const item = store.items[credentialItemKey(service, account)];
       if (!item) {
@@ -733,6 +618,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   }
 
   deleteSync(service: string, account: string): void {
+    this.verifiedKey();
     try {
       this.locked(() => {
         const store = readLinuxStore(this.filePath);
@@ -750,6 +636,12 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
     }
   }
 
+  /** The key the pin check verified, or null for a test store, which keeps its own key. */
+  private verifiedKey(): Buffer | null {
+    if (this.#pinnedKey !== null || isQlbTestMode()) return this.#pinnedKey;
+    throw new CredentialPinRefused('credential-backend-unverified', `the credential store in ${this.dir} was opened without the credential pin check`);
+  }
+
   private loadOrCreateKey(): Buffer {
     const key = readKeyFile(this.keyPath);
     if (key?.length === KEY_BYTES) return key;
@@ -763,6 +655,49 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 
   private writeStore(store: LinuxFileStore): void {
     atomicWritePrivate(this.filePath, `${JSON.stringify(store, null, 2)}\n`);
+  }
+}
+
+export interface LinuxPinSite {
+  /** The directory holding `.credkey` and `credentials-linux.json`. */
+  dir: string;
+  dbPath: string;
+  /** The filesystem root the machine id is read under: `/`, or a test fixture. */
+  root: string;
+}
+
+const PIN_REMEDY = 'these credentials were not made for this host and store; see docs/CREDENTIAL-SAFETY.md, "The Linux credential pin"';
+
+/**
+ * The one check in front of every Linux credential call (plan r3, C3). The pin `qlb lifecycle init-greenfield` wrote must
+ * name the Linux file store, this host's machine id, and the id of the `.credkey` on disk. Only this check hands out the
+ * store, bound to the key it verified, so no call can reach the store first.
+ */
+export function openPinnedLinuxStore(site: LinuxPinSite): LinuxEncryptedFileBackend {
+  const stored = readStoredPin(site.dbPath);
+  if (stored.kind === 'absent') {
+    throw new CredentialPinRefused('credential-backend-unpinned', `${site.dbPath} holds no credential pin; a new Linux host runs qlb lifecycle init-greenfield first`);
+  }
+  if (stored.kind === 'unreadable') {
+    throw new CredentialPinRefused('credential-backend-unpinned', `the credential pin in ${site.dbPath} could not be read (${stored.reason})`);
+  }
+  const machineId = readMachineId(site.root);
+  if (machineId === null) {
+    throw new CredentialPinRefused('credential-host-changed', 'this host\'s machine id could not be read');
+  }
+  const keyPath = join(site.dir, LINUX_CRED_KEY_FILENAME);
+  const found = readKeyFile(keyPath);
+  const key = found?.length === KEY_BYTES ? found : null;
+  const pin = typeof stored.value === 'string' ? parseCredentialPin(stored.value) : null;
+  const comparison = comparePin(pin, { kind: 'linux-file', machineId, keyId: key === null ? null : credentialKeyId(key) });
+  switch (comparison) {
+    case 'match': return pinnedLinuxStore(site.dir, key!);
+    case 'credential-backend-changed':
+      throw new CredentialPinRefused(comparison, `the credential pin in ${site.dbPath} names a backend other than the Linux file store, or does not parse; ${PIN_REMEDY}`);
+    case 'credential-host-changed':
+      throw new CredentialPinRefused(comparison, `the credential pin in ${site.dbPath} was written on another host; ${PIN_REMEDY}`);
+    case 'credential-key-foreign':
+      throw new CredentialPinRefused(comparison, `${keyPath} is missing, or is not the key the credential pin in ${site.dbPath} names; ${PIN_REMEDY}`);
   }
 }
 
@@ -1165,26 +1100,44 @@ export class WindowsDpapiBackend extends SyncCredentialBackend {
 
 // --- dispatch --------------------------------------------------------------
 
-export function selectBackendKind(opts: {
-  platform: NodeJS.Platform;
-  commandExists: (name: string) => boolean;
-}): CredentialBackendKind {
+/** The backend a platform stores QLB credentials in. Linux uses the file store whatever is installed (plan r3, D3). */
+export function selectBackendKind(opts: { platform: NodeJS.Platform }): Exclude<CredentialBackendKind, 'linux-libsecret' | 'test-memory'> {
   switch (opts.platform) {
     case 'darwin':
       return 'macos-keychain';
     case 'win32':
       return 'windows-dpapi';
-    case 'linux':
-      return opts.commandExists('secret-tool') ? 'linux-libsecret' : 'linux-file';
     default:
-      // Portable encrypted-at-rest fallback for other POSIX-ish platforms.
       return 'linux-file';
+  }
+}
+
+/** The Linux credential backend: each call first runs the pin check, which alone hands out the store the call uses. */
+class PinCheckedLinuxBackend extends SyncCredentialBackend {
+  readonly kind = 'linux-file' as const;
+
+  constructor(private readonly openPinned: () => LinuxEncryptedFileBackend) {
+    super();
+  }
+
+  setSync(service: string, account: string, jsonValue: string): void {
+    this.openPinned().setSync(service, account, jsonValue);
+  }
+
+  getSync(service: string, account: string): string {
+    return this.openPinned().getSync(service, account);
+  }
+
+  deleteSync(service: string, account: string): void {
+    this.openPinned().deleteSync(service, account);
   }
 }
 
 export interface CreateCredentialBackendOptions {
   /** Injectable only for backend-dispatch tests; production uses process.env. */
   env?: NodeJS.ProcessEnv;
+  /** Injectable only for tests: where the Linux pin check reads the machine id. Production reads it under `/`. */
+  root?: string;
 }
 
 export function createRawCredentialBackend(
@@ -1192,21 +1145,17 @@ export function createRawCredentialBackend(
   options: CreateCredentialBackendOptions = {},
 ): CredentialBackend {
   if (isQlbTestMode(options.env)) return new InMemoryCredentialBackend();
-  const kind = selectBackendKind({
-    platform: host.platform,
-    commandExists: host.commandExists,
-  });
   const { homedir: homeDir } = host;
   const qlbDir = join(homeDir(), '.qlb');
-  switch (kind) {
-    case 'test-memory':
-      return new InMemoryCredentialBackend();
+  switch (selectBackendKind({ platform: host.platform })) {
     case 'macos-keychain':
       return new MacosKeychainBackend({ execFileSync: macosKeychainExec(host) });
-    case 'linux-libsecret':
-      return new LinuxLibsecretBackend({ execFileSync: host.execFileSync });
     case 'linux-file':
-      return new LinuxEncryptedFileBackend({ dir: qlbDir });
+      return new PinCheckedLinuxBackend(() => openPinnedLinuxStore({
+        dir: qlbDir,
+        dbPath: resolveConfig({ env: options.env, home: homeDir(), warn: () => {} }).dbPath,
+        root: options.root ?? '/',
+      }));
     case 'windows-dpapi':
       return new WindowsDpapiBackend({
         filePath: join(qlbDir, WINDOWS_CREDENTIALS_FILENAME),

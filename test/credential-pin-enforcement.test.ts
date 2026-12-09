@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
@@ -45,15 +45,23 @@ function linuxBackend(s: Site): CredentialBackend {
   return createRawCredentialBackend(host, options);
 }
 
-/** Every file under `dir` with its bytes, so a refused call can be shown to have changed nothing. */
+/**
+ * Every file under `dir` with its bytes, so a refused call can be shown to have changed nothing. A read of a WAL store
+ * may leave SQLite's `-shm` and `-wal` sidecars, which hold no data of their own here.
+ */
 function snapshot(dir: string): Record<string, string> {
   if (!existsSync(dir)) return {};
   return Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => !/-(shm|wal)$/.test(entry.name))
     .map((entry) => {
       const path = join(entry.parentPath, entry.name);
       return [path.slice(dir.length), entry.isFile() ? readFileSync(path).toString('hex') : '<dir>'];
     })
     .sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function fileHex(path: string): string | null {
+  return statSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path).toString('hex') : null;
 }
 
 function assertRefusal(error: unknown, code: string): true {
@@ -65,14 +73,14 @@ function assertRefusal(error: unknown, code: string): true {
 
 /** Every get, set and delete refuses `code` and leaves the credential directory and the store unchanged. */
 async function assertEveryCallRefuses(s: Site, backend: CredentialBackend, code: string): Promise<void> {
-  const before = { dir: snapshot(s.qlbDir), db: existsSync(s.dbPath) ? readFileSync(s.dbPath).toString('hex') : null };
+  const before = { dir: snapshot(s.qlbDir), db: fileHex(s.dbPath) };
   assert.throws(() => backend.getSync(SERVICE, ACCOUNT), (error) => assertRefusal(error, code), 'getSync');
   assert.throws(() => backend.setSync(SERVICE, ACCOUNT, VALUE), (error) => assertRefusal(error, code), 'setSync');
   assert.throws(() => backend.deleteSync(SERVICE, ACCOUNT), (error) => assertRefusal(error, code), 'deleteSync');
   await assert.rejects(backend.get(SERVICE, ACCOUNT), (error) => assertRefusal(error, code), 'get');
   await assert.rejects(backend.set(SERVICE, ACCOUNT, VALUE), (error) => assertRefusal(error, code), 'set');
   await assert.rejects(backend.delete(SERVICE, ACCOUNT), (error) => assertRefusal(error, code), 'delete');
-  assert.deepEqual({ dir: snapshot(s.qlbDir), db: existsSync(s.dbPath) ? readFileSync(s.dbPath).toString('hex') : null }, before);
+  assert.deepEqual({ dir: snapshot(s.qlbDir), db: fileHex(s.dbPath) }, before);
 }
 
 function setPin(s: Site, value: string): void {
@@ -117,7 +125,7 @@ describe('Linux credential backend selection', () => {
 describe('the Linux credential pin check', () => {
   it('admits a store pinned to this host and its key: saves, reads and deletes, and a fresh backend reads what it saved', () => {
     const s = pinnedSite();
-    assert.deepEqual(readPin(s).kind, 'linux-file');
+    assert.equal(readPin(s).kind, 'linux-file');
     linuxBackend(s).setSync(SERVICE, ACCOUNT, VALUE);
     assert.equal(linuxBackend(s).getSync(SERVICE, ACCOUNT), VALUE);
     assert.equal(readFileSync(join(s.qlbDir, LINUX_CREDENTIALS_FILENAME), 'utf8').includes('pin-refresh-marker'), false, 'stored encrypted');
@@ -185,6 +193,9 @@ describe('the Linux credential pin check', () => {
   it('runs before every call, not once per backend', async () => {
     const s = pinnedSite();
     const backend = linuxBackend(s);
+    backend.setSync(SERVICE, ACCOUNT, VALUE);
+    assert.equal(backend.getSync(SERVICE, ACCOUNT), VALUE);
+    backend.deleteSync(SERVICE, ACCOUNT);
     backend.setSync(SERVICE, ACCOUNT, VALUE);
     s.host.write('/etc/machine-id', `${OTHER_MACHINE_ID}\n`);
     await assertEveryCallRefuses(s, backend, 'credential-host-changed');

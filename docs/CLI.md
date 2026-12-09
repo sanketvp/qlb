@@ -145,8 +145,7 @@ Makes a fresh Linux host a greenfield host: one transaction writes the greenfiel
 | `greenfield-linux-only` | Not Linux. No file is read or written. |
 | `linux-port-dark` | This build's `LINUX_PORT_STAGE` is `dark` (the CLI refuses this first). |
 | usage, exit `2` | The flag is missing. Any other argument is a usage error before every check. |
-| `greenfield-backend-unknown` | The `secret-tool` lookup failed (a spawn error, a signal, a timeout or an exit status other than 0, 1 or 127), so the backend QLB would pick is not known. |
-| `greenfield-backend-unsupported` | The credential backend would not be the Linux file store (for example, `secret-tool` is installed). |
+| `greenfield-backend-unsupported` | The credential backend would not be the Linux file store. On Linux it always is, whether or not `secret-tool` is installed. |
 | `greenfield-machine-id-unknown` | Neither `/etc/machine-id` nor `/var/lib/dbus/machine-id` holds a 32-hex-digit id. A missing or empty file falls through to the next; any other read error or content refuses. |
 | `credential-host-changed`, `credential-key-foreign`, `credential-backend-changed` | The host is already greenfield, but its pin names another machine id, a key other than the `.credkey` present (or none), or another backend. |
 | `store-not-empty`, `store-state-unknown` | `qlb.db`, a backup, the credential file, a stash or journal, or the Pi owner file holds state, or cannot be read (the content rule of `src/store-content.ts`). A `.credkey` alone is allowed. |

@@ -22,7 +22,7 @@ QLB gives one answer to the question *"which account should serve this request?"
                                                  │ consumers:           │
          credentials ────────────────────────▶   │  qlb resolve (CLI)   │
          OS credential store (macOS Keychain /   │  qlb proxy (loopback │
-         libsecret / DPAPI; CAS-fenced refresh)  │   HTTP for harnesses)│
+         Linux file / DPAPI; CAS-fenced refresh) │   HTTP for harnesses)│
                                                  └──────────────────────┘
 ```
 
