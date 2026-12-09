@@ -157,6 +157,15 @@ describe('Codex readers that compare ps starts fail closed against a /proc ident
     assert.equal(livenessOf({ state: 'running', lstart: 'Mon Nov 13 11:00:00 2023' }, RECORDED_LSTART), 'exited', 'two ps starts compare as before');
   });
 
+  it('livenessOf calls a /proc identity unknown when its pid is gone, since the sighting cannot place its pid namespace', async () => {
+    const otherNamespace = procIdentity(STARTED, { pidNs: OTHER_NS });
+    const gone = await sightProcess(HOLDER, { source: 'proc', procRoot: procRoot(provenReader()), probePid: signal('absent') });
+    assert.deepEqual(gone, { state: 'exited' });
+    assert.equal(livenessOf(gone, otherNamespace), 'unknown');
+    assert.equal(livenessOf({ state: 'exited' }, procIdentity(STARTED)), 'unknown');
+    assert.equal(livenessOf({ state: 'exited' }, RECORDED_LSTART), 'exited', 'a ps start keeps the earlier rule');
+  });
+
   it('a launch row holding a /proc identity never binds a process ps lists', () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-proc-launch-'));
     roots.push(home);
