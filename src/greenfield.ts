@@ -2,9 +2,7 @@ import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import {
-  commandPresence, isQlbTestMode, readLinuxCredentialKeyId, selectBackendKind, withPinnableLinuxKey, type CommandPresence, type CredentialBackendKind,
-} from './credential-backends';
+import { isQlbTestMode, readLinuxCredentialKeyId, selectBackendKind, withPinnableLinuxKey, type CredentialBackendKind } from './credential-backends';
 import { comparePin, CREDENTIAL_PIN_KEY, parseCredentialPin, readMachineId, type CredentialPin, type PinComparison } from './credential-pin';
 import { probeCswapEvidence, type CswapEvidenceDeps, type CswapSurface } from './cswap-evidence';
 import { insertGreenfieldRow, type LifecycleRow } from './lifecycle';
@@ -96,20 +94,6 @@ export function greenfieldEntryDecision(facts: GreenfieldEntryFacts): Greenfield
   return transactionRefusal === null ? { kind: 'commit' } : refuse(transactionRefusal);
 }
 
-/** The backend `selectBackendKind` picks, or `unknown` when a command lookup it made failed rather than answered. */
-function hostBackend(platform: NodeJS.Platform, presence: (name: string) => CommandPresence): CredentialBackendKind | 'unknown' {
-  let failed = false;
-  const kind = selectBackendKind({
-    platform,
-    commandExists: (name) => {
-      const found = presence(name);
-      failed ||= found === 'unknown';
-      return found === 'present';
-    },
-  });
-  return failed ? 'unknown' : kind;
-}
-
 /** Where a test stops or interleaves an init. */
 export type GreenfieldStep = 'first-pass' | 'key-ready' | 'second-pass' | 'row-inserted' | 'pin-written';
 
@@ -117,7 +101,6 @@ export interface GreenfieldDeps {
   site?: LinuxPortSite;
   /** The filesystem root the machine id and the claude-swap probes are read under: `/`, or a test fixture. */
   root?: string;
-  commandPresence?: (name: string) => CommandPresence;
   evidence?: Partial<Pick<CswapEvidenceDeps, 'home' | 'env' | 'run' | 'runPs'>>;
   now?: () => number;
   onStep?: (step: GreenfieldStep) => void;
@@ -225,8 +208,7 @@ export function initGreenfield(input: GreenfieldInput, deps: GreenfieldDeps = {}
 
   let outcome = settle(decide({}));
   if (outcome !== null) return outcome;
-  const backend = hostBackend(site.platform, options.commandPresence ?? commandPresence);
-  outcome = settle(decide({ backend }));
+  outcome = settle(decide({ backend: selectBackendKind({ platform: site.platform }) }));
   if (outcome !== null) return outcome;
   const machineId = readMachineId(root);
   outcome = settle(decide({ machineId: machineId === null ? 'unreadable' : 'readable' }));

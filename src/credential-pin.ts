@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import type { CredentialBackendKind } from './credential-backends';
 
@@ -14,6 +15,44 @@ export interface CredentialPin {
 }
 
 export type PinComparison = 'match' | 'credential-backend-changed' | 'credential-host-changed' | 'credential-key-foreign';
+
+export type CredentialPinRefusal = 'credential-backend-unpinned' | Exclude<PinComparison, 'match'> | 'credential-backend-unverified';
+
+export class CredentialPinRefused extends Error {
+  readonly exitCode = 3;
+
+  constructor(readonly code: CredentialPinRefusal, detail: string) {
+    super(`${code}: ${detail}`);
+    this.name = 'CredentialPinRefused';
+  }
+}
+
+export type StoredPin = { kind: 'absent' } | { kind: 'unreadable'; reason: string } | { kind: 'present'; value: unknown };
+
+function reasonOf(error: unknown): string {
+  return (error as NodeJS.ErrnoException | undefined)?.code ?? (error instanceof Error ? error.message : String(error));
+}
+
+export function readStoredPin(dbPath: string): StoredPin {
+  try {
+    lstatSync(dbPath);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable', reason: reasonOf(error) };
+  }
+  try {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'").get() === undefined) return { kind: 'absent' };
+      const row = db.prepare('SELECT value FROM config WHERE key = ?').get(CREDENTIAL_PIN_KEY) as { value: unknown } | undefined;
+      return row === undefined ? { kind: 'absent' } : { kind: 'present', value: row.value };
+    } finally {
+      db.close();
+    }
+  } catch (error) {
+    return { kind: 'unreadable', reason: reasonOf(error) };
+  }
+}
 
 const MACHINE_ID = /^[0-9a-f]{32}$/;
 const KEY_ID = /^[0-9a-f]{32}$/;
@@ -30,8 +69,8 @@ export function parseCredentialPin(raw: string): CredentialPin | null {
     : null;
 }
 
-/** How a stored pin (null when malformed) compares with this host's backend, machine id and key id (null when there is no usable key). */
-export function comparePin(pin: CredentialPin | null, host: { kind: CredentialBackendKind; machineId: string; keyId: string | null }): PinComparison {
+/** How a stored pin (null when malformed) compares with this host's backend, machine id (null when unreadable) and key id (null when there is no usable key). */
+export function comparePin(pin: CredentialPin | null, host: { kind: CredentialBackendKind; machineId: string | null; keyId: string | null }): PinComparison {
   if (pin === null || pin.kind !== host.kind) return 'credential-backend-changed';
   if (pin.machineId !== host.machineId) return 'credential-host-changed';
   return pin.keyId === host.keyId ? 'match' : 'credential-key-foreign';

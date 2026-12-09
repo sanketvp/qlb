@@ -23,13 +23,11 @@ import {
 } from './credential-backends';
 import { isKeychainClientNotStarted, isKeychainStillWaiting, KeychainClientDisabledInTests } from './keychain-client';
 import {
-  defaultCommandExists,
   defaultKeychainHelperPath,
   listKeptKeychainServices,
   MACOS_SECURITY_BIN,
   platformKeychain,
   readNativeOpenRouterKey,
-  selectBackendKind,
   type KeychainBackend,
 } from './keychain';
 import {
@@ -449,11 +447,6 @@ export function inspectProviders(
 function openRouterSourceLabel(service: string): string {
   if (process.platform === 'darwin') return `macOS Keychain service ${service}`;
   if (process.platform === 'win32') return `DPAPI credential store service ${service}`;
-  const kind = selectBackendKind({
-    platform: process.platform,
-    commandExists: defaultCommandExists,
-  });
-  if (kind === 'linux-libsecret') return `libsecret service ${service}`;
   return `encrypted credential file service ${service}`;
 }
 
@@ -508,13 +501,6 @@ function openRouterSetupExample(): string {
   }
   if (process.platform === 'win32') {
     return `store the key in the DPAPI credential file (~/.qlb/credentials-windows.json) as service ${service} account qlb`;
-  }
-  const kind = selectBackendKind({
-    platform: process.platform,
-    commandExists: defaultCommandExists,
-  });
-  if (kind === 'linux-libsecret') {
-    return `printf '%s' '<key>' | secret-tool store --label ${service} service ${service} account qlb`;
   }
   return `store the key in ~/.qlb/credentials-linux.json as service ${service} account qlb`;
 }
@@ -609,21 +595,10 @@ function probeCredentialStore(command?: CommandRunner): DoctorCheck {
       message: 'Windows DPAPI credential backend is available',
     };
   }
-  const kind = selectBackendKind({
-    platform: process.platform,
-    commandExists: defaultCommandExists,
-  });
-  if (kind === 'linux-libsecret') {
-    return {
-      name: 'keychain',
-      level: 'PASS',
-      message: 'Linux libsecret (secret-tool) credential backend is available',
-    };
-  }
   return {
     name: 'keychain',
     level: 'PASS',
-    message: 'Linux encrypted-file credential backend is available (weaker than libsecret; see CREDENTIAL-SAFETY.md)',
+    message: 'Linux encrypted-file credential backend is available (see CREDENTIAL-SAFETY.md)',
   };
 }
 

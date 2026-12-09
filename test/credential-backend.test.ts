@@ -18,16 +18,12 @@ import {
   DPAPI_DECRYPT_SCRIPT,
   DPAPI_ENCRYPT_SCRIPT,
   LinuxEncryptedFileBackend,
-  LinuxLibsecretBackend,
   MacosKeychainBackend,
   WINDOWS_POWERSHELL_BASE_ARGS,
   WINDOWS_POWERSHELL_EXE,
   WindowsDpapiBackend,
   createRawCredentialBackend,
   defaultCredentialBackendHost,
-  linuxSecretToolClearArgs,
-  linuxSecretToolLookupArgs,
-  linuxSecretToolStoreArgs,
   markFakeExecutor,
   selectBackendKind,
   type ExecFileSyncFn,
@@ -118,48 +114,19 @@ function noKillExecutor(fake: string, lockfPath: string): ExecFileSyncFn {
 }
 
 describe('CredentialBackend dispatch', () => {
-  it('selects macos-keychain on darwin regardless of secret-tool', () => {
-    assert.equal(
-      selectBackendKind({ platform: 'darwin', commandExists: () => true }),
-      'macos-keychain',
-    );
-    assert.equal(
-      selectBackendKind({ platform: 'darwin', commandExists: () => false }),
-      'macos-keychain',
-    );
+  it('selects macos-keychain on darwin', () => {
+    assert.equal(selectBackendKind({ platform: 'darwin' }), 'macos-keychain');
     const backend = createRawCredentialBackend({
       platform: 'darwin',
       homedir: () => '/tmp',
       execFileSync: markFakeExecutor(() => ''),
-      commandExists: () => true,
     }, { env: {} });
     assert.equal(backend.kind, 'macos-keychain');
     assert.ok(backend instanceof MacosKeychainBackend);
   });
 
-  it('selects linux-libsecret when secret-tool exists', () => {
-    assert.equal(
-      selectBackendKind({
-        platform: 'linux',
-        commandExists: (name) => name === 'secret-tool',
-      }),
-      'linux-libsecret',
-    );
-    const backend = createRawCredentialBackend({
-      platform: 'linux',
-      homedir: () => '/tmp',
-      execFileSync: () => '',
-      commandExists: (name) => name === 'secret-tool',
-    }, { env: {} });
-    assert.equal(backend.kind, 'linux-libsecret');
-    assert.ok(backend instanceof LinuxLibsecretBackend);
-  });
-
-  it('falls back to linux-file when secret-tool is missing', () => {
-    assert.equal(
-      selectBackendKind({ platform: 'linux', commandExists: () => false }),
-      'linux-file',
-    );
+  it('selects the pin-checked linux-file store on Linux, without running a command', () => {
+    assert.equal(selectBackendKind({ platform: 'linux' }), 'linux-file');
     const dir = mkdtempSync(join(tmpdir(), 'qlb-dispatch-linux-'));
     const backend = createRawCredentialBackend({
       platform: 'linux',
@@ -167,23 +134,19 @@ describe('CredentialBackend dispatch', () => {
       execFileSync: () => {
         throw new Error('exec should not run for the file backend');
       },
-      commandExists: () => false,
     }, { env: {} });
     assert.equal(backend.kind, 'linux-file');
-    assert.ok(backend instanceof LinuxEncryptedFileBackend);
+    assert.ok(!(backend instanceof LinuxEncryptedFileBackend), 'production gets the store only through the pin check');
+    assert.throws(() => backend.getSync('qlb:anthropic:dispatch', 'qlb'), { code: 'credential-backend-unpinned' });
   });
 
   it('selects windows-dpapi on win32', () => {
-    assert.equal(
-      selectBackendKind({ platform: 'win32', commandExists: () => false }),
-      'windows-dpapi',
-    );
+    assert.equal(selectBackendKind({ platform: 'win32' }), 'windows-dpapi');
     const dir = mkdtempSync(join(tmpdir(), 'qlb-dispatch-win-'));
     const backend = createRawCredentialBackend({
       platform: 'win32',
       homedir: () => dir,
       execFileSync: () => '',
-      commandExists: () => false,
     }, { env: {} });
     assert.equal(backend.kind, 'windows-dpapi');
     assert.ok(backend instanceof WindowsDpapiBackend);
@@ -990,69 +953,6 @@ describe('Linux credential key creation (SAN-269)', () => {
       t.diagnostic(`umask ${mask.toString(8).padStart(4, '0')}: steps ${steps}, stuckSteps ${stuck.filter((line) => line.startsWith(`umask ${mask.toString(8)} `)).length}`);
     }
     assert.deepEqual(stuck, []);
-  });
-});
-
-describe('Linux libsecret command construction', () => {
-  it('store/lookup/clear use secret-tool argv and pass the secret on stdin', () => {
-    const calls: Array<{ file: string; args: string[]; input?: string }> = [];
-    const exec: ExecFileSyncFn = (file, args, opts) => {
-      calls.push({
-        file,
-        args: [...args],
-        input: typeof opts?.input === 'string' ? opts.input : undefined,
-      });
-      if (args[0] === 'lookup') return 'secret-value\n';
-      return '';
-    };
-    const backend = new LinuxLibsecretBackend({ execFileSync: exec });
-    const service = 'qlb:test:a';
-    const account = 'acct';
-
-    backend.setSync(service, account, '{"a":1}');
-    assert.equal(calls[0]?.file, 'secret-tool');
-    assert.deepEqual(calls[0]?.args, linuxSecretToolStoreArgs(service, account));
-    assert.deepEqual(calls[0]?.args, [
-      'store', '--label', service, 'service', service, 'account', account,
-    ]);
-    assert.equal(calls[0]?.input, '{"a":1}');
-    assert.equal(calls[0]?.args.includes('{"a":1}'), false);
-
-    assert.equal(backend.getSync(service, account), 'secret-value');
-    assert.deepEqual(calls[1]?.args, linuxSecretToolLookupArgs(service, account));
-
-    backend.deleteSync(service, account);
-    assert.deepEqual(calls[2]?.args, linuxSecretToolClearArgs(service, account));
-  });
-
-  it('linux secret-tool lookups pass a timeout and a timeout is an operational error, not not-found', () => {
-    const calls: Array<{ timeout?: number }> = [];
-    const exec: ExecFileSyncFn = (_file, args, opts) => {
-      calls.push({ timeout: opts?.timeout });
-      return args[0] === 'lookup' ? 'stored-value\n' : '';
-    };
-    const backend = new LinuxLibsecretBackend({ execFileSync: exec });
-
-    backend.setSync('qlb-test-linux-timeout', 'acct', '{"test":true}');
-    assert.equal(backend.getSync('qlb-test-linux-timeout', 'acct'), 'stored-value');
-    backend.deleteSync('qlb-test-linux-timeout', 'acct');
-    assert.deepEqual(calls.map((call) => call.timeout), [5_000, 5_000, 5_000]);
-
-    const timeout = Object.assign(new Error('secret-tool timed out'), {
-      code: 'ETIMEDOUT',
-      signal: 'SIGTERM',
-    });
-    const timedOutBackend = new LinuxLibsecretBackend({
-      execFileSync: () => { throw timeout; },
-    });
-    let thrown: unknown;
-    assert.throws(() => timedOutBackend.getSync('qlb-test-linux-timeout', 'acct'), (error: unknown) => {
-      thrown = error;
-      return error instanceof Error && /timed out/.test(error.message);
-    });
-    assert.equal(isCredentialNotFound(thrown), false);
-    // qlb doctor classifies timeouts with isSecurityTimeout; the wrapped error must keep its code.
-    assert.equal(isSecurityTimeout(thrown), true);
   });
 });
 

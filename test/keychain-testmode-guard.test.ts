@@ -46,7 +46,6 @@ describe('test-mode Keychain guard', () => {
         platform: 'darwin',
         homedir: () => '/not-used',
         execFileSync: spawnSpy,
-        commandExists: () => true,
       });
       backend.setSync('qlb:anthropic:test', 'test', 'fixture');
       assert.equal(backend.getSync('qlb:anthropic:test', 'test'), 'fixture');
