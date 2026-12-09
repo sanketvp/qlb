@@ -4,7 +4,13 @@ import { basename, join, relative } from 'node:path';
 
 import { locatePi } from './pi-integration';
 import type { LinuxPortSite } from './linux-stage';
-import { isNodeExecutable, piRpcCallAllowed, readPiRpcParent, scriptFromNodeCommand } from './pi-rpc-guard';
+import {
+  isNodeExecutable,
+  piRpcCallAllowed,
+  psCommandReadsExactly,
+  readPiRpcParent,
+  scriptFromNodeCommand,
+} from './pi-rpc-guard';
 import { PS_DEADLINE_MS } from './process-sighting';
 
 /**
@@ -80,12 +86,15 @@ export function linuxParent(pid: number, at: { site?: LinuxPortSite; procRoot?: 
   return parent?.textExecutable !== undefined && isNodeExecutable(parent.textExecutable) ? parent : null;
 }
 
-/** The parent as `ps` shows it. macOS keeps the exec name in `ucomm` after `uv_set_process_title` overwrites argv. */
+/**
+ * The parent as `ps` shows it, only when its command is one word (`psCommandReadsExactly`). macOS keeps the exec name
+ * in `ucomm` after `uv_set_process_title` overwrites argv.
+ */
 export function psParent(pid: number, ps: PsBinary = PS): ParentProcess | null {
   const comm = psField(pid, 'comm', ps);
   const ucomm = psField(pid, 'ucomm', ps);
   const command = psField(pid, 'command', ps);
-  if (!comm || !command) return null;
+  if (!comm || !command || !psCommandReadsExactly(command)) return null;
   if (ucomm) return { comm, command, ucomm };
   return process.platform === 'darwin' ? null : { comm, command };
 }

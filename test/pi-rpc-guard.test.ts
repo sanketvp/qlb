@@ -560,7 +560,8 @@ describe('piRpcCallAllowed live parent', () => {
             t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
             return;
           }
-          assert.ok(parent?.command.includes(decoy), `${option}: the live argv names the decoy`);
+          if (process.platform === 'linux') assert.ok(parent?.command.includes(decoy), `${option}: the live argv names the decoy`);
+          else assert.equal(parent, null, `${option}: ps shows no untitled command exactly`);
           assert.equal(allowed(parent, fixture.root, PI_SIGNALS), false, option);
         });
       }
