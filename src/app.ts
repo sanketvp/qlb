@@ -11,6 +11,7 @@ import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
 import { hasLegacyPiOwnerEntry, readPiOwnerProviders } from './pi-migrate';
 import { discoverCommands, resolveCommand, type CommandContext, type CommandDefinition } from './registry';
+import { linuxPortRefusal, processLinuxPortSite, type LinuxPortSite } from './linux-stage';
 import { runCodexProbeClaims } from './commands/codex-probe-claims';
 import { dataProperty, isInstanceOf, redactError, redactSecrets } from './redact';
 import { reloginsInWindow, type ReloginEvent } from './relogin';
@@ -1717,7 +1718,7 @@ async function withNextStepAdvice<T>(opts: MigrateOpts, run: () => T | Promise<T
   }
 }
 
-export async function runMigrate(opts: MigrateOpts): Promise<number> {
+export async function runMigrate(opts: MigrateOpts, linuxPortSite: LinuxPortSite = processLinuxPortSite(process.env)): Promise<number> {
   const paths = prepareMigratePathAdmission(opts);
   if (opts.phase === 'preflight') {
     return printAnthropicPreflight(opts);

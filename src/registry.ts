@@ -2,6 +2,7 @@ import { readdirSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { QlbConfig, ResolveConfigOptions } from './config';
 import type { ClaudeVersionRunner } from './claude-version';
+import type { LinuxPortSite } from './linux-stage';
 
 export interface CommandContext {
   stdout(message: string): void;
@@ -18,6 +19,8 @@ export interface CommandContext {
   knownSecrets(): readonly string[];
   /** Injectable Claude Code version seam. Tests must provide this before execution. */
   claudeVersionRunner?: ClaudeVersionRunner;
+  /** Test seam: the host the Linux port stage guard checks. Production leaves it unset. */
+  linuxPortSite?: LinuxPortSite;
 }
 
 export interface CommandDefinition {
