@@ -409,24 +409,26 @@ export interface CodexTickBindingOptions {
 
 /**
  * The `qlb auto` Codex binding: its own store connection, one set of engine deps per tick, and the engine's lines in `auto.log`.
- * Each tick stops at the caller's stop or at its budget, whichever comes first.
+ * Each tick stops at the caller's stop or at its budget, whichever comes first. The store opens inside the first tick's
+ * budget, never when the binding is built: the open can wait on another writer.
  */
 export function productionCodexTickBinding(ctx: Pick<CommandContext, 'env' | 'config'>, options: CodexTickBindingOptions): CodexTickBinding {
-  const store = openStore(ctx.config.dbPath);
+  let store: Store | undefined;
   // A log line that cannot be written must not fail the refresh that wrote it.
-  const autoLog = (line: string): void => { try { appendAutoLog(store, line); } catch { /* diagnostic only */ } };
+  const autoLog = (line: string): void => { try { if (store !== undefined) appendAutoLog(store, line); } catch { /* diagnostic only */ } };
   const engineDeps = options.makeEngineDeps
     ?? codexSwitchBinding(ctx, { enabled: options.flagEnabled, now: options.now, autoLog }).switchDeps;
   return {
-    close: () => store.close(),
+    close: () => store?.close(),
     tick: async ({ cswapAlive, cancel }) => {
       const budget = new AbortController();
       const timer = setTimeout(() => budget.abort(BUDGET), options.budgetMs ?? CODEX_TICK_BUDGET_MS);
       try {
         const stop = AbortSignal.any([cancel.stop, budget.signal]);
-        const deps = await engineDeps(store, { stop, exit: cancel.exit, exitDue: cancel.exitDue });
+        const opened = store ??= openStore(ctx.config.dbPath);
+        const deps = await engineDeps(opened, { stop, exit: cancel.exit, exitDue: cancel.exitDue });
         return await codexAutoTick({ ...options.steps, switch: deps, active: deps, now: options.now },
-          { cswapAlive, stop, readStageLog: () => store.readCodexStageLog() });
+          { cswapAlive, stop, readStageLog: () => opened.readCodexStageLog() });
       } finally {
         clearTimeout(timer);
       }

@@ -542,7 +542,7 @@ codex stage 1 closed: pass (event 9)
 
 `start --stage <1|2>` appends a stage-start row with the build stamp, the flag value and the doctor allow-list. Stage 1 takes the allow-list from `--allow <check>:<code>` (repeatable; only the WARN codes of `codex:slots` and `codex:first-switch` are accepted, never a FAIL). The list mostly matters for the pre-switch doctor gate during the run: at start, a current `codex:first-switch` WARN already fails the `codex-first-switch-pass` precondition. Stage 2 takes no `--allow`: it inherits Stage 1's list, and its row also holds Stage 1's frozen result. A start is refused, with the reason after `refused:`, when:
 
-- `flag-off`: `CODEX_SWITCH_COMMAND_ENABLED` is false in this build (checked before anything else);
+- `flag-off`: the installed build is dark, with `CODEX_SWITCH_COMMAND_ENABLED` set to `false` (checked before anything else). This build ships the flag `true`, so it answers `precondition-failing` instead;
 - `phase=<state>`: the lifecycle phase is not `cutover`;
 - `latched` / `latch-unknown`: the stop latch is set, or its log cannot be read (the stop sweep runs first);
 - `run-open`: the current run of this stage or a later one is still open (not closed, not stopped); run `close` first, which freezes its result. Stage 2 over an open Stage 1 run is the normal promotion and is allowed;

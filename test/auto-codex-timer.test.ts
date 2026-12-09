@@ -59,9 +59,12 @@ describe('the Codex tick never delays the next Anthropic pass', () => {
         signals,
         makeLiveBinding: () => live,
         codexFlagEnabled: true,
-        makeCodexBinding: () => productionCodexTickBinding(h.ctx, {
-          now: () => NOW, flagEnabled: true, makeEngineDeps: async (store, cancel) => h.engineDeps(store, {}, cancel),
-        }),
+        makeCodexBinding: () => {
+          events.push('codex:build');
+          return productionCodexTickBinding(h.ctx, {
+            now: () => NOW, flagEnabled: true, makeEngineDeps: async (store, cancel) => h.engineDeps(store, {}, cancel),
+          });
+        },
         setTimeout: ((callback: () => void) => {
           arms += 1;
           if (arms === 1) {
@@ -82,10 +85,63 @@ describe('the Codex tick never delays the next Anthropic pass', () => {
       assert.ok(heartbeatAt !== undefined && armedAt !== undefined, JSON.stringify(events));
       const delay = armedAt - heartbeatAt;
       assert.ok(delay < ARM_BOUND_MS, `arming the next pass took ${Math.round(delay)} ms after the heartbeat: ${JSON.stringify(events)}`);
-      assert.deepEqual(events.slice(0, 6), [
-        'writer:begin', 'log:auto: stay(unknown)', 'armed', 'writer:end', 'log:auto: codex(maintenance,no-stage-start)', 'log:auto: stay(unknown)',
+      assert.deepEqual(events.slice(0, 7), [
+        'writer:begin', 'log:auto: stay(unknown)', 'armed', 'writer:end', 'codex:build', 'log:auto: codex(maintenance,no-stage-start)', 'log:auto: stay(unknown)',
       ]);
     } finally {
+      writer.close();
+      h.close();
+    }
+  });
+
+  it('building the production Codex binding opens no store; its first tick does', async () => {
+    const h = codexHome();
+    const writer = new DatabaseSync(h.config.dbPath);
+    try {
+      writer.exec('BEGIN IMMEDIATE');
+      const started = performance.now();
+      const binding = productionCodexTickBinding(h.ctx, {
+        now: () => NOW, flagEnabled: true, makeEngineDeps: async (store, cancel) => h.engineDeps(store, {}, cancel),
+      });
+      const built = performance.now() - started;
+      writer.exec('ROLLBACK');
+      assert.ok(built < ARM_BOUND_MS, `building the binding took ${Math.round(built)} ms`);
+      try {
+        const report = await binding.tick({ cswapAlive: false, cancel: { stop: new AbortController().signal, exit: new AbortController().signal, exitDue: () => false } });
+        assert.deepEqual(report, { scope: 'maintenance', reason: 'no-stage-start' });
+      } finally { binding.close(); }
+    } finally {
+      writer.close();
+      h.close();
+    }
+  });
+
+  it('a store still busy when the Codex tick opens it is a logged Codex tick error, never an Anthropic one', async () => {
+    const h = codexHome();
+    const writer = new DatabaseSync(h.config.dbPath);
+    const lines: string[] = [];
+    const live = {
+      store: { setConfig: (key: string) => { if (key === 'auto.heartbeatAt' && !writer.isTransaction) writer.exec('BEGIN IMMEDIATE'); } },
+      close: () => {},
+      reconcile: async () => {},
+      poll: async () => [],
+      tick: async (): Promise<AnthropicTickResult> => ({ decision: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } }),
+    } as unknown as LiveBinding;
+    try {
+      const result = await runAuto({ once: true }, {
+        env: h.ctx.env, home: h.root, config: h.config,
+        assertAdmitted: () => ({ ok: true }), listCswapProcesses: () => [], now: () => NOW,
+        log: (line) => { lines.push(line); },
+        makeLiveBinding: () => live,
+        codexFlagEnabled: true,
+        makeCodexBinding: () => productionCodexTickBinding(h.ctx, {
+          now: () => NOW, flagEnabled: true, makeEngineDeps: async (store, cancel) => h.engineDeps(store, {}, cancel),
+        }),
+      });
+      assert.equal(result.ticks, 1);
+      assert.deepEqual(lines, ['auto: stay(unknown)', 'auto: codex tick error: database is locked']);
+    } finally {
+      if (writer.isTransaction) writer.exec('ROLLBACK');
       writer.close();
       h.close();
     }

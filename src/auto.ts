@@ -469,10 +469,16 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         if (isInstanceOf(error, AutoAdmissionRefused)) throw error;
         redactedLog(log, `auto: tick error: ${redactError(error, [])}`);
       }
-      if (codexTickEnabled && !stopRequested()) startCodexTick(cswapAlive);
-      // A single pass has no next pass to keep on time.
-      if (options.once) await codexInFlight;
-      if (options.once || stopping) break;
+      const startCodex = codexTickEnabled && !stopRequested();
+      if (options.once) {
+        // A single pass has no next pass to keep on time.
+        if (startCodex) {
+          startCodexTick(cswapAlive);
+          await codexInFlight;
+        }
+        break;
+      }
+      if (stopping) break;
       await new Promise<void>((resolve) => {
         wakeSleep = resolve;
         sleepTimer = (dependencies.setTimeout ?? globalThis.setTimeout)(() => {
@@ -480,6 +486,8 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
           wakeSleep = undefined;
           resolve();
         }, INTERVAL_MS) as ReturnType<typeof setTimeout>;
+        // The next pass is armed first: nothing the Codex tick does, its store open included, runs before it.
+        if (startCodex) startCodexTick(cswapAlive);
       });
     } while (!stopping);
     if (stopError !== undefined) throw stopError;
