@@ -1,13 +1,13 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { consumeClaudeSlot, consumeClaudeSlotOrStash } from '../src/cc-consume';
 import { InMemoryCredentialBackend } from '../src/cc-credentials';
-import { withClaudeSwitchLock, type HeldClaudeSwitchLock } from '../src/cc-locks';
+import { claudeLockPaths, withClaudeSwitchLock, type HeldClaudeSwitchLock } from '../src/cc-locks';
 import { claudePaths } from '../src/cc-paths';
 import { ProbeVerdictMemo, credentialLineage, refreshActiveLogin, resyncRotatedBackup } from '../src/cc-resync';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository } from '../src/cc-slots';
@@ -16,6 +16,7 @@ import { reconcileClaudeSwitch, resolveClaudeSwitchJournal } from '../src/journa
 import { MockKeychain } from '../src/keychain';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
+import { claudeCodeTakesOver } from '../test-support/claude-code-takeover';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { switchLockDir, takeOverSwitchLock } from '../test-support/switch-lock-takeover';
 
@@ -635,4 +636,79 @@ describe('Claude switch lock ownership (L1)', () => {
       store.close();
     }
   });
+});
+
+describe('Claude Code takes over an A1 lock while QLB holds it (SAN-370)', () => {
+  for (const lock of ['oauthRefreshLockDir', 'credentialsLockDir'] as const) {
+    it(`an active-login refresh whose ${lock} Claude Code takes over before the POST sends nothing, holds no spend and leaves Claude Code its lock`, async () => {
+      const home = mkdtempSync(join(tmpdir(), 'qlb-a1-refresh-'));
+      const env: NodeJS.ProcessEnv = { QLB_TEST_MODE: '1', HOME: home };
+      const backend = new InMemoryCredentialBackend();
+      const paths = claudePaths({ home, env });
+      const lockDir = claudeLockPaths({ configDir: paths.configHome, env })[lock];
+      const store = openStore(join(home, 'state.sqlite'));
+      const slots = new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(store.dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW });
+      const spent = credential('slot', NOW - 1);
+      await slots.createSlot({ accountId: 'account-a', credential: spent, email: 'a@example.test', orgUuid: 'org-a', source: 'cswap-import' });
+      await backend.set(paths.keychainService, 'fixture-user', spent);
+      let claudeMtime: bigint | undefined;
+      let switchLockHeld = false;
+      const beginSpend = slots.beginSpend.bind(slots);
+      slots.beginSpend = async (...args) => {
+        const started = await beginSpend(...args);
+        if (claudeMtime === undefined) {
+          switchLockHeld = existsSync(switchLockDir(home));
+          claudeMtime = claudeCodeTakesOver(lockDir);
+        }
+        return started;
+      };
+      let posts = 0;
+      try {
+        const result = await refreshActiveLogin({
+          slots, store, live: { backend, paths, account: 'fixture-user', home, env }, now: () => NOW, verdicts: new ProbeVerdictMemo(), env, by: 'qlb-cli',
+          readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
+          withConsumeLock: async (fn) => fn(),
+          withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home }),
+          stashTimestamp: () => 'fixture-stash',
+          postRefresh: async () => {
+            posts += 1;
+            return { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+          },
+        }, { accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a', creds: spent, degraded: false });
+
+        assert.deepEqual({ outcome: result.outcome, reason: result.outcome === 'refused' ? result.reason : undefined }, { outcome: 'refused', reason: 'claude-lock-lost' });
+        assert.equal(posts, 0, 'no refresh POST after the takeover');
+        assert.equal(switchLockHeld, true, 'QLB\'s switch lock was held throughout');
+        assert.equal((await slots.readSlot('account-a', { fresh: true })).credential, spent);
+        assert.equal(await backend.get(paths.keychainService, 'fixture-user'), spent);
+        assert.equal(statSync(lockDir, { bigint: true }).mtimeNs, claudeMtime, 'QLB neither refreshed nor removed Claude Code\'s lock');
+        assert.equal((await beginSpend('account-a', credentialLineage(spent)!, NOW)).kind, 'recorded', 'the unsent spend hold was released');
+      } finally {
+        store.close();
+      }
+    });
+
+    it(`a switch whose ${lock} Claude Code takes over before the live write leaves the live login, rolls back with claude-lock-lost and leaves Claude Code its lock`, async () => {
+      const subject = await switchFixture();
+      const lockDir = claudeLockPaths({ configDir: subject.paths.configHome, env: subject.deps.env })[lock];
+      let claudeMtime: bigint | undefined;
+      let switchLockHeld = false;
+      subject.deps.hooks = {
+        beforeStep7: () => {
+          switchLockHeld = existsSync(switchLockDir(subject.home));
+          claudeMtime = claudeCodeTakesOver(lockDir);
+        },
+      };
+
+      const result = await switchClaude(subject.deps, { to: 'account-b', trigger: 'manual' });
+
+      assert.deepEqual({ outcome: result.outcome, error: result.error, exitCode: result.exitCode }, { outcome: 'rolled-back', error: 'claude-lock-lost', exitCode: 1 });
+      assert.equal(switchLockHeld, true, 'QLB\'s switch lock was held throughout');
+      assert.equal(await subject.live(), subject.outgoing, 'no live write after the takeover');
+      assert.equal(subject.configAccount(), 'account-a');
+      assert.deepEqual({ active: subject.active, committed: subject.committed }, { active: 'account-a', committed: false });
+      assert.equal(existsSync(subject.journalPath), false, 'nothing landed, so the rollback closed its journal');
+      assert.equal(statSync(lockDir, { bigint: true }).mtimeNs, claudeMtime, 'QLB neither refreshed nor removed Claude Code\'s lock');
+    });
+  }
 });

@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -19,6 +19,7 @@ import {
   withProperLockfile,
 } from '../src/cc-locks';
 import { spliceOauthAccount } from '../src/cc-credentials';
+import { claudeCodeTakesOver } from '../test-support/claude-code-takeover';
 import { recordTimerWaits } from '../test-support/timer-waits';
 
 const PYTHON = 'python3';
@@ -528,42 +529,63 @@ describe('Claude Code proper-lockfile locks', () => {
     }
   });
 
-  it('touches a replacement lock by pathname, as upstream does, but leaves it in place on release', async () => {
+  it('never refreshes a lock Claude Code took over, even between its ownership check and its touch, and leaves it on release', async () => {
     const home = await tempHome();
     const lock = join(home, 'replacement.lock');
-    const fsPromises = require('node:fs/promises') as Record<string, (...args: any[]) => Promise<any>>;
-    const originalUtimes = fsPromises.utimes;
-    let replacementTouchCompletedAfterReset = false;
-    let observeReplacementTouches = false;
+    const fs = require('node:fs') as { statSync: (...args: any[]) => any };
+    const originalStatSync = fs.statSync;
+    let armed = false;
+    let claudeMtime: bigint | undefined;
     try {
-      fsPromises.utimes = async (...args: any[]) => {
-        const touchesReplacement = String(args[0]) === lock;
-        const startedAfterReset = touchesReplacement && observeReplacementTouches;
-        const result = await originalUtimes(...args);
-        if (startedAfterReset) replacementTouchCompletedAfterReset = true;
-        return result;
+      // Claude Code's takeover lands just after the holder's next look at the
+      // lock, so only the touch itself decides which directory it refreshes.
+      fs.statSync = (...args: any[]) => {
+        const seen = originalStatSync(...args);
+        if (armed && String(args[0]) === lock) {
+          armed = false;
+          claudeMtime = claudeCodeTakesOver(lock);
+        }
+        return seen;
       };
       await withProperLockfile(lock, { touchIntervalMs: 10 }, async () => {
-        const replacement = join(home, 'replacement.new');
-        await mkdir(replacement);
-        await rename(replacement, lock);
-        const old = new Date(Date.now() - 60_000);
-        await utimes(lock, old, old);
-        replacementTouchCompletedAfterReset = false;
-        const replacementMtime = (await stat(lock)).mtimeMs;
-        observeReplacementTouches = true;
-        // An earlier in-flight touch can complete after the reset; require either
-        // the replacement's observed mtime to advance or a touch started after it.
-        await waitFor(
-          async () => (await stat(lock)).mtimeMs > replacementMtime || replacementTouchCompletedAfterReset,
-          30_000,
-          'replacement lock pathname touch',
-        );
-        assert.ok((await stat(lock)).mtimeMs > replacementMtime, 'upstream toucher refreshes by pathname');
+        armed = true;
+        await sleep(100);
+        if (armed) {
+          armed = false;
+          claudeMtime = claudeCodeTakesOver(lock);
+        }
+        await sleep(60);
+        assert.equal(originalStatSync(lock, { bigint: true }).mtimeNs, claudeMtime, 'Claude Code\'s lock keeps its own mtime');
       });
-      assert.equal(existsSync(lock), true, 'release never removes a directory this holder did not create');
+      assert.equal(originalStatSync(lock, { bigint: true }).mtimeNs, claudeMtime, 'release leaves Claude Code\'s lock');
     } finally {
-      fsPromises.utimes = originalUtimes;
+      fs.statSync = originalStatSync;
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves Claude Code\'s replacement on release even when stat reports the old inode', async () => {
+    const home = await tempHome();
+    const lock = join(home, 'reused-inode.lock');
+    const fs = require('node:fs') as { statSync: (...args: any[]) => any };
+    const originalStatSync = fs.statSync;
+    let claudeMtime: bigint | undefined;
+    try {
+      await withProperLockfile(lock, { touchIntervalMs: 60_000 }, async () => {
+        const pinned = originalStatSync(lock, { bigint: true });
+        claudeMtime = claudeCodeTakesOver(lock);
+        // Model a filesystem that hands the replacement the removed directory's
+        // dev/ino pair; this must not rely on a filesystem allocator's behaviour.
+        fs.statSync = (...args: any[]) => {
+          const seen = originalStatSync(...args);
+          if (String(args[0]) !== lock) return seen;
+          const big = typeof seen.ino === 'bigint';
+          return { ...seen, dev: big ? pinned.dev : Number(pinned.dev), ino: big ? pinned.ino : Number(pinned.ino) };
+        };
+      });
+      assert.equal(originalStatSync(lock, { bigint: true }).mtimeNs, claudeMtime, 'release leaves Claude Code\'s lock');
+    } finally {
+      fs.statSync = originalStatSync;
       await rm(home, { recursive: true, force: true });
     }
   });
@@ -722,16 +744,19 @@ describe('Claude Code proper-lockfile locks', () => {
     const fs = require('node:fs') as { statSync: (...args: any[]) => any };
     const originalStatSync = fs.statSync;
     try {
-      // Model Linux immediately reusing the deleted directory's dev/ino pair;
-      // this must not rely on a filesystem allocator's behaviour.
-      fs.statSync = (...args: any[]) => {
-        const held = originalStatSync(...args);
-        return String(args[0]) === lock ? { ...held, dev: 1, ino: 1 } : held;
-      };
       await assert.rejects(
         withCodexAuthLock({ home }, async () => {
+          const pinned = originalStatSync(lock, { bigint: true });
           await rm(lock, { recursive: true });
           await mkdir(lock);
+          // Model Linux immediately reusing the deleted directory's dev/ino pair;
+          // this must not rely on a filesystem allocator's behaviour.
+          fs.statSync = (...args: any[]) => {
+            const seen = originalStatSync(...args);
+            if (String(args[0]) !== lock) return seen;
+            const big = typeof seen.ino === 'bigint';
+            return { ...seen, dev: big ? pinned.dev : Number(pinned.dev), ino: big ? pinned.ino : Number(pinned.ino) };
+          };
           return 'callback succeeded';
         }),
         (error: unknown) => error instanceof CodexAuthLockCompromised && error.retryable,
