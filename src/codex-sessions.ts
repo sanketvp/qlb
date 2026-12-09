@@ -5,6 +5,7 @@ import { type CodexIdentity } from './codex-auth';
 import type { L13SessionBinding } from './codex-l13';
 import { installedCodexVersion } from './codex-session-refusal';
 import { readCodexSwitchJournal } from './codex-switch-journal';
+import type { LinuxPortSite } from './linux-stage';
 import {
   isProcIdentity, PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsRunner, type PsRunnerOptions,
 } from './process-sighting';
@@ -258,7 +259,10 @@ export function readCodexSwitchHistory(
   }
 }
 
-export type CodexSessionsOptions = PsRunnerOptions;
+export interface CodexSessionsOptions extends PsRunnerOptions {
+  /** The host whose Linux port stage the readers check; this process's by default. */
+  site?: LinuxPortSite;
+}
 
 function parseProcessLine(line: string): CodexProcess | null {
   const match = /^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/.exec(line);
@@ -290,6 +294,14 @@ export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness 
   if (sighting.state !== 'running') return isProcIdentity(lstart) ? 'unknown' : sighting.state;
   if (sighting.lstart === lstart) return 'alive';
   return isProcIdentity(sighting.lstart) || isProcIdentity(lstart) ? 'unknown' : 'exited';
+}
+
+/** Whether the process `recorded` names, by pid and start, still runs. */
+export async function recordedLiveness(
+  recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
+  options: CodexSessionsOptions = {},
+): Promise<Liveness> {
+  return livenessOf(await sightProcess(recorded.pid, options), recorded.lstart);
 }
 
 function notPublished(row: CodexSwitchLogRow): boolean {
@@ -674,7 +686,7 @@ async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | n
 
 export async function inspectCodexProcess(
   pid: number,
-  options: { runPs?: PsRunner; runLsof?: PsRunner } = {},
+  options: CodexSessionsOptions & { runLsof?: PsRunner } = {},
 ): Promise<CodexProcessFacts> {
   const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFileOf(options.runLsof ?? runPsDefault, pid)]);
   return { exe, args };

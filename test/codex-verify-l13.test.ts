@@ -18,7 +18,7 @@ import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { applyL13Step, readL13Launch, readL13StatusFacts, recordL13Launch } from '../src/codex-l13-store';
 import * as codexSessions from '../src/codex-sessions';
 import {
-  codexHomeIdentity, installedCodexBinary, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
+  codexHomeIdentity, installedCodexBinary, recordedLiveness, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
 } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { withCodexSwitchLocks } from '../src/codex-switch';
@@ -482,6 +482,7 @@ function rig(at = T): Rig {
       journalDir,
       listProcesses: async () => panes,
       sightProcess: (pid) => sightProcess(pid, { source: 'ps', runPs, probePid }),
+      liveness: (recorded) => recordedLiveness(recorded, { source: 'ps', runPs, probePid }),
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
@@ -1338,7 +1339,9 @@ async function withLaunchRig(body: (r: Rig, fake: FakeCodex, deps: Partial<Verif
     r.panes.length = 0;
     r.setLaunch(null);
     const fake = fakeCodex(r.root);
-    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), sightProcess: sightPs });
+    await body(r, fake, {
+      codexBinary: installedCodexBinary(fake.pathDir), sightProcess: sightPs, liveness: (recorded) => recordedLiveness(recorded, { source: 'ps' }),
+    });
   }, at);
 }
 
