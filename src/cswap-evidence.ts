@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 import { listCswapProcesses } from './cswap-processes';
+import { qlbHomeDir } from './home';
 import { errorText, overallTraceState, readOrRecord, traceSurface, type TraceFinding, type TraceSink, type TraceState } from './trace-state';
 
 export type CswapSurface =
@@ -54,7 +54,7 @@ export function probeCswapEvidence(deps: Partial<CswapEvidenceDeps> = {}): Cswap
   return new Probe({
     platform,
     root: deps.root ?? '/',
-    home: deps.home ?? homedir(),
+    home: deps.home ?? qlbHomeDir(),
     env: deps.env ?? process.env,
     run: deps.run ?? runCommand,
     runPs: deps.runPs,
