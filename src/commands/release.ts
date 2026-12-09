@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { applyBackupPrune, formatBytes, planBackupPrune, totalBytes } from '../backups';
 import { CodesignIncompleteError } from '../helper-signing';
 import { redactError } from '../redact';
-import { AUTO_AGENT_SERVICE, autoAgentPlistPath } from '../auto-agent-control';
+import { AUTO_AGENT_SERVICE, AUTO_AGENT_UNIT, autoAgentPlistPath } from '../auto-agent-control';
 import { isLifecycleState } from '../checks/lifecycle-phase';
 import { PHASE_RULES } from '../lifecycle';
 import { lifecyclePhase, type LifecyclePhaseResult } from '../lifecycle-read';
@@ -54,6 +54,20 @@ function installAdvice(phase: LifecyclePhaseResult, sha: string): string[] {
     ];
   }
   return [`phase=${phase.phase} admits no qlb-auto tick, so ${RUNBOOK} skips the agent steps; check the install:`, ...installCheck(sha)];
+}
+
+/** "Install a build later" in docs/LINUX-PORT-RUNBOOK.md: stop the unit and wait for it, never a forced restart (SAN-364). */
+function linuxInstallAdvice(): string[] {
+  const unit = AUTO_AGENT_UNIT.replace(/\.service$/, '');
+  return [
+    `If qlb auto install-agent installed ${AUTO_AGENT_UNIT}, the running agent keeps the build it started with; stop and restart it as "Install a build later" in docs/LINUX-PORT-RUNBOOK.md describes:`,
+    `  systemctl --user stop ${unit}`,
+    `  systemctl --user show -p MainPID --value ${unit}    # repeat until it prints 0`,
+    '  node dist/cli.js release install    # just ran; next time stop the agent first',
+    `  systemctl --user start ${unit}`,
+    '  qlb auto ready    # must name a new pid',
+    '  qlb doctor    # check auto:agent PASS; stale-build FAIL: the old build still runs, so stop it again',
+  ];
 }
 
 export interface ReleaseCommandDeps {
@@ -133,7 +147,8 @@ export async function runReleaseCommand(
       dbPath,
     });
     ctx.stdout(`installed ${sha} at ${result.releaseDir}`);
-    for (const line of installAdvice(lifecyclePhase(dbPath), sha)) ctx.stdout(line);
+    const advice = (deps.platform ?? process.platform) === 'linux' ? linuxInstallAdvice() : installAdvice(lifecyclePhase(dbPath), sha);
+    for (const line of advice) ctx.stdout(line);
   } catch (err) {
     if (err instanceof ReleaseIntegrityError || err instanceof CodesignIncompleteError) {
       ctx.stderr(`qlb release: ${err.message}`);
