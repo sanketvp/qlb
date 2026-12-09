@@ -4,9 +4,12 @@ import { AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, type AgentPaths } from './agent-pa
 import { AUTO_EXIT_TIMEOUT_S } from './auto';
 import { AUTO_AGENT_UNIT, type LaunchctlExec, type ServiceProbe } from './auto-agent-control';
 
-const SYSTEMCTL = '/usr/bin/systemctl';
-const SHOW_TIMEOUT_MS = 5_000;
-const UNIT_SEARCH_PATH = '/usr/local/bin:/usr/bin:/bin';
+export const SYSTEMCTL = '/usr/bin/systemctl';
+/** What the unit's `ExecStart` runs first, to drop the user manager's environment. */
+export const UNIT_ENV = '/usr/bin/env';
+export const SHOW_TIMEOUT_MS = 5_000;
+/** The `PATH` the agent runs with. */
+export const UNIT_SEARCH_PATH = '/usr/local/bin:/usr/bin:/bin';
 /** A value systemd and env(1) pass through as one word: no space, `%`, `$`, `=`, quote, backslash or `;`. */
 const PLAIN_PATH = /^\/[\w./@+:-]*$/;
 const PROPERTIES = ['LoadState', 'ActiveState', 'SubState', 'MainPID', 'ExecMainStatus'] as const;
@@ -50,7 +53,7 @@ export function renderAutoSystemdUnit({ nodePath, cliPath, home, carried, paths 
     }),
   ];
   const expected = AGENT_PATH_FIELDS.flatMap((field) => [AGENT_PATH_FLAGS[field], plain(paths[field])]);
-  const execStart = ['/usr/bin/env', '-i', ...environment, plain(nodePath), plain(cliPath), 'auto', ...expected].join(' ');
+  const execStart = [UNIT_ENV, '-i', ...environment, plain(nodePath), plain(cliPath), 'auto', ...expected].join(' ');
   const logPath = join(home, '.qlb', 'auto.log');
   return `[Unit]
 Description=QLB automatic account switching (qlb auto)
@@ -72,6 +75,19 @@ StandardError=append:${logPath}
 [Install]
 WantedBy=default.target
 `;
+}
+
+export interface UnitExecStart { nodePath: string; cliPath: string; args: string[] }
+
+/** The node, script and arguments of a unit `renderAutoSystemdUnit` wrote; null unless it has exactly one `env -i` `ExecStart`. */
+export function parseUnitExecStart(unit: string): UnitExecStart | null {
+  const lines = unit.split('\n').filter((line) => line.startsWith('ExecStart='));
+  if (lines.length !== 1) return null;
+  const words = lines[0]!.slice('ExecStart='.length).split(' ');
+  if (words[0] !== UNIT_ENV || words[1] !== '-i') return null;
+  const program = words.findIndex((word, index) => index > 1 && !word.includes('='));
+  if (program === -1 || program + 1 >= words.length) return null;
+  return { nodePath: words[program]!, cliPath: words[program + 1]!, args: words.slice(program + 2) };
 }
 
 export function systemctl(exec: LaunchctlExec, args: string[], timeout: number): string | void {

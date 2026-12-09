@@ -52,7 +52,7 @@ const PACKAGE_JSON_MAX_BYTES = 1024 * 1024;
 const MAX_FIELD_CHARS = 4_096;
 const MAX_COMMAND_CHARS = 64 * 1024;
 const LSOF_PATHS = ['/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof'];
-const CAT_PATHS = ['/bin/cat', '/usr/bin/cat'];
+export const CAT_PATHS = ['/bin/cat', '/usr/bin/cat'];
 /** Strict, and keeps a leading byte-order mark, so every decoded field is exactly the bytes the kernel holds. */
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 /** What `commandWords` splits or unquotes on (`\s` and quotes), plus control characters. */
