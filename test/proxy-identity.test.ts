@@ -60,14 +60,15 @@ describe('the identity proxy.json records (SAN-388, G7)', () => {
   });
 
   it('on Linux refuses when /proc cannot prove this process, without falling back to ps', async () => {
-    const unproven = [
-      { ...provenReader({ [process.pid]: { state: 'R', ticks: OWN_TICKS } }), nspid: `${process.pid + 7}\t${process.pid}` },
-      { ...provenReader({ [process.pid]: { state: 'R', ticks: OWN_TICKS } }), timeNs: undefined },
-      provenReader({}),
-    ];
-    for (const spec of unproven) {
+    const own = provenReader({ [process.pid]: { state: 'R', ticks: OWN_TICKS } });
+    const unproven = {
+      'two NSpid fields': { ...own, nspid: `${process.pid + 7}\t${process.pid}` },
+      'no time namespace': { ...own, timeNs: undefined },
+      'no stat': provenReader({}),
+    };
+    for (const [label, spec] of Object.entries(unproven)) {
       const read = await watchingPs(() => proxyOwnerIdentity({ site: linux('m2'), source: 'proc', procRoot: root(spec) }));
-      assert.deepEqual(read, { value: { refused: '/proc did not prove it' }, psRan: false }, JSON.stringify(spec));
+      assert.deepEqual(read, { value: { refused: '/proc did not prove it' }, psRan: false }, label);
     }
   });
 

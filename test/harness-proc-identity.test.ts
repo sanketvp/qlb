@@ -40,7 +40,7 @@ OTHER_BOOT = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 PID_NS, TIME_NS, OTHER_NS = "4026531836", "4026531834", "4026532001"
 def ident(ticks, boot=BOOT, pid_ns=PID_NS, time_ns=TIME_NS):
     return "proc:%s:%s:%s:%d" % (boot, pid_ns, time_ns, ticks)
-def fake_root(processes, boot=BOOT, pid_ns=PID_NS, time_ns=TIME_NS, nspid=None):
+def fake_root(processes, boot=BOOT, pid_ns=PID_NS, time_ns=TIME_NS, nspid=None, comm="sleep"):
     root = tempfile.mkdtemp(prefix="qlb-fake-proc-")
     os.makedirs(os.path.join(root, "sys", "kernel", "random"))
     with open(os.path.join(root, "sys", "kernel", "random", "boot_id"), "w") as f: f.write(boot + "\\n")
@@ -53,7 +53,7 @@ def fake_root(processes, boot=BOOT, pid_ns=PID_NS, time_ns=TIME_NS, nspid=None):
         os.makedirs(os.path.join(root, str(pid)))
         middle = " ".join(str(i) for i in range(4, 22))
         with open(os.path.join(root, str(pid), "stat"), "w") as f:
-            f.write("%d (sleep) %s %s %d 1000 200\\n" % (pid, state, middle, ticks))
+            f.write("%d (%s) %s %s %d 1000 200\\n" % (pid, comm, state, middle, ticks))
     return root
 def on_linux(script, root):
     """The script's Linux path, reading the fake /proc at root."""
@@ -179,10 +179,10 @@ print(json.dumps({"results": results, "alive": alive, "kept": os.path.exists(inf
     assert.deepEqual(out, { results: [false, false, false, false], alive: true, kept: true });
   });
 
-  it('records its own lease identity from /proc, and refuses to run when /proc cannot prove it', () => {
+  it('records its own lease identity from /proc, past a command name holding ")", and refuses when /proc cannot prove it', () => {
     const out = python(`
 w = load("qlbwrap", "claude")
-on_linux(w, fake_root({os.getpid(): ("R", 77)}))
+on_linux(w, fake_root({os.getpid(): ("R", 77)}, comm="qlb) Z 1 2 (x"))
 proven = w.process_identity(os.getpid())
 on_linux(w, fake_root({os.getpid(): ("R", 77)}, nspid="1 %d" % os.getpid()))
 unproven = w.process_identity(os.getpid())

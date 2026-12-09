@@ -22,8 +22,8 @@ import {
 import { resolveFromSnapshots, snapshotsFromStore } from './resolve';
 import { config } from './config';
 import { atomicWriteText } from './fsutil';
-import type { LinuxPortSite } from './linux-stage';
-import { PS_DEADLINE_MS, type IdentitySource } from './process-sighting';
+import { linuxPortRefusal, linuxPortSite, type LinuxPortSite } from './linux-stage';
+import { identitySource, PS_DEADLINE_MS, readOwnStartTime, UNVERIFIABLE_IDENTITY, type IdentitySource } from './process-sighting';
 import { codexHeaderAccountId } from './codex-slots';
 import { claudeCodeIdentityHeaders, ensureClaudeCodeSystemPrefix } from './claude-code-identity';
 import {
@@ -85,11 +85,21 @@ export function processLstart(pid: number): string {
 /** The `lstart` that `proxy.json` records for this process, or why the proxy can't publish one. */
 export type ProxyOwnerIdentity = { lstart: string } | { refused: string };
 
+/**
+ * macOS records `ps -o lstart=` as printed. Linux records the `proc:` identity, only from port stage `m2`: the harness
+ * that reads `proxy.json` trusts no other record there, so a refusal leaves no proxy for it to attach to.
+ */
 export async function proxyOwnerIdentity(
-  _options: { site?: LinuxPortSite; source?: IdentitySource; procRoot?: string } = {},
+  { site = linuxPortSite(), source = identitySource(), procRoot }: { site?: LinuxPortSite; source?: IdentitySource; procRoot?: string } = {},
 ): Promise<ProxyOwnerIdentity> {
-  const lstart = processLstart(process.pid);
-  return lstart === '' ? { refused: 'ps did not show it' } : { lstart };
+  if (source === 'ps') {
+    const lstart = processLstart(process.pid);
+    return lstart === '' ? { refused: 'ps did not show it' } : { lstart };
+  }
+  const refused = linuxPortRefusal(site, 'm2');
+  if (refused !== null) return { refused };
+  const identity = await readOwnStartTime({ source, procRoot });
+  return identity === UNVERIFIABLE_IDENTITY ? { refused: '/proc did not prove it' } : { lstart: identity };
 }
 
 export type GetCredentialForAccount = (accountId: string) => Promise<string>;

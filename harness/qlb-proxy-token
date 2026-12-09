@@ -2,11 +2,13 @@
 """Print the current QLB loopback proxy token (stdout only the token).
 
 Reads $QLB_HOME/proxy.json (default ~/.qlb/proxy.json). Exits 1 if the file is
-missing or the recorded {pid,lstart} identity is not live. Appends one ISO
-timestamp line to $QLB_HOME/helper-invocations.log (never the token).
+missing or the recorded {pid,lstart} identity is not proven live (on Linux, by
+/proc). Appends one ISO timestamp line to $QLB_HOME/helper-invocations.log (never
+the token).
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -34,7 +36,22 @@ def process_lstart(pid: int) -> str:
         return ""
 
 
+def proc_reader():
+    """Linux reads identity from /proc with the sibling qlb_proc_identity.py; elsewhere None, and ps is read."""
+    test_ps = os.environ.get("QLB_TEST_MODE") == "1" and os.environ.get("QLB_TEST_PROCESS_IDENTITY") == "ps"
+    if test_ps or not sys.platform.startswith("linux"):
+        return None
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qlb_proc_identity.py")
+    spec = importlib.util.spec_from_file_location("qlb_proc_identity", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def identity_live(pid: int, stored: str) -> bool:
+    proc = proc_reader()
+    if proc is not None:
+        return proc.decide(stored, proc.read_facts(pid)) == "alive"
     try:
         os.kill(pid, 0)
     except OSError:

@@ -9,6 +9,7 @@ Do not PATH-install this file until live-change approvals land.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -88,13 +89,42 @@ def process_lstart(pid: int) -> Optional[str]:
     return ps_field(pid, "lstart")
 
 
+_proc_module: Any = None
+
+
+def proc_reader() -> Any:
+    """Linux reads identity from /proc with the sibling qlb_proc_identity.py; elsewhere None, and ps is read."""
+    global _proc_module
+    test_ps = os.environ.get("QLB_TEST_MODE") == "1" and os.environ.get("QLB_TEST_PROCESS_IDENTITY") == "ps"
+    if test_ps or not sys.platform.startswith("linux"):
+        return None
+    if _proc_module is None:
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qlb_proc_identity.py")
+        spec = importlib.util.spec_from_file_location("qlb_proc_identity", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _proc_module = module
+    return _proc_module
+
+
+def process_identity(pid: int) -> Optional[str]:
+    """The start record a lease or proxy.json keeps for pid: ps lstart, or on Linux the /proc record."""
+    proc = proc_reader()
+    return process_lstart(pid) if proc is None else proc.identity_of(pid)
+
+
 def process_command(pid: int) -> Optional[str]:
     return ps_field(pid, "command")
 
 
 def identity_state(pid: int, stored: str) -> str:
-    """'live' (same process), 'dead' (gone or pid reused), or 'unknown' (ps could not
-    answer). Callers treat 'unknown' as possibly alive: never reap, signal, or forget it."""
+    """'live' (same process), 'dead' (gone or pid reused), or 'unknown' (ps, or on Linux
+    /proc, could not prove either). Callers treat 'unknown' as possibly alive: never reap,
+    signal, or forget it."""
+    proc = proc_reader()
+    if proc is not None:
+        verdict = proc.decide(stored, proc.read_facts(pid))
+        return "live" if verdict == "alive" else verdict
     try:
         os.kill(int(pid), 0)
     except (OSError, ValueError):
@@ -240,6 +270,19 @@ def reap_leases(home: str) -> bool:
                 os.unlink(path)
             except OSError:
                 pass
+            continue
+        proc = proc_reader()
+        if proc is not None:
+            facts = proc.read_facts(pid)
+            if proc.decide(stored if isinstance(stored, str) else "", facts) != "dead":
+                continue  # alive or unknown: keep the lease, it may be live
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            if facts.signal != "absent":
+                reused = True
+                print("PID_REUSE_REAP=1", flush=True)
             continue
         try:
             os.kill(pid, 0)
@@ -504,13 +547,14 @@ def intercepted(argv: list[str]) -> int:
     wrapper_pid = os.getpid()
     wrapper_lstart = None
     for _ in range(3):
-        wrapper_lstart = process_lstart(wrapper_pid)
+        wrapper_lstart = process_identity(wrapper_pid)
         if wrapper_lstart:
             break
         time.sleep(0.2)
     if not wrapper_lstart:
         # An empty start time would make this lease look dead and get reaped.
-        sys.stderr.write("qlb wrapper: cannot read this process's start time (ps unavailable)\n")
+        source = "ps unavailable" if proc_reader() is None else "/proc did not prove it"
+        sys.stderr.write(f"qlb wrapper: cannot read this process's start time ({source})\n")
         return 1
     script = os.path.abspath(sys.argv[0])
     mutex = os.path.join(os.path.dirname(script), "qlb-proxy-mutex")
