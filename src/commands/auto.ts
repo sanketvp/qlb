@@ -23,6 +23,7 @@ import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
 import { resolveConfig } from '../config';
 import { abortDrill, assertAdmittedInConnection, cutoverWindow, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
+import { linuxPortSite } from '../linux-stage';
 import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openReadOnlyStore, openStore, type Store } from '../store';
@@ -725,7 +726,7 @@ export async function runAutoCommand(
     const { expected, ...runOptions } = options;
     const result = await deps.runAuto({ ...runOptions, ...(inject === null ? {} : { inject }) }, {
       env: ctx.env, home: ctx.home, config: ctx.config, log: ctx.stderr,
-      stopWhen: lease?.lost, stopIf: lease?.isLost,
+      stopWhen: lease?.lost, stopIf: lease?.isLost, linuxSite: linuxPortSite(),
       ...(expected === undefined ? {} : { agentPaths: expected }),
     });
     ctx.stdout(receipt(result, options.json));
