@@ -37,7 +37,7 @@ allowed_axioms() {
 
 # Reports every proof escape in the Lean files under the given paths.
 scan_escapes() {
-  ! grep -R -n --include='*.lean' --exclude-dir=.lake "s""orry" "$@"
+  node "$root/scripts/lean-escapes.cjs" "$@"
 }
 
 # Prints its arguments as a comma-separated list of Lean name literals.
@@ -48,7 +48,41 @@ lean_names() {
 # Lists the axioms behind every declaration in the lean_lib roots of the built
 # Lean project in $1, and fails if any is outside the space-separated list $2.
 check_axioms() {
-  return 0
+  local dir="$1" allowed="$2" gate roots
+  read -ra roots <<<"$(sed -n 's/^[[:space:]]*roots := #\[\(.*\)\][[:space:]]*$/\1/p' "$dir/lakefile.lean" | tr -d '`,')"
+  if [ "${#roots[@]}" -eq 0 ]; then
+    echo "No lean_lib roots in $dir/lakefile.lean" >&2
+    return 1
+  fi
+  gate="$work/axioms-gate.lean"
+  {
+    echo "import Lean.Util.CollectAxioms"
+    echo "import Lean.Elab.Command"
+    printf 'import %s\n' "${roots[@]}"
+    printf 'def QlbAxiomsGate.roots : List Lean.Name := [%s]\n' "$(lean_names "${roots[@]}")"
+    # shellcheck disable=SC2086 # $allowed is a space-separated list
+    printf 'def QlbAxiomsGate.allowed : List Lean.Name := [%s]\n' "$(lean_names $allowed)"
+    cat <<'LEAN'
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let mut theorems := 0
+  let mut used : NameSet := {}
+  for root in QlbAxiomsGate.roots do
+    let some idx := env.header.moduleNames.findIdx? (· == root)
+      | throwError "axioms gate: module {root} is not imported"
+    for name in env.header.moduleData[idx]!.constNames do
+      if (env.find? name) matches some (.thmInfo _) then theorems := theorems + 1
+      for ax in ← liftCoreM (collectAxioms name) do
+        used := used.insert ax
+        unless QlbAxiomsGate.allowed.contains ax do
+          logError m!"axioms gate: {name} depends on axiom {ax}"
+  if theorems == 0 then throwError "axioms gate: no theorems in {QlbAxiomsGate.roots}"
+  let names := (used.toList.map toString).toArray.qsort (· < ·)
+  logInfo m!"axioms gate: {theorems} theorems; axioms used: {names.toList}"
+LEAN
+  } > "$gate"
+  (cd "$dir" && lake env lean "$gate")
 }
 
 self_test() {
