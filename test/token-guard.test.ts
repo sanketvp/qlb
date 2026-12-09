@@ -28,10 +28,10 @@ const CODE_INJECTING_FORMS = [
   '--loader /tmp/loader.mjs', '--loader=/tmp/loader.mjs',
   '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
   '--env-file /tmp/env', '--env-file=/tmp/env', '--env-file-if-exists /tmp/env', '--env-file-if-exists=/tmp/env',
+  '--experimental-config-file /tmp/cfg.json', '--experimental-config-file=/tmp/cfg.json', '--experimental-default-config-file',
   '-i', '--interactive', '-',
 ];
 
-/** A parent as each production reader returns it: `psParent` on macOS, `linuxParent` (the `/proc` reader) on Linux. */
 function readerShapes(): Array<(command: string) => PiRpcParent> {
   const node = realpathSync(process.execPath);
   return [
@@ -218,8 +218,8 @@ describe('S30 token-call guard', () => {
     assert.equal(readFileSync(bin, 'utf8').split('\n')[0], '#!/usr/bin/env node', 'the pi bin runs under a plain node');
     const rpcClient = readFileSync(join(root, 'dist', 'modes', 'rpc', 'rpc-client.js'), 'utf8');
     assert.match(rpcClient, /spawn\("node", \[cliPath, \.\.\.args\]/, 'the RPC client starts node with the script first');
-    // Pi names flags -p, -e and -r, which this guard refuses after the script; every launch path assigns
-    // process.title before main(), so an extension's gate call sees the title, never these flags.
+    // Pi's own -p, -e and -r flags are refused after the script; Pi's setup assigns process.title before main(),
+    // so a gate call from an extension sees the title, not these flags.
     assert.match(readFileSync(join(root, 'dist', 'cli', 'setup.js'), 'utf8'), /process\.title = APP_NAME;/);
     assert.match(readFileSync(join(root, 'dist', 'bundle', 'cli-runtime.js'), 'utf8'), /process\.title=APP_NAME/);
 
@@ -281,8 +281,7 @@ describe('S30 token-call guard', () => {
 });
 
 describe('S30 token-call guard on a live interactive parent', { skip: process.platform === 'win32' && 'reads ps or /proc' }, () => {
-  /** What the Node parent really runs: it starts a probe child that asks the production guard about this parent. */
-  const HOST = [
+  const PARENT_THAT_SPAWNS_PROBE = [
     "const { spawn } = require('node:child_process');",
     'const probe = JSON.parse(process.env.PROBE);',
     "const child = spawn(process.execPath, probe.args, { env: probe.env, stdio: ['ignore', 'pipe', 'inherit'] });",
@@ -290,7 +289,7 @@ describe('S30 token-call guard on a live interactive parent', { skip: process.pl
     "child.on('close', (code) => process.exit(code === null ? 1 : code));",
     '',
   ].join('\n');
-  const DECOY = `process.stdout.write('decoy;');\n${HOST}`;
+  const DECOY = `process.stdout.write('decoy;');\n${PARENT_THAT_SPAWNS_PROBE}`;
 
   async function verdict(root: string, home: string, args: string[], stdin?: string): Promise<string> {
     const probe = {
@@ -314,7 +313,7 @@ describe('S30 token-call guard on a live interactive parent', { skip: process.pl
 
   it('lets Node running the Pi dist script through, and refuses a parent whose Node runs something else', async () => {
     const { root, script } = fakePiScript();
-    writeFileSync(script, HOST);
+    writeFileSync(script, PARENT_THAT_SPAWNS_PROBE);
     const dir = mkdtempSync(join(tmpdir(), 'qlb-token-guard-live-'));
     const home = mkdtempSync(join(tmpdir(), 'qlb-token-guard-home-'));
     const decoy = join(dir, 'decoy.js');
@@ -323,6 +322,8 @@ describe('S30 token-call guard on a live interactive parent', { skip: process.pl
     writeFileSync(decoy, DECOY);
     writeFileSync(preload, "process.stdout.write('decoy;');\n");
     writeFileSync(envFile, `NODE_OPTIONS=--require ${preload}\n`);
+    const configFile = join(dir, 'node.config.json');
+    writeFileSync(configFile, JSON.stringify({ nodeOptions: { require: [preload] } }));
     try {
       assert.equal(await verdict(root, home, [script]), 'allowed', 'the script alone');
       assert.equal(await verdict(root, home, ['--', script]), 'allowed', '-- before the script');
@@ -330,6 +331,7 @@ describe('S30 token-call guard on a live interactive parent', { skip: process.pl
       assert.equal(await verdict(root, home, ['--max-old-space-size=64', script]), 'refused', 'an option before the script');
       assert.equal(await verdict(root, home, [script, '--env-file', envFile]), 'decoy;refused', '--env-file after the script');
       assert.equal(await verdict(root, home, [script, `--env-file-if-exists=${envFile}`]), 'decoy;refused', '--env-file-if-exists after the script');
+      assert.equal(await verdict(root, home, [script, `--experimental-config-file=${configFile}`]), 'decoy;refused', '--experimental-config-file after the script');
       assert.equal(await verdict(root, home, ['-', script], DECOY), 'decoy;refused', 'a program read from stdin');
     } finally {
       rmSync(dir, { recursive: true, force: true });

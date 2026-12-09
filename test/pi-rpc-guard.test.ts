@@ -39,6 +39,7 @@ const CODE_INJECTING_FORMS = [
   '--loader /tmp/loader.mjs', '--loader=/tmp/loader.mjs',
   '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
   '--env-file /tmp/env', '--env-file=/tmp/env', '--env-file-if-exists /tmp/env', '--env-file-if-exists=/tmp/env',
+  '--experimental-config-file /tmp/cfg.json', '--experimental-config-file=/tmp/cfg.json', '--experimental-default-config-file',
   '-i', '--interactive', '-',
 ];
 const ENTRY_HIDING_OPTIONS = ['--diagnostic-dir', '--report-dir', '--redirect-warnings', '--watch-path'];
