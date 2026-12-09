@@ -65,6 +65,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Self-test the Lean escape gates
+        run: bash scripts/check-lean-model.sh --self-test
       - name: Check the Lean models
         run: bash scripts/check-lean-model.sh
 

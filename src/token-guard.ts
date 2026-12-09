@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 
 import { locatePi } from './pi-integration';
-import { piRpcCallAllowed } from './pi-rpc-guard';
+import type { LinuxPortSite } from './linux-stage';
+import { isNodeExecutable, piRpcCallAllowed, readPiRpcParent } from './pi-rpc-guard';
 import { PS_DEADLINE_MS } from './process-sighting';
 
 /**
@@ -69,18 +70,14 @@ function psField(pid: number, field: 'comm' | 'ucomm' | 'command', ps: PsBinary)
   return output.trim() || null;
 }
 
-function commandFromProcCmdline(raw: Buffer): string | null {
-  const parts = raw.toString('utf8').split('\0').filter((part) => part.length > 0);
-  return parts.length > 0 ? parts.join(' ') : null;
-}
-
-/** Linux `prctl` renames comm, so the executable is read from `/proc/pid/exe`. */
-function linuxParent(pid: number): ParentProcess | null {
-  const comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
-  const command = commandFromProcCmdline(readFileSync(`/proc/${pid}/cmdline`));
-  const ucomm = basename(realpathSync(`/proc/${pid}/exe`));
-  if (!comm || !command || !ucomm) return null;
-  return { comm, command, ucomm };
+/**
+ * The Linux parent, read by the Pi RPC guard's `/proc` reader: nothing before port stage `m2` or from a procfs that
+ * numbers pids differently, `cmdline` under its deadline and only when its argv joins losslessly. Kept only when
+ * `/proc/<pid>/exe`, which `prctl` and argv0 cannot rename, is a Node binary.
+ */
+export function linuxParent(pid: number, at: { site?: LinuxPortSite; procRoot?: string } = {}): ParentProcess | null {
+  const parent = readPiRpcParent(pid, undefined, at);
+  return parent?.textExecutable !== undefined && isNodeExecutable(parent.textExecutable) ? parent : null;
 }
 
 /** The parent as `ps` shows it. macOS keeps the exec name in `ucomm` after `uv_set_process_title` overwrites argv. */

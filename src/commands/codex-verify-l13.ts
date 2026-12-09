@@ -18,9 +18,9 @@ import {
 } from '../codex-l13-store';
 import { codexSessionEvidence, installedCodexVersion, type CodexSessionEvidence } from '../codex-session-refusal';
 import {
-  codexHomeIdentity, codexPaneEnv, holderSets, inspectCodexProcess, installedCodexBinary, launchedHome, launchLiveness, list, livenessOf,
-  readCodexSessionBinding, readCodexSwitchHistory, renewers, sightProcess, startTime, trustedCodexBinary, type CodexPaneLaunch, type CodexProcess,
-  type CodexProcessFacts, type CodexSessionExpectation, type LaunchSighting, type ProcessSighting,
+  codexHomeIdentity, codexPaneEnv, holderSets, inspectCodexProcess, installedCodexBinary, launchedHome, launchLiveness, list,
+  readCodexSessionBinding, readCodexSwitchHistory, recordedLiveness, renewers, sightProcess, startTime, trustedCodexBinary, type CodexPaneLaunch, type CodexProcess,
+  type CodexProcessFacts, type CodexSessionExpectation, type LaunchSighting, type Liveness, type ProcessSighting,
 } from '../codex-sessions';
 import { codexSwitchBinding } from '../codex-switch-binding';
 import { parseVerifyL13Args } from '../codex-verify-l13-args';
@@ -43,8 +43,8 @@ export interface VerifyL13Deps {
   newAttemptId: () => string;
   journalDir: string;
   listProcesses: () => Promise<CodexProcess[]>;
-  /** One `ps` sighting of a pid: its state and start time. */
   sightProcess: (pid: number) => Promise<ProcessSighting>;
+  liveness: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<Liveness>;
   inspectProcess: (pid: number) => Promise<CodexProcessFacts>;
   codexBinary: string | null;
   withLock: <T>(dbPath: string, fn: (assertHeld: () => void) => Promise<T>) => Promise<T>;
@@ -199,15 +199,15 @@ function readLaunchAt(dbPath: string): CodexPaneLaunch | null {
   }
 }
 
-/** Pane 1 and the `qlb` that launched it, as `ps` shows each pid now; null unless a launch row is open. */
+/** Pane 1 and the `qlb` that launched it, each read now against its launch-row start; null unless a launch row is open. */
 async function sightLaunch(launch: CodexPaneLaunch | null, deps: VerifyL13Deps): Promise<LaunchSighting | null> {
   if (launch === null || launch.endedAt !== null) return null;
-  const pane = livenessOf(await deps.sightProcess(launch.pid), launch.lstart);
-  const supervisor = livenessOf(await deps.sightProcess(launch.parentPid), launch.parentLstart);
+  const pane = await deps.liveness(launch);
+  const supervisor = await deps.liveness({ pid: launch.parentPid, lstart: launch.parentLstart });
   return { pane, supervisor };
 }
 
-/** The retryable refusal for a launch `ps` could not read, which therefore neither binds nor closes; null when it can tell. */
+/** The retryable refusal for a launch whose processes could not be read, which therefore neither binds nor closes; null when it can tell. */
 function unreadLaunch(seen: LaunchSighting | null): string | null {
   if (seen === null || launchLiveness(seen) !== 'unknown') return null;
   return seen.supervisor === 'unknown' ? 'supervisor-unreadable' : 'pane-unreadable';
@@ -661,6 +661,7 @@ export function productionVerifyL13Deps(ctx: CommandContext): VerifyL13Deps {
     journalDir: binding.journalDir,
     listProcesses: () => list(),
     sightProcess: (pid) => sightProcess(pid),
+    liveness: (recorded) => recordedLiveness(recorded),
     inspectProcess: (pid) => inspectCodexProcess(pid),
     codexBinary: installedCodexBinary(ctx.env.PATH),
     withLock: binding.withLocks,

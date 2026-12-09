@@ -4,7 +4,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -189,16 +189,66 @@ export function procfsIsProven(root: string): boolean {
 const STAT_STATE = 3;
 const STAT_STARTTIME = 22;
 
-function readProcStat(root: string, pid: number): ProcLivenessFacts['stat'] {
-  const text = readOrNull(() => readFileSync(join(root, String(pid), 'stat'), 'utf8'));
-  if (text === null) return null;
+interface ProcStat {
+  comm: string;
+  state: string;
+  ticks: bigint;
+}
+
+function statPath(root: string, pid: number): string {
+  return join(root, String(pid), 'stat');
+}
+
+function readProcStat(root: string, pid: number): ProcStat | null {
+  const text = readOrNull(() => readFileSync(statPath(root, pid), 'utf8'));
+  return text === null ? null : parseProcStat(text);
+}
+
+function parseProcStat(text: string): ProcStat | null {
   // The command name (field 2) may hold spaces and parentheses, so the fields start after its last ')'.
+  const open = text.indexOf('(');
   const close = text.lastIndexOf(')');
-  if (close < 0) return null;
+  if (open < 0 || close < open) return null;
   const fields = text.slice(close + 1).trim().split(' ');
   const state = fields[0] ?? '';
   const ticks = fields[STAT_STARTTIME - STAT_STATE] ?? '';
-  return /^[A-Za-z]$/.test(state) && /^\d+$/.test(ticks) ? { state, ticks: BigInt(ticks) } : null;
+  return /^[A-Za-z]$/.test(state) && /^\d+$/.test(ticks) ? { comm: text.slice(open + 1, close), state, ticks: BigInt(ticks) } : null;
+}
+
+export interface ProcListing {
+  pid: number;
+  comm: string;
+  identity: string;
+}
+
+export function listProcProcesses(root = '/proc'): ProcListing[] {
+  const scope = readProcScope(root);
+  if (scope === null) throw new Error(`${root} shows no boot id, pid namespace or time namespace`);
+  if (!procfsIsProven(root)) throw new Error(`${root} does not number pids as signal 0 does (NSpid)`);
+  const processes: ProcListing[] = [];
+  for (const entry of readdirSync(root)) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    const stat = listedStat(root, pid);
+    if (stat !== null) processes.push({ pid, comm: stat.comm, identity: formatProcIdentity({ ...scope, ticks: stat.ticks }) });
+  }
+  return processes.sort((left, right) => left.pid - right.pid);
+}
+
+/** Null only for a process that ended while it was listed; any other failed read throws, since that pid may be a holder. */
+function listedStat(root: string, pid: number): ProcStat | null {
+  let text: string;
+  try {
+    text = readFileSync(statPath(root, pid), 'utf8');
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ESRCH') return null;
+    throw error;
+  }
+  if (text === '') return null;
+  const stat = parseProcStat(text);
+  if (stat === null) throw new Error(`${statPath(root, pid)} cannot be parsed`);
+  return stat;
 }
 
 function readProcFacts(pid: number, options: PsRunnerOptions): Omit<ProcLivenessFacts, 'recorded'> {

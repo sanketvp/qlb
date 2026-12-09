@@ -12,6 +12,7 @@ import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from '../src/cswap-consume';
 import { setPolicy } from '../src/policy';
 import { LoopbackProxy } from '../src/proxy';
 import { openStore } from '../src/store';
+import { OPEN_PORT_SITE } from '../test-support/proxy-identity';
 
 const temps: string[] = [];
 after(() => {
@@ -87,6 +88,7 @@ async function withProxy(
   const mock = await listenMock(upstream);
   const dir = tmp();
   const proxy = new LoopbackProxy({
+    site: OPEN_PORT_SITE,
     store,
     infoPath: join(dir, 'proxy.json'),
     idleTimeoutMs: 60_000,

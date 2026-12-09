@@ -1,12 +1,14 @@
-import { realpathSync, statSync } from 'node:fs';
+import { readlinkSync, realpathSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { type CodexIdentity } from './codex-auth';
 import type { L13SessionBinding } from './codex-l13';
 import { installedCodexVersion } from './codex-session-refusal';
 import { readCodexSwitchJournal } from './codex-switch-journal';
+import { linuxPortRefusal, linuxPortSite, type LinuxPortSite } from './linux-stage';
 import {
-  isProcIdentity, PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsRunner, type PsRunnerOptions,
+  identitySource, isProcIdentity, listProcProcesses, provenLiveness, PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting,
+  type PsRunner, type PsRunnerOptions,
 } from './process-sighting';
 
 export {
@@ -15,7 +17,7 @@ export {
 
 export interface CodexProcess {
   pid: number;
-  /** `ps lstart`, rendered under LC_ALL=C and TZ=UTC. */
+  /** `ps lstart` under LC_ALL=C and TZ=UTC; on Linux from stage m2, the `/proc` identity `sightProcess` records. */
   lstart: string;
   /** Executable basename, suitable for operator-facing status text. */
   host: string;
@@ -258,7 +260,9 @@ export function readCodexSwitchHistory(
   }
 }
 
-export type CodexSessionsOptions = PsRunnerOptions;
+export interface CodexSessionsOptions extends PsRunnerOptions {
+  site?: LinuxPortSite;
+}
 
 function parseProcessLine(line: string): CodexProcess | null {
   const match = /^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/.exec(line);
@@ -270,11 +274,21 @@ function parseProcessLine(line: string): CodexProcess | null {
   return { pid, lstart: match[2].replace(/\s+/g, ' '), host: executable };
 }
 
+function readsProc({ site = linuxPortSite(), source }: CodexSessionsOptions): boolean {
+  return site.platform === 'linux' && linuxPortRefusal(site, 'm2') === null
+    && (source ?? identitySource(process.env, site.platform)) === 'proc';
+}
+
 /**
  * Lists running Codex executables. The process list is injectable so callers
  * can test all liveness decisions without reading a live credential store.
  */
 export async function list(options: CodexSessionsOptions = {}): Promise<CodexProcess[]> {
+  if (readsProc(options)) {
+    return listProcProcesses(options.procRoot)
+      .filter(({ comm }) => comm === 'codex')
+      .map(({ pid, identity }) => ({ pid, lstart: identity, host: 'codex' }));
+  }
   const runPs = options.runPs ?? runPsDefault;
   const output = await runPs('ps', ['-axo', 'pid=,lstart=,comm='], { env: PS_ENV });
   return output
@@ -290,6 +304,17 @@ export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness 
   if (sighting.state !== 'running') return isProcIdentity(lstart) ? 'unknown' : sighting.state;
   if (sighting.lstart === lstart) return 'alive';
   return isProcIdentity(sighting.lstart) || isProcIdentity(lstart) ? 'unknown' : 'exited';
+}
+
+export async function recordedLiveness(
+  recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
+  options: CodexSessionsOptions = {},
+): Promise<Liveness> {
+  if (readsProc(options)) {
+    const liveness = await provenLiveness(recorded, { ...options, source: 'proc' });
+    return liveness === 'dead' ? 'exited' : liveness;
+  }
+  return livenessOf(await sightProcess(recorded.pid, options), recorded.lstart);
 }
 
 function notPublished(row: CodexSwitchLogRow): boolean {
@@ -590,13 +615,11 @@ export function renewers(
   const sets = holderSets(switchLogRows, observations);
 
   return processes.filter((process) => {
-    const startedAt = startTime(process.lstart);
-    // An unparseable lstart is ambiguous. Count it as a holder for every
-    // queried identity rather than risking a refresh-token rotation.
-    if (startedAt === null) return true;
+    const wallStart = startTime(process.lstart);
+    if (wallStart === null) return true;
     return sets.some((set) => set.identities.includes(identity)
-      && (set.startsAt === null || startedAt >= set.startsAt)
-      && (set.endsAt === null || startedAt < set.endsAt));
+      && (set.startsAt === null || wallStart >= set.startsAt)
+      && (set.endsAt === null || wallStart < set.endsAt));
   });
 }
 
@@ -672,11 +695,23 @@ async function programFileOf(runLsof: PsRunner, pid: number): Promise<string | n
   return programs.size === 1 ? [...programs][0]! : null;
 }
 
+/** The file the kernel runs for `pid`; null when the link cannot be read or names a deleted file. */
+function procProgramFile(pid: number, root = '/proc'): string | null {
+  try {
+    return realPath(readlinkSync(join(root, String(pid), 'exe')));
+  } catch {
+    return null;
+  }
+}
+
 export async function inspectCodexProcess(
   pid: number,
-  options: { runPs?: PsRunner; runLsof?: PsRunner } = {},
+  options: CodexSessionsOptions & { runLsof?: PsRunner } = {},
 ): Promise<CodexProcessFacts> {
-  const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFileOf(options.runLsof ?? runPsDefault, pid)]);
+  const programFile = readsProc(options)
+    ? Promise.resolve(procProgramFile(pid, options.procRoot))
+    : programFileOf(options.runLsof ?? runPsDefault, pid);
+  const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFile]);
   return { exe, args };
 }
 

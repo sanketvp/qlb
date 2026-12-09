@@ -8,7 +8,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { codexFirstSwitchCheck, codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
@@ -18,7 +18,7 @@ import { CODEX_SWITCH_COMMAND_ENABLED } from '../src/codex-flag';
 import { applyL13Step, readL13Launch, readL13StatusFacts, recordL13Launch } from '../src/codex-l13-store';
 import * as codexSessions from '../src/codex-sessions';
 import {
-  codexHomeIdentity, installedCodexBinary, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
+  codexHomeIdentity, installedCodexBinary, recordedLiveness, sightProcess, type CodexPaneLaunch, type CodexProcess, type CodexProcessFacts, type PsRunner,
 } from '../src/codex-sessions';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { withCodexSwitchLocks } from '../src/codex-switch';
@@ -30,6 +30,7 @@ import { platformKeychain } from '../src/keychain';
 import type { PidProbe } from '../src/process-sighting';
 import { resolveCommand, type CommandContext } from '../src/registry';
 import { openStore, openStoreConnection } from '../src/store';
+import { fakeProcRoot, procIdentity, provenReader, type FakeProc } from '../test-support/fake-proc';
 
 const NOW = 1_700_000_000_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -482,6 +483,7 @@ function rig(at = T): Rig {
       journalDir,
       listProcesses: async () => panes,
       sightProcess: (pid) => sightProcess(pid, { source: 'ps', runPs, probePid }),
+      liveness: (recorded) => recordedLiveness(recorded, { source: 'ps', runPs, probePid }),
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
@@ -1338,7 +1340,9 @@ async function withLaunchRig(body: (r: Rig, fake: FakeCodex, deps: Partial<Verif
     r.panes.length = 0;
     r.setLaunch(null);
     const fake = fakeCodex(r.root);
-    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), sightProcess: sightPs });
+    await body(r, fake, {
+      codexBinary: installedCodexBinary(fake.pathDir), sightProcess: sightPs, liveness: (recorded) => recordedLiveness(recorded, { source: 'ps' }),
+    });
   }, at);
 }
 
@@ -1603,5 +1607,54 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
     }), lost);
     assert.equal(r.launchRow(), null);
     assert.ok(child !== undefined && (child.exitCode !== null || child.signalCode !== null), 'pane 1 was stopped and reaped');
+  }));
+});
+
+describe('qlb codex verify-l13 on Linux from stage m2 (SAN-384)', () => {
+  const site = { platform: 'linux', stage: 'm2' } as const;
+  const PANE_TICKS = 5_000n;
+  const PARENT_TICKS = 4_000n;
+  const pane = (state = 'S', ticks = PANE_TICKS) => ({ state, ticks, comm: 'codex' });
+  const parent = { state: 'S', ticks: PARENT_TICKS, comm: 'node' };
+  const roots: string[] = [];
+  after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
+
+  function procReaders(processes: NonNullable<FakeProc['processes']>): Partial<VerifyL13Deps> {
+    const procRoot = fakeProcRoot(provenReader(processes));
+    roots.push(procRoot);
+    const probePid: PidProbe = (pid) => (String(pid) in processes ? 'present' : 'absent');
+    return {
+      listProcesses: () => codexSessions.list({ site, procRoot }),
+      liveness: (recorded) => recordedLiveness(recorded, { site, procRoot, probePid }),
+    };
+  }
+
+  const launchedOnLinux = (r: Rig, lstart = procIdentity(PANE_TICKS)): void =>
+    r.setLaunch({ ...r.launch, lstart, parentLstart: procIdentity(PARENT_TICKS) });
+
+  it('--status reads pane 1 bound while it and its qlb run, gone once either is, and unknown for another namespace', async () => {
+    for (const [name, processes, lstart, binding] of [
+      ['both run', { [PANE]: pane(), [QLB_PARENT]: parent }, undefined, 'bound'],
+      ['the qlb that launched pane 1 exited', { [PANE]: pane() }, undefined, 'gone'],
+      ['pane 1 exited', { [QLB_PARENT]: parent }, undefined, 'gone'],
+      ['pane 1 is an unreaped zombie', { [PANE]: pane('Z'), [QLB_PARENT]: parent }, undefined, 'gone'],
+      ['a later process holds pane 1\'s pid', { [PANE]: pane('S', PANE_TICKS + 1n), [QLB_PARENT]: parent }, undefined, 'gone'],
+      ['the launch row is from another pid namespace', { [QLB_PARENT]: parent }, procIdentity(PANE_TICKS, { pidNs: '4026532001' }), 'unknown'],
+    ] as const) {
+      await withRig(async (r) => {
+        launchedOnLinux(r, lstart);
+        r.out.length = 0;
+        assert.equal(await r.run(['--status', '--json'], procReaders(processes)), 0, stderrOf(r));
+        assert.equal((JSON.parse(r.out.at(-1)!) as { binding: string }).binding, binding, name);
+      });
+    }
+  });
+
+  it('--begin refuses a-session-stale, writing nothing, since a /proc start has no wall time to order against the grant', async () => withRig(async (r) => {
+    launchedOnLinux(r);
+    const before = r.l13Keys();
+    assert.equal(await r.run(['--begin'], procReaders({ [PANE]: pane(), [QLB_PARENT]: parent })), 3);
+    assert.match(stderrOf(r), /refused: a-session-stale/);
+    assert.deepEqual(r.l13Keys(), before);
   }));
 });

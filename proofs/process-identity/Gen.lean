@@ -95,7 +95,8 @@ private def otherRecords : List (Recorded × String) :=
   [(.notProc, "Mon Nov 13 10:00:00 2023"), (.notProc, ""), (.notProc, "x" ++ identityText recordOwner),
    (.unparsedProc, "proc:unverifiable"),
    (.unparsedProc, "proc:" ++ bootText 0 ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs),
-   (.unparsedProc, "proc:" ++ (bootText 0).toUpper ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs ++
+   -- bootText 0 in upper case, written out: String.toUpper rests on Classical.choice.
+   (.unparsedProc, "proc:" ++ "0F6C2A1E-4B7D-4E2A-9C3B-5D8E1F2A3B4C" ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs ++
      ":" ++ toString recordOwner.ticks),
    (.unparsedProc, identityText recordOwner ++ ":1")]
 

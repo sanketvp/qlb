@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { setPolicy } from '../src/policy';
 import { LoopbackProxy, PROXY_BIND_HOST } from '../src/proxy';
 import { openStore } from '../src/store';
+import { OPEN_PORT_SITE } from '../test-support/proxy-identity';
 
 /**
  * Automated tests talk only to a local mock `http.createServer`.
@@ -53,6 +54,7 @@ async function startProxy(opts: {
 }): Promise<LoopbackProxy> {
   const dir = tmp();
   const proxy = new LoopbackProxy({
+    site: OPEN_PORT_SITE,
     store: opts.store,
     infoPath: join(dir, 'proxy.json'),
     idleTimeoutMs: opts.idleTimeoutMs ?? 60_000,
@@ -206,6 +208,7 @@ describe('qlb-proxy — loopback helper §4.9.2 / §4.9.3', () => {
     });
     let port = 0;
     const proxy = new LoopbackProxy({
+      site: OPEN_PORT_SITE,
       store,
       infoPath: join(tmp(), 'proxy.json'),
       getCredentialForAccount: async () => 'upstream-secret',
@@ -233,6 +236,7 @@ describe('qlb-proxy — loopback helper §4.9.2 / §4.9.3', () => {
     const wanted = (probe.address() as AddressInfo).port;
     await new Promise<void>((resolve) => probe.close(() => resolve()));
     const proxy = new LoopbackProxy({
+      site: OPEN_PORT_SITE,
       store,
       infoPath: join(tmp(), 'proxy.json'),
       port: wanted,
@@ -378,6 +382,7 @@ describe('qlb-proxy — loopback helper §4.9.2 / §4.9.3', () => {
         res.end('{}');
       });
       const proxy = new LoopbackProxy({
+        site: OPEN_PORT_SITE,
         store,
         infoPath: join(tmp(), 'proxy.json'),
         idleTimeoutMs: 60_000,

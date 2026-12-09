@@ -49,10 +49,14 @@ describe('wrapper identity is tri-state when ps cannot answer', () => {
   it('a process that is gone is "dead"; a matching start time is "live"', () => {
     const out = runWithWrapper(`
 child = subprocess.Popen(["sleep", "30"])
-lst = w.process_lstart(child.pid)
+lst = w.process_identity(child.pid)
 live = w.identity_state(child.pid, lst)
 child.kill(); child.wait()
-print(json.dumps({"live": live, "gone": w.identity_state(child.pid, lst), "reused": w.identity_state(os.getpid(), "not-the-start-time")}))
+own = w.process_identity(os.getpid())
+head, _, ticks = own.rpartition(":")
+# A pid's next holder started later: on Linux, more ticks than the record.
+reused = head + ":" + str(int(ticks) - 1) if own.startswith("proc:") else "not-the-start-time"
+print(json.dumps({"live": live, "gone": w.identity_state(child.pid, lst), "reused": w.identity_state(os.getpid(), reused)}))
 `);
     assert.deepEqual(out, { live: 'live', gone: 'dead', reused: 'dead' });
   });
@@ -62,7 +66,7 @@ print(json.dumps({"live": live, "gone": w.identity_state(child.pid, lst), "reuse
 import tempfile
 home = tempfile.mkdtemp(prefix="qlb-home-")
 child = subprocess.Popen(["sleep", "30"])
-lst = w.process_lstart(child.pid)
+lst = w.process_identity(child.pid)
 w.atomic_write(w.lease_path(home, child.pid), json.dumps({"pid": child.pid, "lstart": lst}))
 info_path = os.path.join(home, "proxy.json")
 w.atomic_write(info_path, json.dumps({"pid": child.pid, "lstart": lst, "startedBy": "wrapper"}))

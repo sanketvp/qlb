@@ -19,6 +19,7 @@ import { decodeJournalEvidence } from '../src/migration-health';
 import { setPolicy } from '../src/policy';
 import { LoopbackProxy } from '../src/proxy';
 import { openStore, setStoreForTests, type Store } from '../src/store';
+import { OPEN_PORT_SITE } from '../test-support/proxy-identity';
 
 const MODEL = 'gpt-5.4--qlb-high';
 const BARE_ID = 'fixture-bare-account';
@@ -227,6 +228,7 @@ describe('Codex S29 ids end to end', () => {
       });
       let selectedAccountId: string | undefined;
       const proxy = new LoopbackProxy({
+        site: OPEN_PORT_SITE,
         store: f.store,
         infoPath: join(f.root, 'proxy.json'),
         getCredentialForAccount: async (accountId) => {

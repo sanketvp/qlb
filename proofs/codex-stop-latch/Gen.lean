@@ -68,7 +68,7 @@ private def refusalJson : Option Refusal → String
 
 private def admissionJson (state : State) (unknown : Bool) : String :=
   let entry := fun (name : String) (flag : Bool) (action : Action) =>
-    "\"" ++ name ++ "\":" ++ refusalJson (admit state unknown flag action)
+    "\"" ++ name ++ "\":" ++ refusalJson (admission state unknown flag action)
   "{" ++ String.intercalate "," [
     entry "manualOn" true (.switch true), entry "autoOn" true (.switch false),
     entry "refreshOn" true .refresh, entry "otherOn" true .other,
