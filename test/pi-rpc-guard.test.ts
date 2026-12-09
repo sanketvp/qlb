@@ -558,14 +558,19 @@ describe('readProcParent: a Linux /proc record', () => {
     }
   });
 
-  it('gives up on a cmdline read after the 2 s deadline rather than hanging the gate', () => {
+  it('gives up on a stalled cmdline read at its deadline, 2 s by default, rather than hanging the gate', () => {
     const record = procRecord({ comm: 'node\n', cmdline: '', exe: writeExecutable('node', ELF) });
     rmSync(join(record, 'cmdline'));
     execFileSync(systemTool('mkfifo'), [join(record, 'cmdline')]);
-    const began = performance.now();
-    assert.equal(readProcParent(record), null);
-    const elapsed = performance.now() - began;
-    assert.ok(elapsed >= 1_900 && elapsed < 10_000, `gave up after ${Math.round(elapsed)} ms`);
+    const gaveUpAfter = (read: () => PiRpcParent | null): number => {
+      const began = performance.now();
+      assert.equal(read(), null);
+      return performance.now() - began;
+    };
+    const shortDeadline = gaveUpAfter(() => readProcParent(record, 300));
+    assert.ok(shortDeadline >= 290 && shortDeadline < 1_500, `300 ms deadline gave up after ${Math.round(shortDeadline)} ms`);
+    const defaultDeadline = gaveUpAfter(() => readProcParent(record));
+    assert.ok(defaultDeadline >= 1_990 && defaultDeadline < 5_000, `default deadline gave up after ${Math.round(defaultDeadline)} ms`);
   });
 });
 
