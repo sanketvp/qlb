@@ -23,7 +23,6 @@ These M1 pieces from the plan are missing on `main`. Stages that depend on them 
 - **G9b, the live Claude login file.** `src/cc-live-file.ts` reads and writes `~/.claude/.credentials.json`, but nothing calls it. `qlb claude add`, `qlb switch anthropic`, the gate and the `qlb auto` Claude tick still read and write the live Claude login through the platform credential store (`readLiveClaudeCredentials`, `src/cc-credentials.ts`), and Claude Code never writes there on Linux. S5, S6 and the switching part of S7 cannot pass until G9b lands.
 - **P0 and G8L, the Linux lock target.** No P0 result is recorded, so the Claude Code lock path QLB takes on Linux (`claudeLockPaths`, `src/cc-locks.ts`: `<config home>/.oauth_refresh.lock` and the lexical sibling `<config home>.lock`) is not yet confirmed against Claude Code's own.
 - **The `claude:live-file` doctor row** (G12a). The four Linux rows in "Doctor rows" are on `main`. This one is not.
-- **Linux advice from `release install`.** After it installs, `qlb release install` prints the launchd reload steps on every platform. On Linux, follow "Install a build later" instead.
 
 ## How `qlb` runs on the Linux host
 
@@ -77,7 +76,7 @@ find ~/.qlb.pre-linux-port-2026-12 -type f -exec chmod 600 {} +
 
 1. In `~/GIT/qlb`, check that `git status` is clean, then check out the release SHA.
 2. Build and test in test mode, with a temporary home.
-3. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Ignore its launchd advice (see "Not on `main` yet").
+3. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`, then the systemd restart steps of "Install a build later". Before S7 no agent is installed, so there is nothing to restart.
 4. Create the `qlb` wrapper (see "How `qlb` runs on the Linux host"). Check that `command -v qlb` prints `~/.local/bin/qlb`; if it prints another path, an older `qlb` comes first on `PATH`, so remove it from `PATH`. Check that `readlink -f ~/.qlb/app/current` ends in the release SHA.
 5. Run `qlb doctor`. Before S4 the store has no credential pin, so doctor stops at the first row that reaches the credential store and exits `3`. It prints two rows: `linux:credential-pin` WARN `no-pin`, and `doctor:credential-rows` FAIL `credential-backend-unpinned: …; the remaining rows were not evaluated`. That is the expected state before S4.
 
