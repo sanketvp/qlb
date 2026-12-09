@@ -3,12 +3,15 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
+import type { AgentPaths } from './agent-paths';
 import type { CswapLockRelease } from './cswap-agent';
 import { openStoreConnection, readConfig } from './store';
 
 export const AGENT_TICK_KEY = 'auto.agentTick';
 export const AUTO_HEARTBEAT_FUTURE_SKEW_MS = 60 * 1_000;
 const AUTO_AGENT_LABEL = 'com.modus.qlb-auto';
+/** The agent's `systemd --user` unit on Linux. */
+export const AUTO_AGENT_UNIT = 'qlb-auto.service';
 /** The agent's launchd service target as the owner types it in a shell. */
 export const AUTO_AGENT_SERVICE = `gui/$(id -u)/${AUTO_AGENT_LABEL}`;
 const NO_SUCH_SERVICE = 113;
@@ -23,12 +26,16 @@ export type LaunchctlExec = (
   options: { encoding: 'utf8'; stdio: ['ignore', 'pipe', 'ignore']; timeout: number },
 ) => string | void;
 
-export type ServiceProbe = { state: 'unloaded' } | { state: 'loaded'; pid: number | null } | { state: 'probe-failed' };
+/** `exitStatus` is set only for a systemd unit that failed: its main process's last exit status. */
+export type ServiceProbe =
+  | { state: 'unloaded'; exitStatus?: number }
+  | { state: 'loaded'; pid: number | null }
+  | { state: 'probe-failed' };
 
 export type AgentState =
   | { state: 'ready'; pid: number; tickAt: number }
   | { state: 'loaded-unconfirmed'; pid: number | null }
-  | { state: 'unloaded' }
+  | { state: 'unloaded'; exitStatus?: number }
   | { state: 'probe-failed'; reason?: StartRecordProblem };
 
 export interface AgentTick { pid: number; seq: number; at: number }
@@ -55,8 +62,9 @@ export function readStartRecord(readTick: () => string | null): StartRecord {
   return { kind: 'tick', tick };
 }
 
-export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild): string {
-  return JSON.stringify(build === undefined ? { pid, seq, at } : { pid, seq, at, build });
+/** `paths` is recorded only by an agent that checked them against its unit's `--expect-*` flags. */
+export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild, paths?: AgentPaths): string {
+  return JSON.stringify({ pid, seq, at, ...(build === undefined ? {} : { build }), ...(paths === undefined ? {} : { paths }) });
 }
 
 const isSafeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);
@@ -261,8 +269,10 @@ export function bootstrapAutoAgent(exec: LaunchctlExec, plistPath: string): void
   try { runLaunchctl(exec, ['bootstrap', `gui/${launchctlUid()}`, plistPath]); } catch {}
 }
 
-export function agentObserver(exec: LaunchctlExec, dbPath: string, clock: AgentClock): ObserveDeps & AgentClock {
-  return { probe: () => probeAutoService(exec, process.getuid?.()), readTick: () => readAgentTick(dbPath), ...clock };
+export function agentObserver(
+  exec: LaunchctlExec, dbPath: string, clock: AgentClock, probe: () => ServiceProbe = () => probeAutoService(exec, process.getuid?.()),
+): ObserveDeps & AgentClock {
+  return { probe, readTick: () => readAgentTick(dbPath), ...clock };
 }
 
 export async function bootstrapAndObserve(exec: LaunchctlExec, plistPath: string, dbPath: string, clock: AgentClock): Promise<AgentState> {
@@ -291,5 +301,6 @@ export function describeAgent(agent: AgentState): string {
   if (agent.state === 'ready') return `agent ready: pid ${agent.pid}, ticked at ${new Date(agent.tickAt).toISOString()}`;
   if (agent.state === 'loaded-unconfirmed' && agent.pid !== null) return `agent not ready: loaded-unconfirmed (pid ${agent.pid})`;
   if (agent.state === 'probe-failed' && agent.reason !== undefined) return `agent not ready: probe-failed (${agent.reason})`;
+  if (agent.state === 'unloaded' && agent.exitStatus !== undefined) return `agent not ready: unloaded (exit status ${agent.exitStatus})`;
   return `agent not ready: ${agent.state}`;
 }
