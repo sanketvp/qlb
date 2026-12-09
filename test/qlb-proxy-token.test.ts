@@ -6,17 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { processLstart } from '../src/proxy';
+import { recordFor } from '../test-support/proxy-identity';
 
 const ROOT = join(__dirname, '..', '..');
 const HELPER = join(ROOT, 'harness', 'qlb-proxy-token');
 
 describe('qlb-proxy-token helper', () => {
-  it('prints token, then the rewritten token, and a 401 re-read succeeds', () => {
+  it('prints token, then the rewritten token, and a 401 re-read succeeds', async () => {
     const home = mkdtempSync(join(tmpdir(), 'qlb-helper-'));
     mkdirSync(home, { recursive: true });
     const info = join(home, 'proxy.json');
-    const lstart = processLstart(process.pid);
+    const lstart = await recordFor(process.pid);
     writeFileSync(info, JSON.stringify({
       port: 47391,
       token: 'token-one',

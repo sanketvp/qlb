@@ -22,6 +22,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import { startCollecting, type ChildCollector } from '../test-support/child-output';
+import { identitySource } from '../src/process-sighting';
+import { procStartedBefore } from '../test-support/fake-proc';
+import { OPEN_STAGE_NODE_OPTIONS, recordFor } from '../test-support/proxy-identity';
 
 const ROOT = join(__dirname, '..', '..');
 const CLI = join(__dirname, '..', 'src', 'cli.js');
@@ -53,6 +56,15 @@ function lookup(command: string, args: string[]): string {
 
 function pidsReferencing(path: string): number[] {
   return pidsFromOutput(lookup('lsof', ['-t', path]));
+}
+
+/** A pid this test started and reaped, so signal 0 gives ESRCH. */
+async function reapedPid(): Promise<number> {
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  child.kill('SIGKILL');
+  await exited;
+  return child.pid!;
 }
 
 function pidAlive(pid: number): boolean {
@@ -243,6 +255,7 @@ function envFor(home: string, port: number, fake: string, extra: NodeJS.ProcessE
     QLB_ANTHROPIC_POOL_PATH: join(home, 'missing-pool.json'),
     QLB_CSWAP_SEQUENCE_PATH: join(home, 'missing-seq.json'),
     QLB_CSWAP_USAGE_PATH: join(home, 'missing-usage.json'),
+    NODE_OPTIONS: OPEN_STAGE_NODE_OPTIONS,
     ...extra,
   };
   delete env.ANTHROPIC_BASE_URL;
@@ -679,7 +692,9 @@ print('SECOND_ACQUIRED')
     const dir = tmp();
     const leases = join(dir, 'proxy-leases');
     mkdirSync(leases, { recursive: true });
-    writeFileSync(join(leases, '1'), JSON.stringify({ pid: 1, lstart: 'never', session: 'x', startedAt: 1 }));
+    // macOS reads any signal-0 error as dead; Linux proves a legacy lease dead only by ESRCH.
+    const pid = identitySource() === 'ps' ? 1 : await reapedPid();
+    writeFileSync(join(leases, '1'), JSON.stringify({ pid, lstart: 'never', session: 'x', startedAt: 1 }));
     const port = await freePort();
     const fake = writeFakeClaude(dir);
     const env = envFor(dir, port, fake);
@@ -697,7 +712,7 @@ print('SECOND_ACQUIRED')
     mkdirSync(leases, { recursive: true });
     writeFileSync(join(leases, String(process.pid)), JSON.stringify({
       pid: process.pid,
-      lstart: 'not-the-real-lstart',
+      lstart: identitySource() === 'ps' ? 'not-the-real-lstart' : procStartedBefore(await recordFor(process.pid)),
       session: 'x',
       startedAt: 1,
     }));

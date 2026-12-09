@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -64,4 +64,42 @@ export function procStartedBefore(own: string): string {
   const [prefix, ticks] = [own.slice(0, own.lastIndexOf(':') + 1), own.slice(own.lastIndexOf(':') + 1)];
   if (!own.startsWith('proc:') || !/^\d+$/.test(ticks) || BigInt(ticks) === 0n) throw new Error(`not a proc identity: ${own}`);
   return `${prefix}${BigInt(ticks) - 1n}`;
+}
+
+/** One case of `test/fixtures/process-identity-model-cases.json`, which `proofs/process-identity/Gen.lean` writes. */
+export interface ModelCase {
+  recorded: string;
+  bootId: string | null;
+  pidNs: string | null;
+  timeNs: string | null;
+  procfsProven: boolean;
+  signal: 'absent' | 'present' | 'unknown';
+  stat: { state: string; ticks: string } | null;
+  sighting: { state: 'running'; lstart: string } | { state: 'exited' } | { state: 'unknown' };
+  liveness: 'alive' | 'dead' | 'unknown';
+}
+
+export const MODEL_CASES_PATH = join('test', 'fixtures', 'process-identity-model-cases.json');
+
+export function readModelCases(): ModelCase[] {
+  return JSON.parse(readFileSync(join(process.cwd(), MODEL_CASES_PATH), 'utf8')) as ModelCase[];
+}
+
+/**
+ * A /proc a reader whose pid is `ownPid` sees for `entry`, with `holder` the recorded pid. Each `form` picks another way
+ * a fact can be unreadable or unproven, so every form gives the model's verdict.
+ */
+export function modelProcSpec(entry: ModelCase, form: number, holder: number, ownPid = process.pid): FakeProc {
+  const pick = <T>(forms: T[]): T => forms[form % forms.length];
+  return {
+    bootId: entry.bootId ?? pick([undefined, 'not-a-boot-id', '0F6C2A1E-4B7D-4E2A-9C3B-5D8E1F2A3B4C']),
+    pidNs: entry.pidNs ?? pick([undefined, 'x', '']),
+    timeNs: entry.timeNs ?? pick([undefined, 'x', '']),
+    nspid: entry.procfsProven
+      ? String(ownPid)
+      : pick([`${ownPid + 7}\t${ownPid}`, undefined, String(ownPid + 1), `${ownPid}\t${ownPid + 7}`]),
+    processes: entry.stat === null
+      ? pick<Record<number, FakeProcess | string>>([{}, { [holder]: 'garbage\n' }, { [holder]: { state: 'RS', ticks: 1n } }])
+      : { [holder]: { state: entry.stat.state, ticks: BigInt(entry.stat.ticks) } },
+  };
 }

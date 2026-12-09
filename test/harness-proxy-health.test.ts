@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http';
 import { createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
@@ -11,6 +11,7 @@ import { after, describe, it } from 'node:test';
 import { LoopbackProxy } from '../src/proxy';
 import { openStore } from '../src/store';
 import { startCollecting, type ChildOutcome } from '../test-support/child-output';
+import { OPEN_PORT_SITE, recordFor } from '../test-support/proxy-identity';
 
 const ROOT = join(__dirname, '..', '..');
 const WRAPPER = join(ROOT, 'harness', 'claude');
@@ -245,7 +246,7 @@ describe('harness/claude health_ok', () => {
 describe('harness/claude health_ok against the real proxy', () => {
   it('is healthy with the proxy token well inside the deadline and unhealthy with another token', async () => {
     const store = openStore(':memory:');
-    const proxy = new LoopbackProxy({ store, infoPath: join(tmp(), 'proxy.json'), getCredentialForAccount: async () => 'upstream-secret' });
+    const proxy = new LoopbackProxy({ store, site: OPEN_PORT_SITE, infoPath: join(tmp(), 'proxy.json'), getCredentialForAccount: async () => 'upstream-secret' });
     try {
       const info = await proxy.start();
       const good = await probe(info.port, cleanEnv(), info.token);
@@ -265,8 +266,7 @@ describe('harness/claude attach', () => {
     const dir = tmp();
     const other = await otherOrigin();
     const proxy = await redirectingProxy(302, () => `http://127.0.0.1:${other.port}/steal`);
-    const lstart = spawnSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).stdout.trim();
-    assert.notEqual(lstart, '');
+    const lstart = await recordFor(process.pid);
     const info = join(dir, 'proxy.json');
     writeFileSync(info, JSON.stringify({ token: TOKEN, pid: process.pid, lstart, port: proxy.port }), { mode: 0o600 });
     const out = await run(PYTHON, [WRAPPER, '--qlb-critical-section'], cleanEnv({

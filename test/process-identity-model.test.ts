@@ -1,33 +1,20 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { rmSync } from 'node:fs';
 import { test } from 'node:test';
 
 import {
   decideProcLiveness,
   provenLiveness,
   sightProcess,
-  type PidProbe,
-  type ProcessLiveness,
   type ProcLivenessFacts,
   type PsRunner,
 } from '../src/process-sighting';
-import { fakeProcRoot, type FakeProc, type FakeProcess } from '../test-support/fake-proc';
+import { fakeProcRoot, modelProcSpec, readModelCases, type ModelCase } from '../test-support/fake-proc';
 
-type Case = {
-  recorded: string;
-  bootId: string | null;
-  pidNs: string | null;
-  timeNs: string | null;
-  procfsProven: boolean;
-  signal: ReturnType<PidProbe>;
-  stat: { state: string; ticks: string } | null;
-  sighting: { state: 'running'; lstart: string } | { state: 'exited' } | { state: 'unknown' };
-  liveness: ProcessLiveness;
-};
+type Case = ModelCase;
 
-const cases = JSON.parse(readFileSync(join(process.cwd(), 'test/fixtures/process-identity-model-cases.json'), 'utf8')) as Case[];
+const cases = readModelCases();
 
 const HOLDER = 4242;
 const YEAR_MS = 365 * 86_400_000;
@@ -46,21 +33,6 @@ function factsOf(entry: Case): ProcLivenessFacts {
     procfsProven: entry.procfsProven,
     signal: entry.signal,
     stat: entry.stat === null ? null : { state: entry.stat.state, ticks: BigInt(entry.stat.ticks) },
-  };
-}
-
-function procSpec(entry: Case, form: number): FakeProc {
-  const pick = <T>(forms: T[]): T => forms[form % forms.length];
-  return {
-    bootId: entry.bootId ?? pick([undefined, 'not-a-boot-id', '0F6C2A1E-4B7D-4E2A-9C3B-5D8E1F2A3B4C']),
-    pidNs: entry.pidNs ?? pick([undefined, 'x', '']),
-    timeNs: entry.timeNs ?? pick([undefined, 'x', '']),
-    nspid: entry.procfsProven
-      ? String(process.pid)
-      : pick([`${process.pid + 7}\t${process.pid}`, undefined, String(process.pid + 1), `${process.pid}\t${process.pid + 7}`]),
-    processes: entry.stat === null
-      ? pick<Record<number, FakeProcess | string>>([{}, { [HOLDER]: 'garbage\n' }, { [HOLDER]: { state: 'RS', ticks: 1n } }])
-      : { [HOLDER]: { state: entry.stat.state, ticks: BigInt(entry.stat.ticks) } },
   };
 }
 
@@ -118,7 +90,7 @@ test('provenLiveness and sightProcess read the model verdict and sighting from a
     try {
       for (const entry of cases) {
         const label = `${JSON.stringify(entry)} form ${form}`;
-        const procRoot = fakeProcRoot(procSpec(entry, form));
+        const procRoot = fakeProcRoot(modelProcSpec(entry, form, HOLDER));
         try {
           const options = { source: 'proc' as const, procRoot, probePid: () => entry.signal, runPs: refusePs };
           assert.equal(await provenLiveness({ pid: HOLDER, lstart: entry.recorded }, options), entry.liveness, label);
