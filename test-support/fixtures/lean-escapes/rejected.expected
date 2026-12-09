@@ -13,3 +13,6 @@ rejected.lean:12:30: sorry
 rejected.lean:13:39: sorry
 rejected.lean:14:45: sorry
 rejected.lean:15:34: sorry
+rejected.lean:16:53: native
+rejected.lean:17:1: #exit
+rejected.lean:18:26: ofReduceBool

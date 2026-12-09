@@ -13,3 +13,6 @@ def l : String := s!"shown {(sorry : Nat)} here"
 theorem m : 1 = 1 := by first | rfl | sorry -- a comment after the escape
 def n : Char := 'x' theorem o : 1 = 1 := by sorry
 def p := "a string" ++ toString (sorry : Nat)
+theorem q : (List.range 8).length = 8 := by decide +native
+#exit
+theorem r : True := Lean.ofReduceBool

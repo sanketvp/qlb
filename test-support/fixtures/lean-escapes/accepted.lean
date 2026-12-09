@@ -18,3 +18,8 @@ def axioms_used : List String := ["propext"]
 def unsafely : Nat := 0
 def h' : Nat := 1
 def notOpaque : Nat := h' + unsafely
+-- decide +native and #exit in a comment
+def s6 : String := "#exit and +native in a string"
+structure Out where
+  exit : Nat
+def exitCode (o : Out) : Nat := o.exit

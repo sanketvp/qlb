@@ -8,9 +8,9 @@
 #
 # Two gates refuse escapes. scripts/lean-escapes.cjs rejects escape words in
 # Lean code (comments and string literals are skipped). The axioms gate then
-# lists the axioms behind every declaration of the model's library and refuses
-# any outside allowed_axioms. --self-test runs both gates against
-# test-support/fixtures/lean-escapes.
+# lists the axioms behind every declaration of every module in the model's
+# directory and refuses any outside allowed_axioms. --self-test runs both
+# gates against test-support/fixtures/lean-escapes.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,21 +45,30 @@ lean_names() {
   printf '`%s, ' "$@" | sed 's/, $//'
 }
 
-# Lists the axioms behind every declaration in the lean_lib roots of the built
-# Lean project in $1, and fails if any is outside the space-separated list $2.
+# Prints the module name of every Lean source file of the project in $1: its
+# libraries, submodules and executables, not only the lean_lib roots.
+project_modules() {
+  (cd "$1" && find . -path ./.lake -prune -o -name '*.lean' ! -path ./lakefile.lean -print) |
+    sed 's|^\./||; s|\.lean$||; s|/|.|g' | sort
+}
+
+# Lists the axioms behind every declaration in every module of the built Lean
+# project in $1, and fails if any is outside the space-separated list $2. The
+# run must also print its completion line, so a Lean run that stops early
+# without an error still fails.
 check_axioms() {
-  local dir="$1" allowed="$2" gate roots
-  read -ra roots <<<"$(sed -n 's/^[[:space:]]*roots := #\[\(.*\)\][[:space:]]*$/\1/p' "$dir/lakefile.lean" | tr -d '`,')"
-  if [ "${#roots[@]}" -eq 0 ]; then
-    echo "No lean_lib roots in $dir/lakefile.lean" >&2
+  local dir="$1" allowed="$2" gate modules out status=0
+  read -ra modules <<<"$(project_modules "$dir" | tr '\n' ' ')"
+  if [ "${#modules[@]}" -eq 0 ]; then
+    echo "No Lean modules in $dir" >&2
     return 1
   fi
   gate="$work/axioms-gate.lean"
   {
     echo "import Lean.Util.CollectAxioms"
     echo "import Lean.Elab.Command"
-    printf 'import %s\n' "${roots[@]}"
-    printf 'def QlbAxiomsGate.roots : List Lean.Name := [%s]\n' "$(lean_names "${roots[@]}")"
+    printf 'import %s\n' "${modules[@]}"
+    printf 'def QlbAxiomsGate.modules : List Lean.Name := [%s]\n' "$(lean_names "${modules[@]}")"
     # shellcheck disable=SC2086 # $allowed is a space-separated list
     printf 'def QlbAxiomsGate.allowed : List Lean.Name := [%s]\n' "$(lean_names $allowed)"
     cat <<'LEAN'
@@ -67,26 +76,34 @@ open Lean Elab Command in
 run_cmd do
   let env ← getEnv
   let mut theorems := 0
+  let mut refused := 0
   let mut used : NameSet := {}
-  for root in QlbAxiomsGate.roots do
-    let some idx := env.header.moduleNames.findIdx? (· == root)
-      | throwError "axioms gate: module {root} is not imported"
+  for module in QlbAxiomsGate.modules do
+    let some idx := env.header.moduleNames.findIdx? (· == module)
+      | throwError "axioms gate: module {module} is not imported"
     for name in env.header.moduleData[idx]!.constNames do
       if (env.find? name) matches some (.thmInfo _) then theorems := theorems + 1
       for ax in ← liftCoreM (collectAxioms name) do
         used := used.insert ax
         unless QlbAxiomsGate.allowed.contains ax do
+          refused := refused + 1
           logError m!"axioms gate: {name} depends on axiom {ax}"
-  if theorems == 0 then throwError "axioms gate: no theorems in {QlbAxiomsGate.roots}"
+  if theorems == 0 then throwError "axioms gate: no theorems in {QlbAxiomsGate.modules}"
   let names := (used.toList.map toString).toArray.qsort (· < ·)
-  logInfo m!"axioms gate: {theorems} theorems; axioms used: {names.toList}"
+  logInfo m!"axioms gate: {QlbAxiomsGate.modules.length} modules, {theorems} theorems; axioms used: {names.toList}"
+  if refused == 0 then logInfo m!"QLB-AXIOMS-GATE-OK theorems={theorems}"
 LEAN
   } > "$gate"
-  (cd "$dir" && lake env lean "$gate")
+  out="$(cd "$dir" && lake env lean "$gate" 2>&1)" || status=$?
+  printf '%s\n' "$out"
+  if [ "$status" -ne 0 ] || ! grep -qE 'QLB-AXIOMS-GATE-OK theorems=[1-9]' <<<"$out"; then
+    echo "axioms gate refused $dir (lean exit $status)" >&2
+    return 1
+  fi
 }
 
 self_test() {
-  local fixtures="$root/test-support/fixtures/lean-escapes" failures=0 project out
+  local fixtures="$root/test-support/fixtures/lean-escapes" failures=0
   fail() { echo "SELF-TEST FAIL: $1" >&2; failures=$((failures + 1)); }
   if (cd "$fixtures" && scan_escapes rejected.lean) > "$work/rejected.out"; then
     fail "rejected.lean passed the escape scan"
@@ -98,23 +115,30 @@ self_test() {
     fail "accepted.lean (escape words in comments, strings and longer names) was rejected"
   fi
 
-  project="$work/axiom-escape"
-  cp -R "$fixtures/axiom-escape" "$project"
-  cp "$(ls "$root"/proofs/*/lean-toolchain | head -n 1)" "$project/lean-toolchain"
-  (cd "$project" && lake build >/dev/null)
-  if out="$(check_axioms "$project" "$(allowed_axioms axiom-escape)" 2>&1)"; then
-    fail "the axioms gate passed a theorem that rests on a fresh axiom"
-  fi
-  printf '%s\n' "$out" >&2
-  for expected in "rests_on_fresh depends on axiom fresh" "rests_on_sorry depends on axiom sorryAx" \
-    "rests_on_native depends on axiom"; do
-    if ! grep -qF "$expected" <<<"$out"; then
-      fail "the axioms gate did not report: $expected"
+  # Each fixture project must be refused, naming each expected dependency and
+  # never its clean theorem.
+  expect_refused() {
+    local name="$1" project="$work/$1" out expected
+    shift
+    cp -R "$fixtures/$name" "$project"
+    cp "$(ls "$root"/proofs/*/lean-toolchain | head -n 1)" "$project/lean-toolchain"
+    (cd "$project" && lake build >/dev/null)
+    if out="$(check_axioms "$project" "$(allowed_axioms "$name")" 2>&1)"; then
+      fail "the axioms gate passed $name"
     fi
-  done
-  if grep -q "clean depends" <<<"$out"; then
-    fail "the axioms gate refused the clean theorem"
-  fi
+    printf '%s\n' "$out" >&2
+    for expected in "$@"; do
+      grep -qF "$expected" <<<"$out" || fail "the axioms gate did not report for $name: $expected"
+    done
+    if grep -q "clean depends" <<<"$out"; then
+      fail "the axioms gate refused the clean theorem in $name"
+    fi
+  }
+  expect_refused axiom-escape "rests_on_fresh depends on axiom fresh" \
+    "rests_on_sorry depends on axiom sorryAx" "rests_on_native depends on axiom"
+  # Model.Helper is imported but no root declaration uses it.
+  expect_refused submodule-escape "helperUses depends on axiom helperFresh" \
+    "computedCertificate depends on axiom computedCertificate._native"
 
   if [ "$failures" -gt 0 ]; then
     echo "check-lean-model self-test: $failures failure(s)" >&2

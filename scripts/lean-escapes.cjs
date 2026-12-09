@@ -15,6 +15,10 @@ const ESCAPES = new Set([
   'admit',
   'axiom',
   'native_decide',
+  // decide +native and native := true compile the goal and trust the result.
+  'native',
+  'ofReduceBool',
+  'ofReduceNat',
   'unsafe',
   'implemented_by',
   'extern',
@@ -22,6 +26,8 @@ const ESCAPES = new Set([
   // set_option debug.skipKernelTC adds declarations the kernel never checked,
   // which no axiom listing shows.
   'skipKernelTC',
+  // #exit makes Lean ignore the rest of the file.
+  '#exit',
 ]);
 
 const idStart = (c) => /[\p{L}_]/u.test(c) && !'λΠΣ'.includes(c);
@@ -107,7 +113,11 @@ function scan(src) {
         const w = src.slice(i, j);
         if (w === 'r' && (src[j] === '"' || src[j] === '#')) i = rawString(j);
         else if (w.endsWith('!') && src[j] === '"') i = string(j + 1, true);
-        else { word(i, w); i = j; }
+        else {
+          word(i, w);
+          if (src[i - 1] === '#') word(i - 1, '#' + w);
+          i = j;
+        }
       } else if (/[0-9]/.test(c)) {
         while (i < src.length && /[0-9A-Za-z_]/.test(src[i])) i++;
       } else {
