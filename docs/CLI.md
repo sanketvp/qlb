@@ -7,6 +7,7 @@ Global behavior:
 - Configuration resolves in this order: CLI flag → environment variable → `~/.qlb/config.json` → built-in default. `--config` or `QLB_CONFIG_PATH` selects a different config file. See the [README](../README.md#configuration) for the full field/env/flag table.
 - `qlb <command> --json` always exists where output is structured, and `--json` output is additive (fields are kept, not renamed).
 - Exit codes: `0` on success, `1` on an unclassified command error, on "ran but nothing available" (e.g. `EXHAUSTED`, doctor `FAIL`) and on `DUAL_OWNERSHIP_REFUSED`, `2` on a usage error or a refused destructive operation, `3` on a fail-closed refusal that must not print a credential (the S30 gate's `token-call-refused`, and lifecycle refusals such as `qlb gate: refused: <code>`).
+- Linux port stage: on Linux, a command that the port has not opened yet exits `3` before it opens a store or reads a credential. `linux-port-dark` means this build's `LINUX_PORT_STAGE` (`src/linux-stage.ts`) is still `dark`. `linux-m2-pending` means it is `m1`, and the command opens only at `m2`. Today every `qlb auto` form (including `install-agent`) opens at `m1`, and every `qlb migrate` provider and subcommand opens at `m2`. macOS ignores the stage.
 
 ## `qlb init`
 
@@ -166,6 +167,8 @@ Any error exits `1` and prints the error. The replacement then either committed 
 ## `qlb auto`
 
 Run QLB's Anthropic autoswitch loop. `--once` performs one live tick; `--dry-run` makes a decision without mutating state or switching credentials. The normal loop refuses to run while an active lifecycle drill is in progress.
+
+On Linux, while this build's port stage is `dark`, every form, including `qlb auto install-agent`, prints `qlb auto: refused: linux-port-dark` to stderr and exits `3` before it parses its arguments or opens a store.
 
 It switches proactively when the active account reaches its switch line, 90% by default. See and set the lines with [`qlb claude threshold`](#qlb-claude-threshold).
 
@@ -952,6 +955,8 @@ Run: qlb policy set --harness claude-code --virtual-model 'X' --real-model <mode
 ## `qlb migrate`
 
 The credential-ownership state machine: `NATIVE → MIRRORED → VALIDATED → QLB_OWNED → RETIRED`. Stage copies credentials into QLB's Keychain as *staging*, rehearse proves them with a live call, commit flips ownership with a single atomic file rename, rollback/resume converge after any interruption. See [CREDENTIAL-SAFETY.md](CREDENTIAL-SAFETY.md) for the guarantees.
+
+On Linux, every provider and subcommand prints `qlb migrate <sub>: refused: linux-port-dark` (port stage `dark`) or `refused: linux-m2-pending` (port stage `m1`) to stderr and exits `3` before it checks a path or opens a store.
 
 ```console
 $ qlb migrate status --pool-file /tmp/demo/anthropic-pool.json --owner-file /tmp/demo/qlb-owner.json --db /tmp/demo/qlb.db

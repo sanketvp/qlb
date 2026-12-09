@@ -1719,6 +1719,11 @@ async function withNextStepAdvice<T>(opts: MigrateOpts, run: () => T | Promise<T
 }
 
 export async function runMigrate(opts: MigrateOpts, linuxPortSite: LinuxPortSite = processLinuxPortSite(process.env)): Promise<number> {
+  const stageRefusal = linuxPortRefusal(linuxPortSite, 'm2');
+  if (stageRefusal !== null) {
+    console.error(`qlb migrate ${opts.sub}: refused: ${stageRefusal}`);
+    return 3;
+  }
   const paths = prepareMigratePathAdmission(opts);
   if (opts.phase === 'preflight') {
     return printAnthropicPreflight(opts);

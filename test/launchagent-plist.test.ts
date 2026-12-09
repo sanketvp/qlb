@@ -188,6 +188,8 @@ describe('QLB auto LaunchAgent template (AC45)', () => {
       env: { QLB_TEST_MODE: '1', HOME: home }, config: defaultConfig(home),
       loadConfig: () => defaultConfig(home), home,
       registerSecret: () => undefined, deliverSecret: () => undefined, knownSecrets: () => [],
+      // Without QLB_HOME this is no test home, so a dark Linux build would refuse first; this case checks the command behind the stage.
+      linuxPortSite: { platform: process.platform, stage: 'm2' },
     };
     try {
       assert.equal(await runAutoCommand(['install-agent'], ctx), 2);
