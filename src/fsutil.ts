@@ -62,6 +62,12 @@ export function isAbsent(path: string): boolean {
   try { lstatSync(path); return false; } catch (error) { return errno(error) === 'ENOENT'; }
 }
 
+/** Whether `name` is a temp the atomic writer made, or a pre-#37 build made, for a file named `target`. */
+export function isAtomicTempOf(name: string, target: string): boolean {
+  const stem = (STRAY_TEMP.exec(name) ?? LEGACY_STRAY_TEMP.exec(name))?.[1];
+  return stem === basename(target).slice(0, TEMP_PREFIX_CHARS);
+}
+
 /** Windows and some filesystems cannot open or fsync directory handles. */
 function isUnsupportedDirectoryFsync(error: unknown): boolean {
   const code = errno(error);

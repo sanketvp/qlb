@@ -634,7 +634,6 @@ function loadTableShapes(sql: string): Map<string, V5TableShape> {
 const v5TableShapes = loadTableShapes(V5_TABLES_SQL);
 const storeTableShapes = loadTableShapes(STORE_TABLES_SQL);
 
-/** Every table this build's schema declares. */
 export const STORE_TABLE_NAMES: ReadonlySet<string> = new Set(storeTableShapes.keys());
 
 // An appended column lands last, so this order is part of the stored schema.

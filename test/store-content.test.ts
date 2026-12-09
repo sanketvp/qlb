@@ -21,7 +21,6 @@ function put(path: string, content: string): void {
   writeFileSync(path, content);
 }
 
-/** A store at the current schema, created the way any QLB command creates it. */
 function seededStore(home: string, sql = ''): string {
   const { dbPath } = storeContentPaths(home);
   mkdirSync(dirname(dbPath), { recursive: true });
@@ -210,9 +209,15 @@ test('credentials-linux.json refuses, with or without a key; a .credkey alone pa
   put(join(paired, '.qlb', '.credkey'), 'k'.repeat(44));
   assertFinding(check(paired), 'credential-store', 'present', 'credentials-linux.json');
 
-  const temp = freshHome();
-  put(join(temp, '.qlb', '.qlb-credentials-linux.json.123.0123456789abcdef.tmp'), '{}');
-  assertFinding(check(temp), 'credential-store', 'present', 'credentials-linux.json');
+  for (const name of ['.qlb-credentials-linux.json.123.0123456789abcdef.tmp', '.qlb-credentials-linux.json.0123456789abcdef.tmp']) {
+    const temp = freshHome();
+    put(join(temp, '.qlb', name), '{}');
+    assertFinding(check(temp), 'credential-store', 'present', name);
+  }
+
+  const otherTemp = freshHome();
+  put(join(otherTemp, '.qlb', '.qlb-config.json.123.0123456789abcdef.tmp'), '{}');
+  assertFinding(check(otherTemp), 'credential-store', 'absent');
 
   const keyOnly = freshHome();
   put(join(keyOnly, '.qlb', '.credkey'), 'k'.repeat(44));

@@ -15,14 +15,12 @@ export interface TraceSink {
   checked(note: string): void;
 }
 
-/** Present outranks unknown, and unknown outranks absent: only proven absence passes. */
 export function overallTraceState(findings: readonly { state: TraceState }[]): TraceState {
   if (findings.some((finding) => finding.state === 'present')) return 'present';
   if (findings.some((finding) => finding.state === 'unknown')) return 'unknown';
   return 'absent';
 }
 
-/** Runs one surface's probe. A probe that throws has proven nothing, so it is unknown. */
 export function traceSurface<S extends string>(surface: S, probe: (sink: TraceSink) => void): TraceFinding<S> {
   const present: string[] = [];
   const unknown: string[] = [];
@@ -46,11 +44,7 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Runs one filesystem read. Only ENOENT and ENOTDIR prove absence (undefined);
- * any other error is recorded as unknown under `label` and also gives undefined.
- */
-export function readOrAbsent<T>(sink: TraceSink, label: string, read: () => T): T | undefined {
+export function readOrRecord<T>(sink: TraceSink, label: string, read: () => T): T | undefined {
   try {
     return read();
   } catch (error) {

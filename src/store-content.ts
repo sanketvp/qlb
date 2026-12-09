@@ -1,16 +1,13 @@
-// Read-only check that a QLB home holds nothing a fresh home would not (Linux
-// port plan r3, C-G steps 2 and 3). It opens every database read-only and
-// never through Store, so it cannot create, migrate or back up anything.
-
 import { lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { LINUX_CREDENTIALS_FILENAME } from './credential-backends';
+import { isAtomicTempOf } from './fsutil';
 import { validatePiOwnerDocument } from './pi-owner-document';
 import { readUserVersion, SCHEMA_VERSION } from './schema-version';
 import { LINEAGE_MARKS_SINCE_KEY, openStoreConnection, STORE_TABLE_NAMES } from './store';
-import { errorText, overallTraceState, readOrAbsent, traceSurface, type TraceFinding, type TraceSink, type TraceState } from './trace-state';
+import { errorText, overallTraceState, readOrRecord, traceSurface, type TraceFinding, type TraceSink, type TraceState } from './trace-state';
 
 export type StoreContentSurface = 'database' | 'backups' | 'credential-store' | 'stashes' | 'journals' | 'pi-owner';
 
@@ -25,13 +22,7 @@ export interface StoreContent {
   findings: TraceFinding<StoreContentSurface>[];
 }
 
-/**
- * Rows a fresh home may hold. None carries credential, lifecycle or switch
- * state. Measured on a test home after `export`, `why` and `doctor`: only
- * `health_log` (doctor) and the two config keys every store open writes; the
- * helper pin is the row `release install` writes. Every other row refuses.
- */
-const FRESH_HOME_TABLES: ReadonlySet<string> = new Set([
+const STATELESS_TABLES: ReadonlySet<string> = new Set([
   'health_log', 'usage_polls', 'usage_discrepancies', 'snapshots', 'decisions', 'leases', 'policies',
 ]);
 const FRESH_HOME_CONFIG_KEYS: ReadonlySet<string> = new Set([
@@ -65,11 +56,11 @@ export function storeContentRefusal(content: StoreContent): 'store-not-empty' | 
 }
 
 function listDir(sink: TraceSink, dir: string): Dirent[] {
-  return readOrAbsent(sink, dir, () => readdirSync(dir, { withFileTypes: true })) ?? [];
+  return readOrRecord(sink, dir, () => readdirSync(dir, { withFileTypes: true })) ?? [];
 }
 
 function checkDatabaseFile(sink: TraceSink, path: string): void {
-  const stats = readOrAbsent(sink, path, () => lstatSync(path));
+  const stats = readOrRecord(sink, path, () => lstatSync(path));
   if (stats === undefined) return;
   if (!stats.isFile()) {
     sink.unknown(`${path}: not a regular file`);
@@ -102,7 +93,7 @@ function checkDatabaseRows(sink: TraceSink, path: string, db: DatabaseSync): voi
   ).all() as { type: string; name: string }[];
   for (const { type, name } of objects) {
     // SQLite reserves the sqlite_ prefix for its own bookkeeping, such as AUTOINCREMENT counters.
-    if (name.startsWith('sqlite_') || FRESH_HOME_TABLES.has(name)) continue;
+    if (name.startsWith('sqlite_') || STATELESS_TABLES.has(name)) continue;
     if (type !== 'table' || !STORE_TABLE_NAMES.has(name)) {
       sink.present(`${path}: ${type} ${name} is not in this build's schema`);
     } else if (name === 'config') {
@@ -117,7 +108,6 @@ function checkDatabaseRows(sink: TraceSink, path: string, db: DatabaseSync): voi
   }
 }
 
-/** A backup directory may hold only migration backups that pass the content rule, and their WAL sidecars. */
 function checkBackups(sink: TraceSink, dir: string): void {
   const entries = listDir(sink, dir);
   const names = new Set(entries.map((entry) => entry.name));
@@ -130,13 +120,13 @@ function checkBackups(sink: TraceSink, dir: string): void {
 }
 
 function checkCredentialStore(sink: TraceSink, qlbDir: string): void {
-  // A .credkey alone holds no credential; the item file, or an atomic-write temp of it, does.
   for (const entry of listDir(sink, qlbDir)) {
-    if (entry.name.includes(LINUX_CREDENTIALS_FILENAME)) sink.present(join(qlbDir, entry.name));
+    if (entry.name === LINUX_CREDENTIALS_FILENAME || isAtomicTempOf(entry.name, LINUX_CREDENTIALS_FILENAME)) {
+      sink.present(join(qlbDir, entry.name));
+    }
   }
 }
 
-/** Empty directories carry nothing; any other entry, at any depth, is state. */
 function checkNoFiles(sink: TraceSink, dir: string, depth: number): void {
   if (depth > MAX_DEPTH) {
     sink.unknown(`${dir}: nested deeper than ${MAX_DEPTH}`);
@@ -154,7 +144,7 @@ function checkPiOwner(sink: TraceSink, ownerPath: string): void {
   for (const entry of listDir(sink, dirname(ownerPath))) {
     if (entry.name.startsWith(prefix) && entry.name.endsWith('.staging')) sink.present(join(dirname(ownerPath), entry.name));
   }
-  const text = readOrAbsent(sink, ownerPath, () => readFileSync(ownerPath, 'utf8'));
+  const text = readOrRecord(sink, ownerPath, () => readFileSync(ownerPath, 'utf8'));
   if (text === undefined) return;
   let owner: Record<string, unknown>;
   try {
