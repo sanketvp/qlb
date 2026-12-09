@@ -689,6 +689,51 @@ describe('Claude Code takes over an A1 lock while QLB holds it (SAN-370)', () =>
       }
     });
 
+    it(`an active-login refresh whose ${lock} Claude Code takes over during the live Keychain write leaves .credentials.json to Claude Code`, async () => {
+      const home = mkdtempSync(join(tmpdir(), 'qlb-a1-live-'));
+      const env: NodeJS.ProcessEnv = { QLB_TEST_MODE: '1', HOME: home };
+      const paths = claudePaths({ home, env });
+      const lockDir = claudeLockPaths({ configDir: paths.configHome, env })[lock];
+      let claudeMtime: bigint | undefined;
+      let armed = false;
+      const backend = new InMemoryCredentialBackend();
+      const setSync = backend.setSync.bind(backend);
+      backend.setSync = (service, account, value) => {
+        setSync(service, account, value);
+        if (armed && service === paths.keychainService) {
+          armed = false;
+          claudeMtime = claudeCodeTakesOver(lockDir);
+        }
+      };
+      const store = openStore(join(home, 'state.sqlite'));
+      const slots = new ClaudeSlots({ backend, repository: SqliteClaudeSlotRepository.open(store.dbPath), stashDir: join(home, 'unclaimed'), now: () => NOW });
+      const spent = credential('slot', NOW - 1);
+      await slots.createSlot({ accountId: 'account-a', credential: spent, email: 'a@example.test', orgUuid: 'org-a', source: 'cswap-import' });
+      await backend.set(paths.keychainService, 'fixture-user', spent);
+      mkdirSync(paths.configHome, { recursive: true });
+      writeFileSync(paths.credentialsPath, spent);
+      try {
+        const result = await refreshActiveLogin({
+          slots, store, live: { backend, paths, account: 'fixture-user', home, env }, now: () => NOW, verdicts: new ProbeVerdictMemo(), env, by: 'qlb-cli',
+          readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
+          withConsumeLock: async (fn) => fn(),
+          withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home }),
+          stashTimestamp: () => 'fixture-stash',
+          postRefresh: async () => {
+            armed = true;
+            return { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+          },
+        }, { accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a', creds: spent, degraded: false });
+
+        assert.equal(claudeMtime !== undefined, true, 'Claude Code took the lock over during the live write');
+        assert.equal(result.outcome, 'posted-live-unwritten');
+        assert.equal(readFileSync(paths.credentialsPath, 'utf8'), spent, 'no live-login file write after the takeover');
+        assert.equal(statSync(lockDir, { bigint: true }).mtimeNs, claudeMtime, 'QLB neither refreshed nor removed Claude Code\'s lock');
+      } finally {
+        store.close();
+      }
+    });
+
     it(`a switch whose ${lock} Claude Code takes over before the live write leaves the live login, rolls back with claude-lock-lost and leaves Claude Code its lock`, async () => {
       const subject = await switchFixture();
       const lockDir = claudeLockPaths({ configDir: subject.paths.configHome, env: subject.deps.env })[lock];
