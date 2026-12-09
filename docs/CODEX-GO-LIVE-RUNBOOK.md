@@ -50,7 +50,7 @@ Run the steps from a clean checkout of `main`. The first line of `qlb codex stag
 3. Stop the agent with `launchctl kill SIGTERM`. The agent finishes the tick in flight, starts no other tick, and exits 0. A Codex refresh still in flight is cut 45 seconds after the SIGTERM (`CODEX_EXIT_CUT_MS`), and its token stays held. launchd does not restart a clean exit, because the plist sets `KeepAlive` `SuccessfulExit` to `false`.
 4. Wait until `launchctl print` shows no `pid =` line. Allow up to 10 minutes. Do not send SIGKILL: launchd restarts a killed job from the old build while the job is loaded. If the agent still runs after 10 minutes, go on to step 5. `bootout` unloads the job first, so nothing restarts it, and launchd kills it after `ExitTimeOut` (60 seconds).
 5. Unload the job with `launchctl bootout`.
-6. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Note the sha. It then lists the short form of these steps. Step 7 starts the agent on the new build.
+6. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Note the sha. It then lists the short form of these steps for the lifecycle phase it reads, or for both cases when it cannot read the phase. Step 7 starts the agent on the new build.
 7. Wait until `launchctl print` fails, because `bootout` can return before the job is gone. Then load the job with `launchctl bootstrap`. The plist runs `~/.qlb/app/current`, so it needs no change.
 8. Run `qlb auto ready` again. Check that it prints a pid other than the one from step 2.
 9. Run `qlb codex stage report`. Check that its first line names the sha from step 6 and the flag this build sets, for example `codex stage report (build <sha>, flag off, phase cutting-over)`.
