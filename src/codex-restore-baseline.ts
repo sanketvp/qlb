@@ -4,9 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { isCredentialNotFound } from './credential-backends';
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
+import { PI_CODEX_EXPECTED_ACCOUNT_KEY, PI_CODEX_OBSERVATION_KEY } from './pi-codex-observation';
 
 const BASELINE_KEY = 'codex.rekey.baseline';
 const SAVE_KINDS = new Set(['import-new', 'add', 'add-replace', 'existing-mark', 'existing-adopt']);
+// Bookkeeping rows that hold no restorable credential state. Exact names, so a new
+// pi.* key stays compared until it is classified.
+const UNCOMPARED_CONFIG_KEYS = new Set(['pi.anthropic.lastServedBy', PI_CODEX_OBSERVATION_KEY, PI_CODEX_EXPECTED_ACCOUNT_KEY]);
 
 type SaveKind = 'import-new' | 'add' | 'add-replace' | 'existing-mark' | 'existing-adopt';
 type Digest = Record<string, string>;
@@ -64,7 +68,7 @@ function configDigest(db: DatabaseSync): string {
     ORDER BY key`) as Array<{ key: string; value: string | null }>;
   const heartbeat = /^pi\.[^.]+\.(lastServedAt|lastServedFingerprint)$/;
   return sha256(canonicalJson(compared.filter((row) => !heartbeat.test(row.key)
-    && row.key !== 'pi.anthropic.lastServedBy')));
+    && !UNCOMPARED_CONFIG_KEYS.has(row.key))));
 }
 
 /** The exact D-B82 compared set, keyed by its operator-facing reason name. */
