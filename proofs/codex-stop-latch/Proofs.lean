@@ -5,20 +5,20 @@ namespace CodexStopLatch
 /-- While latched, no switch (manual or automatic) and no refresh is admitted, whatever the flag. -/
 theorem latched_refuses_switch_and_refresh (state : State) (newest : Nat) (unknown flag manual : Bool)
     (latched : state.latch = .latched newest) :
-    admit state unknown flag (.switch manual) = some .stopLatched ∧
-    admit state unknown flag .refresh = some .stopLatched := by
-  simp [admit, isLatched, latched]
+    admission state unknown flag (.switch manual) = some .stopLatched ∧
+    admission state unknown flag .refresh = some .stopLatched := by
+  simp [admission, isLatched, latched]
 
 /-- An unreadable log refuses switches and refreshes the same way. -/
 theorem unknown_refuses_switch_and_refresh (state : State) (flag manual : Bool) :
-    admit state true flag (.switch manual) = some .stopLatched ∧
-    admit state true flag .refresh = some .stopLatched := by
-  simp [admit]
+    admission state true flag (.switch manual) = some .stopLatched ∧
+    admission state true flag .refresh = some .stopLatched := by
+  simp [admission]
 
 /-- Import, adoption and stash are admitted in every state. -/
 theorem other_always_admitted (state : State) (unknown flag : Bool) :
-    admit state unknown flag .other = none := by
-  simp [admit]
+    admission state unknown flag .other = none := by
+  simp [admission]
 
 /-- Only a clear through the newest stop leaves the latched state. -/
 theorem only_clear_leaves_latched (newest : Nat) (event : Event)
@@ -78,10 +78,10 @@ theorem stop_latches_and_ends_run (state : State) (id : Nat) :
 
 /-- An automatic switch needs the flag, a readable armed latch, and an automatic-switching stage. -/
 theorem auto_switch_admitted_iff (state : State) (unknown flag : Bool) :
-    admit state unknown flag (.switch false) = none ↔
+    admission state unknown flag (.switch false) = none ↔
       (unknown = false ∧ (∀ newest, state.latch ≠ .latched newest) ∧ flag = true ∧ state.autoAllowed = true) := by
   cases state with
   | mk latch autoAllowed =>
-    cases latch <;> cases unknown <;> cases flag <;> cases autoAllowed <;> simp [admit, isLatched]
+    cases latch <;> cases unknown <;> cases flag <;> cases autoAllowed <;> simp [admission, isLatched]
 
 end CodexStopLatch

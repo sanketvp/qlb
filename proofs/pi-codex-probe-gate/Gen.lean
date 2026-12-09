@@ -56,7 +56,7 @@ private def tracesN : Nat → State → Nat → Bool → List (List Rec)
     (starts s prevEnd).flatMap fun (now, cli) =>
     (variants.filter fun v => v == .openV || !variantUsed).flatMap fun v =>
       let i := inputFor v now cli
-      let d := admit s i
+      let d := admission s i
       let outs := if d == .send then outcomes else [some .ok]
       outs.flatMap fun o =>
         let st := stepFor i o

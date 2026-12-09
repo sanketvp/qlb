@@ -2,20 +2,20 @@ import Model
 
 namespace PiCodexProbeGate
 
-theorem step_of_closed (s : State) (st : Step) (h : admit s st.input ≠ .send) : step s st = s := by
+theorem step_of_closed (s : State) (st : Step) (h : admission s st.input ≠ .send) : step s st = s := by
   cases st with
   | run i o r =>
     simp only [Step.input] at h
-    cases hd : admit s i with
+    cases hd : admission s i with
     | send => exact absurd hd h
     | closed g => simp [step, hd]
   | crash i =>
     simp only [Step.input] at h
-    cases hd : admit s i with
+    cases hd : admission s i with
     | send => exact absurd hd h
     | closed g => simp [step, hd]
 
-theorem lastAttempt_of_send (s : State) (st : Step) (h : admit s st.input = .send) :
+theorem lastAttempt_of_send (s : State) (st : Step) (h : admission s st.input = .send) :
     (step s st).lastAttempt = some st.input.now := by
   cases st with
   | run i o r =>
@@ -26,17 +26,17 @@ theorem lastAttempt_of_send (s : State) (st : Step) (h : admit s st.input = .sen
     simp [step, h, preSend, Step.input]
 
 theorem closed_keeps_state (s : State) (i : Input) (g : Gate) (o : Outcome) (r : Nat)
-    (h : admit s i = .closed g) :
+    (h : admission s i = .closed g) :
     step s (.run i o r) = s ∧ step s (.crash i) = s := by
   simp [step, h]
 
-theorem send_implies_gates_open (s : State) (i : Input) (h : admit s i = .send) :
+theorem send_implies_gates_open (s : State) (i : Input) (h : admission s i = .send) :
     i.attributable = true ∧
     (∃ e, i.expMs = some e ∧ i.now < e) ∧
     (∀ a, s.lastAttempt = some a → a + spacingMs ≤ i.now) ∧
     (∀ u, s.retryUntil = some u → u ≤ i.now) ∧
     (∀ b, i.cliBackoffUntilS = some b → b * 1000 ≤ i.now) := by
-  unfold admit at h
+  unfold admission at h
   by_cases hA : i.attributable = true
   · by_cases hE : expiredAt i.expMs i.now = true
     · simp [hA, hE] at h
@@ -59,7 +59,7 @@ theorem send_implies_gates_open (s : State) (i : Input) (h : admit s i = .send) 
 theorem first_run_open (i : Input) (hA : i.attributable = true)
     (hE : ∃ e, i.expMs = some e ∧ i.now < e)
     (hC : ∀ b, i.cliBackoffUntilS = some b → b * 1000 ≤ i.now) :
-    admit empty i = .send := by
+    admission empty i = .send := by
   obtain ⟨e, he, hlt⟩ := hE
   have hexp : expiredAt i.expMs i.now = false := by
     simp [expiredAt, he]; omega
@@ -68,7 +68,7 @@ theorem first_run_open (i : Input) (hA : i.attributable = true)
     cases hb : i.cliBackoffUntilS with
     | none => rfl
     | some b => have := hC b hb; simp; omega
-  simp [admit, hA, hexp, hcli, spacingClosed, retryClosed, empty]
+  simp [admission, hA, hexp, hcli, spacingClosed, retryClosed, empty]
 
 theorem starts_after_lastAttempt :
     ∀ (steps : List Step) (s : State) (a : Nat), s.lastAttempt = some a →
@@ -79,7 +79,7 @@ theorem starts_after_lastAttempt :
   | cons st rest ih =>
     intro s a ha y hy
     simp only [admittedStarts, List.mem_append] at hy
-    by_cases hs : admit s st.input = .send
+    by_cases hs : admission s st.input = .send
     · have gates := (send_implies_gates_open s st.input hs).2.2.1 a ha
       rcases hy with hy | hy
       · simp [hs] at hy; omega
@@ -96,20 +96,20 @@ theorem sends_spaced (steps : List Step) (s : State) :
   | nil => simp [admittedStarts]
   | cons st rest ih =>
     simp only [admittedStarts]
-    by_cases hs : admit s st.input = .send
+    by_cases hs : admission s st.input = .send
     · simp only [hs, ite_true, List.singleton_append, List.pairwise_cons]
       exact ⟨starts_after_lastAttempt rest (step s st) st.input.now (lastAttempt_of_send s st hs),
         ih (step s st)⟩
     · simpa [hs] using ih (step s st)
 
-theorem crash_keeps_spacing (s : State) (i : Input) (h : admit s i = .send) (rest : List Step) :
+theorem crash_keeps_spacing (s : State) (i : Input) (h : admission s i = .send) (rest : List Step) :
     ∀ y ∈ admittedStarts (step s (.crash i)) rest, i.now + spacingMs ≤ y :=
   starts_after_lastAttempt rest _ i.now (lastAttempt_of_send s (.crash i) h)
 
 theorem retryUntil_step (s : State) (st : Step) (u : Nat) (hu : s.retryUntil = some u)
     (hwf : match st with | .run i _ r => i.now ≤ r | .crash _ => True) :
     ∃ u', (step s st).retryUntil = some u' ∧ u ≤ u' := by
-  by_cases hs : admit s st.input = .send
+  by_cases hs : admission s st.input = .send
   · have open_ := (send_implies_gates_open s st.input hs).2.2.2.1 u hu
     cases st with
     | run i o r =>
@@ -136,7 +136,7 @@ theorem starts_after_retryUntil :
     simp only [admittedStarts, List.mem_append] at hy
     obtain ⟨u', hu', hle⟩ := retryUntil_step s st u hu hwf
     rcases hy with hy | hy
-    · by_cases hs : admit s st.input = .send
+    · by_cases hs : admission s st.input = .send
       · simp [hs] at hy
         have := (send_implies_gates_open s st.input hs).2.2.2.1 u hu
         omega
@@ -145,7 +145,7 @@ theorem starts_after_retryUntil :
       omega
 
 theorem retry_after_honoured (s : State) (i : Input) (r : Option Nat) (R : Nat)
-    (h : admit s i = .send) (rest : List Step) (t : Nat)
+    (h : admission s i = .send) (rest : List Step) (t : Nat)
     (hno : NonOverlapping (step s (.run i (.http429 r) R)) t rest) :
     ∀ y ∈ admittedStarts (step s (.run i (.http429 r) R)) rest, R + retryWaitMs r ≤ y := by
   apply starts_after_retryUntil rest _ t _ hno

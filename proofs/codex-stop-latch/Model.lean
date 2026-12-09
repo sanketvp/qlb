@@ -79,7 +79,7 @@ Models `admitCodexAction`; `none` is admitted. `unknown` is an unreadable
 log (missing tables, an unreadable row, or initialize-required), which reads
 as latched.
 -/
-def admit (state : State) (unknown : Bool) (flagEnabled : Bool) (action : Action) : Option Refusal :=
+def admission (state : State) (unknown : Bool) (flagEnabled : Bool) (action : Action) : Option Refusal :=
   match action with
   | .other => none
   | .refresh => if unknown || isLatched state.latch then some .stopLatched else none
