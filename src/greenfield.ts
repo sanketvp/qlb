@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import {
-  defaultCommandExists, isQlbTestMode, readLinuxCredentialKeyId, selectBackendKind, withPinnableLinuxKey, type CommandPresence, type CredentialBackendKind,
+  commandPresence, isQlbTestMode, readLinuxCredentialKeyId, selectBackendKind, withPinnableLinuxKey, type CommandPresence, type CredentialBackendKind,
 } from './credential-backends';
 import { comparePin, CREDENTIAL_PIN_KEY, parseCredentialPin, readMachineId, type CredentialPin, type PinComparison } from './credential-pin';
 import { probeCswapEvidence, type CswapEvidenceDeps, type CswapSurface } from './cswap-evidence';
@@ -71,6 +71,7 @@ export function greenfieldEntryDecision(facts: GreenfieldEntryFacts): Greenfield
   if (facts.site.stage === 'dark') return refuse('linux-port-dark');
   if (!facts.attested) return refuse('greenfield-attestation-missing');
   if (facts.backend === 'pending') return CONTINUE;
+  if (facts.backend === 'unknown') return refuse('greenfield-backend-unknown');
   if (facts.backend !== 'linux-file') return refuse('greenfield-backend-unsupported');
   if (facts.machineId === 'pending') return CONTINUE;
   if (facts.machineId === 'unreadable') return refuse('greenfield-machine-id-unknown');
@@ -93,6 +94,20 @@ export function greenfieldEntryDecision(facts: GreenfieldEntryFacts): Greenfield
   if (facts.inTransaction === 'pending') return CONTINUE;
   const transactionRefusal = contentRefusal(facts.inTransaction);
   return transactionRefusal === null ? { kind: 'commit' } : refuse(transactionRefusal);
+}
+
+/** The backend `selectBackendKind` picks, or `unknown` when a command lookup it made failed rather than answered. */
+function hostBackend(platform: NodeJS.Platform, presence: (name: string) => CommandPresence): CredentialBackendKind | 'unknown' {
+  let failed = false;
+  const kind = selectBackendKind({
+    platform,
+    commandExists: (name) => {
+      const found = presence(name);
+      failed ||= found === 'unknown';
+      return found === 'present';
+    },
+  });
+  return failed ? 'unknown' : kind;
 }
 
 /** Where a test stops or interleaves an init. */
@@ -210,7 +225,7 @@ export function initGreenfield(input: GreenfieldInput, deps: GreenfieldDeps = {}
 
   let outcome = settle(decide({}));
   if (outcome !== null) return outcome;
-  const backend = selectBackendKind({ platform: site.platform, commandExists: defaultCommandExists });
+  const backend = hostBackend(site.platform, options.commandPresence ?? commandPresence);
   outcome = settle(decide({ backend }));
   if (outcome !== null) return outcome;
   const machineId = readMachineId(root);

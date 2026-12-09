@@ -148,8 +148,21 @@ export function defaultCommandExists(
 export type CommandPresence = 'present' | 'absent' | 'unknown';
 export type CommandLookup = (file: string, args: string[], options: SpawnSyncOptions) => Pick<SpawnSyncReturns<Buffer>, 'error' | 'status' | 'signal'>;
 
-export function commandPresence(_name: string, _lookup: CommandLookup = spawnSync): CommandPresence {
-  throw new Error('not implemented');
+const COMMAND_LOOKUP_TIMEOUT_MS = 5_000;
+
+/**
+ * Whether `/bin/sh` finds `name` on the PATH. Unlike `defaultCommandExists`, a lookup that failed is not an answer:
+ * status 0 is present, 1 or 127 (bash and dash for a missing command) is absent, and a spawn error, a signal,
+ * a timeout or any other status is unknown.
+ */
+export function commandPresence(name: string, lookup: CommandLookup = spawnSync): CommandPresence {
+  const result = lookup('/bin/sh', ['-c', 'command -v "$1" >/dev/null 2>&1', 'sh', name], {
+    stdio: 'ignore',
+    timeout: COMMAND_LOOKUP_TIMEOUT_MS,
+  });
+  if (result.error !== undefined || result.signal !== null) return 'unknown';
+  if (result.status === 0) return 'present';
+  return result.status === 1 || result.status === 127 ? 'absent' : 'unknown';
 }
 
 export function defaultCredentialBackendHost(): CredentialBackendHost {
