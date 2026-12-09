@@ -11,7 +11,7 @@ The Linux port opens in stages. `LINUX_PORT_STAGE` in `src/linux-stage.ts` holds
 | Stage | Admitted on Linux | Refused |
 |---|---|---|
 | `dark` (shipped) | The read-only commands: `qlb export --cache-only --json`, `qlb why`, `qlb doctor`, `qlb status --switches`. Also `qlb release install`. | `qlb lifecycle init-greenfield` and every form of `qlb auto`, `linux-port-dark`. `qlb migrate`, `qlb pi migrate`, `pi rollback`, `pi repair`, `pi pool-inventory --record` and every Codex credential command, also `linux-port-dark`. With no pin, every credential operation refuses `credential-backend-unpinned`. |
-| `m1` | All of the above, plus `init-greenfield`, `qlb claude add`, `qlb switch anthropic`, the gate path to Claude, `qlb auto`, `qlb auto install-agent`, `qlb auto ready`. | The Codex credential commands and the Pi commands, `linux-m2-pending`. `qlb auto` runs the Claude tick and logs `auto: codex refused: linux-m2-pending`. |
+| `m1` | All of the above, plus `init-greenfield`, `qlb claude add`, `qlb switch anthropic`, the gate path to Claude, `qlb auto`, `qlb auto install-agent`, `qlb auto ready`. | `qlb migrate`, the Codex credential commands and the Pi commands, `linux-m2-pending`. `qlb auto` runs the Claude tick and no Codex tick. It logs `auto: codex refused: linux-m2-pending` only in a build with the Codex switch flag on (`CODEX_SWITCH_COMMAND_ENABLED`, `src/codex-flag.ts`), which ships `false`. |
 | `m2` | Everything macOS admits. | None. |
 
 `src/cli.ts` checks the stage before it loads any adapter or plugin. Steps marked **[m1]** below refuse with `linux-port-dark` until a PR sets `LINUX_PORT_STAGE = 'm1'` (G13a-2) and the owner installs that build.
@@ -21,9 +21,13 @@ The Linux port opens in stages. `LINUX_PORT_STAGE` in `src/linux-stage.ts` holds
 These M1 pieces from the plan are missing on `main`. Stages that depend on them say so. The stage must not move to `m1` before they land.
 
 - **G9b, the live Claude login file.** `src/cc-live-file.ts` reads and writes `~/.claude/.credentials.json`, but nothing calls it. `qlb claude add`, `qlb switch anthropic`, the gate and the `qlb auto` Claude tick still read and write the live Claude login through the platform credential store (`readLiveClaudeCredentials`, `src/cc-credentials.ts`), and Claude Code never writes there on Linux. S5, S6 and the switching part of S7 cannot pass until G9b lands.
-- **P0 and G8L, the Linux lock target.** No P0 result is recorded, so the Claude Code lock path QLB takes on Linux (`resolveClaudeLockPaths`, `src/cc-locks.ts`: `<config home>/.oauth_refresh.lock` and the lexical sibling `<config home>.lock`) is not yet confirmed against Claude Code's own.
+- **P0 and G8L, the Linux lock target.** No P0 result is recorded, so the Claude Code lock path QLB takes on Linux (`claudeLockPaths`, `src/cc-locks.ts`: `<config home>/.oauth_refresh.lock` and the lexical sibling `<config home>.lock`) is not yet confirmed against Claude Code's own.
 - **The `claude:live-file` doctor row** (G12a). The four Linux rows in "Doctor rows" are on `main`. This one is not.
 - **Linux advice from `release install`.** After it installs, `qlb release install` prints the launchd reload steps on every platform. On Linux, follow "Install a build later" instead.
+
+## How `qlb` runs on the Linux host
+
+`qlb release install` copies the build to `~/.qlb/app/<sha>` and points `~/.qlb/app/current` at it. It does not put `qlb` on `PATH`. In this page, `qlb` means a wrapper that S2 step 4 creates once at `~/.local/bin/qlb`. It runs `/usr/bin/node ~/.qlb/app/current/dist/cli.js` with the same arguments, so every `qlb` command runs the installed build under `/usr/bin/node`. Before S2, run the build in the checkout as `node dist/cli.js`.
 
 ## Before you start
 
@@ -39,31 +43,32 @@ Collect these facts. Each failed check is a stop.
 
 1. `/etc/machine-id` is readable and holds 32 hex digits. `init-greenfield` pins it.
 2. `systemctl --version` is 240 or newer, `systemctl --user` reaches a user manager, and `loginctl show-user` reports `Linger=yes`.
-3. `/proc/self/status` has an `NSpid` line with exactly one field. The `/proc` process-identity reader needs it.
+3. A process's own `/proc/<pid>/status` has an `NSpid` line with exactly one field, and that field equals the process's pid (`procfsIsProven`, `src/process-sighting.ts`). The command below prints the shell's pid, then its `NSpid` line: the line must hold that pid and nothing else. The `/proc` process-identity reader needs it.
 4. `harness/claude` is not installed: `command -v claude` names Claude Code itself, not QLB's wrapper.
-5. **Q90, the live login is not in git.** Find the real directory behind `~/.claude` with `realpath`. If that directory is inside a git work tree, `git check-ignore` must name `.credentials.json` and `git ls-files --error-unmatch` must fail. If `check-ignore` fails, or `ls-files` succeeds, stop. If the file was ever committed, stop and rotate that login first. On fm-crew-1, `claude-config` is a plain copy and not a work tree, so `rev-parse` fails and the check passes.
+5. **Q90, the live login is not in git.** Find the real directory behind `~/.claude` with `realpath`. If that directory is inside a git work tree, `git check-ignore` must name `.credentials.json` and `git ls-files --error-unmatch` must fail. If `check-ignore` fails, or `ls-files` succeeds, stop. Then `git log --all` for the file must print nothing: any line means it was committed once, even if it was removed later, so stop and rotate that login first. On fm-crew-1, `claude-config` is a plain copy and not a work tree, so `rev-parse` fails, the three git checks after it do not apply, and the check passes.
 
 ```bash
 cat /etc/machine-id
 systemctl --version
 systemctl --user show-environment
 loginctl show-user "$USER" -p Linger
-grep NSpid /proc/self/status
+sh -c 'echo "pid $$"; grep NSpid "/proc/$$/status"'
 command -v claude
 realpath ~/.claude
 git -C "$(realpath ~/.claude)" rev-parse --is-inside-work-tree
 git -C "$(realpath ~/.claude)" check-ignore -v .credentials.json
 git -C "$(realpath ~/.claude)" ls-files --error-unmatch .credentials.json
+git -C "$(realpath ~/.claude)" log --all --oneline -- .credentials.json
 ```
 
 ## S1: set the old store aside (Q92)
 
-fm-crew-1 has an old `~/.qlb` from an earlier QLB build. Never import it, read it, or copy anything out of it. First check that nothing uses it: no `qlb` process runs, and no unit or cron line names it. Then move it aside, and close its permissions:
+fm-crew-1 has an old `~/.qlb` from an earlier QLB build. Never import it, read it, or copy anything out of it. First check that nothing uses it: no `qlb` process runs, and no unit or cron line names it. Then move it aside and close its permissions. The two `find` lines set every directory in it to 700 and every regular file to 600. They read no file and change nothing else; symbolic links keep their modes.
 
 ```bash
 mv ~/.qlb ~/.qlb.pre-linux-port-2026-12
-chmod 700 ~/.qlb.pre-linux-port-2026-12
-find ~/.qlb.pre-linux-port-2026-12 -type f -perm -044 -exec chmod 600 {} +
+find ~/.qlb.pre-linux-port-2026-12 -type d -exec chmod 700 {} +
+find ~/.qlb.pre-linux-port-2026-12 -type f -exec chmod 600 {} +
 ```
 
 `init-greenfield` refuses `store-not-empty` if any of it is still under `~/.qlb`. The pin does not protect a store copied from another host (see "One machine per login" in `docs/CREDENTIAL-SAFETY.md`), so this step is the guard.
@@ -73,8 +78,8 @@ find ~/.qlb.pre-linux-port-2026-12 -type f -perm -044 -exec chmod 600 {} +
 1. In `~/GIT/qlb`, check that `git status` is clean, then check out the release SHA.
 2. Build and test in test mode, with a temporary home.
 3. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Ignore its launchd advice (see "Not on `main` yet").
-4. Check that `qlb` resolves to `~/.qlb/app/current` at that SHA.
-5. Run `qlb doctor`. Before S4, `linux:credential-pin` is WARN `no-pin`, and `linux:service` is WARN `agent-not-installed`.
+4. Create the `qlb` wrapper (see "How `qlb` runs on the Linux host"). Check that `command -v qlb` prints `~/.local/bin/qlb`; if it prints another path, an older `qlb` comes first on `PATH`, so remove it from `PATH`. Check that `readlink -f ~/.qlb/app/current` ends in the release SHA.
+5. Run `qlb doctor`. Before S4 the store has no credential pin, so doctor stops at the first row that reaches the credential store and exits `3`. It prints two rows: `linux:credential-pin` WARN `no-pin`, and `doctor:credential-rows` FAIL `credential-backend-unpinned: …; the remaining rows were not evaluated`. That is the expected state before S4.
 
 ```bash
 npm ci
@@ -82,6 +87,10 @@ npm run build
 npm run typecheck:pi
 QLB_TEST_MODE=1 QLB_HOME="$(mktemp -d)" npm test
 node dist/cli.js release install
+mkdir -p ~/.local/bin
+printf '#!/bin/sh\nexec /usr/bin/node "$HOME/.qlb/app/current/dist/cli.js" "$@"\n' > ~/.local/bin/qlb
+chmod 755 ~/.local/bin/qlb
+command -v qlb
 readlink -f ~/.qlb/app/current
 qlb doctor
 ```
@@ -125,6 +134,7 @@ Each refusal writes nothing. Under the refusal line, the text output lists each 
 - `cswap-trace-present`: this host has a claude-swap history. **Stop** and take it to the owner. The greenfield path is not for this host.
 - `cswap-trace-unknown`: a surface could not be read. Fix that surface (the finding names it), then run S4 again.
 - `greenfield-machine-id-unknown`: fix `/etc/machine-id` (S0 step 1), then run S4 again.
+- After S4, `qlb doctor` evaluates every row again: `linux:credential-pin` PASS, and `linux:service` WARN `agent-not-installed` until S7.
 - After S4, every claude-swap and trial-window command refuses `greenfield-no-cswap` in every form, dry runs included. That is expected: a greenfield host has no claude-swap lifecycle.
 
 There is no undo for S4 and no re-pin command. To start over, follow "Starting over on the same host".
@@ -159,9 +169,9 @@ qlb doctor
 
 ## S7: the agent [m1]
 
-`qlb auto install-agent` writes `~/.config/systemd/user/qlb-auto.service`, then runs `systemctl --user daemon-reload` and `enable --now`. The unit's `ExecStart` runs `/usr/bin/env -i` with an explicit environment, then `node <home>/.qlb/app/current/dist/cli.js auto` with the `--expect-*` paths this shell resolves. Before it opens a store, the agent compares its own paths with those flags and exits 78 on any difference. `RestartPreventExitStatus=78` keeps it stopped until you fix the paths or reinstall. Run `install-agent` with `/usr/bin/node` (the node `qlb` runs is the node the unit names).
+`qlb auto install-agent` writes `~/.config/systemd/user/qlb-auto.service`, then runs `systemctl --user daemon-reload` and `enable --now`. The unit's `ExecStart` runs `/usr/bin/env -i` with an explicit environment, then `node <home>/.qlb/app/current/dist/cli.js auto` with the `--expect-*` paths this shell resolves. Before it opens a store, the agent compares its own paths with those flags and exits 78 on any difference. `RestartPreventExitStatus=78` keeps it stopped until you fix the paths or reinstall. The unit names the node that ran `install-agent` (`process.execPath`), so run it with the node the agent should use: `/usr/bin/node ~/.qlb/app/current/dist/cli.js auto install-agent`. The `qlb` wrapper runs `/usr/bin/node` too.
 
-1. Run `qlb auto install-agent`.
+1. Run `/usr/bin/node ~/.qlb/app/current/dist/cli.js auto install-agent`.
 2. Run `qlb auto ready`. It waits up to 180 seconds for a heartbeat from the installed build and prints `agent ready: pid <pid>, ticked at <time>`.
 3. Run `qlb doctor`. Check for `auto:agent`, `linux:service`, `linux:agent-env` and `linux:deps` PASS, and `lifecycle:window`, `lifecycle:drill` and `cswap:agent` N/A.
 4. On the real user manager:
@@ -174,7 +184,7 @@ qlb doctor
 The Claude switching the agent does needs G9b. Before G9b, steps 1 to 4 still check the unit, the restart rules and the path check.
 
 ```bash
-qlb auto install-agent
+/usr/bin/node ~/.qlb/app/current/dist/cli.js auto install-agent
 qlb auto ready
 qlb doctor
 systemctl --user stop qlb-auto
@@ -199,7 +209,7 @@ systemctl --user unset-environment QLB_DB_PATH
 
 ## Doctor rows
 
-On Linux, `qlb doctor` adds four rows (`src/checks/linux-*.ts`), and keeps the lifecycle rows quiet on a greenfield row. `qlb doctor` exits 1 when any row FAILs.
+On Linux, `qlb doctor` adds four M1 rows (`src/checks/linux-*.ts`) and two M2 rows (`codex:credential-store`, `pi:rpc-guard`), and keeps the lifecycle rows quiet on a greenfield row. Below stage `m2`, the M2 rows and every other `pi:*` row are N/A with the stage refusal as their code. `qlb doctor` exits `1` when any row FAILs. On a store with no pin, the first row that reaches the credential store stops the report: it holds only `linux:credential-pin` and `doctor:credential-rows`, and doctor exits `3`. `test/linux-port-runbook.test.ts` evaluates each row below under its condition and compares the level and code.
 
 | Row | When | Level | Code |
 |---|---|---|---|
@@ -218,6 +228,9 @@ On Linux, `qlb doctor` adds four rows (`src/checks/linux-*.ts`), and keeps the l
 | `linux:agent-env` | The unit has no `env -i` `ExecStart` with the full `--expect-*` set | FAIL | `unit-unparseable` |
 | `linux:deps` | `node`, `env`, `systemctl`, `python3`, `cat` and `git` are present and executable | PASS | |
 | `linux:deps` | One is missing or not executable | FAIL | `deps-missing` |
+| `codex:credential-store` | Stage `m1` | N/A | `linux-m2-pending` |
+| `pi:rpc-guard` | Stage `m1` | N/A | `linux-m2-pending` |
+| `doctor:credential-rows` | Before S4: a row reached the credential store, which has no pin | FAIL | |
 
 ## Procedures
 
@@ -233,7 +246,7 @@ On Linux, `qlb doctor` adds four rows (`src/checks/linux-*.ts`), and keeps the l
 
 ### Clone or snapshot restore
 
-The pin cannot detect a full clone of the virtual machine: the clone has the same machine id, the same `.credkey` and the same logins (D3). The procedure is the guard.
+The pin cannot detect a full clone of the virtual machine: the clone has the same machine id, the same `.credkey` and the same logins (the limit plan r3 states in C3 and Q98). The procedure is the guard.
 
 1. Before cloning: `systemctl --user disable --now qlb-auto` on the source.
 2. On the clone, before its agent ever starts: delete the clone's copies of the Claude, Codex and Pi login files (`~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.pi/agent/auth.json`); move `~/.qlb` aside; repeat S2, because `app/current` moved with `~/.qlb`; then S4 and S5 with fresh logins made on the clone.

@@ -1,27 +1,40 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, resolveAgentPaths } from '../src/agent-paths';
 import type { LaunchctlExec } from '../src/auto-agent-control';
+import { renderAutoSystemdUnit } from '../src/auto-agent-systemd';
+import type { LinuxDoctorHost } from '../src/checks/_linux-host';
+import type { HealthCheck } from '../src/checks/claude-slots';
+import { codexCredentialStoreCheck } from '../src/checks/codex-credential-store';
+import { linuxAgentEnvCheck } from '../src/checks/linux-agent-env';
+import { linuxCredentialPinCheck } from '../src/checks/linux-credential-pin';
+import { linuxDepsCheck } from '../src/checks/linux-deps';
+import { linuxServiceCheck } from '../src/checks/linux-service';
+import { piRpcGuardCheck } from '../src/checks/pi-rpc-guard';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
-import { defaultConfig, resolveConfig } from '../src/config';
+import { defaultConfig, resolveConfig, type QlbConfig } from '../src/config';
+import { CredentialPinRefused } from '../src/credential-pin';
+import { doctorQlb } from '../src/diagnostics';
+import { initGreenfield } from '../src/greenfield';
+import { lifecyclePhase } from '../src/lifecycle-read';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
 import { FakeHost, MACHINE_ID } from '../test-support/greenfield-fixtures';
 
 /**
  * G13a: the Linux port runbook names only commands that exist, and every row of its command tables gives the
- * documented output and exit code on a Linux test home at the documented stage. Every qlb run uses
- * QLB_TEST_MODE=1, a temporary home and a fake Linux host.
+ * documented output and exit code on a Linux test home at the documented stage, and every row of its doctor table
+ * gives the documented level and code under its condition. Every qlb run uses QLB_TEST_MODE=1, a temporary home and
+ * a fake Linux host.
  */
 
 const RUNBOOK = join(__dirname, '..', '..', 'docs', 'LINUX-PORT-RUNBOOK.md');
-const SOURCE = join(__dirname, '..', '..', 'src');
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 const ATTEST = '--confirm-no-cswap-history';
 /** Commands `src/cli.ts` or `src/app.ts` parse outside the registry. */
@@ -51,14 +64,14 @@ function commandRows(text: string): Row[] {
   return rows;
 }
 
-/** The `qlb ...` and `node dist/cli.js ...` lines inside the runbook's bash blocks, as qlb argument words. */
+/** The `qlb ...` and `<node> <...>/dist/cli.js ...` lines inside the runbook's bash blocks, as qlb argument words. */
 function blockCommands(text: string): string[][] {
   const commands: string[][] = [];
   for (const block of text.matchAll(/```bash\n([\s\S]*?)```/g)) {
     for (const line of block[1]!.split('\n')) {
       const words = line.trim().split(/\s+/);
       if (words[0] === 'qlb') commands.push(words.slice(1));
-      if (words[0] === 'node' && words[1] === 'dist/cli.js') commands.push(words.slice(2));
+      if (/(^|\/)node$/.test(words[0]!) && /(^|\/)dist\/cli\.js$/.test(words[1] ?? '')) commands.push(words.slice(2));
     }
   }
   return commands;
@@ -173,27 +186,181 @@ const SCENARIOS: Record<string, () => Outcome | Promise<Outcome>> = {
 };
 
 /** Doctor table rows: `| Row | When | Level | Code |`. */
-function doctorRows(text: string): Array<{ row: string; level: string; code: string }> {
+function doctorRows(text: string): Array<{ row: string; when: string; level: string; code: string }> {
   const match = /\| Row \| When \| Level \| Code \|\n\|[-|]+\|\n((?:\|.*\|\n)+)/.exec(text);
   assert.ok(match, 'runbook has no doctor table');
   return match[1]!.trimEnd().split('\n').map((line) => {
     const cells = line.split(' | ').map((part) => part.replace(/^\| ?| ?\|$/g, ''));
     assert.equal(cells.length, 4, `malformed doctor row: ${line}`);
-    return { row: cell(cells[0]!), level: cell(cells[2]!), code: cell(cells[3]!) };
+    return { row: cell(cells[0]!), when: cells[1]!.trim(), level: cell(cells[2]!), code: cell(cells[3]!) };
   });
 }
 
-/** The check module that registers `row`, and the source of the modules it imports from `src/`. */
-function checkSources(row: string): string[] {
-  const dir = join(SOURCE, 'checks');
-  const file = readdirSync(dir).find((name) => name.endsWith('.ts') && readFileSync(join(dir, name), 'utf8').includes(`check('${row}')`));
-  assert.ok(file, `no check module registers ${row}`);
-  const text = readFileSync(join(dir, file), 'utf8');
-  const imported = [...text.matchAll(/from '(\.\.?\/[^']+)'/g)]
-    .map((found) => join(dir, `${found[1]}.ts`))
-    .filter((path) => existsSync(path));
-  return [text, ...imported.map((path) => readFileSync(path, 'utf8'))];
+/** A Linux host for the doctor rows: a home, its config, and a fake root with a machine id. */
+interface DoctorSite { home: string; config: QlbConfig; fake: FakeHost; env: NodeJS.ProcessEnv }
+
+function doctorSite(): DoctorSite {
+  const home = mkdtempSync(join(process.env.QLB_HOME!, 'runbook-doctor-home-'));
+  const root = mkdtempSync(join(process.env.QLB_HOME!, 'runbook-doctor-root-'));
+  const env = { QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home };
+  return { home, env, fake: new FakeHost(root), config: resolveConfig({ argv: [], env, home, warn: () => {} }) };
 }
+
+/** A site after S4: one greenfield row and its pin. */
+function pinnedSite(): DoctorSite {
+  const s = doctorSite();
+  const outcome = initGreenfield({ attested: true, dbPath: s.config.dbPath, home: s.home, env: s.env }, { ...s.fake.deps(), site: { platform: 'linux', stage: 'm1' } });
+  assert.equal(outcome.kind, 'initialised', JSON.stringify(outcome));
+  return s;
+}
+
+function setPin(s: DoctorSite, change: (pin: Record<string, string>) => Record<string, string> | null): void {
+  const db = new DatabaseSync(s.config.dbPath);
+  try {
+    const pin = JSON.parse((db.prepare("SELECT value FROM config WHERE key = 'credentials.backend'").get() as { value: string }).value);
+    const next = change(pin);
+    if (next === null) db.prepare("DELETE FROM config WHERE key = 'credentials.backend'").run();
+    else db.prepare("UPDATE config SET value = ? WHERE key = 'credentials.backend'").run(JSON.stringify(next));
+  } finally { db.close(); }
+}
+
+interface Manager { unit: 'running' | 'not-found'; enabled: string; linger: string }
+
+/** `systemctl --user` and `loginctl` as a user manager in `manager`'s state answers them. */
+function managerExec(manager: Manager): LaunchctlExec {
+  return (file, args) => {
+    if (file === '/usr/bin/loginctl') return `${manager.linger}\n`;
+    if (args[1] === 'show' && args.includes('UnitFileState')) return `${manager.enabled}\n`;
+    if (args[1] === 'show') return manager.unit === 'running' ? `MainPID=4242\nExecMainStatus=0\nLoadState=loaded\nActiveState=active\nSubState=running\n` : NOT_FOUND;
+    throw new Error(`unexpected ${file} ${args.join(' ')}`);
+  };
+}
+
+const HEALTHY: Manager = { unit: 'running', enabled: 'enabled', linger: 'yes' };
+
+function doctorHost(s: DoctorSite, manager: Manager = HEALTHY): LinuxDoctorHost {
+  return { exec: managerExec(manager), uid: 1000, home: s.home, env: s.env, root: s.fake.root, execPath: '/usr/bin/node', stage: 'm1' };
+}
+
+function unitFile(s: DoctorSite): string {
+  return join(s.home, '.config', 'systemd', 'user', 'qlb-auto.service');
+}
+
+/** The unit `install-agent` writes for this site, linked into `default.target.wants`, optionally with another database. */
+function installUnit(s: DoctorSite, dbPath?: string): string {
+  const env = { HOME: s.home };
+  const paths = { ...resolveAgentPaths(s.home, env, resolveConfig({ argv: [], env, home: s.home, warn: () => {} })), ...(dbPath === undefined ? {} : { dbPath }) };
+  const text = renderAutoSystemdUnit({ nodePath: '/usr/bin/node', cliPath: join(s.home, '.qlb', 'app', 'current', 'dist', 'cli.js'), home: s.home, carried: {}, paths });
+  mkdirSync(dirname(unitFile(s)), { recursive: true });
+  writeFileSync(unitFile(s), text);
+  mkdirSync(join(dirname(unitFile(s)), 'default.target.wants'), { recursive: true });
+  symlinkSync(unitFile(s), join(dirname(unitFile(s)), 'default.target.wants', 'qlb-auto.service'));
+  return text;
+}
+
+const BINARIES = ['/usr/bin/node', '/usr/bin/env', '/usr/bin/systemctl', '/usr/bin/python3', '/bin/cat', '/usr/bin/git'];
+
+function installBinaries(s: DoctorSite, paths: readonly string[]): void {
+  for (const path of paths) {
+    s.fake.write(path, '#!/bin/sh\n');
+    chmodSync(s.fake.real(path), 0o755);
+  }
+}
+
+function pinRow(s: DoctorSite): HealthCheck {
+  return linuxCredentialPinCheck(s.config.dbPath, lifecyclePhase(s.config.dbPath), doctorHost(s));
+}
+
+/** The row `qlb doctor` reports when a credential read on an unpinned store is refused, as on a host before S4. */
+async function unpinnedReportRow(): Promise<HealthCheck> {
+  const s = doctorSite();
+  installBinaries(s, BINARIES);
+  const refused = new CredentialPinRefused('credential-backend-unpinned', 'no pin in this store');
+  const command = (_file: string, args: string[]): string => {
+    if (args[0] === 'find-generic-password') throw refused;
+    return '';
+  };
+  const report = await doctorQlb(s.config, { command, hostCommand: () => '', hostPlatform: 'linux', linuxHost: doctorHost(s) });
+  assert.equal(report.pinRefusal, 'credential-backend-unpinned');
+  const row = report.checks.find((check) => check.name === 'doctor:credential-rows');
+  assert.ok(row, JSON.stringify(report.checks));
+  return row as HealthCheck;
+}
+
+/** How the test puts the host in each documented doctor condition: `<row> | <when>`. */
+const DOCTOR_SCENARIOS: Record<string, () => HealthCheck | Promise<HealthCheck>> = {
+  'linux:credential-pin | Before S4': () => {
+    const s = doctorSite();
+    return linuxCredentialPinCheck(s.config.dbPath, lifecyclePhase(s.config.dbPath), doctorHost(s));
+  },
+  'linux:credential-pin | After S4, on the host and key it pinned': () => pinRow(pinnedSite()),
+  'linux:credential-pin | A greenfield row whose pin is gone': () => {
+    const s = pinnedSite();
+    setPin(s, () => null);
+    return pinRow(s);
+  },
+  'linux:credential-pin | The pin names another backend, or does not parse': () => {
+    const s = pinnedSite();
+    setPin(s, (pin) => ({ ...pin, kind: 'linux-libsecret' }));
+    return pinRow(s);
+  },
+  'linux:credential-pin | The store was pinned on another host': () => {
+    const s = pinnedSite();
+    setPin(s, (pin) => ({ ...pin, machineId: 'fedcba9876543210fedcba9876543210' }));
+    return pinRow(s);
+  },
+  'linux:credential-pin | `.credkey` is not the key the pin names': () => {
+    const s = pinnedSite();
+    writeFileSync(join(s.home, '.qlb', '.credkey'), Buffer.alloc(32, 7));
+    return pinRow(s);
+  },
+  'linux:service | Before S7': () => linuxServiceCheck(doctorHost(doctorSite(), { unit: 'not-found', enabled: '', linger: 'yes' })),
+  'linux:service | After S7: manager reachable, linger on, unit enabled, linked into `default.target` and running': () => {
+    const s = doctorSite();
+    installUnit(s);
+    return linuxServiceCheck(doctorHost(s));
+  },
+  'linux:service | Any of those fails; the message names which': () => {
+    const s = doctorSite();
+    installUnit(s);
+    return linuxServiceCheck(doctorHost(s, { ...HEALTHY, linger: 'no' }));
+  },
+  'linux:agent-env | No unit installed': () => {
+    const s = doctorSite();
+    return linuxAgentEnvCheck(s.config, doctorHost(s));
+  },
+  "linux:agent-env | The unit's `--expect-*` paths equal this shell's": () => {
+    const s = doctorSite();
+    installUnit(s);
+    return linuxAgentEnvCheck(s.config, doctorHost(s));
+  },
+  'linux:agent-env | They differ; the agent refuses to start (exit 78)': () => {
+    const s = doctorSite();
+    installUnit(s, join(s.home, 'elsewhere.db'));
+    return linuxAgentEnvCheck(s.config, doctorHost(s));
+  },
+  'linux:agent-env | The unit has no `env -i` `ExecStart` with the full `--expect-*` set': () => {
+    const s = doctorSite();
+    writeFileSync(unitFile(s), installUnit(s).replace(/ --expect-.*$/m, ''));
+    return linuxAgentEnvCheck(s.config, doctorHost(s));
+  },
+  'linux:deps | `node`, `env`, `systemctl`, `python3`, `cat` and `git` are present and executable': () => {
+    const s = doctorSite();
+    installBinaries(s, BINARIES);
+    return linuxDepsCheck(doctorHost(s));
+  },
+  'linux:deps | One is missing or not executable': () => {
+    const s = doctorSite();
+    installBinaries(s, BINARIES.filter((path) => path !== '/usr/bin/git'));
+    return linuxDepsCheck(doctorHost(s));
+  },
+  'codex:credential-store | Stage `m1`': () => {
+    const s = doctorSite();
+    return codexCredentialStoreCheck(s.config, doctorHost(s));
+  },
+  'pi:rpc-guard | Stage `m1`': () => piRpcGuardCheck(doctorHost(doctorSite())),
+  'doctor:credential-rows | Before S4: a row reached the credential store, which has no pin': unpinnedReportRow,
+};
 
 describe('Linux port runbook (G13a)', () => {
   const text = readFileSync(RUNBOOK, 'utf8');
@@ -226,16 +393,17 @@ describe('Linux port runbook (G13a)', () => {
     });
   }
 
-  it('every doctor row it names exists, at a level and with a code its check emits', () => {
-    const manifest = new Set(readdirSync(join(__dirname, '..', '..', 'test', 'wiring', 'checks.d')));
-    const documented = doctorRows(text);
-    assert.ok(documented.length >= 10);
-    for (const { row, level, code } of documented) {
-      assert.ok(manifest.has(row), `${row} is not a discovered doctor check`);
-      assert.ok(['PASS', 'WARN', 'FAIL', 'N/A'].includes(level), `${row}: unknown level ${level}`);
-      const sources = checkSources(row);
-      assert.ok(sources[0]!.includes(`level: '${level}'`), `${row} never reports ${level}`);
-      if (code !== '') assert.ok(sources.some((source) => source.includes(`'${code}'`)), `${row} never reports code ${code}`);
-    }
+  it('documents a row for every doctor scenario, and the test reaches every documented doctor row', () => {
+    const documented = doctorRows(text).map(({ row, when }) => `${row} | ${when}`);
+    assert.deepEqual([...documented].sort(), Object.keys(DOCTOR_SCENARIOS).sort());
   });
+
+  for (const { row, when, level, code } of doctorRows(text)) {
+    it(`doctor ${row} when ${when}: ${level}${code === '' ? '' : ` ${code}`}`, async () => {
+      const scenario = DOCTOR_SCENARIOS[`${row} | ${when}`];
+      assert.ok(scenario, 'no scenario reaches this doctor row');
+      const check = await scenario();
+      assert.deepEqual([check.name, check.level, check.code ?? ''], [row, level, code], check.message);
+    });
+  }
 });
