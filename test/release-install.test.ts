@@ -1038,8 +1038,8 @@ describe('release install (AC45)', () => {
     assert.match(output[0], /command-sha/);
   });
 
-  it('reminds the operator to restart the automatic agent so it runs the installed release (CX20)', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'qlb-release-kickstart-'));
+  it('reminds the operator to stop and reload the automatic agent safely so it runs the installed release (CX20, SAN-364)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-release-restart-'));
     const sourceDir = sourceBuild(root, 'kick-sha');
     const output: string[] = [];
     const ctx: CommandContext = {
@@ -1049,7 +1049,8 @@ describe('release install (AC45)', () => {
       loadConfig: () => { throw new Error('not used'); }, home: join(root, 'home'), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
     };
     assert.equal(await runReleaseCommand(['install', '--sha', 'kick-sha'], ctx, { sourceDir, install: installRelease, shaForSource: () => 'unused' }), 0);
-    assert.ok(output.some((line) => line.includes('launchctl kickstart -k gui/$(id -u)/com.modus.qlb-auto')), output.join('\n'));
+    assert.ok(output.some((line) => line.includes('launchctl kill SIGTERM gui/$(id -u)/com.modus.qlb-auto')), output.join('\n'));
+    assert.ok(output.every((line) => !line.includes('kickstart')), output.join('\n'));
   });
 
   it('on a real release install layout the agent tick build equals currentReleaseSha, and a newer install makes it stale-build (CX20)', async () => {

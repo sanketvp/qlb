@@ -8,11 +8,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { AutoAdmissionRefused, runAuto, type LiveBinding } from '../src/auto';
-import { agentTickValue, autoAgentPlistPath, describeAgent, probeAutoService, type ServiceProbe } from '../src/auto-agent-control';
+import { agentTickValue, AUTO_AGENT_SERVICE, autoAgentPlistPath, describeAgent, probeAutoService, type ServiceProbe } from '../src/auto-agent-control';
 import { productionCodexTickBinding } from '../src/auto/openai-codex';
-import { AUTO_AGENT_KICKSTART, autoAgentCheck } from '../src/checks/auto-agent';
+import { autoAgentCheck } from '../src/checks/auto-agent';
 import { codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
-import type { LifecyclePhaseResult } from '../src/checks/lifecycle-phase';
+import { LIFECYCLE_STATES, type LifecyclePhaseResult } from '../src/checks/lifecycle-phase';
 import { addCodexAccount, productionCodexAddDeps } from '../src/codex-add';
 import { codexFingerprint, codexIdentity, parseCodexAuth, readCodexAuthStable, writeCodexAuthAtomic, type CodexAuthDocument } from '../src/codex-auth';
 import { codexSpendHeld, codexSpendHeldSlots, consumeCodexSlot } from '../src/codex-consume';
@@ -24,6 +24,7 @@ import { runCodexAddCommand } from '../src/commands/codex-add';
 import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
 import { createCodexStageCommand } from '../src/commands/codex-stage';
+import { runReleaseCommand } from '../src/commands/release';
 import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
 import { MockKeychain } from '../src/keychain';
 import { assertAdmitted, PHASE_RULES } from '../src/lifecycle';
@@ -829,8 +830,7 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
   it('Install a build stops the agent before it installs and ends on auto:agent', () => {
     const install = section(text, 'Install a build');
     const shell = shellLines(install);
-    const label = /gui\/\$\(id -u\)\/([\w.-]+)$/.exec(AUTO_AGENT_KICKSTART)![1]!;
-    const service = `gui/$(id -u)/${label}`;
+    const service = AUTO_AGENT_SERVICE;
     const plist = autoAgentPlistPath({}, '~');
     const at = (line: string): number => {
       assert.equal(shell.filter((candidate) => candidate === line).length, 1, `Install a build needs exactly one: ${line}`);
@@ -866,6 +866,80 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
     for (const heading of ['Turning on manual switching', 'Back to dark after a stop']) {
       assert.match(section(text, heading), /"Install a build"/, heading);
     }
+  });
+
+  it('release install prints the Install a build steps of the current phase, never a forced restart', async () => {
+    const shell = shellLines(section(text, 'Install a build'));
+    const afterBuild = shell.slice(shell.indexOf(`launchctl kill SIGTERM ${AUTO_AGENT_SERVICE}`));
+    // The runbook's own cutting-over rule: skip the agent steps, which the test above pins to steps 2, 3, 4, 5, 7 and 8.
+    const withoutAgent = afterBuild.filter((line) => !/^launchctl |^qlb auto ready$/.test(line));
+    const commands = (lines: string[]): string[] =>
+      lines.map((line) => line.replace(/\s+#.*$/, '').trim()).filter((line) => /^(launchctl|node|qlb) /.test(line));
+    const install = async (phase: string | null): Promise<string[]> => {
+      const qlbHome = mkdtempSync(join(tmpdir(), 'qlb-runbook-release-'));
+      try {
+        if (phase !== null) {
+          const store = openStore(join(qlbHome, 'qlb.db'));
+          try {
+            if (phase !== 'pre-cutover') {
+              (store as unknown as { db: DatabaseSync }).db.prepare('INSERT INTO lifecycle (state, began_at) VALUES (?, ?)').run(phase, HOME_NOW);
+            }
+          } finally { store.close(); }
+        }
+        const output: string[] = [];
+        const ctx = {
+          stdout: (line: string) => output.push(line), stderr: (line: string) => output.push(line),
+          env: { QLB_TEST_MODE: '1', QLB_HOME: qlbHome }, home: '~', config: { dbPath: 'unused.db' },
+        } as unknown as CommandContext;
+        const exit = await runReleaseCommand(['install', '--sha', 'rel-new'], ctx, {
+          sourceDir: 'unused', shaForSource: () => 'unused', prune: () => {},
+          install: async () => ({ releaseDir: 'app/rel-new' }) as Awaited<ReturnType<NonNullable<Parameters<typeof runReleaseCommand>[2]>['install']>>,
+        });
+        assert.equal(exit, 0, output.join('\n'));
+        assert.equal(output[0], 'installed rel-new at app/rel-new');
+        assert.doesNotMatch(output.join('\n'), /kickstart|SIGKILL|kill -9/);
+        assert.match(output.join('\n'), /"Install a build" in docs\/CODEX-GO-LIVE-RUNBOOK\.md/);
+        assert.ok(output.some((line) => line.includes('qlb codex stage report') && line.includes('build rel-new')), output.join('\n'));
+        return output.slice(1);
+      } finally { rmSync(qlbHome, { recursive: true, force: true }); }
+    };
+
+    const agentPhases = admittedPhases('auto');
+    assert.deepEqual(agentPhases, ['cutover', 'retired']);
+    for (const phase of LIFECYCLE_STATES) {
+      const output = await install(phase);
+      assert.deepEqual(commands(output), agentPhases.includes(phase) ? afterBuild : withoutAgent, phase);
+      assert.match(output[0]!, new RegExp(`phase=${phase}`), phase);
+    }
+
+    const unknown = await install(null);
+    const split = unknown.findIndex((line) => line.startsWith('In any other phase'));
+    assert.ok(split > 0, unknown.join('\n'));
+    assert.match(unknown[0]!, /lifecycle phase unavailable/);
+    assert.deepEqual(commands(unknown.slice(0, split)), afterBuild);
+    assert.deepEqual(commands(unknown.slice(split)), withoutAgent);
+
+    const root = mkdtempSync(join(tmpdir(), 'qlb-runbook-restart-'));
+    try {
+      const appDir = join(root, 'app');
+      for (const sha of ['rel-old', 'rel-new']) mkdirSync(join(appDir, sha, 'dist'), { recursive: true });
+      symlinkSync('rel-new', join(appDir, 'current'));
+      const dbPath = join(root, 'qlb.db');
+      const store = openStore(dbPath);
+      try {
+        (store as unknown as { db: DatabaseSync }).db.prepare("INSERT INTO lifecycle (state, began_at) VALUES ('cutover', ?)").run(HOME_NOW);
+        store.setConfig('auto.heartbeatAt', String(HOME_NOW));
+        store.setConfig('auto.agentTick', agentTickValue(4242, 3, HOME_NOW, { sha: 'rel-old', dist: realpathSync(join(appDir, 'rel-old', 'dist')) }));
+      } finally { store.close(); }
+      const stale = autoAgentCheck(dbPath, { available: true, phase: 'cutover' }, HOME_NOW, appDir);
+      assert.equal(stale.code, 'stale-build');
+      assert.doesNotMatch(stale.message, /kickstart|SIGKILL|kill -9/);
+      assert.match(stale.message, /launchctl kill SIGTERM /);
+      assert.match(stale.message, /"Install a build", docs\/CODEX-GO-LIVE-RUNBOOK\.md/);
+      for (const phase of LIFECYCLE_STATES.filter((state) => !agentPhases.includes(state))) {
+        assert.equal(autoAgentCheck(dbPath, { available: true, phase }, HOME_NOW, appDir).level, 'N/A', `auto:agent shows no restart advice in ${phase}`);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('in cutting-over, Install a build skips exactly the agent steps and finishes on the stage report, with no agent running', () => inManualHome(async ({ h }) => {

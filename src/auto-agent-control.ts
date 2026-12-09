@@ -9,6 +9,8 @@ import { openStoreConnection, readConfig } from './store';
 export const AGENT_TICK_KEY = 'auto.agentTick';
 export const AUTO_HEARTBEAT_FUTURE_SKEW_MS = 60 * 1_000;
 const AUTO_AGENT_LABEL = 'com.modus.qlb-auto';
+/** The agent's launchd service target as the owner types it in a shell. */
+export const AUTO_AGENT_SERVICE = `gui/$(id -u)/${AUTO_AGENT_LABEL}`;
 const NO_SUCH_SERVICE = 113;
 const ROOT_UID = 0;
 const TOP_LEVEL_PID = /^\tpid = (\d+)$/;
