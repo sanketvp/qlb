@@ -136,6 +136,24 @@ Every reader measures the current window: the report, `qlb status --switches|--r
 
 A greenfield host's lifecycle row is an open `cutover` row whose note is `greenfield`, with no `cutover_at`, window or drill fields. `qlb lifecycle status` prints `lifecycle: cutover (greenfield)`, and `--json` adds `"greenfield": true`. The host never ran claude-swap and has no trial window, so every form of these commands prints `qlb <command>: refused: greenfield-no-cswap` and exits `3`: `qlb import cswap`, `qlb undo cswap` (`--resume`, `--dry-run` and `--record-drill` included), `qlb retire cswap`, `qlb report cutover`, `qlb cutover begin|commit|abort|remeasure` (`--dry-run` included), `qlb auto drill-begin` (`--check` included), `qlb auto drill-abort`, `qlb lifecycle drill-done`, `qlb keychain authorize cswap` and `qlb keychain check-launchd --live`. The check runs before the command reads its arguments, so it comes before every other refusal in these sections, usage errors and `exec-seam-required` included. It reads the store read-only and never creates it. No lifecycle write changes the row's state or note. In `qlb doctor`, `lifecycle:window`, `lifecycle:drill` and `cswap:agent` report `N/A` (with no `launchctl` probe), `codex:first-switch` reports `N/A` until Linux Codex support, whether or not Codex switching is on, and `lifecycle:phase` prints `phase=cutover (greenfield)`.
 
+### `qlb lifecycle init-greenfield --confirm-no-cswap-history [--json]`
+
+Makes a fresh Linux host a greenfield host: one transaction writes the greenfield row (`began_at` now), the credential pin (config `credentials.backend` = `{"kind":"linux-file","machineId":"<id>","keyId":"<id>"}`) and the evidence record (config `lifecycle.greenfieldEvidence`: the attestation and both claude-swap probe passes, each with its time, the content verdict and every surface's verdict). `keyId` is an HMAC of `~/.qlb/.credkey` that does not reveal the key. The flag is the owner's statement that this host never ran claude-swap; the probes are the backstop. The command opens no store until the host passes its checks, which run in this order, each refusing with exit `3` (text on stderr, `{"ok":false,"code","findings"}` with `--json`) unless noted:
+
+| Refusal | Meaning |
+|---|---|
+| `greenfield-linux-only` | Not Linux. No file is read or written. |
+| `linux-port-dark` | This build's `LINUX_PORT_STAGE` is `dark` (the CLI refuses this first). |
+| usage, exit `2` | The flag is missing. Any other argument is a usage error before every check. |
+| `greenfield-backend-unsupported` | The credential backend would not be the Linux file store (for example, `secret-tool` is installed). |
+| `greenfield-machine-id-unknown` | Neither `/etc/machine-id` nor `/var/lib/dbus/machine-id` holds a 32-hex-digit id. A missing or empty file falls through to the next; any other read error or content refuses. |
+| `credential-host-changed`, `credential-key-foreign`, `credential-backend-changed` | The host is already greenfield, but its pin names another machine id, a key other than the `.credkey` present (or none), or another backend. |
+| `store-not-empty`, `store-state-unknown` | `qlb.db`, a backup, the credential file, a stash or journal, or the Pi owner file holds state, or cannot be read (the content rule of `src/store-content.ts`). A `.credkey` alone is allowed. |
+| `cswap-trace-present`, `cswap-trace-unknown` | A claude-swap probe found a trace, or could not inspect a surface. The findings name each surface; fix an unknown surface and run it again. |
+| `credential-key-foreign` | A credential file appeared after the first check. No key is read or created. |
+
+After the first pass it opens the store (creating it and its empty backup if needed), takes the Linux credential lock, adopts `.credkey` or creates it, then runs the content rule and the probes again and refuses on any finding. The transaction re-checks the rows before it writes. A crash leaves no row, pin or evidence; the next run adopts any key the crashed run made. When the host is already greenfield and its pin matches, it prints `lifecycle init-greenfield: already-initialised` (`{"ok":true,"outcome":"already-initialised"}`), writes nothing and exits `0`. Success prints `lifecycle: cutover (greenfield); credentials pinned to linux-file` (`{"ok":true,"outcome":"initialised","row","pin"}`) and exits `0`.
+
 ### `qlb cutover remeasure --note "<why>" [--json]`
 
 Replaces a cutover window that failed with a new seven-day window, once per lifecycle. The lifecycle stays in `cutover`; `cutover_at`, `release_sha` and the Pi deferral are unchanged. Run it right after `qlb report cutover` fails the ended window (the owner steps are in [R1B-CUTOVER-RUNBOOK.md](R1B-CUTOVER-RUNBOOK.md#re-run-a-failed-window)).

@@ -13,7 +13,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { runExecutingCommand } from '../src/app';
 import { createLifecycleCommand } from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
-import { greenfieldEntryDecision, type GreenfieldDeps, type GreenfieldEntryFacts } from '../src/greenfield';
+import {
+  GREENFIELD_TEST_HOST, greenfieldEntryDecision, initGreenfield, type GreenfieldDeps, type GreenfieldEntryFacts,
+} from '../src/greenfield';
 import { lifecyclePhase } from '../src/lifecycle-read';
 import { openStore, openStoreConnection } from '../src/store';
 import { FakeHost, MACHINE_ID } from '../test-support/greenfield-fixtures';
@@ -452,6 +454,35 @@ describe('qlb lifecycle init-greenfield', () => {
       rmSync(join(unkeyed.qlbDir, '.credkey'));
       await assertRefusedWithoutWrites(unkeyed, 'credential-key-foreign');
     });
+  });
+});
+
+describe('the test host seam', () => {
+  it('is read only in test mode', () => {
+    const global = globalThis as Record<symbol, unknown>;
+    const beganAt = (env: NodeJS.ProcessEnv): unknown => {
+      const f = fixture();
+      const outcome = initGreenfield({ attested: true, dbPath: f.dbPath, home: f.home, env }, { ...f.host.deps(), site: M1 });
+      assert.equal(outcome.kind, 'initialised', JSON.stringify(outcome));
+      return stored(f).rows[0].began_at;
+    };
+    try {
+      global[GREENFIELD_TEST_HOST] = { now: () => 42 };
+      assert.equal(beganAt({ QLB_TEST_MODE: '1' }), 42);
+      assert.notEqual(beganAt({}), 42);
+    } finally {
+      delete global[GREENFIELD_TEST_HOST];
+    }
+  });
+
+  it('is named in src/ only by the greenfield module', () => {
+    const src = join(__dirname, '..', '..', 'src');
+    const named = readdirSync(src, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+      .map((entry) => join(entry.parentPath, entry.name))
+      .filter((path) => /GREENFIELD_TEST_HOST|qlb\.greenfieldHost\.test/.test(readFileSync(path, 'utf8')))
+      .map((path) => relative(src, path));
+    assert.deepEqual(named, ['greenfield.ts']);
   });
 });
 
