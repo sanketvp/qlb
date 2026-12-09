@@ -38,6 +38,7 @@ const CODE_INJECTING_FORMS = [
   '--import /tmp/preload.mjs', '--import=/tmp/preload.mjs',
   '--loader /tmp/loader.mjs', '--loader=/tmp/loader.mjs',
   '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
+  '--env-file /tmp/env', '--env-file=/tmp/env', '--env-file-if-exists /tmp/env', '--env-file-if-exists=/tmp/env',
   '-i', '--interactive', '-',
 ];
 const ENTRY_HIDING_OPTIONS = ['--diagnostic-dir', '--report-dir', '--redirect-warnings', '--watch-path'];
@@ -372,6 +373,7 @@ describe('piRpcCallAllowed', () => {
     const fixture = writePiPackage(['dist']);
     for (const form of CODE_INJECTING_FORMS) {
       assert.equal(allowed(argvParent(`node ${form} ${fixture.distEntry}`), fixture.root), false, form);
+      assert.equal(allowed(argvParent(`node ${fixture.distEntry} ${form}`), fixture.root), false, `${form} after the entry`);
     }
     assert.equal(allowed(argvParent(`node --heap-prof-name ${fixture.distEntry} -e process.exit(0)`), fixture.root), false);
     assert.equal(allowed(argvParent(`node ${fixture.distEntry} --import /tmp/preload.mjs`), fixture.root), false);
