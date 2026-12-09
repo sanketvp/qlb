@@ -1048,7 +1048,7 @@ describe('release install (AC45)', () => {
       config: { dbPath: join(root, 'qlb-home', 'qlb.db') } as CommandContext['config'],
       loadConfig: () => { throw new Error('not used'); }, home: join(root, 'home'), registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
     };
-    assert.equal(await runReleaseCommand(['install', '--sha', 'kick-sha'], ctx, { sourceDir, install: installRelease, shaForSource: () => 'unused' }), 0);
+    assert.equal(await runReleaseCommand(['install', '--sha', 'kick-sha'], ctx, { sourceDir, install: installRelease, shaForSource: () => 'unused', platform: 'darwin' }), 0);
     assert.ok(output.some((line) => line.includes('launchctl kill SIGTERM gui/$(id -u)/com.modus.qlb-auto')), output.join('\n'));
     assert.ok(output.every((line) => !line.includes('kickstart')), output.join('\n'));
   });

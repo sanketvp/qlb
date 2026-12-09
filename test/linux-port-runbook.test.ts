@@ -1,7 +1,8 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
@@ -18,6 +19,7 @@ import { linuxDepsCheck } from '../src/checks/linux-deps';
 import { linuxServiceCheck } from '../src/checks/linux-service';
 import { piRpcGuardCheck } from '../src/checks/pi-rpc-guard';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
+import { runReleaseCommand } from '../src/commands/release';
 import { defaultConfig, resolveConfig, type QlbConfig } from '../src/config';
 import { CredentialPinRefused } from '../src/credential-pin';
 import { doctorQlb } from '../src/diagnostics';
@@ -35,6 +37,17 @@ import { FakeHost, MACHINE_ID } from '../test-support/greenfield-fixtures';
  */
 
 const RUNBOOK = join(__dirname, '..', '..', 'docs', 'LINUX-PORT-RUNBOOK.md');
+
+type ReleaseInstall = NonNullable<Parameters<typeof runReleaseCommand>[2]>['install'];
+
+/** The numbered steps under the `### <heading>` procedure, one string per step. */
+function procedureSteps(text: string, heading: string): string[] {
+  const start = text.indexOf(`\n### ${heading}\n`);
+  assert.ok(start !== -1, `no procedure "${heading}"`);
+  const body = text.slice(start + heading.length + 6);
+  const end = body.search(/\n#{2,3} /);
+  return (end === -1 ? body : body.slice(0, end)).split('\n').filter((line) => /^\d+\. /.test(line));
+}
 const CLI = join(__dirname, '..', 'src', 'cli.js');
 const ATTEST = '--confirm-no-cswap-history';
 /** Commands `src/cli.ts` or `src/app.ts` parse outside the registry. */
@@ -396,6 +409,41 @@ describe('Linux port runbook (G13a)', () => {
   it('documents a row for every doctor scenario, and the test reaches every documented doctor row', () => {
     const documented = doctorRows(text).map(({ row, when }) => `${row} | ${when}`);
     assert.deepEqual([...documented].sort(), Object.keys(DOCTOR_SCENARIOS).sort());
+  });
+
+  it('release install on Linux prints the steps of Install a build later, in order (SAN-398)', async () => {
+    const output: string[] = [];
+    const qlbHome = mkdtempSync(join(tmpdir(), 'qlb-runbook-release-'));
+    try {
+      const ctx = {
+        stdout: (line: string) => output.push(line), stderr: (line: string) => output.push(`ERR:${line}`),
+        env: { QLB_TEST_MODE: '1', QLB_HOME: qlbHome }, home: '~', config: { dbPath: 'unused.db' },
+      } as unknown as CommandContext;
+      const exit = await runReleaseCommand(['install', '--sha', 'rel-new'], ctx, {
+        sourceDir: 'unused', shaForSource: () => 'unused', prune: () => {}, platform: 'linux',
+        install: (async () => ({ releaseDir: 'app/rel-new' })) as unknown as ReleaseInstall,
+      });
+      assert.equal(exit, 0, output.join('\n'));
+    } finally { rmSync(qlbHome, { recursive: true, force: true }); }
+    const heading = /"([^"]+)" in docs\/LINUX-PORT-RUNBOOK\.md/.exec(output[1] ?? '')?.[1];
+    assert.ok(heading, output.join('\n'));
+    const steps = procedureSteps(text, heading);
+    assert.ok(steps.length >= 5, `found only ${steps.length} steps under ${heading}`);
+    const runbookCommands = steps.flatMap((step) => [...step.matchAll(/`([^`]+)`/g)].map((match) => match[1]!))
+      .filter((span) => /^(systemctl|node|qlb) /.test(span));
+    const advice = output.slice(2);
+    const printedCommands = advice.map((line) => line.replace(/\s+#.*$/, '').trim());
+    assert.deepEqual(printedCommands, runbookCommands);
+    // Each wait and check the steps name is in the printed hint of the same command.
+    const hint = (command: string): string => advice.find((line) => line.trim().startsWith(command)) ?? '';
+    const awaited = /prints `([^`]+)`/.exec(steps.find((step) => step.includes('MainPID'))!)?.[1];
+    assert.match(hint('systemctl --user show'), new RegExp(`until it prints ${awaited}$`));
+    assert.ok(steps.some((step) => step.includes('must name a new pid')));
+    assert.match(hint('qlb auto ready'), /must name a new pid/);
+    for (const word of ['`auto:agent` PASS', '`stale-build` FAIL']) {
+      assert.ok(steps.some((step) => step.includes(word)), word);
+      assert.match(hint('qlb doctor'), new RegExp(word.replace(/`/g, '')));
+    }
   });
 
   for (const { row, when, level, code } of doctorRows(text)) {
