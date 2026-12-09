@@ -29,7 +29,8 @@ void (async () => {
   const config = defaultConfig(home);
   const stdout: string[] = [];
   const stderr: string[] = [];
-  const command = createLifecycleCommand({ greenfield: { ...new FakeHost(root).deps(), site: { platform: 'linux', stage: 'm1' }, onStep } });
+  // The test built this host; `null` leaves its machine id alone, since a rewrite truncates it under a concurrent reader.
+  const command = createLifecycleCommand({ greenfield: { ...new FakeHost(root, null).deps(), site: { platform: 'linux', stage: 'm1' }, onStep } });
   const code = await runExecutingCommand({ command, args: ['init-greenfield', '--confirm-no-cswap-history', '--json'] }, {
     config, env: { QLB_TEST_MODE: '1', QLB_HOME: home }, home,
     stdout: (message) => stdout.push(message), stderr: (message) => stderr.push(message),

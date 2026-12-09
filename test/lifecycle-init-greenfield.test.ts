@@ -563,6 +563,16 @@ describe('crashes and races between processes', () => {
     });
   }
 
+  it('a child reads the host the test built and never rewrites it', () => {
+    const f = fixture(OTHER_MACHINE_ID);
+    const go = join(f.host.root, 'go');
+    writeFileSync(go, '');
+    const child = spawnSync(process.execPath, childArgs(f, `wait:${go}`), { encoding: 'utf8', timeout: 60_000 });
+    const run = childResult(child.stdout);
+    assert.ok(run, child.stderr);
+    assertInitialised(f, run, OTHER_MACHINE_ID);
+  });
+
   it('two concurrent inits make one row and one pin', async () => {
     const f = fixture();
     const go = join(f.host.root, 'go');
@@ -608,6 +618,11 @@ function cliInit(f: Fixture): Run {
 }
 
 describe('the runbook order through the built CLI on Linux at m1', () => {
+  it('reads the host the test built and never rewrites it', () => {
+    const f = fixture(OTHER_MACHINE_ID);
+    assertInitialised(f, cliInit(f), OTHER_MACHINE_ID);
+  });
+
   it('S4 as the first command on an empty home', () => {
     const f = fixture();
     assertInitialised(f, cliInit(f));
