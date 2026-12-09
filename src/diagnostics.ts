@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
+import { rethrowPinRefusal } from './credential-pin';
 import {
   CodesignIncompleteError,
   inspectHelperSigning as inspectHelperSigningAt,
@@ -407,6 +408,7 @@ export function inspectProviders(
         ]).trim().length > 0;
       }
     } catch (err) {
+      rethrowPinRefusal(err);
       openrouterKeychainError = err;
       openrouterTimedOut = isSecurityTimeout(err);
     }
@@ -654,6 +656,7 @@ function readEachItemOnce(keychain: Pick<KeychainBackend, 'getSync'>): Pick<Keyc
         try {
           read = { value: keychain.getSync(service, account) };
         } catch (error) {
+          rethrowPinRefusal(error);
           read = { error };
         }
         reads.set(key, read);

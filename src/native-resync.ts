@@ -18,6 +18,7 @@
 // overwrite. Safe to call on every 401; never throws.
 
 import { readFileSync } from 'node:fs';
+import { rethrowPinRefusal } from './credential-pin';
 
 import { codexSlotIdFromAccessToken } from './codex-auth';
 import { isPiPlaceholder } from './pi-placeholder';
@@ -419,6 +420,7 @@ function readOwnedCredentialRawAtCoords(
   try {
     return keychain.getSync(coords.service, coords.account);
   } catch (error) {
+    rethrowPinRefusal(error);
     return strict && !isCredentialNotFound(error) ? UNREADABLE : null;
   }
 }
@@ -462,6 +464,7 @@ function readOwnedCredentialRawFromKeychain(
     try {
       return keychain.getSync(service, account);
     } catch (error) {
+      rethrowPinRefusal(error);
       // try the next account name (Codex adapter labels with JWT email,
       // while migration stores the item under the chatgpt_account_id).
       // In strict mode only not-found means absent (§5.6).

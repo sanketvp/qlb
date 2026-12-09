@@ -40,6 +40,8 @@ export const RETIREMENT_IN_PROGRESS = 'retirement-in-progress';
 export const FINISH_RETIREMENT_FIRST = 'finish the retirement first: run qlb retire cswap again';
 export const GREENFIELD_NO_CSWAP = 'greenfield-no-cswap';
 export const GREENFIELD_NO_TRANSITION = 'greenfield-no-transition';
+/** Only `init-greenfield` writes the greenfield note, so `transition()` refuses a caller that passes it. */
+export const GREENFIELD_NOTE_RESERVED = 'greenfield-note-reserved';
 export const NOT_GREENFIELD = `(note IS NULL OR note <> '${GREENFIELD_NOTE}')`;
 
 export interface LifecycleRow {
@@ -218,6 +220,7 @@ const TRANSITIONS: Partial<Record<LifecycleState, LifecycleState[]>> = {
 export function transition(store: Store, to: LifecycleState, now: number = Date.now(), note?: string | null): LifecycleResult {
   const current = phase(store);
   if (current.greenfield) return { ok: false, code: GREENFIELD_NO_TRANSITION, row: current };
+  if (note === GREENFIELD_NOTE) return { ok: false, code: GREENFIELD_NOTE_RESERVED, row: current };
   if (!TRANSITIONS[current.state]?.includes(to)) {
     return { ok: false, code: `transition=${current.state}->${to}`, row: current };
   }

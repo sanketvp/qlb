@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { rethrowPinRefusal } from './credential-pin';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { admitAnthropicCompleteSet, SourceMembershipInvalidError, type AnthropicIdentityKind } from './anthropic-complete-set';
@@ -123,7 +124,8 @@ async function readTokenClass(input: AnthropicPreflightInput, now: number): Prom
   };
   try {
     return classifyClaudeCodeActiveToken(await readLiveClaudeCredentials(options), now);
-  } catch {
+  } catch (error) {
+    rethrowPinRefusal(error);
     return 'unreadable';
   }
 }

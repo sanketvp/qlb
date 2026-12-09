@@ -1,4 +1,5 @@
 import { platformKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../keychain';
+import { rethrowPinRefusal } from '../credential-pin';
 import type { TokenResolution, TokenResolverDeps } from './xai';
 
 function credentialUnavailable(): Error {
@@ -10,7 +11,8 @@ export function resolve({ keychain = platformKeychain }: TokenResolverDeps = {})
   let parsed: unknown;
   try {
     parsed = JSON.parse(keychain.getSync(qlbKeychainService('kimi-coding', 'default'), QLB_KEYCHAIN_ACCOUNT));
-  } catch {
+  } catch (error) {
+    rethrowPinRefusal(error);
     throw credentialUnavailable();
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw credentialUnavailable();

@@ -9,6 +9,7 @@
 // (locks, live-store reads, POSTs, and slot writes) deliberately land in K6-3.
 
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { rethrowPinRefusal } from './credential-pin';
 import { dirname, join } from 'node:path';
 import {
   accessTokenFingerprint,
@@ -514,7 +515,8 @@ export async function fetchActiveUsage(
       if (hasUsablePair(live) && credentialLineage(live) === credentialLineage(input.creds)) {
         refreshCreds = live;
       }
-    } catch {
+    } catch (error) {
+      rethrowPinRefusal(error);
       return initial;
     }
     forceRecord = initial;
@@ -597,7 +599,8 @@ export async function refreshActiveLogin(
       if (row.dead) return finish({ outcome: 'dead', reason: row.deadReason === 'no_refresh_token' ? 'no_refresh_token' : 'invalid_grant', struckFp: null });
 
       let live: string | null;
-      try { live = await readLiveClaudeCredentials(liveOptions); } catch {
+      try { live = await readLiveClaudeCredentials(liveOptions); } catch (error) {
+        rethrowPinRefusal(error);
         return finish({ outcome: 'deferred', deferReason: 'live-read-error' });
       }
       const readIdentity = deps.readLiveIdentity ?? (() => liveIdentity(paths.globalConfigPath, liveOptions.readText));
@@ -654,7 +657,7 @@ export async function refreshActiveLogin(
           });
           endWipedEpisode();
           return finish({ outcome: 'restored', working: backup.credential });
-        } catch { return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
+        } catch (error) { rethrowPinRefusal(error); return finish({ outcome: 'deferred', deferReason: 'unexpected' }); }
       };
 
       let choice = decide();
@@ -688,7 +691,7 @@ export async function refreshActiveLogin(
         try {
           const strike = await slots.strikeDead(input.accountId, { reason: 'no_refresh_token', struckFp: fp, ts: deps.now() });
           return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-not-sent' }) : finish({ outcome: 'dead', reason: 'no_refresh_token', struckFp: fp });
-        } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-not-sent' }); }
+        } catch (error) { rethrowPinRefusal(error); warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-not-sent' }); }
       }
       if (request.kind !== 'request') return finish({ outcome: 'failed', reason: 'refresh-not-sent' });
       try { deps.slots.assertHelperUsable(); } catch {
@@ -721,7 +724,7 @@ export async function refreshActiveLogin(
                 ? readLiveClaudeCredentials(liveOptions)
                 : (await deps.slots.readSlot(input.accountId, { fresh: true })).credential);
             return strike === 'lineage-moved' ? finish({ outcome: 'failed', reason: 'refresh-failed' }) : finish({ outcome: 'dead', reason: 'invalid_grant', struckFp: postedFp });
-          } catch { warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
+          } catch (error) { rethrowPinRefusal(error); warn(deps, 'Claude dead-token strike failed'); return finish({ outcome: 'failed', reason: 'refresh-failed' }); }
         }
         if (classified.kind === 'invalid_client') return finish({ outcome: 'failed', reason: 'invalid_client' });
         if (classified.kind !== 'success') return finish({ outcome: 'failed', reason: 'refresh-failed' });
@@ -773,7 +776,9 @@ export async function refreshActiveLogin(
               liveWritten = true;
             } catch { warn(deps, 'Claude refresh successor live write failed'); }
           });
-        } catch {}
+        } catch {
+          // After the POST the successor goes to its slot or the stash first; a pin refusal recurs at the next credential call.
+        }
         if (liveWritten) endWipedEpisode();
         if (!spentUnchanged) {
           warn(deps, 'Claude refresh successor stashed: the login changed, or could not be checked, after the refresh');
@@ -786,6 +791,7 @@ export async function refreshActiveLogin(
       });
     })), { timeoutMs: undefined });
   } catch (error) {
+    rethrowPinRefusal(error);
     if (error instanceof ClaudeCodeLockTimeout || error instanceof ClaudeSwitchLockLost) return finish({ outcome: 'deferred', deferReason: 'locks-held' });
     warn(deps, 'Claude active refresh failed unexpectedly');
     return finish({ outcome: 'deferred', deferReason: 'unexpected' });
@@ -911,7 +917,7 @@ export async function resyncUnderHeldLocks(
   if (memo?.match !== true && !successor) return;
 
   let live: string;
-  try { live = await readLiveClaudeCredentials(liveOptions); } catch { return; }
+  try { live = await readLiveClaudeCredentials(liveOptions); } catch (error) { rethrowPinRefusal(error); return; }
   if (!livePairWithLineage(live, servedFp)) return;
 
   if (!successor) {

@@ -7,8 +7,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { defaultConfig } from '../src/config';
+import { parseArgs, prepareCommandArgv } from '../src/app';
 import {
-  createRawCredentialBackend, defaultCredentialBackendHost, isCredentialNotFound, LINUX_CRED_KEY_FILENAME, LINUX_CREDENTIALS_FILENAME,
+  createRawCredentialBackend, DB_OVERRIDE_COMMANDS, defaultCredentialBackendHost, isCredentialNotFound, LINUX_CRED_KEY_FILENAME, LINUX_CREDENTIALS_FILENAME,
   LinuxEncryptedFileBackend, selectBackendKind, type CredentialBackend,
 } from '../src/credential-backends';
 import { initGreenfield } from '../src/greenfield';
@@ -23,8 +24,9 @@ const PIN_KEY = 'credentials.backend';
 
 /** One command line per legacy command whose parser takes `--db` and opens that store in place of the configured one. */
 const DB_OVERRIDE_COMMAND_LINES: readonly string[][] = [
-  ['migrate', 'status'], ['policy', 'list'], ['codex', 'gate'], ['proxy'], ['consume', 'status'], ['retire', '--native', 'plan'],
-  ['retire', 'native', 'plan'], ['native-resync', '--provider', 'anthropic', '--account', 'a'], ['override', 'list'], ['accounts', 'list'],
+  ['migrate', 'status'], ['policy', 'list'], ['codex', 'gate'], ['proxy'], ['consume', 'status', '--provider', 'anthropic'],
+  ['retire', '--native', 'status', '--harness', 'claude-code'], ['retire', 'native', 'status', '--harness', 'claude-code'],
+  ['native-resync', '--provider', 'anthropic', '--account', 'a'], ['override', 'list'], ['accounts', 'prune', '--account', 'a', '--confirm'],
   ['audit'],
 ];
 
@@ -212,6 +214,15 @@ describe('the Linux credential pin check', () => {
     await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', s.dbPath, '--db', copied]), 'credential-backend-unpinned');
     await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', copied, '--db', s.dbPath]), 'credential-backend-unpinned');
     assert.equal(linuxBackend(s, ['native-resync', '--db', s.dbPath]).getSync(SERVICE, ACCOUNT), VALUE);
+  });
+
+  it('replaces the configured store only for commands whose parser reads --db in its place', () => {
+    const marker = join(process.env.QLB_HOME!, 'marker.db');
+    for (const line of DB_OVERRIDE_COMMAND_LINES) {
+      assert.equal((parseArgs(prepareCommandArgv(['node', 'qlb', ...line, '--db', marker])) as { db?: unknown }).db, marker, line.join(' '));
+    }
+    const covered = DB_OVERRIDE_COMMAND_LINES.map((line) => DB_OVERRIDE_COMMANDS.find((words) => words.every((word, i) => line[i] === word))?.join(' '));
+    assert.deepEqual([...new Set(covered)].sort(), DB_OVERRIDE_COMMANDS.map((words) => words.join(' ')).sort());
   });
 
   it('checks only the --db store for a command that opens it in place of the configured one', () => {

@@ -649,12 +649,12 @@ async function rollbackEffects(
     try {
       if (effect.prior == null) await deleteIfPresent(keychain, effect.entry.destination);
       else await keychain.set(effect.entry.destination, QLB_KEYCHAIN_ACCOUNT, effect.prior);
-    } catch (error) { failures.push(error); restored = false; }
+    } catch (error) { failures.push(error); restored = false; /* A pin refusal joins the other restore failures, so every preimage is kept for recovery. */ }
     try {
       const previous = previousDestination(effect.entry.accountId);
       if (effect.priorPrevious == null) await deleteIfPresent(keychain, previous);
       else await keychain.set(previous, QLB_KEYCHAIN_ACCOUNT, effect.priorPrevious);
-    } catch (error) { failures.push(error); restored = false; }
+    } catch (error) { failures.push(error); restored = false; /* A pin refusal joins the other restore failures, so every preimage is kept for recovery. */ }
     if (restored) {
       effect.entry.restored = true;
       onRestored(effect.entry);

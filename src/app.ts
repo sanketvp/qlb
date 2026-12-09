@@ -10,6 +10,7 @@ import { lifecyclePhase } from './lifecycle-read';
 import { linuxPortSite } from './linux-stage';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
 import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
+import { pinRefusalExitCode, rethrowPinRefusal } from './credential-pin';
 import { qlbHomeDir } from './home';
 import { hasLegacyPiOwnerEntry, readPiOwnerProviders } from './pi-migrate';
 import { discoverCommands, resolveCommand, type CommandContext, type CommandDefinition } from './registry';
@@ -1292,7 +1293,8 @@ export function statusAnthropicLoginExpiry(
 ): string | null {
   try {
     return loginExpiresAtIso(readCredential(accountId));
-  } catch {
+  } catch (error) {
+    rethrowPinRefusal(error);
     return null;
   }
 }
@@ -2652,7 +2654,7 @@ export async function main(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`qlb gate ${opts.target}: ${msg}`);
-      process.exit(1);
+      process.exit(pinRefusalExitCode(err, 1));
     }
   }
   if (opts.cmd === 'proxy') {
@@ -2662,7 +2664,7 @@ export async function main(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`qlb proxy: ${msg}`);
-      process.exit(1);
+      process.exit(pinRefusalExitCode(err, 1));
     }
   }
   if (opts.cmd === 'consume') {
@@ -2672,7 +2674,7 @@ export async function main(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`qlb consume ${opts.sub}: ${msg}`);
-      process.exit(1);
+      process.exit(pinRefusalExitCode(err, 1));
     }
   }
   if (opts.cmd === 'retire') {
@@ -2682,7 +2684,7 @@ export async function main(): Promise<void> {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`qlb retire ${opts.sub}: ${msg}`);
-      process.exit(1);
+      process.exit(pinRefusalExitCode(err, 1));
     }
   }
   if (opts.cmd === 'accounts') {
@@ -2741,6 +2743,6 @@ if (require.main === module) {
   void main().catch((err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`qlb: ${message}`);
-    process.exitCode = 2;
+    process.exitCode = pinRefusalExitCode(err, 2);
   });
 }

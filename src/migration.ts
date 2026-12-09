@@ -109,6 +109,7 @@
 // strictly before unlinking the owner file.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { constants } from 'node:fs';
 import { isCredentialNotFound } from './credential-backends';
 import { fetchWithinOrigin } from './credentialed-fetch';
@@ -1815,7 +1816,8 @@ export class Migration {
       try {
         this.keychain.getSync(coords.service, coords.account);
         return coords;
-      } catch {
+      } catch (error) {
+        rethrowPinRefusal(error);
         // Try the pre-P7b4 coordinates after the gate location.
       }
     }
@@ -1831,6 +1833,7 @@ export class Migration {
       try {
         this.keychain.deleteSync(coords.service, coords.account);
       } catch (error) {
+        rethrowPinRefusal(error);
         if (isCredentialNotFound(error)) continue;
         throw new Error(
           `OpenRouter rollback Keychain delete failed at service=${coords.service} account=${coords.account}`,
@@ -3369,6 +3372,7 @@ export class Migration {
       try {
         existing = this.keychain.getSync(coords.service, coords.account);
       } catch (error) {
+        rethrowPinRefusal(error);
         if (isCredentialNotFound(error)) return;
         throw new Error(failed, { cause: error });
       }
@@ -3377,6 +3381,7 @@ export class Migration {
     try {
       this.keychain.deleteSync(coords.service, coords.account);
     } catch (error) {
+      rethrowPinRefusal(error);
       if (isCredentialNotFound(error)) return;
       throw new Error(failed);
     }
@@ -3431,6 +3436,7 @@ export class Migration {
     try {
       return this.keychain.getSync(service, account);
     } catch (error) {
+      rethrowPinRefusal(error);
       if (isCredentialNotFound(error)) return undefined;
       throw stageRefusal(`keychain-unavailable: cannot read ${service} (account ${account})`, error);
     }
@@ -3451,6 +3457,7 @@ export class Migration {
     try {
       this.keychain.deleteSync(coords.service, coords.account);
     } catch (error) {
+      rethrowPinRefusal(error);
       if (!isCredentialNotFound(error)) throw stageRefusal(`keychain-unavailable: cannot delete ${coords.service} (account ${coords.account})`, error);
     }
   }
@@ -3482,6 +3489,7 @@ export class Migration {
       try {
         this.keychain.deleteSync(stash, QLB_KEYCHAIN_ACCOUNT);
       } catch (error) {
+        rethrowPinRefusal(error);
         if (!isCredentialNotFound(error)) left = `; the unverified stash ${stash} was left in place`;
       }
       throw stageRefusal(`kept-copy-stash-unverified: the kept copy did not read back from ${stash}${left}. Nothing else was changed; run stage again`);
@@ -3799,6 +3807,7 @@ export class Migration {
     try {
       raw = this.keychain.getSync(service, account);
     } catch (error) {
+      rethrowPinRefusal(error);
       if (isCredentialNotFound(error)) return null;
       throw Object.assign(new Error('keychain-unavailable', { cause: error }), { exitCode: 3 });
     }
@@ -4170,6 +4179,7 @@ export class Migration {
         kmRead = null;
       }
     } catch (error) {
+      rethrowPinRefusal(error);
       if (!isCredentialNotFound(error)) {
         // The pre-existing rollback intent remains durable because S5 has not
         // written its terminal row yet.
