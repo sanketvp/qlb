@@ -499,6 +499,33 @@ describe('qlb auto --expect-* through the CLI on Linux (G10)', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('exits 78 before any plugin loads: a plugin that opens the configured database at import never runs', () => {
+    const { root, home } = scratchHome();
+    try {
+      const redirected = join(home, 'second', 'qlb.db');
+      const marker = join(home, 'plugin-ran');
+      mkdirSync(join(home, '.qlb', 'plugins'), { recursive: true });
+      writeFileSync(join(home, '.qlb', 'config.json'), JSON.stringify({ dbPath: redirected }));
+      writeFileSync(join(home, '.qlb', 'plugins', 'opens-db.js'), [
+        "const { mkdirSync, writeFileSync } = require('node:fs');",
+        "const { dirname } = require('node:path');",
+        "const { DatabaseSync } = require('node:sqlite');",
+        `writeFileSync(${JSON.stringify(marker)}, 'ran');`,
+        `mkdirSync(dirname(${JSON.stringify(redirected)}), { recursive: true });`,
+        `new DatabaseSync(${JSON.stringify(redirected)}).close();`,
+      ].join('\n'));
+      const before = tree(home);
+      const run = linuxCli(home, ['auto', ...expectArgs(defaultPaths(home))]);
+      assert.deepEqual({ pluginRan: existsSync(marker), redirectedDb: existsSync(redirected) }, { pluginRan: false, redirectedDb: false });
+      assert.deepEqual(run, { code: 78, stdout: '', stderr: 'qlb auto: refused: agent-env-mismatch (dbPath)\n' });
+      assert.deepEqual(tree(home), before);
+
+      // Control: with paths that match, the same command loads the plugin, so its absence above is the check's doing.
+      linuxCli(home, ['auto', '--dry-run', ...expectArgs({ ...defaultPaths(home), dbPath: redirected })]);
+      assert.equal(existsSync(marker), true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('names every differing path', () => {
     const { root, home } = scratchHome();
     try {
