@@ -24,7 +24,7 @@ const DARK_FORMS: string[][] = [
   ['auto'], ['auto', '--once'], ['auto', '--dry-run'], ['auto', '--once', '--inject', 'usage-5xx', 'anthropic'],
   ['auto', 'install-agent'], ['auto', 'ready', '--json'], ['auto', 'scope', 'anthropic', '--json'],
   ['auto', 'resume', 'anthropic', '--json'], ['auto', 'drill-begin'], ['auto', 'drill-begin', '--check', '--json'],
-  ['auto', 'drill-abort', '--note', 'why'], ['--plugins-dir', 'ignored', 'auto', '--once'],
+  ['auto', 'drill-abort', '--note', 'why'], ['--db-path', join(tmpdir(), 'qlb-linux-stage-unused', 'qlb.db'), 'auto', '--once'],
   ...['anthropic', 'xai', 'kimi-coding', 'openai-codex', 'openrouter'].map((provider) => ['migrate', 'status', '--provider', provider]),
   ['migrate', 'stage', '--provider', 'xai'], ['migrate', 'receipt', '--provider', 'anthropic', '--phase', 'stage'],
   ['pi', 'migrate', 'xai'], ['pi', 'rollback', 'xai'], ['pi', 'repair', 'xai'], ['lifecycle', 'init-greenfield'],
@@ -134,6 +134,20 @@ describe('LINUX_PORT_STAGE', () => {
       .filter((path) => /LINUX_PORT_TEST_STAGE|qlb\.linuxPortStage\.test/.test(readFileSync(path, 'utf8')))
       .map((path) => relative(REPO, path));
     assert.deepEqual(named, [join('src', 'linux-stage.ts')]);
+  });
+});
+
+describe('the test runtime guard', () => {
+  it('opens the stage in a CLI child a test starts, unless the test names its own stage or platform preload', () => {
+    inHome((home) => {
+      const script = join(home, 'cli.js');
+      writeFileSync(script, "process.stdout.write(String(globalThis[Symbol.for('qlb.linuxPortStage.test')]));");
+      const stage = (args: string[]): string => spawnSync(process.execPath, args, { encoding: 'utf8' }).stdout;
+      assert.equal(stage([script]), 'm2');
+      assert.equal(stage(['--require', preload('linux-platform'), script]), 'undefined');
+      assert.equal(stage(['--require', preload('linux-port-m1'), script]), 'm1');
+      assert.equal(stage(['-e', "process.stdout.write(String(globalThis[Symbol.for('qlb.linuxPortStage.test')]))"]), 'undefined');
+    });
   });
 });
 

@@ -16,6 +16,15 @@ function main(): void {
     process.exitCode = runCodexUsageDiagnostic(process.argv.slice(4));
     return;
   }
+  // Before `app` loads: loading it runs adapters and plugins.
+  const { stripConfigArgs } = require('./config') as typeof import('./config');
+  const { linuxPortGate, linuxPortSite } = require('./linux-stage') as typeof import('./linux-stage');
+  const gated = linuxPortGate(stripConfigArgs(process.argv).slice(2), linuxPortSite());
+  if (gated !== null) {
+    console.error(`qlb ${gated.command}: refused: ${gated.refusal}`);
+    process.exitCode = 3;
+    return;
+  }
   const { main: runApp } = require('./app') as typeof import('./app');
   void runApp().catch(reportError);
 }

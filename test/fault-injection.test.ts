@@ -23,8 +23,6 @@ function usageContext(enabled: boolean): { ctx: CommandContext; stderr: string[]
     registerSecret: () => undefined,
     deliverSecret: () => undefined,
     knownSecrets: () => [],
-    // No test home here, so a dark Linux build would refuse first; these cases check the usage text behind the stage.
-    linuxPortSite: { platform: process.platform, stage: 'm2' },
   };
   return { ctx, stderr };
 }

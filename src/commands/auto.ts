@@ -15,7 +15,6 @@ import { readClaudeSlots, type ClaudeSlots } from '../cc-slots';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
-import { refuseUntilLinuxStage } from '../linux-stage';
 import { abortDrill, assertAdmittedInConnection, cutoverWindow, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
 import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
@@ -547,8 +546,6 @@ export async function runAutoCommand(
   ctx: CommandContext,
   deps: AutoCommandDeps = defaultDeps,
 ): Promise<number> {
-  const stageRefusal = refuseUntilLinuxStage(ctx, 'auto', 'm1');
-  if (stageRefusal !== null) return stageRefusal;
   // Parse before subcommand dispatch, admission, or lock acquisition: a
   // fault flag is never silently accepted by a different auto operation.
   const parsedInjection = parseInjectFlag(args, ctx.env, ['usage-5xx', 'breaker-rows']);
