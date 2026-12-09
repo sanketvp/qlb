@@ -23,6 +23,7 @@ import {
   type CodexProcessFacts, type CodexSessionExpectation, type LaunchSighting, type Liveness, type ProcessSighting,
 } from '../codex-sessions';
 import { codexSwitchBinding } from '../codex-switch-binding';
+import { parseVerifyL13Args } from '../codex-verify-l13-args';
 import { resolveCodexAuthPath } from '../config';
 import { assertAdmitted } from '../lifecycle';
 import { readPiCredentialStable } from '../pi-codex-auth';
@@ -51,35 +52,6 @@ export interface VerifyL13Deps {
   spawnPane: (binary: string, args: readonly string[], env: NodeJS.ProcessEnv) => ChildProcess;
   /** How long `--launch` waits for a SIGKILLed pane 1 to exit before it stops waiting and leaves the locks. */
   paneStopWaitMs: number;
-}
-
-type Parsed =
-  | { action: 'status'; json: boolean }
-  | { action: 'launch' }
-  | { action: 'begin'; restart: boolean }
-  | { action: 'mark-message' }
-  | { action: 'watch' }
-  | { action: 'complete'; preSwitch: boolean };
-
-function parse(args: string[]): Parsed | null {
-  const [action, ...rest] = args;
-  const only = (...allowed: string[]): boolean => rest.length <= allowed.length && rest.every((arg, index) => arg === allowed[index]);
-  switch (action) {
-    case '--status':
-      return only('--json') ? { action: 'status', json: rest.length === 1 } : null;
-    case '--launch':
-      return rest.length === 0 ? { action: 'launch' } : null;
-    case '--begin':
-      return only('--restart') ? { action: 'begin', restart: rest.length === 1 } : null;
-    case '--mark-message':
-      return rest.length === 0 ? { action: 'mark-message' } : null;
-    case '--watch':
-      return rest.length === 0 ? { action: 'watch' } : null;
-    case '--complete':
-      return only('--pre-switch') ? { action: 'complete', preSwitch: rest.length === 1 } : null;
-    default:
-      return null;
-  }
 }
 
 const USAGE = 'usage: qlb codex verify-l13 --status [--json] | --launch | --begin [--restart] | --mark-message | --watch | --complete [--pre-switch]';
@@ -702,7 +674,7 @@ export function createCodexVerifyL13Command(overrides: Partial<VerifyL13Deps> = 
   return {
     name: 'codex verify-l13',
     async execute(args: string[], ctx: CommandContext): Promise<number> {
-      const parsed = parse(args);
+      const parsed = parseVerifyL13Args(args);
       if (parsed === null) {
         ctx.stderr(USAGE);
         return 2;

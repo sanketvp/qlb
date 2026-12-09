@@ -8,6 +8,8 @@ import { describe, it } from 'node:test';
 
 import { checkRestorePrecondition, comparedSetDigest, recordRestoreBaseline } from '../src/codex-restore-baseline';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { writePiCodexKey } from '../src/pi-codex-db';
+import { PI_CODEX_EXPECTED_ACCOUNT_KEY, PI_CODEX_OBSERVATION_KEY } from '../src/pi-codex-observation';
 import { openStore } from '../src/store';
 
 function fixture(): { db: DatabaseSync; path: string; close: () => void } {
@@ -190,6 +192,27 @@ describe('Codex restore baseline', () => {
       ('pi.xai.lastServedFingerprint', 'fixture'),
       ('pi.anthropic.lastServedBy', 'fixture')`);
     assert.deepEqual(checkRestorePrecondition(f.path, { keychain: f.keychain }), { verdict: 'same' });
+  });
+
+  it('a Pi Codex probe or expected-account write after the baseline still checks same', () => {
+    const f = baselineFixture();
+    assert.deepEqual(writePiCodexKey(f.path, PI_CODEX_EXPECTED_ACCOUNT_KEY, 'user:codex'), { kind: 'written' });
+    assert.deepEqual(writePiCodexKey(f.path, PI_CODEX_OBSERVATION_KEY, '{"fixture":"observation"}'), { kind: 'written' });
+    assert.deepEqual(checkRestorePrecondition(f.path, { keychain: f.keychain }), { verdict: 'same' });
+    assert.deepEqual(writePiCodexKey(f.path, PI_CODEX_EXPECTED_ACCOUNT_KEY, null), { kind: 'written' });
+    assert.deepEqual(checkRestorePrecondition(f.path, { keychain: f.keychain }), { verdict: 'same' });
+  });
+
+  it('a Pi migration state change after the baseline checks differ:config', () => {
+    const f = baselineFixture();
+    write(f.path, "INSERT INTO config (key, value) VALUES ('pi.openai-codex.state', 'migrated')");
+    assert.deepEqual(checkRestorePrecondition(f.path, { keychain: f.keychain }), { verdict: 'differ', reasons: ['config'] });
+  });
+
+  it('an unclassified pi.codex.* key after the baseline checks differ:config', () => {
+    const f = baselineFixture();
+    write(f.path, "INSERT INTO config (key, value) VALUES ('pi.codex.unclassified', 'fixture')");
+    assert.deepEqual(checkRestorePrecondition(f.path, { keychain: f.keychain }), { verdict: 'differ', reasons: ['config'] });
   });
 
   it('a renewal that writes the Keychain successor and crashes before its DB commit checks differ:keychain', () => {

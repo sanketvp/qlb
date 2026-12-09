@@ -13,7 +13,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { runExecutingCommand } from '../src/app';
 import { createLifecycleCommand } from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
-import { commandPresence, type CommandLookup } from '../src/credential-backends';
 import {
   GREENFIELD_TEST_HOST, greenfieldEntryDecision, initGreenfield, type GreenfieldDeps, type GreenfieldEntryFacts,
 } from '../src/greenfield';
@@ -244,6 +243,24 @@ describe('qlb lifecycle init-greenfield', () => {
     assert.ok(f.host.calls.filter((call) => call === 'python3').length === 2, 'the probes ran twice');
   });
 
+  it('pins the Linux file store with secret-tool on PATH, and never runs it', async () => {
+    const bin = mkdtempSync(join(process.env.QLB_HOME!, 'gf-bin-'));
+    const ran = join(bin, 'ran');
+    writeFileSync(join(bin, 'secret-tool'), `#!/bin/sh\ntouch '${ran}'\n`);
+    chmodSync(join(bin, 'secret-tool'), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path ?? ''}`;
+    try {
+      assert.equal(spawnSync('/bin/sh', ['-c', 'command -v secret-tool'], { encoding: 'utf8' }).stdout.trim(), join(bin, 'secret-tool'));
+      const f = fixture();
+      assertInitialised(f, await init(f));
+      assert.equal(JSON.parse(stored(f).pin!).kind, 'linux-file');
+      assert.equal(existsSync(ran), false, 'secret-tool never runs');
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
   it('prints the outcome as text without --json', async () => {
     const f = fixture();
     const first = await init(f, { args: [ATTEST] });
@@ -312,21 +329,6 @@ describe('qlb lifecycle init-greenfield', () => {
         assert.ok(!existsSync(f.qlbDir));
         assert.deepEqual(f.host.calls, []);
       }
-    });
-
-    it('when the credential backend is not the Linux file store', async () => {
-      const f = fixture();
-      await assertRefusedWithoutWrites(f, 'greenfield-backend-unsupported', { commandPresence: () => 'present' });
-      assert.ok(!existsSync(f.qlbDir));
-    });
-
-    it('when the secret-tool lookup itself fails, rather than reading it as absent', async () => {
-      const f = fixture();
-      const looked: string[] = [];
-      await assertRefusedWithoutWrites(f, 'greenfield-backend-unknown', { commandPresence: (name) => { looked.push(name); return 'unknown'; } });
-      assert.deepEqual(looked, ['secret-tool']);
-      assert.ok(!existsSync(f.qlbDir));
-      assert.deepEqual(f.host.calls, []);
     });
 
     it('when no machine id can be read', async () => {
@@ -466,44 +468,6 @@ describe('qlb lifecycle init-greenfield', () => {
       rmSync(join(unkeyed.qlbDir, '.credkey'));
       await assertRefusedWithoutWrites(unkeyed, 'credential-key-foreign');
     });
-  });
-});
-
-describe('commandPresence', () => {
-  it('finds a command on the PATH and reports a missing one as absent', () => {
-    assert.equal(commandPresence('sh'), 'present');
-    assert.equal(commandPresence('qlb-no-such-command-7f3a'), 'absent');
-  });
-
-  it('only looks a name up, never runs it as shell syntax', () => {
-    const marker = join(mkdtempSync(join(process.env.QLB_HOME!, 'lookup-')), 'ran');
-    assert.equal(commandPresence(`sh; touch ${marker}`), 'absent');
-    assert.ok(!existsSync(marker));
-  });
-
-  it('reads only status 0, 1 and 127 as an answer; a spawn error, a signal or any other status is unknown', () => {
-    const seen: string[][] = [];
-    const answering = (answer: ReturnType<CommandLookup>): CommandLookup => (file, args) => {
-      seen.push([file, ...args]);
-      return answer;
-    };
-    const cases: Array<[ReturnType<CommandLookup>, string]> = [
-      [{ status: 0, signal: null }, 'present'],
-      [{ status: 1, signal: null }, 'absent'],
-      [{ status: 127, signal: null }, 'absent'],
-      [{ status: 2, signal: null }, 'unknown'],
-      [{ status: 126, signal: null }, 'unknown'],
-      [{ status: null, signal: 'SIGKILL' }, 'unknown'],
-      [{ status: null, signal: 'SIGTERM', error: Object.assign(new Error('spawnSync /bin/sh ETIMEDOUT'), { code: 'ETIMEDOUT' }) }, 'unknown'],
-      [{ status: null, signal: null, error: Object.assign(new Error('spawnSync /bin/sh EAGAIN'), { code: 'EAGAIN' }) }, 'unknown'],
-      [{ status: 0, signal: null, error: new Error('late') }, 'unknown'],
-    ];
-    for (const [answer, expected] of cases) {
-      assert.equal(commandPresence('secret-tool', answering(answer)), expected, JSON.stringify(answer));
-    }
-    assert.equal(seen[0][0], '/bin/sh');
-    assert.equal(seen[0].at(-1), 'secret-tool');
-    assert.ok(!seen[0].slice(0, -1).some((arg) => arg.includes('secret-tool')), 'the name is an argument, not part of the script');
   });
 });
 

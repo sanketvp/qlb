@@ -26,6 +26,7 @@ import { qlbHomeDir } from './home';
 import { reconcileClaudeSwitch } from './journal';
 import { platformKeychain } from './keychain';
 import { assertAdmitted, assertAdmittedInConnection, drillActive, drillAttemptId, type LifecycleResult } from './lifecycle';
+import { linuxPortRefusal, type LinuxPortSite } from './linux-stage';
 import { isInstanceOf, redactError, redactSecrets } from './redact';
 import {
   listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
@@ -105,6 +106,8 @@ export interface AutoDependencies {
   makeCodexBinding?: () => Promise<CodexTickBinding> | CodexTickBinding;
   /** Test-only; defaults to `CODEX_EXIT_CUT_MS`. */
   codexExitAfterMs?: number;
+  /** The Linux port site the auto command runs at; a Linux build before `m2` runs no Codex tick. In-process callers pass none. */
+  linuxSite?: LinuxPortSite;
   /** The paths this agent checked against its unit's `--expect-*` flags; each loop tick records them. */
   agentPaths?: AgentPaths;
 }
@@ -337,8 +340,10 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
 
   const build = loadedBuild(dependencies.buildDir ?? __dirname);
   const binding = await (dependencies.makeLiveBinding?.() ?? productionLiveBinding({ env, home, config, now, log }));
+  const codexStageRefusal = dependencies.linuxSite === undefined ? null : linuxPortRefusal(dependencies.linuxSite, 'm2');
+  if (codexFlagEnabled && codexStageRefusal !== null) redactedLog(log, `auto: codex refused: ${codexStageRefusal}`);
   // A fault-injection run is an Anthropic drill: it does no Codex work.
-  const codexTickEnabled = codexFlagEnabled && options.inject === undefined;
+  const codexTickEnabled = codexFlagEnabled && options.inject === undefined && codexStageRefusal === null;
   const codexStop = new AbortController();
   const codexExit = new AbortController();
   let codexExitTimer: ReturnType<typeof setTimeout> | undefined;
