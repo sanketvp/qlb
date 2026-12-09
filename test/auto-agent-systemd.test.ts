@@ -9,7 +9,7 @@ import { describe, it } from 'node:test';
 import { runAuto } from '../src/auto';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
 import {
-  AGENT_PATH_FLAGS, AGENT_TICK_KEY, agentTickValue, resolveAgentPaths, type AgentPaths, type LaunchctlExec,
+  AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, AGENT_TICK_KEY, agentTickValue, resolveAgentPaths, type AgentPaths, type LaunchctlExec,
 } from '../src/auto-agent-control';
 import { probeSystemdAgent, renderAutoSystemdUnit } from '../src/auto-agent-systemd';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
@@ -83,8 +83,7 @@ function defaultPaths(home: string): AgentPaths {
   };
 }
 
-const expectArgs = (paths: AgentPaths): string[] =>
-  (Object.keys(AGENT_PATH_FLAGS) as Array<keyof AgentPaths>).flatMap((field) => [AGENT_PATH_FLAGS[field], paths[field]]);
+const expectArgs = (paths: AgentPaths): string[] => AGENT_PATH_FIELDS.flatMap((field) => [AGENT_PATH_FLAGS[field], paths[field]]);
 
 const unitPath = (home: string): string => join(home, '.config', 'systemd', 'user', UNIT);
 const testCli = (home: string): string => join(home, 'app', 'current', 'dist', 'cli.js');

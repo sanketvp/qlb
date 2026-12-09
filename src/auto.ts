@@ -384,7 +384,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     binding.store.setConfig('auto.heartbeatAt', String(at));
     if (options.once) return;
     agentTicksWritten += 1;
-    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build));
+    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build, dependencies.agentPaths));
   };
   let codex: CodexTickBinding | undefined;
   let codexInFlight: Promise<void> | undefined;

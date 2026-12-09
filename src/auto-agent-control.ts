@@ -63,8 +63,9 @@ export function readStartRecord(readTick: () => string | null): StartRecord {
   return { kind: 'tick', tick };
 }
 
-export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild, _paths?: AgentPaths): string {
-  return JSON.stringify(build === undefined ? { pid, seq, at } : { pid, seq, at, build });
+/** `paths` is recorded only by an agent that checked them against its unit's `--expect-*` flags. */
+export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild, paths?: AgentPaths): string {
+  return JSON.stringify({ pid, seq, at, ...(build === undefined ? {} : { build }), ...(paths === undefined ? {} : { paths }) });
 }
 
 /** The paths an agent works on, as it resolves them for itself. */
@@ -75,17 +76,20 @@ export const AGENT_PATH_FLAGS: Readonly<Record<keyof AgentPaths, string>> = {
   qlbHome: '--expect-qlb-home', dbPath: '--expect-db', configPath: '--expect-config',
   claudeConfigDir: '--expect-claude-config', codexAuthPath: '--expect-codex-auth',
 };
+export const AGENT_PATH_FIELDS = Object.keys(AGENT_PATH_FLAGS) as ReadonlyArray<keyof AgentPaths>;
 
 export function resolveAgentPaths(
-  _home: string, _env: NodeJS.ProcessEnv, _config: Pick<QlbConfig, 'dbPath' | 'configPath' | 'codexAuthJsonPath'>,
+  home: string, env: NodeJS.ProcessEnv, config: Pick<QlbConfig, 'dbPath' | 'configPath' | 'codexAuthJsonPath'>,
 ): AgentPaths {
-  void claudeConfigHome; void resolveCodexAuthPath;
-  throw new Error('G10: not implemented');
+  return {
+    qlbHome: home, dbPath: config.dbPath, configPath: config.configPath,
+    claudeConfigDir: claudeConfigHome({ home, env }), codexAuthPath: resolveCodexAuthPath(env, config),
+  };
 }
 
 /** The fields whose resolved path differs from the expected one, in `AGENT_PATH_FLAGS` order. */
-export function agentPathsMismatch(_expected: AgentPaths, _resolved: AgentPaths): Array<keyof AgentPaths> {
-  return [];
+export function agentPathsMismatch(expected: AgentPaths, resolved: AgentPaths): Array<keyof AgentPaths> {
+  return AGENT_PATH_FIELDS.filter((field) => expected[field] !== resolved[field]);
 }
 
 const isSafeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);
@@ -322,5 +326,6 @@ export function describeAgent(agent: AgentState): string {
   if (agent.state === 'ready') return `agent ready: pid ${agent.pid}, ticked at ${new Date(agent.tickAt).toISOString()}`;
   if (agent.state === 'loaded-unconfirmed' && agent.pid !== null) return `agent not ready: loaded-unconfirmed (pid ${agent.pid})`;
   if (agent.state === 'probe-failed' && agent.reason !== undefined) return `agent not ready: probe-failed (${agent.reason})`;
+  if (agent.state === 'unloaded' && agent.exitStatus !== undefined) return `agent not ready: unloaded (exit status ${agent.exitStatus})`;
   return `agent not ready: ${agent.state}`;
 }

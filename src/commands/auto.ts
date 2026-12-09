@@ -1,26 +1,32 @@
-import { chmodSync, closeSync, constants, existsSync, fchmodSync, lstatSync, mkdirSync, openSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import { anthropicModelScope, AUTO_EXIT_TIMEOUT_S, AutoAdmissionRefused, operatorAnthropicModelScope, readOnlyStore, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 import { projectDrillFailover, type DrillFailover, type DrillFailoverForecast } from '../auto/anthropic';
 
 import {
-  agentClock, agentObserver, autoAgentPlistPath, autoLockPath, bootoutAutoAgent, bootstrapAndObserve, describeAgent,
-  launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, tryAcquireDrillLock, waitForAgentReady,
-  type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
+  AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, agentClock, agentObserver, agentPathsMismatch, AUTO_AGENT_UNIT, autoAgentPlistPath, autoLockPath, bootoutAutoAgent,
+  bootstrapAndObserve, describeAgent, launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, resolveAgentPaths,
+  tryAcquireDrillLock, waitForAgentReady,
+  type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentPaths, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
+import {
+  autoAgentUnitPath, mapSystemdShow, probeSystemdAgent, renderAutoSystemdUnit, showSystemdAgent, systemctl, UnitPathUnsafe,
+  type CarriedEnv,
+} from '../auto-agent-systemd';
 import { ClaudeCodeLockTimeout, ClaudeSwitchLockLost, withClaudeSwitchLock } from '../cc-locks';
 import { readClaudeSlots, type ClaudeSlots } from '../cc-slots';
 import { productionTryAcquireLock, type CswapLockRelease } from '../cswap-agent';
 import { atomicWriteText } from '../fsutil';
 import { parseInjectFlag } from '../fault-injection';
+import { resolveConfig } from '../config';
 import { abortDrill, assertAdmittedInConnection, cutoverWindow, drillActive, markDrillBegan, phase, type LifecycleRow } from '../lifecycle';
 import { dataProperty, isInstanceOf, redactError } from '../redact';
 import type { CommandContext, CommandDefinition } from '../registry';
 import { openReadOnlyStore, openStore, type Store } from '../store';
 
-type AutoCommandOptions = RunAutoOptions & { json: boolean };
+type AutoCommandOptions = RunAutoOptions & { json: boolean; expected?: AgentPaths };
 
 export interface AutoCommandDeps extends AgentControlDeps {
   runAuto: (options: RunAutoOptions, dependencies: AutoDependencies) => Promise<AutoRunResult>;
@@ -34,14 +40,48 @@ export interface AutoCommandDeps extends AgentControlDeps {
 
 const AUTO_LOCK_WAIT_MS = 60_000;
 const AUTO_LOCK_SETTLE_MS = 75_000;
+/** EX_CONFIG: the agent's paths differ from its unit's; the unit's `RestartPreventExitStatus` keeps it stopped. */
+const AGENT_ENV_MISMATCH_EXIT = 78;
+const SYSTEMCTL_CHANGE_TIMEOUT_MS = 30_000;
+/** Longer than the unit's `TimeoutStopSec`, so a stop that ends in SIGKILL still returns before this. */
+const SYSTEMCTL_STOP_TIMEOUT_MS = 90_000;
+const EXPECT_FIELDS = new Map(AGENT_PATH_FIELDS.map((field) => [AGENT_PATH_FLAGS[field], field]));
 
 const defaultDeps: AutoCommandDeps = { runAuto, acquireFlock: productionTryAcquireLock };
 
+function usesSystemd(deps: AutoCommandDeps): boolean {
+  return (deps.platform ?? process.platform) === 'linux';
+}
+
+/** Splits off the `--expect-*` pairs: all of them or none, each once, each an absolute path. */
+function parseExpected(args: string[]): { expected?: AgentPaths; rest: string[] } | null {
+  const found: Partial<AgentPaths> = {};
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const field = EXPECT_FIELDS.get(args[i]!);
+    if (field === undefined) {
+      rest.push(args[i]!);
+      continue;
+    }
+    const value = args[i + 1];
+    if (value === undefined || !isAbsolute(value) || field in found) return null;
+    found[field] = value;
+    i += 1;
+  }
+  const count = Object.keys(found).length;
+  if (count === 0) return { rest };
+  return count === EXPECT_FIELDS.size ? { expected: found as AgentPaths, rest } : null;
+}
+
 function parse(args: string[]): AutoCommandOptions | null {
+  const split = parseExpected(args);
+  if (split === null) return null;
+  const { rest } = split;
   const known = new Set(['--once', '--dry-run', '--json']);
-  if (args.some((arg) => !known.has(arg)) || new Set(args).size !== args.length) return null;
+  if (rest.some((arg) => !known.has(arg)) || new Set(rest).size !== rest.length) return null;
   return {
-    once: args.includes('--once'), dryRun: args.includes('--dry-run'), json: args.includes('--json'),
+    once: rest.includes('--once'), dryRun: rest.includes('--dry-run'), json: rest.includes('--json'),
+    ...(split.expected === undefined ? {} : { expected: split.expected }),
   };
 }
 
@@ -200,15 +240,18 @@ export function renderAutoLaunchAgent(nodePath: string, home: string, cliPath: s
 `;
 }
 
-function installAutoLaunchAgent(ctx: CommandContext): string {
-  const target = autoAgentPlistPath(ctx.env, ctx.home);
-  const home = ctx.env.QLB_TEST_MODE === '1' ? ctx.env.QLB_HOME! : ctx.home;
+/** The home the installed agent runs in, and the release CLI it starts. */
+function agentInstallPaths(ctx: CommandContext): { home: string; cliPath: string } {
+  const testMode = ctx.env.QLB_TEST_MODE === '1';
+  const home = testMode ? ctx.env.QLB_HOME! : ctx.home;
+  const cliPath = testMode ? join(home, 'app', 'current', 'dist', 'cli.js') : join(home, '.qlb', 'app', 'current', 'dist', 'cli.js');
+  return { home, cliPath };
+}
+
+/** Creates `auto.log` 0600 or tightens the existing regular file, so the agent's output never lands in a world-readable file. */
+function secureAutoLog(home: string): void {
   const qlbDir = join(home, '.qlb');
-  const cliPath = ctx.env.QLB_TEST_MODE === '1'
-    ? join(home, 'app', 'current', 'dist', 'cli.js')
-    : join(qlbDir, 'app', 'current', 'dist', 'cli.js');
   const logPath = join(qlbDir, 'auto.log');
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   mkdirSync(qlbDir, { recursive: true, mode: 0o700 });
   chmodSync(qlbDir, 0o700);
   try {
@@ -235,8 +278,71 @@ function installAutoLaunchAgent(ctx: CommandContext): string {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`unable to secure auto.log: ${detail}`);
   }
+}
+
+function installAutoLaunchAgent(ctx: CommandContext): string {
+  const target = autoAgentPlistPath(ctx.env, ctx.home);
+  const { home, cliPath } = agentInstallPaths(ctx);
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  secureAutoLog(home);
   atomicWriteText(target, renderAutoLaunchAgent(process.execPath, home, cliPath), { mode: 0o600 });
   return target;
+}
+
+function readUnitFile(path: string): string | null {
+  try { return readFileSync(path, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/**
+ * Writes the unit only when its bytes change, reloads the user manager and enables the unit now. A changed unit
+ * replaces a loaded agent only after `systemctl --user stop` leaves it with no main pid. Nothing is written before the
+ * manager has answered and the unit's paths match this shell's.
+ */
+function installSystemdAgent(ctx: CommandContext, exec: LaunchctlExec | undefined): number {
+  const refuse = (code: string): number => { ctx.stderr(`qlb auto install-agent: refused: ${code}`); return 3; };
+  const fail = (code: string): number => { ctx.stderr(`qlb auto install-agent: ${code}`); return 1; };
+  if (!exec) return refuse('exec-seam-required');
+  const { home, cliPath } = agentInstallPaths(ctx);
+  const carried: CarriedEnv = {
+    ...(ctx.env.CLAUDE_CONFIG_DIR ? { CLAUDE_CONFIG_DIR: ctx.env.CLAUDE_CONFIG_DIR } : {}),
+    ...(ctx.env.CODEX_HOME ? { CODEX_HOME: ctx.env.CODEX_HOME } : {}),
+  };
+  const unitEnv = { HOME: home, ...carried };
+  const paths = resolveAgentPaths(home, unitEnv, resolveConfig({ argv: [], env: unitEnv, home, warn: () => {} }));
+  const differs = agentPathsMismatch(resolveAgentPaths(ctx.home, ctx.env, ctx.config), paths);
+  if (differs.length > 0) return refuse(`install-env-mismatch (${differs.join(', ')})`);
+  let unit: string;
+  try {
+    unit = renderAutoSystemdUnit({ nodePath: process.execPath, cliPath, home, carried, paths });
+  } catch (error) {
+    if (error instanceof UnitPathUnsafe) return refuse(error.message);
+    throw error;
+  }
+  let shown: string;
+  try { shown = showSystemdAgent(exec); } catch { return refuse('service-manager-unavailable'); }
+  const before = mapSystemdShow(shown);
+  if (before.state === 'probe-failed') return refuse('service-probe-failed');
+
+  secureAutoLog(home);
+  const target = autoAgentUnitPath(ctx.env, ctx.home);
+  const changed = readUnitFile(target) !== unit;
+  if (changed) {
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    atomicWriteText(target, unit, { mode: 0o600 });
+  }
+  try { systemctl(exec, ['daemon-reload'], SYSTEMCTL_CHANGE_TIMEOUT_MS); } catch { return fail('daemon-reload-failed'); }
+  if (changed && before.state === 'loaded') {
+    // The probe below, not systemctl's exit status, decides whether the old agent is gone.
+    try { systemctl(exec, ['stop', AUTO_AGENT_UNIT], SYSTEMCTL_STOP_TIMEOUT_MS); } catch {}
+    if (probeSystemdAgent(exec).state !== 'unloaded') return fail(`agent-still-running: ${AUTO_AGENT_UNIT} kept its main pid after stop`);
+  }
+  try { systemctl(exec, ['enable', '--now', AUTO_AGENT_UNIT], SYSTEMCTL_CHANGE_TIMEOUT_MS); } catch { return fail('enable-failed'); }
+  ctx.stdout(`installed ${target}`);
+  ctx.stdout(`enabled and started ${AUTO_AGENT_UNIT}; confirm its first tick with qlb auto ready`);
+  return 0;
 }
 
 function receipt(result: AutoRunResult, json: boolean): string {
@@ -269,7 +375,8 @@ async function agentReady(ctx: CommandContext, args: string[], deps: AutoCommand
     ctx.stderr('qlb auto ready: refused: exec-seam-required');
     return 3;
   }
-  const observer = agentObserver(exec, ctx.config.dbPath, agentClock(deps));
+  const probe = usesSystemd(deps) ? () => probeSystemdAgent(exec) : undefined;
+  const observer = agentObserver(exec, ctx.config.dbPath, agentClock(deps), probe);
   const start = readStartRecord(observer.readTick);
   if (start.kind === 'unknown') ctx.stderr(`qlb auto ready: ${start.reason}: ${start.detail}`);
   const agent = await waitForAgentReady(start, observer);
@@ -588,6 +695,7 @@ export async function runAutoCommand(
       return 2;
     }
     try {
+      if (usesSystemd(deps)) return installSystemdAgent(ctx, launchctlExec(ctx.env, deps.exec));
       const target = installAutoLaunchAgent(ctx);
       ctx.stdout(`installed ${target}`);
       return 0;
@@ -600,8 +708,17 @@ export async function runAutoCommand(
 
   const options = parse(args);
   if (!options || (inject !== null && ((inject.kind !== 'usage-5xx' && inject.kind !== 'breaker-rows') || !options.once || options.dryRun))) {
-    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--check] [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]');
+    ctx.stderr('usage: qlb auto [--once] [--dry-run] [--json] [--expect-qlb-home <path> --expect-db <path> --expect-config <path> --expect-claude-config <path> --expect-codex-auth <path>] | qlb auto --once [--json] --inject <usage-5xx|breaker-rows> anthropic | qlb auto install-agent | qlb auto resume anthropic [--json] | qlb auto scope anthropic [all|<model>] [--json] | qlb auto drill-begin [--check] [--json] | qlb auto drill-abort --note "<why>" [--json] | qlb auto ready [--json]');
     return 2;
+  }
+
+  // Before any store, lock or poll: an agent whose paths changed since its unit was installed must not run on either.
+  if (options.expected !== undefined) {
+    const differs = agentPathsMismatch(options.expected, resolveAgentPaths(ctx.home, ctx.env, ctx.config));
+    if (differs.length > 0) {
+      ctx.stderr(`qlb auto: refused: agent-env-mismatch (${differs.join(', ')})`);
+      return AGENT_ENV_MISMATCH_EXIT;
+    }
   }
 
   if (!(options.once || options.dryRun)) {
@@ -625,9 +742,11 @@ export async function runAutoCommand(
   }
 
   try {
-    const result = await deps.runAuto({ ...options, ...(inject === null ? {} : { inject }) }, {
+    const { expected, ...runOptions } = options;
+    const result = await deps.runAuto({ ...runOptions, ...(inject === null ? {} : { inject }) }, {
       env: ctx.env, home: ctx.home, config: ctx.config, log: ctx.stderr,
       stopWhen: lease?.lost, stopIf: lease?.isLost,
+      ...(expected === undefined ? {} : { agentPaths: expected }),
     });
     ctx.stdout(receipt(result, options.json));
     return 0;
