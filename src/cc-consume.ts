@@ -82,8 +82,8 @@ export interface ConsumeClaudeSlotInput {
   snapshot: string;
   beforePost?: (credential: string, consumedFp: string) => Promise<ConsumeGateResult | null>;
   postTimeoutMs?: number;
-  /** Set when the spend runs under Claude Code's credential locks; checked immediately before the POST. */
-  credentialLocks?: HeldClaudeCredentialLocks;
+  /** Set when the spend runs under Claude Code's credential locks; throws, immediately before the POST, once they are lost. */
+  assertCredentialLocks?: () => void;
 }
 
 function refreshedCredential(current: string, response: Extract<ReturnType<typeof classifyRefreshResponse>, { kind: 'success' }>, now: number): string | null {
@@ -204,13 +204,11 @@ async function spendClaudeSlot(
         warn(spendHoldWarning(input.accountId, spend));
         return { kind: 'held', consumedFp };
       }
-      if (input.credentialLocks) {
-        try { assertA1Held(input.credentialLocks); } catch {
-          warn(`Claude refresh not sent for account ${input.accountId}: another process took over Claude Code's credential lock`);
-          try { await deps.slots.clearSpend(input.accountId, consumedFp); }
-          catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after the refresh was not sent`); }
-          return { kind: 'claude-lock-lost', consumedFp };
-        }
+      try { input.assertCredentialLocks?.(); } catch {
+        warn(`Claude refresh not sent for account ${input.accountId}: another process took over Claude Code's credential lock`);
+        try { await deps.slots.clearSpend(input.accountId, consumedFp); }
+        catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after the refresh was not sent`); }
+        return { kind: 'claude-lock-lost', consumedFp };
       }
 
       let response: RefreshHttpResponse;
@@ -356,7 +354,7 @@ export async function consumeClaudeSlotOrStash(
       return spendClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: (fn) => fn(held) }, {
         ...input,
         postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
-        credentialLocks,
+        assertCredentialLocks: () => assertA1Held(credentialLocks),
         beforePost: async (credential, consumedFp) => {
           if (rejectedLineages.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
           if (deps.loginExpired(credential)) return { kind: 'login-expired', consumedFp };
