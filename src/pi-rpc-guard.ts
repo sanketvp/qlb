@@ -1,7 +1,7 @@
 /**
  * S30 parent-process verifier for Pi RPC mode.
  *
- * Pi v1.5.2 sets `process.title` to `pi-rpc` before starting RPC mode. On
+ * Pi (1.4.0 on) sets `process.title` to `pi-rpc` before starting RPC mode. On
  * macOS that title overwrites the argv `ps` prints, so the parent no longer
  * looks like `node .../dist/rpc-entry.js`. A title is never sufficient on
  * its own. The kernel comm, the Node text executable, Pi's env signals, and
@@ -10,6 +10,7 @@
  * An argv that was not overwritten is accepted only when its script is that
  * package's `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js`, no Node option
  * other than `--` comes before it, and no code-injecting option follows it.
+ * Only Linux can show such an argv exactly (`psCommandReadsExactly`).
  *
  * macOS reads the parent with `ps` and `lsof`. Linux reads `/proc/<pid>` from
  * port stage `m2` and reads no parent before it. There libuv's `prctl` makes
@@ -63,7 +64,7 @@ export interface PiRpcParent {
   comm: string;
   /** `ps -o ucomm=`, or the basename of Linux `/proc/<pid>/exe`. Kernel binary name; `process.title` does not change it. */
   ucomm?: string;
-  /** `ps -o command=`, or the Linux `/proc/<pid>/cmdline` argv joined with single spaces. */
+  /** `ps -o command=` when it is one word, or the Linux `/proc/<pid>/cmdline` argv joined with single spaces. */
   command: string;
   /** Absolute Node text executable from `lsof -a -p <pid> -d txt -Fn`, or Linux `/proc/<pid>/exe`. */
   textExecutable?: string;
@@ -302,6 +303,15 @@ function psField(pid: number, field: 'comm=' | 'ucomm=' | 'command=', timeoutMs:
   }
 }
 
+/**
+ * `ps` joins argv with spaces, and argv0 or any argument may itself hold a space or a quote. A command with whitespace
+ * therefore has more than one reading, and Node may run a script other than the one it seems to name. Only a one-word
+ * command, such as Pi's process title, reads exactly; every Pi from 1.4.0 sets its title before it loads extensions.
+ */
+export function psCommandReadsExactly(command: string): boolean {
+  return !/\s/.test(command);
+}
+
 function systemBinary(candidates: readonly string[]): string | null {
   for (const candidate of candidates) {
     try {
@@ -391,7 +401,7 @@ export function readPiRpcParent(
   const comm = psField(pid, 'comm=', timeoutMs);
   const ucomm = psField(pid, 'ucomm=', timeoutMs);
   const command = psField(pid, 'command=', timeoutMs);
-  if (!comm || !ucomm || !command) return null;
+  if (!comm || !ucomm || !command || !psCommandReadsExactly(command)) return null;
   const textExecutable = readTextExecutable(pid, timeoutMs);
   if (textExecutable === null) return null;
   return textExecutable === undefined

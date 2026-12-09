@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import type { LinuxPortSite, LinuxPortStage } from '../src/linux-stage';
@@ -27,6 +27,7 @@ import {
   readProcParent,
 } from '../src/pi-rpc-guard';
 import type { PiRpcParent } from '../src/pi-rpc-guard';
+import { psParent, tokenCallAllowed } from '../src/token-guard';
 
 const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0, 1]);
 const MACH_O_64 = Buffer.from([0xfe, 0xed, 0xfa, 0xcf, 0, 0, 0, 1]);
@@ -132,6 +133,7 @@ interface ChildStart {
   file: string;
   args: string[];
   argv0?: string;
+  cwd?: string;
   /** `output`: wait for the child's first stdout bytes (a Node script prints once it has run its title line). */
   ready: 'output' | 'spawn';
 }
@@ -142,6 +144,7 @@ async function withChild(start: ChildStart, use: (pid: number) => void | Promise
     stdio: ['pipe', 'pipe', 'ignore'],
     env: { PATH: '/usr/bin:/bin' },
     ...(start.argv0 === undefined ? {} : { argv0: start.argv0 }),
+    ...(start.cwd === undefined ? {} : { cwd: start.cwd }),
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -470,10 +473,10 @@ describe('nodeExecutableFromLsof', () => {
 });
 
 describe('piRpcCallAllowed live parent', () => {
-  it('accepts a live node process whose command is the package RPC entry', async (t) => {
+  it('accepts a live untitled node process running the package RPC entry only where argv reads exactly', async (t) => {
     const fixture = writePiPackage(['dist']);
     const other = writePiPackage(['dist']);
-    const child = spawn(process.execPath, [fixture.distEntry], {
+    const child = spawn(process.execPath, [fixture.distEntry, '--mode', 'rpc'], {
       stdio: 'ignore',
       env: { PATH: '/usr/bin:/bin' },
     });
@@ -486,6 +489,10 @@ describe('piRpcCallAllowed live parent', () => {
         t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
         return;
       }
+      if (process.platform !== 'linux') {
+        assert.equal(parent, null, 'ps joins argv with spaces, so an untitled command has more than one reading');
+        return;
+      }
       assert.notEqual(parent, null);
       const allowedFor = (root: string, env: NodeJS.ProcessEnv): boolean => piRpcCallAllowed(
         env,
@@ -494,14 +501,50 @@ describe('piRpcCallAllowed live parent', () => {
       assert.equal(allowedFor(fixture.root, { QLB_PI_TOKEN_CALL: '1' }), true);
       assert.equal(allowedFor(other.root, { QLB_PI_TOKEN_CALL: '1' }), false);
       assert.equal(allowedFor(fixture.root, {}), false);
-      if (process.platform !== 'linux') {
-        assert.equal(readPiRpcParent(child.pid!, 1), null, 'a ps lookup past its deadline reads as no parent');
-      }
     } finally {
       child.kill('SIGKILL');
       child.unref();
       rmSync(fixture.tempDir, { recursive: true, force: true });
       rmSync(other.tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a live Node whose one argv word ps shows as the RPC entry while Node runs a decoy', async (t) => {
+    const fixture = writePiPackage(['dist']);
+    const cwd = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-cwd-'));
+    const decoy = join(fixture.tempDir, 'decoy.js');
+    const quoted = `'${fixture.distEntry}'`;
+    writeFileSync(decoy, READY);
+    writeFileSync(join(cwd, '"'), READY);
+    mkdirSync(join(cwd, `'${dirname(fixture.distEntry)}`), { recursive: true });
+    writeFileSync(join(cwd, quoted), READY);
+    writeFileSync(`${fixture.distEntry} x.js`, READY);
+    const forms: Array<[string, string[]]> = [
+      ['one word that climbs from the entry to the decoy', [`${fixture.distEntry} ${'/..'.repeat(fixture.distEntry.split('/').length)}${decoy}`]],
+      ['a lone double quote naming a file in the cwd', ['"', fixture.distEntry]],
+      ['a quoted relative path', [quoted]],
+      ['a file named for the entry, a space and more', [`${fixture.distEntry} x.js`]],
+    ];
+    try {
+      for (const [label, args] of forms) {
+        // `output` waits for the decoy's `ready`: the entry itself prints nothing.
+        await withChild({ file: process.execPath, args, cwd, ready: 'output' }, (pid) => {
+          const { parent, slow } = liveParent(pid);
+          if (slow) {
+            t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
+            return;
+          }
+          assert.equal(allowed(parent, fixture.root, PI_SIGNALS), false, `Pi RPC guard: ${label}`);
+          assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1', ...PI_SIGNALS }, {
+            parent: () => psParent(pid, { binary: '/bin/ps', deadlineMs: LIVE_LOOKUP_MS }),
+            piPackageRoot: () => fixture.root,
+            isTty: () => false,
+          }), false, `token guard: ${label}`);
+        });
+      }
+    } finally {
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 
@@ -517,7 +560,8 @@ describe('piRpcCallAllowed live parent', () => {
             t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
             return;
           }
-          assert.ok(parent?.command.includes(decoy), `${option}: the live argv names the decoy`);
+          if (process.platform === 'linux') assert.ok(parent?.command.includes(decoy), `${option}: the live argv names the decoy`);
+          else assert.equal(parent, null, `${option}: ps shows no untitled command exactly`);
           assert.equal(allowed(parent, fixture.root, PI_SIGNALS), false, option);
         });
       }
@@ -540,6 +584,9 @@ describe('piRpcCallAllowed live parent', () => {
         assert.equal(allowed(parent, fixture.root, PI_SIGNALS), true);
         assert.equal(allowed(parent, fixture.root), false, 'the title without Pi signals');
         assert.equal(allowed(parent, noEntry.root, PI_SIGNALS), false, 'a package with no RPC entry');
+        if (process.platform !== 'linux') {
+          assert.equal(readPiRpcParent(pid, 1), null, 'a ps lookup past its deadline reads as no parent');
+        }
       });
     } finally {
       rmSync(fixture.tempDir, { recursive: true, force: true });
