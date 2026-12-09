@@ -229,7 +229,7 @@ describe('qlb auto install-agent on Linux (G10)', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('a changed unit over a running agent stops it, sees MainPID=0, then starts the new one', async () => {
+  it('a changed unit over a running agent stops it and sees MainPID=0 before it writes, then starts the new one', async () => {
     const { root, home } = scratchHome();
     try {
       assert.equal(await install(home, systemctl(() => NOT_FOUND)), 0);
@@ -237,22 +237,24 @@ describe('qlb auto install-agent on Linux (G10)', () => {
       const claude = join(home, 'claude-b');
       assert.equal(await install(home, systemctl(queue(running(P), STOPPED), calls), { CLAUDE_CONFIG_DIR: claude }), 0);
       assert.deepEqual(calls, [
-        { args: SHOW, timeout: 5_000 }, { args: ['daemon-reload'], timeout: 30_000 }, { args: ['stop', UNIT], timeout: 90_000 },
-        { args: SHOW, timeout: 5_000 }, { args: ['enable', '--now', UNIT], timeout: 30_000 },
+        { args: SHOW, timeout: 5_000 }, { args: ['stop', UNIT], timeout: 90_000 }, { args: SHOW, timeout: 5_000 },
+        { args: ['daemon-reload'], timeout: 30_000 }, { args: ['enable', '--now', UNIT], timeout: 30_000 },
       ]);
       assert.match(readFileSync(unitPath(home), 'utf8'), new RegExp(` CLAUDE_CONFIG_DIR=${claude.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} `));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('a changed unit whose old agent still has a main pid after the stop is not started', async () => {
+  it('a changed unit whose old agent still has a main pid after the stop is neither written nor started', async () => {
     const { root, home } = scratchHome();
     const out: Out = { stdout: [], stderr: [] };
     try {
       assert.equal(await install(home, systemctl(() => NOT_FOUND)), 0);
+      const installed = readFileSync(unitPath(home), 'utf8');
       const calls: Call[] = [];
       assert.equal(await install(home, systemctl(() => running(P), calls), { CLAUDE_CONFIG_DIR: join(home, 'b') }, out), 1);
       assert.match(out.stderr.join('\n'), /agent-still-running/);
-      assert.deepEqual(calls.map((call) => call.args[0]), ['show', 'daemon-reload', 'stop', 'show']);
+      assert.deepEqual(calls.map((call) => call.args[0]), ['show', 'stop', 'show']);
+      assert.equal(readFileSync(unitPath(home), 'utf8'), installed);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

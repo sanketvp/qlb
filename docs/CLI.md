@@ -199,8 +199,8 @@ The `--expect-*` flags hold the five paths the agent must resolve for itself: QL
 On Linux `install-agent` runs these steps:
 
 1. It refuses, exit `3` with nothing written, when a path in this shell resolves differently from the unit's environment (`install-env-mismatch (<field>)`, for example a `QLB_DB_PATH` set in the shell), when a path has a character systemd would split or expand (`unit-path-unsafe`), or when `systemctl --user show` fails (`service-manager-unavailable`) or prints a state it cannot read (`service-probe-failed`).
-2. It secures `auto.log`, writes the unit only when its bytes changed, and runs `systemctl --user daemon-reload`.
-3. When the unit changed and the old agent is loaded, it runs `systemctl --user stop qlb-auto.service`. If the unit still has a main pid afterwards, it exits `1` with `agent-still-running`.
+2. It secures `auto.log`. When the unit's bytes changed and the old agent is loaded, it runs `systemctl --user stop qlb-auto.service` before it writes anything else. If the unit still has a main pid afterwards, it exits `1` with `agent-still-running` and leaves the old unit file in place.
+3. It writes the unit only when its bytes changed, and runs `systemctl --user daemon-reload`.
 4. It runs `systemctl --user enable --now qlb-auto.service`, prints `installed <unit path>` and a line naming `qlb auto ready`, and exits `0`.
 
 An identical reinstall leaves a running agent alone. A failed `daemon-reload` or `enable` exits `1`.

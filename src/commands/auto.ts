@@ -330,15 +330,17 @@ function installSystemdAgent(ctx: CommandContext, exec: LaunchctlExec | undefine
   const target = autoAgentUnitPath(ctx.env, ctx.home);
   const changed = readUnitFile(target) !== unit;
   if (changed) {
+    // Stop before writing: a run that fails after the write then leaves no agent on the old unit, so a rerun that finds
+    // the file unchanged can trust that whatever runs was started from it.
+    if (before.state === 'loaded') {
+      // The probe below, not systemctl's exit status, decides whether the old agent is gone.
+      try { systemctl(exec, ['stop', AUTO_AGENT_UNIT], SYSTEMCTL_STOP_TIMEOUT_MS); } catch {}
+      if (probeSystemdAgent(exec).state !== 'unloaded') return fail(`agent-still-running: ${AUTO_AGENT_UNIT} kept its main pid after stop`);
+    }
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     atomicWriteText(target, unit, { mode: 0o600 });
   }
   try { systemctl(exec, ['daemon-reload'], SYSTEMCTL_CHANGE_TIMEOUT_MS); } catch { return fail('daemon-reload-failed'); }
-  if (changed && before.state === 'loaded') {
-    // The probe below, not systemctl's exit status, decides whether the old agent is gone.
-    try { systemctl(exec, ['stop', AUTO_AGENT_UNIT], SYSTEMCTL_STOP_TIMEOUT_MS); } catch {}
-    if (probeSystemdAgent(exec).state !== 'unloaded') return fail(`agent-still-running: ${AUTO_AGENT_UNIT} kept its main pid after stop`);
-  }
   try { systemctl(exec, ['enable', '--now', AUTO_AGENT_UNIT], SYSTEMCTL_CHANGE_TIMEOUT_MS); } catch { return fail('enable-failed'); }
   ctx.stdout(`installed ${target}`);
   ctx.stdout(`enabled and started ${AUTO_AGENT_UNIT}; confirm its first tick with qlb auto ready`);
