@@ -32,7 +32,6 @@ function freshHome(): Fixture {
   return { home, dbPath: defaultConfig(home).dbPath };
 }
 
-/** The row G2b's init-greenfield writes: an open `cutover` row with the marker and no window or drill fields. */
 function greenfieldHome(): Fixture {
   const fixture = freshHome();
   openStore(fixture.dbPath).close();
@@ -43,7 +42,6 @@ function greenfieldHome(): Fixture {
   return fixture;
 }
 
-/** A Mac row in its trial window: the same state, no marker. */
 function macCutoverHome(): Fixture {
   const fixture = freshHome();
   const store = openStore(fixture.dbPath);
@@ -64,7 +62,6 @@ function rawRow(dbPath: string): Record<string, unknown> {
 
 const EMPTY_SHA256 = createHash('sha256').digest('hex');
 
-/** Every file under the home, by content. */
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (dir: string): void => {
@@ -90,16 +87,15 @@ function assertNothingWritten(before: Map<string, string>, after: Map<string, st
   assert.deepEqual(new Map([...after].filter(([path]) => before.has(path))), before);
 }
 
-function context(fixture: Fixture, env: NodeJS.ProcessEnv, stderr: string[]): CommandContext {
+function context(fixture: Fixture, env: NodeJS.ProcessEnv, stderr: string[], stdout: string[] = []): CommandContext {
   const config = { ...defaultConfig(fixture.home), dbPath: fixture.dbPath };
   return {
     config, env: { QLB_TEST_MODE: '1', QLB_HOME: fixture.home, ...env }, home: fixture.home,
-    stdout: () => {}, stderr: (message) => stderr.push(message),
+    stdout: (message) => stdout.push(message), stderr: (message) => stderr.push(message),
     loadConfig: () => config, registerSecret: () => {}, deliverSecret: () => {}, knownSecrets: () => [],
   };
 }
 
-/** Every CLI form of the claude-swap and trial-window commands, with what a Mac `cutover` row does today. */
 const FENCED_FORMS: Array<{ argv: string[]; env?: NodeJS.ProcessEnv; mac: 'runs' | 'phase=cutover' }> = [
   { argv: ['import', 'cswap'], mac: 'runs' },
   { argv: ['import', 'cswap', '--dry-run'], mac: 'runs' },
@@ -131,7 +127,6 @@ const FENCED_FORMS: Array<{ argv: string[]; env?: NodeJS.ProcessEnv; mac: 'runs'
   { argv: ['keychain', 'check-launchd', '--live', '--json'], mac: 'runs' },
 ];
 
-/** Every operation the admission table names, and the dry-run form of each. */
 function everyOperation(): LifecycleOperation[] {
   const named = new Set<LifecycleOperation>(Object.values(PHASE_RULES).flatMap((rules) => [...rules]));
   for (const operation of [...named]) if (!operation.endsWith(':dry-run')) named.add(`${operation}:dry-run`);
@@ -279,6 +274,12 @@ describe('greenfield lifecycle marker (G2a)', () => {
     const stderr: string[] = [];
     assert.equal(await runExecutingCommand(lifecycle, context(fixture, {}, stderr)), 0);
     assert.deepEqual(stderr, ['lifecycle: cutover (greenfield)']);
+    const json = resolveCommand(['lifecycle', 'status', '--json'], discoverCommands());
+    assert.ok(json);
+    const stdout: string[] = [];
+    assert.equal(await runExecutingCommand(json, context(fixture, {}, [], stdout)), 0);
+    const status = JSON.parse(stdout[0]!) as Record<string, unknown>;
+    assert.deepEqual([status.state, status.note, status.greenfield, status.window], ['cutover', 'greenfield', true, null]);
   });
 });
 

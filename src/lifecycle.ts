@@ -38,10 +38,8 @@ export const FINISH_CSWAP_RESTORE_FIRST = 'finish the C-swap restore first: run 
 export const RETIREMENT_IN_PROGRESS = 'retirement-in-progress';
 /** Operator guidance when lifecycle close meets the retirement fence (user decision X4a-r). */
 export const FINISH_RETIREMENT_FIRST = 'finish the retirement first: run qlb retire cswap again';
-/** A greenfield host has no claude-swap to import, hand back or retire, and no trial window (C-F). */
 export const GREENFIELD_NO_CSWAP = 'greenfield-no-cswap';
 export const GREENFIELD_NO_TRANSITION = 'greenfield-no-transition';
-/** Every lifecycle UPDATE carries this, so no write changes a greenfield row's state or removes its marker. */
 export const NOT_GREENFIELD = `(note IS NULL OR note <> '${GREENFIELD_NOTE}')`;
 
 export interface LifecycleRow {
@@ -60,7 +58,6 @@ export interface LifecycleRow {
   drillDoneAt: number | null;
   note: string | null;
   preFenceState: LifecycleState | null;
-  /** Set only on a greenfield host's row (`note = 'greenfield'`). */
   greenfield?: true;
 }
 
@@ -158,7 +155,6 @@ export function phase(store: Pick<Store, 'dbPath'>): LifecycleRow {
   return withDb(store, phaseForConnection);
 }
 
-/** The claude-swap and trial-window families (C-F). Each refuses in every form on a greenfield row. */
 const GREENFIELD_FENCED_FAMILIES: readonly LifecycleOperation[] = [
   'import-cswap', 'undo-cswap', 'retire-cswap', 'report-cutover',
   'cutover-begin', 'cutover-commit', 'cutover-abort', 'cutover-remeasure',
@@ -170,17 +166,13 @@ export function greenfieldFenced(operation: LifecycleOperation): boolean {
   return GREENFIELD_FENCED_FAMILIES.some((family) => operation === family || operation.startsWith(`${family}:`));
 }
 
-/** What admission reads from the open lifecycle row. */
-export type AdmissionInput = Pick<LifecycleRow, 'state' | 'note' | 'greenfield'>;
+export type AdmissionInput = Pick<LifecycleRow, 'state' | 'note'>;
 
-/**
- * Full lifecycle admission precedes locks and journal reconciliation (S43/S59): the refusal code, or null to admit.
+/** Full lifecycle admission precedes locks and journal reconciliation (S43/S59).
  * pi rollback keeps its historical phase availability, so it checks only the
- * retirement fence before and again inside its retirement lock.
- */
+ * retirement fence before and again inside its retirement lock. */
 export function admissionRefusal(current: AdmissionInput, operation: LifecycleOperation): string | null {
-  // Ahead of the dry-run return: a greenfield host has nothing to preview either.
-  if (current.greenfield && greenfieldFenced(operation)) return GREENFIELD_NO_CSWAP;
+  if (current.note === GREENFIELD_NOTE && greenfieldFenced(operation)) return GREENFIELD_NO_CSWAP;
   if (current.state !== 'undoing' && operation.endsWith(':dry-run')) return null;
   // cutoverBegin's compensation uses its durable primitives directly. Every
   // separately admitted mutation must wait until the marker is cleared. `qlb cutover

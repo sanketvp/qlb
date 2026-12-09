@@ -2367,7 +2367,6 @@ function lifecycleOperationFor(command: string, args: string[]): LifecycleOperat
   return null;
 }
 
-/** C-F (a): every CLI form of a claude-swap or trial-window command, whatever its flags, read as each command reads its own. */
 export function greenfieldFencedCommand(command: string, args: string[]): boolean {
   switch (command) {
     case 'import cswap': case 'undo cswap': case 'retire cswap': case 'report cutover': case 'cutover':
@@ -2409,7 +2408,6 @@ export async function runExecutingCommand(
     },
   };
   try {
-    // A greenfield row refuses these before any of their own work, reading the store read-only and never creating it.
     if (greenfieldFencedCommand(match.command.name, match.args)) {
       const lifecycle = lifecyclePhase(context.config.dbPath);
       if (lifecycle.available && lifecycle.greenfield) {

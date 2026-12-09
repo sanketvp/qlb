@@ -5,7 +5,6 @@ import { redactError } from './redact';
 // Keep this read-only module outside the lifecycle writer closure. This value
 // is the CSWAP_RESTORE_PENDING fence defined in lifecycle.ts.
 const CSWAP_RESTORE_PENDING = 'cswap-restore-pending';
-/** The note that marks a greenfield host's `cutover` row: no claude-swap history and no trial window. */
 export const GREENFIELD_NOTE = 'greenfield';
 
 export type LifecyclePhaseResult =
