@@ -101,8 +101,10 @@ function fixturePath(name: string): string {
   return path;
 }
 
-function runTitleProbe(title: 'pi' | 'pi-rpc'): TitleReport {
+/** `stage` opens the Linux port stage in the checker (the gate's stand-in) with a `test-support` preload; macOS ignores it. */
+function runTitleProbe(title: 'pi' | 'pi-rpc', stage: 'shipped' | 'm1' | 'm2' = 'm2'): TitleReport {
   const { root, script } = fakePiPackage();
+  const preload = { shipped: undefined, m1: 'linux-port-m1.js', m2: 'linux-port-open.js' }[stage];
   copyFileSync(fixturePath('title-probe.js'), script);
   chmodSync(script, 0o755);
   const tokenModule = join(__dirname, '..', 'src', 'token-guard.js');
@@ -115,6 +117,7 @@ function runTitleProbe(title: 'pi' | 'pi-rpc'): TitleReport {
       QLB_PROBE_PI_ROOT: root,
       QLB_TITLE_CHECKER: fixturePath('check-parent.js'),
       QLB_TOKEN_MODULE: tokenModule,
+      ...(preload === undefined ? {} : { QLB_CHECKER_PRELOAD: join(__dirname, '..', 'test-support', preload) }),
     },
   });
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
@@ -207,6 +210,14 @@ describe('tokenCallAllowed process.title overwrite', () => {
     assert.equal(report.production, true, JSON.stringify(report));
     assert.equal(report.injected, true, JSON.stringify(report));
     assert.match(basename(report.snapshot.executable), /^node(?:js)?$/);
+  });
+
+  it('reads no Linux parent for the production check before port stage m2', () => {
+    for (const stage of ['shipped', 'm1'] as const) {
+      const report = runTitleProbe('pi', stage);
+      assert.equal(report.production, process.platform !== 'linux', `${stage}: ${JSON.stringify(report)}`);
+      assert.equal(report.injected, true, JSON.stringify(report));
+    }
   });
 
   it('refuses a live pi-rpc title when ps ucomm is the title and textExecutable is absent', () => {

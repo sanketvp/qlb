@@ -11,6 +11,7 @@ export interface FakeProcess {
   state: string;
   ticks: bigint;
   comm?: string;
+  exe?: string;
 }
 
 export interface FakeProc {
@@ -18,6 +19,7 @@ export interface FakeProc {
   pidNs?: string;
   timeNs?: string;
   nspid?: string;
+  btime?: number;
   processes?: Record<number, FakeProcess | string>;
 }
 
@@ -36,11 +38,18 @@ export function fakeProcRoot(spec: FakeProc): string {
   if (spec.pidNs !== undefined) symlinkSync(`pid:[${spec.pidNs}]`, join(root, 'self', 'ns', 'pid'));
   if (spec.timeNs !== undefined) symlinkSync(`time:[${spec.timeNs}]`, join(root, 'self', 'ns', 'time'));
   if (spec.nspid !== undefined) writeFileSync(join(root, 'self', 'status'), `Name:\tnode\nNSpid:\t${spec.nspid}\nThreads:\t7\n`);
+  if (spec.btime !== undefined) setBtime(root, spec.btime);
   for (const [pid, process] of Object.entries(spec.processes ?? {})) {
     mkdirSync(join(root, pid));
     writeFileSync(join(root, pid, 'stat'), typeof process === 'string' ? process : statLine(Number(pid), process));
+    if (typeof process !== 'string' && process.exe !== undefined) symlinkSync(process.exe, join(root, pid, 'exe'));
   }
   return root;
+}
+
+/** Steps the boot time a fake `/proc/stat` shows, as a wall-clock step does on a real host. */
+export function setBtime(root: string, btime: number): void {
+  writeFileSync(join(root, 'stat'), `cpu  1 2 3 4 5 6 7 0 0 0\nbtime ${btime}\nprocesses 4242\n`);
 }
 
 export function provenReader(processes: Record<number, FakeProcess | string> = {}): FakeProc {

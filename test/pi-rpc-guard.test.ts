@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import type { LinuxPortSite, LinuxPortStage } from '../src/linux-stage';
+import { resolvePiPackageRoot } from '../src/pi-integration';
 import {
   isPiRpcParent,
   nodeExecutableFromLsof,
@@ -39,6 +40,8 @@ const CODE_INJECTING_FORMS = [
   '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
   '-i', '--interactive', '-',
 ];
+const ENTRY_HIDING_OPTIONS = ['--diagnostic-dir', '--report-dir', '--redirect-warnings', '--watch-path'];
+const INSTALLED_PI_ROOT = process.env.QLB_TEST_PI_ROOT ?? resolvePiPackageRoot() ?? '/nonexistent-pi';
 
 interface PiFixture {
   tempDir: string;
@@ -62,8 +65,8 @@ function writePiPackage(entries: Array<'dist' | 'bundle'> = ['dist', 'bundle'], 
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name }));
   const distEntry = join(root, 'dist', 'rpc-entry.js');
   const bundleEntry = join(root, 'dist', 'bundle', 'rpc-entry.js');
-  if (entries.includes('dist')) writeFileSync(distEntry, 'setInterval(() => {}, 1000);\n');
-  if (entries.includes('bundle')) writeFileSync(bundleEntry, 'setInterval(() => {}, 1000);\n');
+  if (entries.includes('dist')) writeFileSync(distEntry, SILENT_ENTRY);
+  if (entries.includes('bundle')) writeFileSync(bundleEntry, SILENT_ENTRY);
   return {
     tempDir,
     root: realpathSync(root),
@@ -92,6 +95,7 @@ const LIVE_LOOKUP_MS = 60_000;
 /** The Linux port stage the `/proc` reader opens at. macOS ignores the stage. */
 const OPEN: LinuxPortSite = { platform: process.platform, stage: 'm2' };
 const LINUX_ONLY = { skip: process.platform !== 'linux' && 'reads the real /proc' };
+const SILENT_ENTRY = 'setInterval(() => {}, 1000);\n';
 const READY = "process.stdout.write('ready\\n');\nsetInterval(() => {}, 1000);\n";
 const TITLED_READY = `process.title = 'pi-rpc';\n${READY}`;
 
@@ -199,7 +203,8 @@ describe('piRpcCallAllowed', () => {
       ucomm: 'node',
       textExecutable: node,
     }), fixture.root), true);
-    assert.equal(allowed(argvParent(`node --max-old-space-size=64 --inspect=127.0.0.1:0 ${fixture.bundleEntry} --mode rpc`), fixture.root), true);
+    assert.equal(allowed(argvParent(`node ${fixture.bundleEntry} --mode rpc --provider anthropic`), fixture.root), true);
+    assert.equal(allowed(argvParent(`node -- ${fixture.distEntry}`), fixture.root), true, '-- ends the Node options');
     assert.equal(allowed(argvParent(`node ${fixture.distEntry}`), fixture.root, { NODE_OPTIONS: '--max-old-space-size=64' }), true);
   });
 
@@ -209,7 +214,7 @@ describe('piRpcCallAllowed', () => {
     mkdirSync(join(root, 'dist'), { recursive: true });
     writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent' }));
     const script = join(root, 'dist', 'rpc-entry.js');
-    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+    writeFileSync(script, SILENT_ENTRY);
     const resolvedRoot = realpathSync(root);
     const resolvedScript = realpathSync(script);
     assert.equal(allowed(argvParent(`node "${resolvedScript}"`), resolvedRoot), true);
@@ -290,7 +295,7 @@ describe('piRpcCallAllowed', () => {
   it('rejects an RPC entry that resolves outside the package', () => {
     const fixture = writePiPackage([]);
     const outside = join(fixture.tempDir, 'outside.js');
-    writeFileSync(outside, 'setInterval(() => {}, 1000);\n');
+    writeFileSync(outside, SILENT_ENTRY);
     symlinkSync(outside, fixture.distEntry);
     const node = writeExecutable('node', ELF);
     assert.equal(allowed(titleParent(node), fixture.root, PI_SIGNALS), false);
@@ -302,8 +307,8 @@ describe('piRpcCallAllowed', () => {
     const node = writeExecutable('node', ELF);
     const cli = join(fixture.root, 'dist', 'cli.js');
     const runtime = join(fixture.root, 'dist', 'bundle', 'cli-runtime.js');
-    writeFileSync(cli, 'setInterval(() => {}, 1000);\n');
-    writeFileSync(runtime, 'setInterval(() => {}, 1000);\n');
+    writeFileSync(cli, SILENT_ENTRY);
+    writeFileSync(runtime, SILENT_ENTRY);
     const spoofs: PiRpcParent[] = [
       { comm: 'pi', ucomm: 'node', command: 'pi', textExecutable: node },
       { comm: 'pi-rpc-evil', ucomm: 'node', command: 'pi-rpc-evil', textExecutable: node },
@@ -319,6 +324,48 @@ describe('piRpcCallAllowed', () => {
     for (const parent of spoofs) {
       assert.equal(allowed(parent, fixture.root, PI_SIGNALS), false, parent.command);
     }
+  });
+
+  it('refuses a Node option that takes the RPC entry as its value, so Node runs the decoy after it', () => {
+    const fixture = writePiPackage(['dist']);
+    const decoy = join(fixture.tempDir, 'decoy.js');
+    for (const option of ENTRY_HIDING_OPTIONS) {
+      assert.equal(allowed(argvParent(`node ${option} ${fixture.distEntry} ${decoy}`), fixture.root), false, option);
+    }
+  });
+
+  it('refuses any Node option before the script, in either form, and reads -- as the end of the options', () => {
+    const fixture = writePiPackage(['dist']);
+    const decoy = join(fixture.tempDir, 'decoy.js');
+    const refused = [
+      `node --no-warnings ${fixture.distEntry}`,
+      `node --max-old-space-size=64 ${fixture.distEntry}`,
+      `node --inspect=127.0.0.1:0 ${fixture.distEntry}`,
+      `node --diagnostic-dir=/tmp ${fixture.distEntry}`,
+      `node --future-option ${fixture.distEntry} ${decoy}`,
+      `node -- ${decoy} ${fixture.distEntry}`,
+      `node -- -- ${fixture.distEntry}`,
+      `node --diagnostic-dir -- ${fixture.distEntry}`,
+    ];
+    for (const command of refused) {
+      assert.equal(allowed(argvParent(command), fixture.root), false, command);
+    }
+    assert.equal(allowed(argvParent(`node -- ${fixture.distEntry} --mode rpc`), fixture.root), true);
+    assert.equal(allowed(argvParent(`node ${fixture.distEntry} --diagnostic-dir ${decoy}`), fixture.root), true, "arguments after the script are the script's");
+  });
+
+  it('accepts how the installed Pi starts RPC mode: its exported entry under a plain node shebang, with no Node option', () => {
+    const root = realpathSync(INSTALLED_PI_ROOT);
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+      exports: Record<string, { import?: string }>;
+    };
+    const exported = manifest.exports['./rpc-entry']?.import;
+    assert.ok(exported, 'Pi exports its RPC entry');
+    const entry = join(root, exported);
+    assert.equal(readFileSync(entry, 'utf8').split('\n')[0], '#!/usr/bin/env node', 'Pi passes no Node option to its RPC entry');
+    assert.equal(allowed(argvParent(`node ${entry} --provider anthropic --model claude-opus`), root), true, 'argv before the title');
+    assert.equal(allowed(titleParent(writeExecutable('node', ELF)), root, PI_SIGNALS), true, 'the pi-rpc title');
+    assert.equal(allowed(argvParent(`node --diagnostic-dir ${entry} /tmp/decoy.js`), root), false, 'a decoy behind the entry');
   });
 
   it('rejects every code-injecting Node option on an otherwise valid RPC command', () => {
@@ -455,6 +502,27 @@ describe('piRpcCallAllowed live parent', () => {
     }
   });
 
+  it('refuses a live Node running a decoy that an option before it names the RPC entry for', async (t) => {
+    const fixture = writePiPackage(['dist']);
+    const decoy = join(fixture.tempDir, 'decoy.js');
+    writeFileSync(decoy, READY);
+    try {
+      for (const option of ENTRY_HIDING_OPTIONS) {
+        await withChild({ file: process.execPath, args: [option, fixture.distEntry, decoy], ready: 'output' }, (pid) => {
+          const { parent, slow } = liveParent(pid);
+          if (slow) {
+            t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
+            return;
+          }
+          assert.ok(parent?.command.includes(decoy), `${option}: the live argv names the decoy`);
+          assert.equal(allowed(parent, fixture.root, PI_SIGNALS), false, option);
+        });
+      }
+    } finally {
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+    }
+  });
+
   it('accepts a live node process that titles itself pi-rpc, only with Pi signals and an RPC entry', async (t) => {
     const fixture = writePiPackage(['dist']);
     const noEntry = writePiPackage([]);
@@ -494,13 +562,27 @@ describe('readProcParent: a Linux /proc record', () => {
     const accepted = [
       cmdline(node, fixture.distEntry, '--mode', 'rpc'),
       cmdline('node', fixture.bundleEntry),
-      cmdline(node, '--max-old-space-size=64', fixture.distEntry),
+      cmdline(node, '--', fixture.distEntry),
       cmdline(node, fixture.distEntry, ''),
       `${node}\0${fixture.distEntry}`,
     ];
     for (const raw of accepted) {
       const record = procRecord({ comm: 'node\n', cmdline: raw, exe: node });
       assert.equal(allowed(readProcParent(record), fixture.root), true, JSON.stringify(raw));
+    }
+  });
+
+  it('refuses an untitled record with a Node option before the script', () => {
+    const fixture = writePiPackage(['dist']);
+    const node = writeExecutable('node', ELF);
+    const decoy = join(fixture.tempDir, 'decoy.js');
+    const records = [
+      ...ENTRY_HIDING_OPTIONS.map((option) => cmdline(node, option, fixture.distEntry, decoy)),
+      cmdline(node, '--max-old-space-size=64', fixture.distEntry),
+    ];
+    for (const raw of records) {
+      const record = procRecord({ comm: 'node\n', cmdline: raw, exe: node });
+      assert.equal(allowed(readProcParent(record), fixture.root), false, JSON.stringify(raw));
     }
   });
 
