@@ -13,6 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { runExecutingCommand } from '../src/app';
 import { createLifecycleCommand } from '../src/commands/lifecycle';
 import { defaultConfig } from '../src/config';
+import { commandPresence, type CommandLookup } from '../src/credential-backends';
 import {
   GREENFIELD_TEST_HOST, greenfieldEntryDecision, initGreenfield, type GreenfieldDeps, type GreenfieldEntryFacts,
 } from '../src/greenfield';
@@ -182,6 +183,8 @@ describe('greenfieldEntryDecision', () => {
       [{ site: { platform: 'darwin', stage: 'dark' }, attested: false }, { kind: 'refuse', code: 'greenfield-linux-only' }],
       [{ site: { platform: 'linux', stage: 'dark' }, attested: false }, { kind: 'refuse', code: 'linux-port-dark' }],
       [{ attested: false, backend: 'linux-libsecret' }, { kind: 'refuse', code: 'greenfield-attestation-missing' }],
+      [{ attested: false, backend: 'unknown' }, { kind: 'refuse', code: 'greenfield-attestation-missing' }],
+      [{ backend: 'unknown', machineId: 'unreadable' }, { kind: 'refuse', code: 'greenfield-backend-unknown' }],
       [{ backend: 'linux-libsecret', machineId: 'unreadable' }, { kind: 'refuse', code: 'greenfield-backend-unsupported' }],
       [{ backend: 'pending' }, { kind: 'continue' }],
       [{ machineId: 'unreadable' }, { kind: 'refuse', code: 'greenfield-machine-id-unknown' }],
@@ -217,7 +220,7 @@ describe('greenfieldEntryDecision', () => {
       [pass('present', 'absent'), pass('absent', 'absent')], [pass('absent', 'absent'), pass('absent', 'unknown')]];
     let commits = 0;
     for (const platform of ['linux', 'darwin'] as const) for (const stage of ['dark', 'm1', 'm2'] as const)
-    for (const attested of [true, false]) for (const backend of ['linux-file', 'linux-libsecret', 'pending'] as const)
+    for (const attested of [true, false]) for (const backend of ['linux-file', 'linux-libsecret', 'unknown', 'pending'] as const)
     for (const machineId of ['readable', 'unreadable', 'pending'] as const)
     for (const initialised of ['none', 'unknown', 'match', 'credential-key-foreign', 'pending'] as const)
     for (const passes of passLists) for (const key of ['usable', 'foreign', 'pending'] as const)
@@ -313,8 +316,17 @@ describe('qlb lifecycle init-greenfield', () => {
 
     it('when the credential backend is not the Linux file store', async () => {
       const f = fixture();
-      await assertRefusedWithoutWrites(f, 'greenfield-backend-unsupported', { backendKind: () => 'linux-libsecret' });
+      await assertRefusedWithoutWrites(f, 'greenfield-backend-unsupported', { commandPresence: () => 'present' });
       assert.ok(!existsSync(f.qlbDir));
+    });
+
+    it('when the secret-tool lookup itself fails, rather than reading it as absent', async () => {
+      const f = fixture();
+      const looked: string[] = [];
+      await assertRefusedWithoutWrites(f, 'greenfield-backend-unknown', { commandPresence: (name) => { looked.push(name); return 'unknown'; } });
+      assert.deepEqual(looked, ['secret-tool']);
+      assert.ok(!existsSync(f.qlbDir));
+      assert.deepEqual(f.host.calls, []);
     });
 
     it('when no machine id can be read', async () => {
@@ -454,6 +466,44 @@ describe('qlb lifecycle init-greenfield', () => {
       rmSync(join(unkeyed.qlbDir, '.credkey'));
       await assertRefusedWithoutWrites(unkeyed, 'credential-key-foreign');
     });
+  });
+});
+
+describe('commandPresence', () => {
+  it('finds a command on the PATH and reports a missing one as absent', () => {
+    assert.equal(commandPresence('sh'), 'present');
+    assert.equal(commandPresence('qlb-no-such-command-7f3a'), 'absent');
+  });
+
+  it('only looks a name up, never runs it as shell syntax', () => {
+    const marker = join(mkdtempSync(join(process.env.QLB_HOME!, 'lookup-')), 'ran');
+    assert.equal(commandPresence(`sh; touch ${marker}`), 'absent');
+    assert.ok(!existsSync(marker));
+  });
+
+  it('reads only status 0, 1 and 127 as an answer; a spawn error, a signal or any other status is unknown', () => {
+    const seen: string[][] = [];
+    const answering = (answer: ReturnType<CommandLookup>): CommandLookup => (file, args) => {
+      seen.push([file, ...args]);
+      return answer;
+    };
+    const cases: Array<[ReturnType<CommandLookup>, string]> = [
+      [{ status: 0, signal: null }, 'present'],
+      [{ status: 1, signal: null }, 'absent'],
+      [{ status: 127, signal: null }, 'absent'],
+      [{ status: 2, signal: null }, 'unknown'],
+      [{ status: 126, signal: null }, 'unknown'],
+      [{ status: null, signal: 'SIGKILL' }, 'unknown'],
+      [{ status: null, signal: 'SIGTERM', error: Object.assign(new Error('spawnSync /bin/sh ETIMEDOUT'), { code: 'ETIMEDOUT' }) }, 'unknown'],
+      [{ status: null, signal: null, error: Object.assign(new Error('spawnSync /bin/sh EAGAIN'), { code: 'EAGAIN' }) }, 'unknown'],
+      [{ status: 0, signal: null, error: new Error('late') }, 'unknown'],
+    ];
+    for (const [answer, expected] of cases) {
+      assert.equal(commandPresence('secret-tool', answering(answer)), expected, JSON.stringify(answer));
+    }
+    assert.equal(seen[0][0], '/bin/sh');
+    assert.equal(seen[0].at(-1), 'secret-tool');
+    assert.ok(!seen[0].slice(0, -1).some((arg) => arg.includes('secret-tool')), 'the name is an argument, not part of the script');
   });
 });
 

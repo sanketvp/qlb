@@ -51,7 +51,7 @@ export class FakeHost {
   deps(): GreenfieldDeps {
     return {
       root: this.root,
-      backendKind: () => 'linux-file',
+      commandPresence: () => 'absent',
       evidence: {
         home: PROBE_HOME,
         env: { HOME: PROBE_HOME, PATH: '/usr/local/bin:/usr/bin:/bin' },

@@ -9,7 +9,7 @@
 // (OpenRouter's `pi-openrouter` item) go through that facade, not these
 // classes directly.
 
-import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
+import { execFileSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import {
   createCipheriv,
@@ -143,6 +143,13 @@ export function defaultCommandExists(
   } catch {
     return false;
   }
+}
+
+export type CommandPresence = 'present' | 'absent' | 'unknown';
+export type CommandLookup = (file: string, args: string[], options: SpawnSyncOptions) => Pick<SpawnSyncReturns<Buffer>, 'error' | 'status' | 'signal'>;
+
+export function commandPresence(_name: string, _lookup: CommandLookup = spawnSync): CommandPresence {
+  throw new Error('not implemented');
 }
 
 export function defaultCredentialBackendHost(): CredentialBackendHost {

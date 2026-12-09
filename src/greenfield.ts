@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import {
-  defaultCommandExists, isQlbTestMode, readLinuxCredentialKeyId, selectBackendKind, withPinnableLinuxKey, type CredentialBackendKind,
+  defaultCommandExists, isQlbTestMode, readLinuxCredentialKeyId, selectBackendKind, withPinnableLinuxKey, type CommandPresence, type CredentialBackendKind,
 } from './credential-backends';
 import { comparePin, CREDENTIAL_PIN_KEY, parseCredentialPin, readMachineId, type CredentialPin, type PinComparison } from './credential-pin';
 import { probeCswapEvidence, type CswapEvidenceDeps, type CswapSurface } from './cswap-evidence';
@@ -15,7 +15,7 @@ import { checkStoreContent, storeContentPaths, storeRowsFinding } from './store-
 import type { TraceFinding, TraceState } from './trace-state';
 
 export type GreenfieldRefusal =
-  | 'greenfield-linux-only' | 'linux-port-dark' | 'greenfield-attestation-missing' | 'greenfield-backend-unsupported'
+  | 'greenfield-linux-only' | 'linux-port-dark' | 'greenfield-attestation-missing' | 'greenfield-backend-unknown' | 'greenfield-backend-unsupported'
   | 'greenfield-machine-id-unknown' | 'store-not-empty' | 'store-state-unknown' | 'cswap-trace-present' | 'cswap-trace-unknown'
   | Exclude<PinComparison, 'match'>;
 
@@ -25,7 +25,7 @@ export interface GreenfieldPass { content: TraceState; evidence: TraceState }
 export interface GreenfieldEntryFacts {
   site: LinuxPortSite;
   attested: boolean;
-  backend: CredentialBackendKind | 'pending';
+  backend: CredentialBackendKind | 'unknown' | 'pending';
   machineId: 'readable' | 'unreadable' | 'pending';
   /** What the store already holds: no greenfield row and pin, an unreadable store, or how its pin compares with this host. */
   initialised: 'none' | 'unknown' | PinComparison | 'pending';
@@ -102,7 +102,7 @@ export interface GreenfieldDeps {
   site?: LinuxPortSite;
   /** The filesystem root the machine id and the claude-swap probes are read under: `/`, or a test fixture. */
   root?: string;
-  backendKind?: () => CredentialBackendKind;
+  commandPresence?: (name: string) => CommandPresence;
   evidence?: Partial<Pick<CswapEvidenceDeps, 'home' | 'env' | 'run' | 'runPs'>>;
   now?: () => number;
   onStep?: (step: GreenfieldStep) => void;
@@ -210,7 +210,7 @@ export function initGreenfield(input: GreenfieldInput, deps: GreenfieldDeps = {}
 
   let outcome = settle(decide({}));
   if (outcome !== null) return outcome;
-  const backend = options.backendKind?.() ?? selectBackendKind({ platform: site.platform, commandExists: defaultCommandExists });
+  const backend = selectBackendKind({ platform: site.platform, commandExists: defaultCommandExists });
   outcome = settle(decide({ backend }));
   if (outcome !== null) return outcome;
   const machineId = readMachineId(root);
