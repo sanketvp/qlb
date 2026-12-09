@@ -53,6 +53,6 @@ export function lifecyclePhaseCheck(result: LifecyclePhaseResult, expected?: str
         detail: { expected, actual: result.phase },
       };
     }
-    return { name: 'lifecycle:phase', level: 'PASS', message: `phase=${result.phase}`, detail: result };
+    return { name: 'lifecycle:phase', level: 'PASS', message: `phase=${result.phase}${result.greenfield ? ' (greenfield)' : ''}`, detail: result };
   });
 }

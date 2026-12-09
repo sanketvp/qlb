@@ -5,7 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import { adapters } from './adapters';
 import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
-import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, cutoverWindow, phase, phaseForConnection, type CutoverWindow, type LifecycleOperation, type MeasuredWindow } from './lifecycle';
+import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, GREENFIELD_NO_CSWAP, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, cutoverWindow, phase, phaseForConnection, type CutoverWindow, type LifecycleOperation, type MeasuredWindow } from './lifecycle';
+import { lifecyclePhase } from './lifecycle-read';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
 import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
@@ -2366,6 +2367,21 @@ function lifecycleOperationFor(command: string, args: string[]): LifecycleOperat
   return null;
 }
 
+export function greenfieldFencedCommand(command: string, args: string[]): boolean {
+  switch (command) {
+    case 'import cswap': case 'undo cswap': case 'retire cswap': case 'report cutover': case 'cutover':
+      return true;
+    case 'auto':
+      return args[0] === 'drill-begin' || args[0] === 'drill-abort';
+    case 'lifecycle':
+      return args.filter((arg) => arg !== '--json')[0] === 'drill-done';
+    case 'keychain':
+      return (args[0] === 'authorize' && args.slice(1).includes('cswap')) || (args[0] === 'check-launchd' && args.slice(1).includes('--live'));
+    default:
+      return false;
+  }
+}
+
 const INVALID_EXECUTING_COMMAND_EXIT_CODE = 1;
 
 function isValidExecutingCommandExitCode(value: unknown): value is number {
@@ -2392,6 +2408,13 @@ export async function runExecutingCommand(
     },
   };
   try {
+    if (greenfieldFencedCommand(match.command.name, match.args)) {
+      const lifecycle = lifecyclePhase(context.config.dbPath);
+      if (lifecycle.available && lifecycle.greenfield) {
+        redactingContext.stderr(`qlb ${match.command.name}: refused: ${GREENFIELD_NO_CSWAP}`);
+        return 3;
+      }
+    }
     // Fault-injection capability errors are usage errors, before lifecycle
     // admission can create or migrate a store.
     if (match.command.name === 'undo cswap' && match.args.includes('--record-drill') && context.env.QLB_FAULT_INJECTION !== '1') {

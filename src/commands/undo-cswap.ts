@@ -34,6 +34,7 @@ import { listStashes } from '../unclaimed-index';
 import {
   CSWAP_RESTORE_PENDING,
   CUTOVER_BEGIN_IN_PROGRESS,
+  NOT_GREENFIELD,
   RETIREMENT_IN_PROGRESS,
   activeDrillAttempt,
   phase,
@@ -373,7 +374,7 @@ function clearRestorePending(ctx: CommandContext, pending: TerminalHandBack): vo
   const db = openStoreConnection(ctx.config.dbPath);
   try {
     const changed = db.prepare(`UPDATE lifecycle SET note = ?
-      WHERE id = ? AND state = ? AND note = ?`)
+      WHERE id = ? AND state = ? AND note = ? AND ${NOT_GREENFIELD}`)
       .run(pending.previousNote, pending.lifecycleId, pending.state, CSWAP_RESTORE_PENDING).changes;
     if (changed === 1) return;
   } finally { db.close(); }
@@ -392,7 +393,7 @@ function markRestorePending(ctx: CommandContext, final: TerminalHandBack): Termi
     const previousNote = typeof row?.note === 'string' ? row.note : row?.note === null ? null : undefined;
     if (previousNote !== undefined && previousNote !== CUTOVER_BEGIN_IN_PROGRESS && previousNote !== RETIREMENT_IN_PROGRESS && previousNote !== CSWAP_RESTORE_PENDING) {
       const changed = db.prepare(`UPDATE lifecycle SET note = ?
-        WHERE id = ? AND state = ? AND note IS ?`)
+        WHERE id = ? AND state = ? AND note IS ? AND ${NOT_GREENFIELD}`)
         .run(CSWAP_RESTORE_PENDING, final.lifecycleId, final.state, previousNote).changes;
       if (changed === 1) return { ...final, restorePending: true, previousNote };
     }

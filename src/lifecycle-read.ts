@@ -5,9 +5,10 @@ import { redactError } from './redact';
 // Keep this read-only module outside the lifecycle writer closure. This value
 // is the CSWAP_RESTORE_PENDING fence defined in lifecycle.ts.
 const CSWAP_RESTORE_PENDING = 'cswap-restore-pending';
+export const GREENFIELD_NOTE = 'greenfield';
 
 export type LifecyclePhaseResult =
-  | { available: true; phase: string; restorePending?: boolean }
+  | { available: true; phase: string; restorePending?: boolean; greenfield?: true }
   | { available: false; phase: 'unknown'; reason: string };
 
 /** Reads lifecycle state without opening a migration-capable store. */
@@ -26,6 +27,7 @@ export function lifecyclePhase(dbPath: string): LifecyclePhaseResult {
       available: true,
       phase: row == null ? 'pre-cutover' : typeof row.state === 'string' ? row.state : '<unprintable>',
       ...(row?.note === CSWAP_RESTORE_PENDING ? { restorePending: true } : {}),
+      ...(row?.note === GREENFIELD_NOTE ? { greenfield: true as const } : {}),
     };
   } catch (error) {
     return {

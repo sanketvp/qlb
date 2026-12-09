@@ -31,6 +31,9 @@ export function cswapAgentCheck(
   if (!isLifecycleState(lifecycle.phase)) {
     return { name: 'cswap:agent', level: 'WARN', message: 'cannot evaluate: unknown lifecycle state' };
   }
+  if (lifecycle.greenfield) {
+    return { name: 'cswap:agent', level: 'N/A', message: 'not applicable on a greenfield host: it never ran claude-swap' };
+  }
   if (lifecycle.phase !== 'cutover' && lifecycle.phase !== 'retired') {
     return { name: 'cswap:agent', level: 'N/A', message: `not applicable in phase=${lifecycle.phase}` };
   }

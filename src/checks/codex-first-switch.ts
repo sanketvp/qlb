@@ -43,6 +43,9 @@ export function codexFirstSwitchCheck(
           message: 'retire refuses codex-l13-missing',
         };
       case 'cutover':
+        if (lifecycle.greenfield) {
+          return { name: 'codex:first-switch', level: 'N/A', message: 'not applicable on a greenfield host until Linux Codex (M2)' };
+        }
         break;
       default:
         return { name: 'codex:first-switch', level: 'N/A', message: `not applicable in phase=${printableUnknownLifecyclePhase(lifecycle.phase)}` };
@@ -91,7 +94,7 @@ export function codexFirstSwitchDoctorCheck(
   now: number,
   flagEnabled: boolean,
 ): HealthCheck {
-  if (!flagEnabled) {
+  if (!flagEnabled && !(lifecycle.available && lifecycle.greenfield)) {
     return { name: 'codex:first-switch', level: 'INFO', message: 'Codex switching is off (dark); no first-switch receipt needed yet' };
   }
   return codexFirstSwitchCheck(dbPath, lifecycle, now);
