@@ -36,6 +36,7 @@ import {
 import { claudePaths } from './cc-paths';
 import {
   CLAUDE_LOCKED_POST_TIMEOUT_MS,
+  assertA1Held,
   ClaudeCodeLockTimeout,
   ClaudeSwitchLockLost,
   ClaudeSwitchWriteFence,
@@ -85,7 +86,7 @@ export type RefreshOutcome = (
   | { outcome: 'failed'; reason: 'refresh-not-sent' | 'refresh-failed' | 'invalid_client' | 'foreign-credential' | 'slot-removed' }
   | { outcome: 'dead'; reason: 'invalid_grant' | 'no_refresh_token'; struckFp: string | null }
   | { outcome: 'deferred'; deferReason: 'degraded-read' | 'unattributable' | 'live-read-error' | 'identity-mismatch' | 'live-unattributed-newer' | 'live-moved' | 'locks-held' | 'budget-exhausted' | 'slot-write-failed' | 'unexpected' }
-  | { outcome: 'refused'; reason: 'cswap-process-alive' | 'cswap-process-check-failed' | 'store-unmirrored' | 'refresh-held' }
+  | { outcome: 'refused'; reason: 'cswap-process-alive' | 'cswap-process-check-failed' | 'store-unmirrored' | 'refresh-held' | 'claude-lock-lost' }
 ) & { forceRecord?: ActiveFetchRecord };
 
 export interface ProbeVerdict {
@@ -703,6 +704,12 @@ export async function refreshActiveLogin(
           warn(deps, spendHoldWarning(input.accountId, spend));
           autoLog(deps, `claude:refresh-held provider=anthropic account=${input.accountId} at=${deps.now()}`);
           return finish({ outcome: 'refused', reason: 'refresh-held' });
+        }
+        try { assertA1Held(heldLocks); } catch {
+          warn(deps, `Claude refresh not sent for account ${input.accountId}: another process took over Claude Code's credential lock`);
+          try { await slots.clearSpend(input.accountId, postedFp); }
+          catch { warn(deps, `Claude refresh spend record for account ${input.accountId} could not be cleared after the refresh was not sent`); }
+          return finish({ outcome: 'refused', reason: 'claude-lock-lost' });
         }
         let response: RefreshHttpResponse;
         try { response = await deps.postRefresh(request.request); } catch { return finish({ outcome: 'failed', reason: 'refresh-failed' }); }

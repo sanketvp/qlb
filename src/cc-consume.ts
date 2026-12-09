@@ -19,7 +19,7 @@ import {
   serializeCredentialBlob,
   type HttpRequestDescription,
 } from './anthropic-oauth';
-import { CLAUDE_LOCKED_POST_TIMEOUT_MS, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, withClaudeConsumeLock, withClaudeSwitchLock, type HeldClaudeSwitchLock } from './cc-locks';
+import { CLAUDE_LOCKED_POST_TIMEOUT_MS, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, assertA1Held, withClaudeConsumeLock, withClaudeSwitchLock, type HeldClaudeCredentialLocks, type HeldClaudeSwitchLock } from './cc-locks';
 import { CLAUDE_SLOT_WRITES, ClaudeSlots, spendHoldWarning, type ClaudeSlotStrike, type ClaudeSpendStart, type ReadClaudeSlot } from './cc-slots';
 import { CLAUDE_RELOGIN_FALLBACK } from './claude-login-expiry';
 import { isCredentialNotFound } from './credential-backends';
@@ -40,7 +40,8 @@ export type ConsumeGateKind =
   | 'dead'
   | 'login-expired'
   | 'systemic'
-  | 'consume-gate-unpersisted';
+  | 'consume-gate-unpersisted'
+  | 'claude-lock-lost';
 
 /** No credential bytes are included in diagnostics; the value is internal to callers. */
 export interface ConsumeGateResult {
@@ -54,6 +55,7 @@ export interface ConsumeGateResult {
 }
 
 type GateLock = <T>(fn: () => Promise<T>) => Promise<T>;
+type CredentialGateLock = <T>(fn: (held: HeldClaudeCredentialLocks) => Promise<T>) => Promise<T>;
 type SwitchGateLock = <T>(fn: (held?: HeldClaudeSwitchLock) => Promise<T>) => Promise<T>;
 
 /** Slot writes made under the switch lock stop once another process owns it. */
@@ -80,6 +82,8 @@ export interface ConsumeClaudeSlotInput {
   snapshot: string;
   beforePost?: (credential: string, consumedFp: string) => Promise<ConsumeGateResult | null>;
   postTimeoutMs?: number;
+  /** Set when the spend runs under Claude Code's credential locks; throws, immediately before the POST, once they are lost. */
+  assertCredentialLocks?: () => void;
 }
 
 function refreshedCredential(current: string, response: Extract<ReturnType<typeof classifyRefreshResponse>, { kind: 'success' }>, now: number): string | null {
@@ -199,6 +203,12 @@ async function spendClaudeSlot(
       if (spend.kind !== 'recorded') {
         warn(spendHoldWarning(input.accountId, spend));
         return { kind: 'held', consumedFp };
+      }
+      try { input.assertCredentialLocks?.(); } catch {
+        warn(`Claude refresh not sent for account ${input.accountId}: another process took over Claude Code's credential lock`);
+        try { await deps.slots.clearSpend(input.accountId, consumedFp); }
+        catch { warn(`Claude refresh spend record for account ${input.accountId} could not be cleared after the refresh was not sent`); }
+        return { kind: 'claude-lock-lost', consumedFp };
       }
 
       let response: RefreshHttpResponse;
@@ -326,7 +336,7 @@ export type StashAdoption =
 export async function consumeClaudeSlotOrStash(
   deps: ConsumeGateDeps & {
     stashAdoption: (credential: string) => Promise<StashAdoption>;
-    withCredentialLocks: GateLock;
+    withCredentialLocks: CredentialGateLock;
     /** Whether the stored login date of the credential about to be spent passed with no refresh after it. */
     loginExpired: (credential: string) => boolean;
   },
@@ -337,13 +347,14 @@ export async function consumeClaudeSlotOrStash(
   const alreadyHeld: GateLock = (fn) => fn();
   const rejectedLineages = new Set<string>();
   const spendWhile = (loginUnchanged: () => Promise<boolean>, adopt?: (slots: ClaudeSlots) => Promise<void>): Promise<ConsumeGateResult> =>
-    consumeLock(() => switchLock((held) => deps.withCredentialLocks(async () => {
+    consumeLock(() => switchLock((held) => deps.withCredentialLocks(async (credentialLocks) => {
       if (!await loginUnchanged()) return { kind: 'busy' };
       const slots = fencedSlots(deps.slots, held);
       await adopt?.(slots);
       return spendClaudeSlot({ ...deps, withConsumeLock: alreadyHeld, withSwitchLock: (fn) => fn(held) }, {
         ...input,
         postTimeoutMs: CLAUDE_LOCKED_POST_TIMEOUT_MS,
+        assertCredentialLocks: () => assertA1Held(credentialLocks),
         beforePost: async (credential, consumedFp) => {
           if (rejectedLineages.has(consumedFp)) return { kind: 'dead', consumedFp, deadReason: 'invalid_grant' };
           if (deps.loginExpired(credential)) return { kind: 'login-expired', consumedFp };

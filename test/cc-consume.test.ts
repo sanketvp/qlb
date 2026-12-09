@@ -16,6 +16,7 @@ import { beginCutover } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { recordStash } from '../src/unclaimed-index';
+import { scratchCredentialLocks } from '../test-support/claude-code-takeover';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
@@ -1041,7 +1042,7 @@ describe('Claude stash rescue with a redirected refresh (SAN-253)', () => {
           postRefresh: (request) => productionRequest({ ...request, url: server.url }),
           loginExpired: () => false,
           stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
-          withCredentialLocks: (fn) => fn(),
+          withCredentialLocks: scratchCredentialLocks(),
         }, { accountId: 'account-a', snapshot: credential('slot') });
         assert.deepEqual(server.requests, ['POST /v1/oauth/token']);
         assert.equal(result.kind, 'transient');

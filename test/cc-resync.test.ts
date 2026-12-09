@@ -32,6 +32,7 @@ import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { listReloginEvents } from '../src/relogin';
 import { openStore } from '../src/store';
 import { sendRefresh } from '../src/gate/anthropic';
+import { scratchCredentialLocks } from '../test-support/claude-code-takeover';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
@@ -661,11 +662,12 @@ describe('Claude active refresh locked branch (K6-3)', () => {
   it('holds consume, switch and both credential locks across the POST, and Claude Code\'s config lock only around the writes after it', async () => {
     const fixture = await refreshFixture();
     const events: string[] = [];
+    const a1 = scratchCredentialLocks();
     const result = await refresh(fixture, {
       cswapProcesses: () => { events.push('cswap-check'); return []; },
       withConsumeLock: async (fn) => { events.push('consume+'); try { return await fn(); } finally { events.push('consume-'); } },
       withSwitchLock: async (fn) => { events.push('switch+'); try { return await fn(); } finally { events.push('switch-'); } },
-      withCredentialLocks: async (fn) => { events.push('credentials+'); try { return await fn({} as never); } finally { events.push('credentials-'); } },
+      withCredentialLocks: async (fn) => { events.push('credentials+'); try { return await a1(fn); } finally { events.push('credentials-'); } },
       // This test only observes lock topology; publishing is deliberately
       // forced to fail after the issued successor has been written to its slot.
       withConfigLock: async (fn) => { events.push('config+'); try { return await fn(); } finally { events.push('config-'); } },
@@ -1154,10 +1156,9 @@ describe('Claude active refresh never sends a refresh token twice after an unkno
   it('a POST that never answers holds the token for every later refresher', async () => {
     const fixture = await refreshFixture();
     const posted: string[] = [];
-    const stolenLocks = { withCredentialLocks: async <T>(fn: (held: never) => Promise<T>) => fn({} as never) };
-    void refresh(fixture, { ...stolenLocks, postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return new Promise(() => {}); } });
+    void refresh(fixture, { withCredentialLocks: scratchCredentialLocks(), postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return new Promise(() => {}); } });
     while (posted.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
-    const again = await refresh(fixture, { ...stolenLocks, postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return { status: 503, body: '' }; } });
+    const again = await refresh(fixture, { withCredentialLocks: scratchCredentialLocks(), postRefresh: async (request) => { posted.push(JSON.parse(request.body!).refresh_token); return { status: 503, body: '' }; } });
     assert.deepEqual(again, { outcome: 'refused', reason: 'refresh-held' });
     assert.deepEqual(posted, ['refresh-slot']);
   });
@@ -1172,7 +1173,7 @@ describe('Claude rotated backup resync (K6-5)', () => {
       readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
       getProfile: async () => ({ status: 200, body: JSON.stringify({ account: { uuid: 'account-a', email: 'a@example.test' }, organization: { uuid: 'org-a' } }) }),
       withSwitchLock: async <T>(fn: () => Promise<T>) => fn(),
-      withCredentialLocks: async <T>(fn: (held: never) => Promise<T>) => fn({} as never),
+      withCredentialLocks: scratchCredentialLocks(),
       ...overrides,
     }, { accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a', creds: served,
       slot: slotOverride ?? await value.slots.readSlot('account-a', { fresh: true }), holderObservation });
@@ -1323,7 +1324,7 @@ describe('Claude rotated backup resync (K6-5)', () => {
       readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
       getProfile: async () => ({ status: 200, body: JSON.stringify({ account: { uuid: 'other-account' } }) }),
       withSwitchLock: async <T>(fn: () => Promise<T>) => fn(),
-      withCredentialLocks: async <T>(fn: (held: never) => Promise<T>) => fn({} as never),
+      withCredentialLocks: scratchCredentialLocks(),
     });
     const result = await fetchActiveUsage({
       ...f.deps,
@@ -1342,7 +1343,7 @@ describe('Claude rotated backup resync (K6-5)', () => {
       readLiveIdentity: () => ({ accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a' }),
       getProfile: async () => { profiles += 1; return { status: 200, body: JSON.stringify({ account: { uuid: 'account-a' } }) }; },
       withSwitchLock: async <T>(fn: () => Promise<T>) => fn(),
-      withCredentialLocks: async <T>(fn: (held: never) => Promise<T>) => fn({} as never),
+      withCredentialLocks: scratchCredentialLocks(),
     });
     await fetchActiveUsage({
       ...f.deps,

@@ -10,7 +10,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, futimesSync, openSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, rmdir, stat, unlink, utimes, writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { basename, dirname, join } from 'node:path';
@@ -68,9 +68,8 @@ export interface HeldClaudeConfigLock {
   readonly [configLockHandle]: true;
 }
 
-const activeCredentialLockHandles = new WeakSet<HeldClaudeCredentialLocks>();
+const activeCredentialLocks = new WeakMap<HeldClaudeCredentialLocks, { paths: ClaudeLockPaths; dirs: readonly HeldProperLockfile[] }>();
 const activeConfigLockHandles = new WeakSet<HeldClaudeConfigLock>();
-const activeCredentialLockPaths = new WeakMap<HeldClaudeCredentialLocks, ClaudeLockPaths>();
 const activeConfigLockPaths = new WeakMap<HeldClaudeConfigLock, ClaudeLockPaths>();
 
 export class ClaudeCredentialLocksRequired extends Error {
@@ -87,18 +86,37 @@ export class ClaudeConfigLockRequired extends Error {
   }
 }
 
-/** Fail fast unless this callback's active credential-lock capability was supplied. */
+export class ClaudeLockLost extends Error {
+  readonly code = 'claude-lock-lost';
+
+  constructor(cause: unknown) {
+    super('Another process took over a Claude credential lock this QLB process held, so it stopped before its next refresh or live login write.', { cause });
+    this.name = 'ClaudeLockLost';
+  }
+}
+
+export function assertA1Held(handle: HeldClaudeCredentialLocks): void {
+  const held = activeCredentialLocks.get(handle);
+  try {
+    if (!held) throw new ClaudeCredentialLocksRequired();
+    held.dirs.forEach((dir) => dir.assertNotCompromised());
+  } catch (error) {
+    throw new ClaudeLockLost(error);
+  }
+}
+
 export function assertClaudeCredentialLocksHeld(
   handle: HeldClaudeCredentialLocks | undefined,
   options: ClaudeLockOptions = {},
 ): asserts handle is HeldClaudeCredentialLocks {
+  if (!handle) throw new ClaudeCredentialLocksRequired();
   const expected = claudeLockPaths(options);
-  const heldPaths = handle && activeCredentialLockPaths.get(handle);
-  if (!handle || !activeCredentialLockHandles.has(handle) ||
-    heldPaths?.oauthRefreshLockDir !== expected.oauthRefreshLockDir ||
-    heldPaths?.credentialsLockDir !== expected.credentialsLockDir) {
+  const held = activeCredentialLocks.get(handle);
+  if (!held || held.paths.oauthRefreshLockDir !== expected.oauthRefreshLockDir ||
+    held.paths.credentialsLockDir !== expected.credentialsLockDir) {
     throw new ClaudeCredentialLocksRequired();
   }
+  assertA1Held(handle);
 }
 
 /** Fail fast unless this callback's active config-lock capability was supplied. */
@@ -355,20 +373,6 @@ export interface HeldProperLockfile {
   assertNotCompromised(): void;
 }
 
-interface LockIdentity {
-  dev: number;
-  ino: number;
-}
-
-function lockIdentity(lockDir: string): LockIdentity {
-  const held = statSync(lockDir);
-  return { dev: held.dev, ino: held.ino };
-}
-
-function sameLockIdentity(left: LockIdentity, right: LockIdentity): boolean {
-  return left.dev === right.dev && left.ino === right.ino;
-}
-
 const QLB_OWNER_TOKEN = /^\.qlb-owner-(\d+)-[0-9a-f]+$/;
 
 function newOwnerToken(): string {
@@ -488,14 +492,14 @@ async function underTakeover(lockDir: string, claim: () => Promise<boolean>): Pr
  * `mkdir` is the atomic acquisition operation. Existing locks are taken over only when their
  * mtime is older than `stalenessMs`; live holders touch mtime periodically.
  *
+ * Claude Code's own lock paths get no owner token, because proper-lockfile
+ * cannot remove a non-empty directory. `rmdir` is still by path, so a takeover
+ * in the instant between the last check and `rmdir` can still remove a
+ * successor's lock, as in proper-lockfile.
+ *
  * Known upstream-shared limitations:
  * - Native Claude Code's `proper-lockfile` does not consult the takeover sidecar
  *   (`claude_locks.py:94-125`).
- * - A holder that loses its lease still touches by pathname (`claude_locks.py:174-179`).
- *   It releases only the directory it created: same dev:ino, and its owner token
- *   when it wrote one. Claude Code's own lock paths get no token, because
- *   proper-lockfile cannot remove a non-empty directory, so Linux inode reuse
- *   can still fool their release.
  * - Stale-sidecar reclaim is check-then-delete, so a crashed holder plus three or more contenders
  *   in the same instant can let one contender remove a fresh sidecar (`claude_locks.py:100-123`).
  *
@@ -576,7 +580,17 @@ export async function withProperLockfile<T>(
     break;
   }
 
-  const acquiredIdentity = lockIdentity(lockDir);
+  // The open descriptor keeps this directory's inode from being recycled while
+  // it is held.
+  let fd: number;
+  try {
+    fd = openSync(lockDir, constants.O_RDONLY | constants.O_DIRECTORY);
+  } catch (error) {
+    await releaseHeldLock(lockDir, acquiredOwnerToken);
+    throw error;
+  }
+  const pinned = fstatSync(fd, { bigint: true });
+  let touchedMtimeNs = pinned.mtimeNs;
   let compromised: ProperLockfileCompromised | undefined;
   const markCompromised = (): ProperLockfileCompromised => {
     if (!compromised) {
@@ -585,13 +599,11 @@ export async function withProperLockfile<T>(
     }
     return compromised;
   };
-  // Still the directory this holder created: the same dev:ino and, because Linux
-  // may immediately recycle a removed directory's dev/ino pair, its owner token
-  // and no other opt-in owner's token when it wrote one.
   const ownsLockDir = (): boolean => {
     try {
-      if (!sameLockIdentity(acquiredIdentity, lockIdentity(lockDir))) return false;
-      if (!acquiredOwnerToken) return true;
+      const current = statSync(lockDir, { bigint: true });
+      if (current.dev !== pinned.dev || current.ino !== pinned.ino) return false;
+      if (!acquiredOwnerToken) return current.mtimeNs === touchedMtimeNs;
       const entries = readdirSync(lockDir);
       return entries.includes(acquiredOwnerToken)
         && !entries.some((entry) => QLB_OWNER_TOKEN.test(entry) && entry !== acquiredOwnerToken);
@@ -606,14 +618,17 @@ export async function withProperLockfile<T>(
     },
   };
 
-  let touchInFlight: Promise<void> | undefined;
   const timer = setInterval(() => {
-    if (touchInFlight) return;
-    touchInFlight = utimes(lockDir, new Date(), new Date()).catch(() => {
-      // Match claude_locks.py:174-179: a removed/stolen lock ends this touch loop permanently.
-      markCompromised();
-      clearInterval(timer);
-    }).finally(() => { touchInFlight = undefined; });
+    try {
+      if (!compromised && ownsLockDir()) {
+        const now = new Date();
+        futimesSync(fd, now, now);
+        touchedMtimeNs = fstatSync(fd, { bigint: true }).mtimeNs;
+        return;
+      }
+    } catch {}
+    markCompromised();
+    clearInterval(timer);
   }, touchIntervalMs);
   timer.unref();
 
@@ -621,7 +636,6 @@ export async function withProperLockfile<T>(
     return await fn(held);
   } finally {
     clearInterval(timer);
-    await touchInFlight;
     // Release only the directory this holder created, even after a failed
     // touch stopped its writes; a successor's stays.
     if (ownsLockDir()) {
@@ -630,6 +644,7 @@ export async function withProperLockfile<T>(
       markCompromised();
       console.warn(`Lock ${lockDir} was removed or taken over while held; left it in place`);
     }
+    closeSync(fd);
   }
 }
 
@@ -704,16 +719,14 @@ export async function withClaudeCredentialLocks<T>(
 ): Promise<T> {
   const paths = claudeLockPaths(options);
   const credentialOptions = { ...options, stalenessMs: CREDENTIALS_STALENESS_MS };
-  return withProperLockfile(paths.oauthRefreshLockDir, credentialOptions, async () =>
-    withProperLockfile(paths.credentialsLockDir, credentialOptions, async () => {
+  return withProperLockfile(paths.oauthRefreshLockDir, credentialOptions, async (oauthHeld) =>
+    withProperLockfile(paths.credentialsLockDir, credentialOptions, async (legacyHeld) => {
       const held = { [credentialLocksHandle]: true } as HeldClaudeCredentialLocks;
-      activeCredentialLockHandles.add(held);
-      activeCredentialLockPaths.set(held, paths);
+      activeCredentialLocks.set(held, { paths, dirs: [oauthHeld, legacyHeld] });
       try {
         return await fn(held);
       } finally {
-        activeCredentialLockHandles.delete(held);
-        activeCredentialLockPaths.delete(held);
+        activeCredentialLocks.delete(held);
       }
     }));
 }
