@@ -287,7 +287,7 @@ export async function list(options: CodexSessionsOptions = {}): Promise<CodexPro
 export type Liveness = 'alive' | 'exited' | 'unknown';
 
 export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness {
-  if (sighting.state !== 'running') return sighting.state;
+  if (sighting.state !== 'running') return isProcIdentity(lstart) ? 'unknown' : sighting.state;
   if (sighting.lstart === lstart) return 'alive';
   return isProcIdentity(sighting.lstart) || isProcIdentity(lstart) ? 'unknown' : 'exited';
 }
