@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it, type TestContext } from 'node:test';
 
-import { attributeForPhase, checkCodexSwitchPreconditions, codexAuthFileIdentity, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal } from '../src/codex-switch';
+import { attributeForPhase, checkCodexSwitchPreconditions, codexAuthFileIdentity, codexOldAccountLine, listCodexOldAccountSessions, classifyPostPublish, codexWatchTick, runDueCodexWatches, type CodexWatch, resolveRecoveryVerdict, reconcileCodexRecovery, reconcileCodexRecoveryLocked, switchCodex, codexRecoveryFenceState, freshenCodexTarget, preflightCodexLive, publishCodexAuth, type CodexSwitchDeps, type SwitchCodexInput, observeLiveCodex, withCodexSwitchLocks, CodexLiveChanged, probeCodexSwitchJournal, recordCodexSwitchRefusal } from '../src/codex-switch';
 import { type CodexSwitchJournal, codexSwitchJournalOwnerLockPath, codexSwitchJournalPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from '../src/codex-switch-journal';
 import { ClaudeCodeLockTimeout, CodexAuthLockCompromised, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/codex-consume';
@@ -311,11 +311,42 @@ describe('Codex switch preflight and preconditions', () => {
         if (result.kind === 'refused') assert.equal(result.reason, reason);
       }
 
+      // A target that names no Codex slot is stored as the placeholder plus its length, never as typed (SAN-198).
       assert.deepEqual(switchRows(h.db), cases.map(([target, reason]) => ({
-        provider: 'openai-codex', from_account: 'from:account', to_account: target,
+        provider: 'openai-codex', from_account: 'from:account',
+        to_account: target === 'missing:account' ? '<unknown-target>' : target,
         trigger: 'manual', outcome: 'refused', detail: reason,
-        steps_json: JSON.stringify({ attempt: 'attempt-fixture', via: 'switch' }), published_at: null,
+        steps_json: JSON.stringify(target === 'missing:account'
+          ? { attempt: 'attempt-fixture', via: 'switch', targetLength: target.length }
+          : { attempt: 'attempt-fixture', via: 'switch' }),
+        published_at: null,
       })));
+    } finally {
+      h.store.close();
+      rmSync(h.root, { recursive: true, force: true });
+    }
+  });
+
+  it('a refusal row never stores a CLI target that names no Codex slot (SAN-198)', () => {
+    const h = fixture();
+    try {
+      insertSlot(h.db, 'known:account');
+      const typed = `typed-${'x'.repeat(16 * 1024)}`;
+      // Refused before the target is looked up: the C-swap check runs first.
+      checkCodexSwitchPreconditions(h.deps({ cswapProcesses: () => [{ pid: 1 }] }), { target: typed, trigger: 'manual' });
+      checkCodexSwitchPreconditions(h.deps({ cswapProcesses: () => [{ pid: 1 }] }), { target: 'known:account', trigger: 'manual' });
+      // The switch-engine refusal writer (switch-busy, codex-writing, ...) shares the rule.
+      recordCodexSwitchRefusal(h.deps(), { from: null, target: typed, trigger: 'manual', reason: 'switch-busy' });
+      recordCodexSwitchRefusal(h.deps(), { from: null, target: 'known:account', trigger: 'manual', reason: 'switch-busy' });
+      const rows = switchRows(h.db);
+      assert.deepEqual(rows.map((row) => [row.to_account, row.detail, JSON.parse(String(row.steps_json)).targetLength]), [
+        ['<unknown-target>', 'cswap-process-alive', typed.length],
+        ['known:account', 'cswap-process-alive', undefined],
+        ['<unknown-target>', 'switch-busy', typed.length],
+        ['known:account', 'switch-busy', undefined],
+      ]);
+      const stored = JSON.stringify(h.db.prepare('SELECT * FROM switch_log').all());
+      assert.equal(stored.includes('typed-'), false);
     } finally {
       h.store.close();
       rmSync(h.root, { recursive: true, force: true });

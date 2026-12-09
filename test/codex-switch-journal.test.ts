@@ -74,3 +74,48 @@ describe('Codex switch journal symlink refusal (SAN-239)', () => {
     });
   });
 });
+
+describe('Codex switch journal field bounds (SAN-198)', () => {
+  const MAX_ATTEMPT_ID = 4 * 1024;
+  const hostile: Array<[string, Partial<CodexSwitchJournal> | Record<string, unknown>]> = [
+    ['an over-long attemptId', { attemptId: 'x'.repeat(MAX_ATTEMPT_ID + 1) }],
+    ['an unknown decision.leftTrigger', { decision: { leftHeadroom: 1, leftRecoveryAtMs: 2, leftTrigger: 'caller-controlled-trigger' } }],
+  ];
+
+  for (const [what, patch] of hostile) {
+    it(`a write with ${what} is refused and leaves no journal`, async () => {
+      await withRoot((root) => {
+        const journalDir = join(root, 'journal');
+        assert.throws(() => writeCodexSwitchJournal({ ...journal, ...patch } as CodexSwitchJournal, { journalDir }), /Invalid Codex switch journal/);
+        assert.deepEqual(readCodexSwitchJournal({ journalDir }), { state: 'absent' });
+      });
+    });
+
+    it(`a stored journal with ${what} reads as malformed, never throws`, async () => {
+      await withRoot((root) => {
+        const journalDir = join(root, 'journal');
+        mkdirSync(journalDir, { mode: 0o700 });
+        writeFileSync(codexSwitchJournalPath({ journalDir }), `${JSON.stringify({ ...journal, ...patch })}\n`);
+        assert.deepEqual(readCodexSwitchJournal({ journalDir }), { state: 'malformed' });
+      });
+    });
+  }
+
+  it('in-bound values round-trip unchanged: a 4096-character attemptId and every autoswitch leftTrigger', async () => {
+    await withRoot((root) => {
+      const journalDir = join(root, 'journal');
+      const candidates: CodexSwitchJournal[] = [
+        journal,
+        { ...journal, attemptId: 'y'.repeat(MAX_ATTEMPT_ID) },
+        ...(['proactive', 'at-limit', 'failover', 'consume-first', 'parked'] as const).map((leftTrigger) => ({
+          ...journal, decision: { leftHeadroom: 3, leftRecoveryAtMs: 4, leftTrigger },
+        })),
+      ];
+      for (const candidate of candidates) {
+        writeCodexSwitchJournal(candidate, { journalDir });
+        finishCodexSwitchAttempt(candidate.attemptId);
+        assert.deepEqual(readCodexSwitchJournal({ journalDir }), { state: 'ok', journal: candidate });
+      }
+    });
+  });
+});
