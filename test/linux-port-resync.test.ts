@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -59,7 +59,7 @@ describe('native resync of a Pi-owned provider at the Linux port stages', () => 
           for (const provider of ['xai', 'kimi-coding', 'openrouter']) {
             assert.deepEqual(await resyncAt(store, keychain, authPath, site)(ACCOUNT, provider), { resynced: false, reason: refusal }, provider);
           }
-          assert.equal(keychain.getSync(SERVICE, ACCOUNT), null);
+          assert.throws(() => keychain.getSync(SERVICE, ACCOUNT), /item not found/);
         } finally { store.close(); }
       });
     }
@@ -73,7 +73,7 @@ describe('native resync of a Pi-owned provider at the Linux port stages', () => 
         try {
           const result = await resyncAt(store, keychain, authPath, site)(ACCOUNT, 'openai-codex');
           assert.equal(result.resynced, true, `${JSON.stringify(site)}: ${result.reason}`);
-          assert.match(keychain.getSync(SERVICE, ACCOUNT) ?? '', /native-access/);
+          assert.match(keychain.getSync(SERVICE, ACCOUNT), /native-access/);
         } finally { store.close(); }
       });
     }
@@ -87,6 +87,20 @@ describe('native resync of a Pi-owned provider at the Linux port stages', () => 
         assert.doesNotMatch(result.reason, /linux-/);
       } finally { store.close(); }
     });
+  });
+});
+
+describe('the production resync bindings', () => {
+  it('every one in src/ passes the entry\'s Linux port site', () => {
+    const src = join(__dirname, '..', '..', 'src');
+    const calls = readdirSync(src, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.ts') && entry.name !== 'native-resync.ts')
+      .flatMap((entry) => {
+        const text = readFileSync(join(entry.parentPath, entry.name), 'utf8');
+        return [...text.matchAll(/bindDetectAndResync\(\{([\s\S]*?)\n {4}\}\)/g)].map((match) => ({ file: entry.name, args: match[1] }));
+      });
+    assert.deepEqual(calls.map(({ file }) => file), ['app.ts', 'app.ts']);
+    for (const { file, args } of calls) assert.match(args, /\n {6}linuxSite: linuxPortSite\(\),$/, file);
   });
 });
 
@@ -123,7 +137,7 @@ describe('the proxy at Linux stage m1', () => {
           req.end(body);
         });
         assert.equal(status, 401);
-        assert.equal(keychain.getSync(SERVICE, ACCOUNT), null);
+        assert.throws(() => keychain.getSync(SERVICE, ACCOUNT), /item not found/);
         assert.deepEqual(store.listDecisions().filter((d) => d.mode === 'native_resync').map((d) => d.reason), ['linux-m2-pending']);
       } finally {
         await proxy.stop();

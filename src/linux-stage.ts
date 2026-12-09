@@ -25,31 +25,54 @@ export function linuxPortRefusal(site: LinuxPortSite, opensAt: OpensAt): LinuxPo
 /**
  * The commands a Linux build runs only from a stage. A command's words match with every option token (`-…`) skipped,
  * so an option between or around them cannot carry a form past the gate that `app` would still resolve: some commands
- * drop `--json` wherever it sits before reading their subcommand. `readsOnly` gets the arguments after the last word and
- * names the forms that stay open.
+ * drop `--json` wherever it sits before reading their subcommand. `staysOpen` gets the arguments after the last word and
+ * names the forms that run at every stage.
  */
-const LINUX_GATED: ReadonlyArray<{ words: readonly string[]; opensAt: OpensAt; readsOnly?: (args: readonly string[]) => boolean }> = [
+const LINUX_GATED: ReadonlyArray<{ words: readonly string[]; opensAt: OpensAt; staysOpen?: (args: readonly string[]) => boolean }> = [
   { words: ['auto'], opensAt: 'm1' },
   { words: ['lifecycle', 'init-greenfield'], opensAt: 'm1' },
   { words: ['migrate'], opensAt: 'm2' },
   { words: ['pi', 'migrate'], opensAt: 'm2' },
   { words: ['pi', 'rollback'], opensAt: 'm2' },
   { words: ['pi', 'repair'], opensAt: 'm2' },
-  { words: ['pi', 'pool-inventory'], opensAt: 'm2', readsOnly: (args) => !args.includes('--record') },
+  { words: ['pi', 'pool-inventory'], opensAt: 'm2', staysOpen: (args) => !args.includes('--record') },
   // Every Codex credential write, and every path to the one Codex refresh step (`consumeCodexSlot`).
   { words: ['codex', 'add'], opensAt: 'm2' },
   { words: ['codex', 'import-active'], opensAt: 'm2' },
   { words: ['codex', 'repair'], opensAt: 'm2' },
   { words: ['codex', 'refresh'], opensAt: 'm2' },
-  { words: ['codex', 'verify-l13'], opensAt: 'm2', readsOnly: (args) => parseVerifyL13Args(args)?.action === 'status' },
+  { words: ['codex', 'verify-l13'], opensAt: 'm2', staysOpen: (args) => parseVerifyL13Args(args)?.action === 'status' },
   { words: ['codex', 'stage', 'start'], opensAt: 'm2' },
   { words: ['codex', 'stage', 'close'], opensAt: 'm2' },
   { words: ['codex', 'latch', 'clear'], opensAt: 'm2' },
   { words: ['switch', 'openai-codex'], opensAt: 'm2' },
   // Retiring Codex's native login renames its auth.json; `retire --native` is the legacy spelling.
-  { words: ['retire', 'native', 'execute'], opensAt: 'm2', readsOnly: (args) => !args.includes('codex-cli') },
-  { words: ['retire', 'execute'], opensAt: 'm2', readsOnly: (args) => !args.includes('codex-cli') },
+  { words: ['retire', 'native', 'execute'], opensAt: 'm2', staysOpen: (args) => retireHarness(args) === 'claude-code' },
+  { words: ['retire', 'execute'], opensAt: 'm2', staysOpen: (args) => retireHarness(args) === 'claude-code' },
+  // Resync writes QLB's copy of a Pi-owned grant (Codex, xAI, Kimi, OpenRouter); only Claude's opens before m2.
+  { words: ['native-resync'], opensAt: 'm2', staysOpen: (args) => legacyFlag(args, '--provider', ['--json']) === 'anthropic' },
 ];
+
+/** The `--harness` that `parseRetireArgs` (`src/app.ts`) reads from the arguments after `execute`. */
+function retireHarness(args: readonly string[]): string | undefined {
+  return legacyFlag(args, '--harness', ['--json', '--confirm-real-retirement']);
+}
+
+/**
+ * The value `src/app.ts`'s legacy parsers read for `flag`: they drop the first of each of `booleans`, then take `--db` and
+ * its value, then read the word after the first `flag` (`takeFlag`).
+ */
+function legacyFlag(args: readonly string[], flag: string, booleans: readonly string[]): string | undefined {
+  const rest = [...args];
+  for (const name of booleans) {
+    const index = rest.indexOf(name);
+    if (index !== -1) rest.splice(index, 1);
+  }
+  const db = rest.indexOf('--db');
+  if (db !== -1) rest.splice(db, 2);
+  const index = rest.indexOf(flag);
+  return index === -1 ? undefined : rest[index + 1];
+}
 
 /** Where test code (`test-support/linux-port-*.ts`) opens the stage; nothing in `src/` writes it. */
 export const LINUX_PORT_TEST_STAGE = Symbol.for('qlb.linuxPortStage.test');
@@ -68,7 +91,7 @@ export function linuxPortSite(): LinuxPortSite {
 export function linuxPortGate(args: readonly string[], site: LinuxPortSite): { command: string; refusal: LinuxPortRefusal } | null {
   for (const gated of LINUX_GATED) {
     const after = argsAfterWords(args, gated.words);
-    if (after === null || gated.readsOnly?.(after)) continue;
+    if (after === null || gated.staysOpen?.(after)) continue;
     const refusal = linuxPortRefusal(site, gated.opensAt);
     return refusal === null ? null : { command: gated.words.join(' '), refusal };
   }

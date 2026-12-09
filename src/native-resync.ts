@@ -23,6 +23,7 @@ import { codexSlotIdFromAccessToken } from './codex-auth';
 import { isPiPlaceholder } from './pi-placeholder';
 import { isNativeOpenRouterKeyNotFound, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from './keychain';
 import { isCredentialNotFound } from './credential-backends';
+import { linuxPortRefusal, type LinuxPortSite } from './linux-stage';
 import { decodeJournalEvidence } from './migration-health';
 import {
   accountIdForSingleGrant,
@@ -591,8 +592,12 @@ export function bindDetectAndResync(opts: {
     accountId: string,
     migration?: MigrationRow | null,
   ) => Promise<ResyncCredential | null>;
+  /** The Linux port site the entry runs at: before `m2` only Claude resyncs. In-process callers pass none. */
+  linuxSite?: LinuxPortSite;
 }): (accountId: string, provider: string) => Promise<ResyncResult> {
   return async (accountId, provider) => {
+    const refusal = provider === 'anthropic' || opts.linuxSite === undefined ? null : linuxPortRefusal(opts.linuxSite, 'm2');
+    if (refusal !== null) return { resynced: false, reason: refusal };
     const acct = opts.store.getAccount(accountId);
     const label = acct?.label || accountId;
     const migrationStore = migrationStoreNameFor(provider);

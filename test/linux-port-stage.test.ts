@@ -64,6 +64,7 @@ const OPEN: string[][] = [
   ['retire', 'native', 'execute', '--harness', 'claude-code', '--db', 'codex-cli'], ['retire', '--native', 'execute', '--json', '--harness', 'claude-code'],
   ['native-resync', '--provider', 'anthropic', '--account', 'openai-codex'], ['native-resync', '--json', '--provider', 'anthropic', '--account', 'acct'],
   ['native-resync', '--db', 'openai-codex', '--provider', 'anthropic', '--account', 'acct'],
+  ['retire', 'native', 'execute', '--harness', '--json', 'claude-code'], ['native-resync', '--db', '--provider', '--provider', 'anthropic', '--account', 'acct'],
   ['codex', 'pi-status'], ['codex', 'pi-account', 'show'], ['codex', 'gate'], ['codex', 'probe-claims', '--json'], ['gate', 'openai-codex'],
   [], ['export', '--cache-only', '--json'], ['why'], ['doctor'], ['status', '--switches'], ['pi', 'deploy'],
   ['lifecycle', 'status'], ['autox'], ['switch', 'anthropic'], ['codex', 'adds'], ['codex', 'latch'],

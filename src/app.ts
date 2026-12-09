@@ -7,6 +7,7 @@ import { createCodexAdapter } from './adapters/codex';
 import { assertTestHomeIsIsolated } from './bootstrap';
 import { CSWAP_RESTORE_PENDING, CUTOVER_BEGIN_IN_PROGRESS, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, GREENFIELD_NO_CSWAP, RETIREMENT_IN_PROGRESS, assertAdmitted, assertAdmittedInConnection, cutoverWindow, phase, phaseForConnection, type CutoverWindow, type LifecycleOperation, type MeasuredWindow } from './lifecycle';
 import { lifecyclePhase } from './lifecycle-read';
+import { linuxPortSite } from './linux-stage';
 import { createDefaultCodexGateDeps, runCodexGate } from './codex-gate';
 import { config, configArgs, resolveConfig, stripConfigArgs } from './config';
 import { qlbHomeDir } from './home';
@@ -2031,6 +2032,7 @@ async function runProxy(opts: ProxyOpts): Promise<number> {
         authJsonPath: config.piAuthJsonPath,
         readOpenRouterKey: readOpenRouterNativeKey,
       }),
+      linuxSite: linuxPortSite(),
     }),
     onIdle: () => {
       if (opened) store.close();
@@ -2244,6 +2246,7 @@ async function runNativeResync(opts: NativeResyncOpts): Promise<number> {
         authJsonPath: config.piAuthJsonPath,
         readOpenRouterKey: readOpenRouterNativeKey,
       }),
+      linuxSite: linuxPortSite(),
     });
     const result = await resync(opts.account, opts.provider);
     if (opts.json) {
