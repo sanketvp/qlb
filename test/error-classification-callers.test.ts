@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { exitCodeForError, runExecutingCommand } from '../src/app';
 import { AutoAdmissionRefused, runAuto, type LiveBinding } from '../src/auto';
+import type { CodexTickBinding } from '../src/auto/openai-codex';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import { MigratePathError } from '../src/migrate-paths';
 import type { CommandContext, CommandDefinition } from '../src/registry';
@@ -125,6 +126,8 @@ function runOnceWithReconcileThrowing(thrown: () => unknown, log: string[]) {
     assertAdmitted: () => ({ ok: true }),
     listCswapProcesses: () => [],
     makeLiveBinding: () => liveBinding(async () => { throw thrown(); }),
+    // The shipped flag is on, so a Codex tick follows; this one keeps the unused home unused.
+    makeCodexBinding: (): CodexTickBinding => ({ close: () => {}, tick: async () => ({ scope: 'maintenance', reason: 'no-stage-start' }) }),
     log: (line) => log.push(line),
     signals: { on: () => undefined, removeListener: () => undefined },
   });
@@ -214,7 +217,7 @@ describe('the auto tick survives hostile thrown values (TC-14)', () => {
       const log: string[] = [];
       const result = await runOnceWithReconcileThrowing(() => thrown, log);
       assert.equal(result.ticks, 0);
-      assert.deepEqual(log, ['auto: tick error: [unreadable]']);
+      assert.deepEqual(log, ['auto: tick error: [unreadable]', 'auto: codex(maintenance,no-stage-start)']);
       assert.ok(probe.steps <= 2 * MAX_PROTOTYPE_STEPS, `${make.name} took ${probe.steps} steps`);
     }
   });
@@ -229,8 +232,9 @@ describe('the auto tick survives hostile thrown values (TC-14)', () => {
       const log: string[] = [];
       const result = await runOnceWithReconcileThrowing(() => thrown, log);
       assert.equal(result.ticks, 0);
-      assert.equal(log.length, 1);
+      assert.equal(log.length, 2);
       assert.ok(log[0]!.startsWith('auto: tick error: '), log[0]);
+      assert.equal(log[1], 'auto: codex(maintenance,no-stage-start)');
       assert.equal(probe.ran, 0);
     }
   });
