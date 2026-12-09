@@ -9,7 +9,7 @@ import { after, describe, it } from 'node:test';
 
 import { codexHomeIdentity, launchedHome, livenessOf, renewers } from '../src/codex-sessions';
 import {
-  identitySource, ownStartTime, probePid, provenLiveness, sightProcess, startTime, UNVERIFIABLE_IDENTITY,
+  identitySource, ownStartTime, probePid, provenLiveness, readOwnStartTime, sightProcess, startTime, UNVERIFIABLE_IDENTITY,
   type PidProbe, type ProcessLiveness, type PsRunner,
 } from '../src/process-sighting';
 import { BOOT, fakeProcRoot, OTHER_BOOT, procIdentity, provenReader, type FakeProc } from '../test-support/fake-proc';
@@ -17,12 +17,7 @@ import { BOOT, fakeProcRoot, OTHER_BOOT, procIdentity, provenReader, type FakePr
 const HOLDER = 4242;
 const STARTED = 1_234_567n;
 const OTHER_NS = '4026532001';
-/** When the holder started, as `ps` rendered it then. */
 const RECORDED_LSTART = 'Mon Nov 13 10:00:00 2023';
-/**
- * The same holder as `ps` renders it after the clock was set an hour forward: procps computes lstart as the boot time,
- * read from the clock at every call, plus the start ticks, so a running process seems to have started an hour later.
- */
 const STEPPED: PsRunner = async () => 'Mon Nov 13 11:00:00 2023\n';
 const PROC_RECORD = /^proc:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+:\d+:\d+$/;
 
@@ -41,7 +36,6 @@ function holderAt(state: string, ticks: bigint, reader: Partial<FakeProc> = {}):
   return { ...provenReader({ [HOLDER]: { state, ticks } }), ...reader };
 }
 
-/** The Linux reader's answer. Its `ps` would show the holder an hour later than recorded, so any fallback to `ps` shows. */
 function onLinux(recorded: string, spec: FakeProc, answer: ReturnType<PidProbe>): Promise<ProcessLiveness> {
   return provenLiveness({ pid: HOLDER, lstart: recorded }, { source: 'proc', procRoot: procRoot(spec), probePid: signal(answer), runPs: STEPPED });
 }
@@ -124,11 +118,11 @@ describe('sightProcess and ownStartTime read /proc on Linux (SAN-373)', () => {
   });
 
   it('records this process, or the unverifiable marker when its procfs is not proven', async () => {
-    const own = (spec: FakeProc) => ownStartTime({ source: 'proc', procRoot: procRoot(spec), runPs: STEPPED });
+    const own = (spec: FakeProc) => readOwnStartTime({ source: 'proc', procRoot: procRoot(spec), runPs: STEPPED });
     assert.equal(await own(provenReader({ [process.pid]: { state: 'R', ticks: 77n } })), procIdentity(77n));
     assert.equal(await own({ ...provenReader({ [process.pid]: { state: 'R', ticks: 77n } }), nspid: `${process.pid + 7}\t${process.pid}` }), UNVERIFIABLE_IDENTITY);
     assert.equal(await own({ ...provenReader({ [process.pid]: { state: 'R', ticks: 77n } }), bootId: undefined }), UNVERIFIABLE_IDENTITY);
-    assert.equal(await ownStartTime({ source: 'ps', runPs: async () => { throw Object.assign(new Error('refused'), { code: 2 }); } }), '');
+    assert.equal(await readOwnStartTime({ source: 'ps', runPs: async () => { throw Object.assign(new Error('refused'), { code: 2 }); } }), '');
   });
 });
 

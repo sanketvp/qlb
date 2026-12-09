@@ -10,27 +10,22 @@ export const TIME_NS = '4026531834';
 export interface FakeProcess {
   state: string;
   ticks: bigint;
-  /** The command name, which may hold spaces and parentheses. */
   comm?: string;
 }
 
-/** A procfs tree as one reader sees it. A field left undefined is missing from the tree, as an unreadable one would be. */
 export interface FakeProc {
   bootId?: string;
   pidNs?: string;
   timeNs?: string;
-  /** The `NSpid:` value of the reader's own `status`; one field equal to its pid proves the mount. */
   nspid?: string;
   processes?: Record<number, FakeProcess | string>;
 }
 
-/** `/proc/<pid>/stat` with `starttime` (field 22) set to `ticks`. */
 export function statLine(pid: number, { state, ticks, comm = 'node' }: FakeProcess): string {
   const middle = Array.from({ length: 18 }, (_, index) => index + 4).join(' ');
   return `${pid} (${comm}) ${state} ${middle} ${ticks} 1000 200\n`;
 }
 
-/** Builds `spec` under a fresh directory and returns its path, for the Linux reader's injected proc root. */
 export function fakeProcRoot(spec: FakeProc): string {
   const root = mkdtempSync(join(tmpdir(), 'qlb-fake-proc-'));
   if (spec.bootId !== undefined) {
@@ -48,7 +43,6 @@ export function fakeProcRoot(spec: FakeProc): string {
   return root;
 }
 
-/** The scope of a reader that is this test process in the init namespaces, with its procfs proven. */
 export function provenReader(processes: Record<number, FakeProcess | string> = {}): FakeProc {
   return { bootId: BOOT, pidNs: PID_NS, timeNs: TIME_NS, nspid: String(process.pid), processes };
 }
@@ -57,7 +51,6 @@ export function procIdentity(ticks: bigint, scope: { bootId?: string; pidNs?: st
   return `proc:${scope.bootId ?? BOOT}:${scope.pidNs ?? PID_NS}:${scope.timeNs ?? TIME_NS}:${ticks}`;
 }
 
-/** `own`, a `proc:` identity, as a process that held the same pid one tick earlier would have recorded it. */
 export function procStartedBefore(own: string): string {
   const [prefix, ticks] = [own.slice(0, own.lastIndexOf(':') + 1), own.slice(own.lastIndexOf(':') + 1)];
   if (!own.startsWith('proc:') || !/^\d+$/.test(ticks) || BigInt(ticks) === 0n) throw new Error(`not a proc identity: ${own}`);

@@ -381,8 +381,7 @@ function newOwnerToken(): string {
 
 /**
  * The owner tokens of `lockDir` when it holds nothing else and each names a process that is provably gone
- * (`provenLiveness`): signal 0 finds no such pid, or that pid is now held by a process that started later than the token
- * records. Null otherwise, including when the start cannot be read or a token records none while its pid exists.
+ * (`provenLiveness`). Null otherwise.
  */
 async function goneOwnerTokens(lockDir: string): Promise<string[] | null> {
   let entries: string[];

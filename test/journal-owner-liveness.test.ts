@@ -27,7 +27,6 @@ async function exitedPid(): Promise<number> {
   return child.pid;
 }
 
-/** This process's start as `ps` shows it: these cases model `ps` answers, so they pin the macOS reader on every host. */
 async function ownLstart(): Promise<string> {
   const sighting = await sightProcess(process.pid, { source: 'ps' });
   assert.equal(sighting.state, 'running');

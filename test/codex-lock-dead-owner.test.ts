@@ -30,7 +30,6 @@ async function ownLstart(source?: IdentitySource): Promise<string> {
   return sighting.lstart;
 }
 
-/** What this host's reader records for an earlier process that held this process's pid. */
 async function startedBeforeThisProcess(): Promise<string> {
   const own = await ownLstart();
   return isProcIdentity(own) ? procStartedBefore(own) : LONG_AGO;
@@ -121,7 +120,7 @@ describe('a Codex refresh lock whose holder is gone is taken at once (Kimi P1 on
   });
 
   describe('a holder is gone only when signal 0 finds no such pid, or ps cleanly shows a later start (Kimi P1 on #616 at 63eae3b)', () => {
-    /** A `ps` that runs `script`, alone on the PATH of a contender process that reads `ps` on every host and tries to take the auth lock. */
+    /** A `ps` that runs `script`, alone on the PATH of a contender process that tries to take the auth lock. */
     async function contend(script: string, timeoutMs: number): Promise<string> {
       const bin = join(root, 'bin');
       mkdirSync(bin, { recursive: true });

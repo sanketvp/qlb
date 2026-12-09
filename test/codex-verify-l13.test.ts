@@ -1330,10 +1330,6 @@ class StuckPane extends EventEmitter {
   }
 }
 
-/**
- * The `ps` reader on every host: L13 session binding compares `ps` starts, so on Linux, where `sightProcess` reads `/proc`,
- * `--begin` refuses `a-session-stale` until G6.
- */
 const sightPs = (pid: number) => sightProcess(pid, { source: 'ps' });
 
 /** A rig with no Codex process and no launch row, so `--launch` is admitted. */

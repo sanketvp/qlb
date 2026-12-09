@@ -286,10 +286,6 @@ export async function list(options: CodexSessionsOptions = {}): Promise<CodexPro
 /** Whether a process recorded by its pid and start time still runs. */
 export type Liveness = 'alive' | 'exited' | 'unknown';
 
-/**
- * The process recorded with start time `lstart`, as one sighting of its pid shows it: a pid now running with another
- * `ps` start time is another process. A Linux `proc:` identity on either side proves nothing yet (G6), so it is unknown.
- */
 export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness {
   if (sighting.state !== 'running') return sighting.state;
   if (sighting.lstart === lstart) return 'alive';

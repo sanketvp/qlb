@@ -44,7 +44,6 @@ describe('the production Codex switch binding (CX4)', () => {
     await withStore(async (t, store) => {
       const deps = await codexSwitchBinding(t.ctx).switchDeps(store);
       assert.equal(deps.journalOwner, undefined);
-      // This process's real start identity, in the form the journal's same-process check compares.
       const lstart = await deps.ownStartTime?.() ?? '';
       assert.equal(await provenLiveness({ pid: process.pid, lstart }), 'alive', lstart);
     });

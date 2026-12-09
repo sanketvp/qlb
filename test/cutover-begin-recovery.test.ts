@@ -28,7 +28,6 @@ const OTHER_START = 'Sat Oct 25 12:00:00 2025';
 const FIRST_BOOT = '6B1F2A3C-0D4E-4F50-8A61-7B8C9D0E1F20';
 const SECOND_BOOT = '0C9D8E7F-6A5B-4C3D-9E2F-1A0B2C3D4E5F';
 
-// Cutover is the macOS claude-swap lifecycle, and these cases model `ps` answers: read `ps` on every host, here and in the children.
 process.env.QLB_TEST_PROCESS_IDENTITY = 'ps';
 
 describe('interrupted cutover begin (SAN-237)', () => {

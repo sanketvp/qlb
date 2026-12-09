@@ -1,8 +1,6 @@
 /**
- * One pid's state and start identity, and whether a recorded process is provably gone: shared by the Codex session
- * scan, `qlb codex verify-l13` and the lock owner check. macOS reads `ps`, whose start time the kernel stores at fork.
- * Linux reads `/proc`: procps renders `lstart` from the boot time it derives from the clock on every call, so a clock
- * step there moves a running process's start.
+ * macOS reads `ps`, whose start time the kernel stores at fork. Linux reads `/proc`: procps renders `lstart` from the
+ * boot time it derives from the clock on every call, so a clock step there moves a running process's start.
  */
 
 import { execFile } from 'node:child_process';
@@ -12,10 +10,8 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-/** Where a process identity comes from: `/proc` on Linux, `ps` elsewhere. */
 export type IdentitySource = 'proc' | 'ps';
 
-/** The reader for `platform`. A test run (QLB_TEST_MODE=1) may pin `ps` on Linux with QLB_TEST_PROCESS_IDENTITY=ps. */
 export function identitySource(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): IdentitySource {
   if (env.QLB_TEST_MODE === '1' && env.QLB_TEST_PROCESS_IDENTITY === 'ps') return 'ps';
   return platform === 'linux' ? 'proc' : 'ps';
@@ -92,29 +88,20 @@ export interface PsRunnerOptions {
   runPs?: PsRunner;
   /** Signal 0, the only proof that a pid is absent: `ps -p` exits 1 for an absent pid and for one it is refused alike. */
   probePid?: PidProbe;
-  /** Defaults to {@link identitySource}. */
   source?: IdentitySource;
-  /** The procfs the Linux reader reads; tests point it at a fake tree. */
   procRoot?: string;
 }
 
-/**
- * What one pid shows now. `lstart` is its start identity: the `ps` start time on macOS, the `proc:` identity on Linux.
- * A caller compares it only with a start the same reader recorded.
- */
 export type ProcessSighting = { state: 'running'; lstart: string } | { state: 'exited' } | { state: 'unknown' };
 
 const PROC_PREFIX = 'proc:';
 
-/** What a Linux writer records when it cannot prove its own identity. No reader ever takes it as gone. */
 export const UNVERIFIABLE_IDENTITY = `${PROC_PREFIX}unverifiable`;
 
-/** Whether `start` was recorded by the Linux reader, which no `ps` start compares with. */
 export function isProcIdentity(start: string): boolean {
   return start.startsWith(PROC_PREFIX);
 }
 
-/** A Linux process: boot, pid and time namespaces, and start time in clock ticks after boot (`/proc/<pid>/stat` field 22). */
 export interface ProcIdentity {
   bootId: string;
   pidNs: string;
@@ -122,7 +109,7 @@ export interface ProcIdentity {
   ticks: bigint;
 }
 
-/** The reader's boot id and namespace inode numbers. The pid namespace numbers pids, and the time namespace offsets ticks. */
+/** The pid namespace numbers pids, and the time namespace offsets ticks. */
 export type ProcScope = Omit<ProcIdentity, 'ticks'>;
 
 const BOOT_ID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
@@ -137,16 +124,12 @@ function formatProcIdentity({ bootId, pidNs, timeNs, ticks }: ProcIdentity): str
   return `${PROC_PREFIX}${bootId}:${pidNs}:${timeNs}:${ticks}`;
 }
 
-/** Every input of the Linux owner decision. The wall clock is not one. */
 export interface ProcLivenessFacts {
-  /** The owner's record: a `proc:` identity, {@link UNVERIFIABLE_IDENTITY}, or a `ps` start or '' an earlier build wrote. */
   recorded: string;
-  /** Null when the reader's boot id or either namespace cannot be read. */
   scope: ProcScope | null;
   /** The reader's `/proc/self/status` `NSpid:` is one field equal to its pid, so `/proc/<pid>` numbers pids as signal 0 does. */
   procfsProven: boolean;
   signal: ReturnType<PidProbe>;
-  /** `/proc/<pid>/stat`: its state letter and start ticks; null when missing, unreadable or malformed. */
   stat: { state: string; ticks: bigint } | null;
 }
 
@@ -155,7 +138,6 @@ type ProcSighting = { state: 'running'; identity: ProcIdentity } | { state: 'exi
 const PROC_GONE = /^[ZXx]$/;
 const PROC_RUNNING = /^[RSDTtWKPI]$/;
 
-/** What the reader's proven procfs and signal 0 show at the pid, in the reader's own scope. */
 function procSighting({ scope, procfsProven, signal, stat }: Omit<ProcLivenessFacts, 'recorded'>): ProcSighting {
   if (scope === null || !procfsProven || signal === 'unknown') return { state: 'unknown' };
   if (signal === 'absent') return { state: 'exited' };
@@ -164,12 +146,6 @@ function procSighting({ scope, procfsProven, signal, stat }: Omit<ProcLivenessFa
   return PROC_RUNNING.test(stat.state) ? { state: 'running', identity: { ...scope, ticks: stat.ticks } } : { state: 'unknown' };
 }
 
-/**
- * The Linux rule (C4) for whether the process `recorded` names is gone. A namespace that differs or cannot be read
- * leaves it unknown, since pids and ticks then count differently. In the same namespaces, another boot means it is gone.
- * In the same boot, only a proven procfs speaks for the pid: signal 0 ESRCH, a zombie, or later ticks mean gone, and
- * equal ticks mean it runs. A record from before this build keeps the earlier rule: gone only when signal 0 finds no pid.
- */
 export function decideProcLiveness(facts: ProcLivenessFacts): ProcessLiveness {
   const record = parseProcIdentity(facts.recorded);
   if (record === null) return !isProcIdentity(facts.recorded) && facts.signal === 'absent' ? 'dead' : 'unknown';
@@ -209,6 +185,9 @@ function procfsIsProven(root: string): boolean {
   return fields?.length === 1 && fields[0] === String(process.pid);
 }
 
+const STAT_STATE = 3;
+const STAT_STARTTIME = 22;
+
 function readProcStat(root: string, pid: number): ProcLivenessFacts['stat'] {
   const text = readOrNull(() => readFileSync(join(root, String(pid), 'stat'), 'utf8'));
   if (text === null) return null;
@@ -216,9 +195,8 @@ function readProcStat(root: string, pid: number): ProcLivenessFacts['stat'] {
   const close = text.lastIndexOf(')');
   if (close < 0) return null;
   const fields = text.slice(close + 1).trim().split(' ');
-  // fields[0] is field 3 (state), so field 22 (starttime) is fields[19].
   const state = fields[0] ?? '';
-  const ticks = fields[19] ?? '';
+  const ticks = fields[STAT_STARTTIME - STAT_STATE] ?? '';
   return /^[A-Za-z]$/.test(state) && /^\d+$/.test(ticks) ? { state, ticks: BigInt(ticks) } : null;
 }
 
@@ -234,13 +212,6 @@ function readProcFacts(pid: number, options: PsRunnerOptions): Omit<ProcLiveness
 
 const SIGHTING_LINE = /^(\S+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})$/;
 
-/**
- * The state and start identity of `pid`. On Linux, from `/proc` once its mount is proven: exited when signal 0 finds no
- * such pid or it is a zombie, running with its `proc:` identity for another known state, and unknown otherwise.
- * Elsewhere, from one `ps` call: exited when no process has that pid (`ps -p` exits 1 and signal 0 then fails with
- * ESRCH) or it is a zombie (`Z`, or Linux `X`), since `ps` still shows an exited, unreaped process with its start time.
- * Running for any other state `ps` documents, and unknown when `ps` fails otherwise or prints anything else.
- */
 export async function sightProcess(pid: number, options: PsRunnerOptions = {}): Promise<ProcessSighting> {
   if ((options.source ?? identitySource()) === 'proc') {
     const seen = procSighting(readProcFacts(pid, options));
@@ -264,31 +235,25 @@ export async function sightProcess(pid: number, options: PsRunnerOptions = {}): 
 
 const ownStarts = new Map<IdentitySource, string>();
 
-/**
- * This process's start identity, kept once read. Read again on the next call while it cannot be read, when it is ''
- * from `ps`: a lock token or journal that records '' names this process by pid alone, and `provenLiveness` reads it as
- * gone only once signal 0 finds that pid gone. On Linux it is then {@link UNVERIFIABLE_IDENTITY}, which never reads as
- * gone. `options` is for tests, and bypasses the kept value.
- */
-export async function ownStartTime(options?: PsRunnerOptions): Promise<string> {
-  const source = options?.source ?? identitySource();
-  const kept = options === undefined ? ownStarts.get(source) : undefined;
-  if (kept !== undefined) return kept;
+export async function readOwnStartTime(options: PsRunnerOptions = {}): Promise<string> {
+  const source = options.source ?? identitySource();
   const sighting = await sightProcess(process.pid, { ...options, source });
-  if (sighting.state !== 'running') return source === 'proc' ? UNVERIFIABLE_IDENTITY : '';
-  if (options === undefined) ownStarts.set(source, sighting.lstart);
-  return sighting.lstart;
+  if (sighting.state === 'running') return sighting.lstart;
+  return source === 'proc' ? UNVERIFIABLE_IDENTITY : '';
+}
+
+export async function ownStartTime(): Promise<string> {
+  const source = identitySource();
+  const kept = ownStarts.get(source);
+  if (kept !== undefined) return kept;
+  const start = await readOwnStartTime({ source });
+  if (start !== '' && start !== UNVERIFIABLE_IDENTITY) ownStarts.set(source, start);
+  return start;
 }
 
 /** Whether a process recorded by its pid and start time still runs. */
 export type ProcessLiveness = 'alive' | 'dead' | 'unknown';
 
-/**
- * Whether the process recorded by `pid` and `lstart` still runs, for a caller that removes or replaces what it held once
- * it is gone. On Linux, {@link decideProcLiveness} over `/proc`. Elsewhere, dead only when signal 0 finds no such pid,
- * or `ps` cleanly shows that pid held by a process that started later; unknown whenever `ps` fails, writes to stderr or
- * prints anything else, since its exit status alone cannot tell an absent pid from a refused lookup.
- */
 export async function provenLiveness(
   recorded: { pid: number; lstart: string },
   options: PsRunnerOptions = {},
