@@ -405,7 +405,7 @@ marked attempt; no switch journal or fence at all; rowAB exists and no
 QLB publish followed it, so the B interval is still open; the live file and
 `active_login` are both B; and A's slot still holds the expected predecessor.
 -/
-def admit (attempt : Option Attempt) (id : Nat) (f : SendFacts) : Option C9Refusal :=
+def admission (attempt : Option Attempt) (id : Nat) (f : SendFacts) : Option C9Refusal :=
   match attempt with
   | none => some .attemptChanged
   | some a =>
@@ -602,7 +602,7 @@ def step (s : State) : Event → Result
         | .sent _ _ _ => unchanged s (.refused .alreadySent)
         | _ => unchanged s (.refused .notMarked)
   | .send id facts =>
-    match admit s.attempt id facts with
+    match admission s.attempt id facts with
     | none => { state := { s with attempt := s.attempt.map (·.sendAt facts.now) }, outcome := .ok .posted, posts := 1 }
     | some reason => unchanged s (.refused (.c9 reason))
   | .transport id outcome =>

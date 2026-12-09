@@ -155,7 +155,7 @@ theorem classify_ok_only_rotated (result : Consume) (fp : Nat) (code : OkCode)
   | _ => simp [classify] at h
 
 theorem admit_iff (attempt : Option Attempt) (id : Nat) (f : SendFacts) :
-    admit attempt id f = none ↔
+    admission attempt id f = none ↔
       ∃ a messageAt ab lo, attempt = some a ∧ a.id = id ∧ a.phase = .marked messageAt ∧
         f.ev.switchInFlight = false ∧ selectAB a f.ev.rows = some (ab, lo) ∧ selectBA ab lo f.ev.rows = none ∧
         f.liveIdentity = some ab.dst ∧ f.activeLogin = some ab.dst ∧
@@ -163,9 +163,9 @@ theorem admit_iff (attempt : Option Attempt) (id : Nat) (f : SendFacts) :
   constructor
   · intro h
     cases attempt with
-    | none => simp [admit] at h
+    | none => simp [admission] at h
     | some a =>
-      simp only [admit] at h
+      simp only [admission] at h
       split at h
       · simp at h
       · rename_i sameId
@@ -195,11 +195,11 @@ theorem admit_iff (attempt : Option Attempt) (id : Nat) (f : SendFacts) :
                     cases hba : selectBA ab lo f.ev.rows <;> simp_all
         · simp at h
   · rintro ⟨a, messageAt, ab, lo, rfl, rfl, phase, noFlight, hab, hba, live, active, fresh, expected, settled⟩
-    simp [admit, phase, noFlight, hab, hba, live, active, fresh, expected, Nat.not_lt.mpr settled]
+    simp [admission, phase, noFlight, hab, hba, live, active, fresh, expected, Nat.not_lt.mpr settled]
 
 /-- An admitted send never refreshes the active login: the live file and `active_login` are B, not A. -/
 theorem admitted_a_not_active (a : Attempt) (id : Nat) (f : SendFacts)
-    (h : admit (some a) id f = none) : f.activeLogin ≠ some a.aSlot ∧ f.liveIdentity ≠ some a.aSlot := by
+    (h : admission (some a) id f = none) : f.activeLogin ≠ some a.aSlot ∧ f.liveIdentity ≠ some a.aSlot := by
   obtain ⟨a', _, ab, lo, same, _, _, _, hab, _, live, active, _, _⟩ := (admit_iff _ _ _).mp h
   cases same
   have := (selectAB_spec _ _ _ _ hab).2.2.2.2.1
@@ -207,7 +207,7 @@ theorem admitted_a_not_active (a : Attempt) (id : Nat) (f : SendFacts)
 
 /-- While any switch journal or fence exists, no C9 POST is admitted. -/
 theorem admit_refuses_in_flight (attempt : Option Attempt) (id : Nat) (f : SendFacts)
-    (flight : f.ev.switchInFlight = true) : admit attempt id f ≠ none := by
+    (flight : f.ev.switchInFlight = true) : admission attempt id f ≠ none := by
   intro h
   obtain ⟨_, _, _, _, _, _, _, noFlight, _⟩ := (admit_iff _ _ _).mp h
   simp_all
@@ -215,7 +215,7 @@ theorem admit_refuses_in_flight (attempt : Option Attempt) (id : Nat) (f : SendF
 /-- A publish after rowAB's commit ends the B interval, so no C9 POST is admitted after it. -/
 theorem admit_refuses_after_interval (a : Attempt) (id : Nat) (f : SendFacts) (ab : Row) (lo : Nat) (r : Row) (p : Nat)
     (hab : selectAB a f.ev.rows = some (ab, lo)) (mem : r ∈ f.ev.rows) (later : ab.id < r.id)
-    (published : r.publishedAt = some p) (inInterval : lo < p) : admit (some a) id f ≠ none := by
+    (published : r.publishedAt = some p) (inInterval : lo < p) : admission (some a) id f ≠ none := by
   intro h
   obtain ⟨a', _, ab', lo', same, _, _, _, hab', hba, _⟩ := (admit_iff _ _ _).mp h
   cases same
@@ -238,10 +238,10 @@ theorem openWith_stale (s : State) (id : Nat) (stale : Stale s id) : openWith s 
   | some a => simp [stale a h]
 
 theorem stale_admit (s : State) (id : Nat) (f : SendFacts) (stale : Stale s id) :
-    admit s.attempt id f = some .attemptChanged := by
+    admission s.attempt id f = some .attemptChanged := by
   cases h : s.attempt with
-  | none => simp [admit]
-  | some a => simp [admit, stale a h]
+  | none => simp [admission]
+  | some a => simp [admission, stale a h]
 
 @[simp] theorem Attempt.settle_id (a : Attempt) : a.settle.id = a.id := by
   unfold Attempt.settle; split <;> rfl
@@ -291,7 +291,7 @@ theorem quiet_keeps_state (s : State) (e : Event) (h : (step s e).outcome.writes
 
 /-- Only a send the check admits makes a POST, and it is the only step that does. -/
 theorem posts_only_admitted_send (s : State) (e : Event) (h : (step s e).posts ≠ 0) :
-    ∃ id f, e = .send id f ∧ admit s.attempt id f = none ∧ (step s e).posts = 1 := by
+    ∃ id f, e = .send id f ∧ admission s.attempt id f = none ∧ (step s e).posts = 1 := by
   cases e with
   | send id f =>
     refine ⟨id, f, rfl, ?_⟩
@@ -953,7 +953,7 @@ theorem inv_preSwitch (s : State) (L : Ledger) (id now : Nat) (bLive : Bool) (ev
 
 theorem inv_send (s : State) (L : Ledger) (id : Nat) (f : SendFacts) (h : Inv s L) :
     Inv (step s (.send id f)).state (record L s (.send id f)) ∧ ((step s (.send id f)).posts = 1 → reaching L = 0) := by
-  rcases Option.eq_none_or_eq_some (admit s.attempt id f) with adm | ⟨r, adm⟩
+  rcases Option.eq_none_or_eq_some (admission s.attempt id f) with adm | ⟨r, adm⟩
   · obtain ⟨a, m, _, _, same, sameId, phase, _⟩ := (admit_iff _ _ _).mp adm
     have zero : reaching L = 0 := (h.2 a same).1 (by simp [phase, Phase.unsent])
     simp only [record, step, adm, ↓reduceIte]

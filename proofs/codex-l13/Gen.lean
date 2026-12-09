@@ -477,7 +477,7 @@ private def admitCaseJson (attempt : Option Attempt) (id : Nat) (f : SendFacts) 
   obj [("rule", q "admit"), ("input", obj [("attempt", opt attemptJson attempt), ("attemptId", num id),
       ("facts", obj [("now", num f.now), ("expectedFp", num f.expectedFp), ("freshFp", num f.freshFp), ("activeLogin", opt num f.activeLogin),
         ("liveIdentity", opt num f.liveIdentity), ("evidence", evRef f.ev)])]),
-    ("expected", opt (q ∘ c9Name) (admit attempt id f))]
+    ("expected", opt (q ∘ c9Name) (admission attempt id f))]
 
 private def admitCases : List String :=
   sendAttempts.flatMap fun attempt => [1, 2].flatMap fun id => sendVariants.map (admitCaseJson attempt id)

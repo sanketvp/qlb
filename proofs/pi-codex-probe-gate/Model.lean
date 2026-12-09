@@ -46,7 +46,7 @@ def cliClosed (b : Option Nat) (now : Nat) : Bool :=
   | none => false
   | some b => decide (now < b * 1000)
 
-def admit (s : State) (i : Input) : Decision :=
+def admission (s : State) (i : Input) : Decision :=
   if !i.attributable then .closed .identity
   else if expiredAt i.expMs i.now then .closed .expired
   else if spacingClosed s i.now then .closed .spacing
@@ -80,16 +80,16 @@ def Step.input : Step → Input
 
 def step (s : State) : Step → State
   | .run i o responseAt =>
-    match admit s i with
+    match admission s i with
     | .send => result (preSend s i.now) o responseAt
     | .closed _ => s
   | .crash i =>
-    match admit s i with
+    match admission s i with
     | .send => preSend s i.now
     | .closed _ => s
 
 def stepEnd (s : State) : Step → Nat
-  | .run i _ responseAt => if admit s i = .send then responseAt else i.now
+  | .run i _ responseAt => if admission s i = .send then responseAt else i.now
   | .crash i => i.now
 
 def run (s : State) (steps : List Step) : State := steps.foldl step s
@@ -104,6 +104,6 @@ def NonOverlapping : State → Nat → List Step → Prop
 def admittedStarts : State → List Step → List Nat
   | _, [] => []
   | s, st :: rest =>
-    (if admit s st.input = .send then [st.input.now] else []) ++ admittedStarts (step s st) rest
+    (if admission s st.input = .send then [st.input.now] else []) ++ admittedStarts (step s st) rest
 
 end PiCodexProbeGate
