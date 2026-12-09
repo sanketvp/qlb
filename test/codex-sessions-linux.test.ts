@@ -1,7 +1,9 @@
 import '../test-support/runtime-guard';
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -181,14 +183,21 @@ describe('Codex holders across a Linux clock step (SAN-384)', () => {
   const holds = (processes: CodexProcess[]): Record<string, number[]> => Object.fromEntries([A, B]
     .map((identity) => [identity, renewers(identity, processes, rows).map((process) => process.pid)]));
 
-  it('a step of the boot time changes no listed identity and no renewer decision from /proc', async () => {
+  it('a clock step changes no listed identity, and the process holds every identity before and after it', async () => {
     const root = procRoot({ ...provenReader({ [CODEX]: codexAt(TICKS) }), btime: BTIME });
-    const before = await list({ site: LINUX_M2, procRoot: root, runPs: recorder().run });
-    setBtime(root, BTIME + STEP_S);
-    const afterStep = await list({ site: LINUX_M2, procRoot: root, runPs: recorder().run });
-    assert.deepEqual(afterStep, before);
-    assert.deepEqual(holds(before), { [A]: [CODEX], [B]: [CODEX] }, 'no wall time, so a holder of every identity');
-    assert.deepEqual(holds(afterStep), holds(before));
+    const expected = [{ pid: CODEX, lstart: procIdentity(TICKS), host: 'codex' }];
+    for (const offsetS of [0, STEP_S, -STEP_S]) {
+      setBtime(root, BTIME + offsetS);
+      const realNow = Date.now;
+      Date.now = () => realNow() + offsetS * 1_000;
+      try {
+        const listed = await list({ site: LINUX_M2, procRoot: root, runPs: recorder().run });
+        assert.deepEqual(listed, expected, `clock offset ${offsetS} s`);
+        assert.deepEqual(holds(listed), { [A]: [CODEX], [B]: [CODEX] }, `clock offset ${offsetS} s: no wall time, so every identity`);
+      } finally {
+        Date.now = realNow;
+      }
+    }
   });
 
   it('through ps the same step moves the start and flips the decision, which is why m2 reads /proc', async () => {
@@ -197,6 +206,28 @@ describe('Codex holders across a Linux clock step (SAN-384)', () => {
     });
     assert.deepEqual(holds(await listAt(BTIME)), { [A]: [CODEX], [B]: [] });
     assert.deepEqual(holds(await listAt(BTIME + STEP_S)), { [A]: [], [B]: [CODEX] });
+  });
+});
+
+describe('this Linux host at stage m2 (SAN-384 smoke)', { skip: process.platform !== 'linux' && 'reads the real /proc' }, () => {
+  it('lists a running codex by the identity sightProcess records, reads its program file, and reads it exited once reaped', async () => {
+    const link = join(tempDir('qlb-codex-smoke-'), 'codex');
+    symlinkSync(process.execPath, link);
+    const child = spawn(link, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    await once(child, 'spawn');
+    let listed: CodexProcess | undefined;
+    try {
+      listed = (await list({ site: LINUX_M2 })).find((process) => process.pid === child.pid);
+      assert.ok(listed, 'the child is listed as codex');
+      assert.deepEqual(await sightProcess(child.pid!), { state: 'running', lstart: listed.lstart });
+      assert.equal((await inspectCodexProcess(child.pid!, { site: LINUX_M2 })).exe, realpathSync(process.execPath));
+      assert.equal(await recordedLiveness(listed, { site: LINUX_M2 }), 'alive');
+    } finally {
+      child.kill('SIGKILL');
+      await exited;
+    }
+    assert.equal(await recordedLiveness(listed, { site: LINUX_M2 }), 'exited');
   });
 });
 
