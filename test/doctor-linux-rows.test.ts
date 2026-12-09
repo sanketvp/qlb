@@ -86,7 +86,7 @@ function fakeExec(manager: Manager, calls: Call[] = []): LaunchctlExec {
 }
 
 function host(s: Site, exec: LaunchctlExec = fakeExec(healthy()), env: NodeJS.ProcessEnv = s.env): LinuxDoctorHost {
-  return { exec, uid: UID, home: s.home, env, root: s.root, execPath: '/usr/bin/node' };
+  return { exec, uid: UID, home: s.home, env, root: s.root, execPath: '/usr/bin/node', stage: 'm1' };
 }
 
 /** The unit `install-agent` writes for this site, optionally with other paths in its `--expect-*` flags. */

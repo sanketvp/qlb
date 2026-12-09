@@ -105,11 +105,13 @@ import { claudeLocksCheck } from './checks/claude-locks';
 import { strayTempDirectories, strayTempsCheck } from './checks/fs-stray-temps';
 import { backupsCheck } from './checks/fs-backups';
 import { libsecretStashChecks } from './checks/stash-libsecret';
-import { linuxDoctorHost, type LinuxDoctorHost } from './checks/_linux-host';
+import { linuxDoctorHost, linuxM2Refusal, type LinuxDoctorHost } from './checks/_linux-host';
 import { linuxAgentEnvCheck } from './checks/linux-agent-env';
 import { linuxCredentialPinCheck } from './checks/linux-credential-pin';
 import { linuxDepsCheck } from './checks/linux-deps';
 import { linuxServiceCheck } from './checks/linux-service';
+import { codexCredentialStoreCheck } from './checks/codex-credential-store';
+import { piRpcGuardCheck, piStageRefusalRows } from './checks/pi-rpc-guard';
 import { stashRootFor } from './single-stash';
 import { appendHealthLog } from './health-log';
 import { redactJson, redactSecrets } from './redact';
@@ -1009,6 +1011,8 @@ export async function doctorQlb(
       guardCheck('linux:service', () => linuxServiceCheck(linuxHost)),
       guardCheck('linux:agent-env', () => linuxAgentEnvCheck(config, linuxHost)),
       guardCheck('linux:deps', () => linuxDepsCheck(linuxHost)),
+      guardCheck('codex:credential-store', () => codexCredentialStoreCheck(config, linuxHost)),
+      guardCheck('pi:rpc-guard', () => piRpcGuardCheck(linuxHost)),
     );
   }
 
@@ -1073,20 +1077,25 @@ export async function doctorQlb(
       checks.push({ name: 'consume:marker', level: 'PASS', message: `cswap consume enabled; marker present (${marker})` });
     }
   }
-  try {
-    checks.push(...piIntegrationChecks({ ...options.pi, typecheck: options.live === true }));
-  } catch (err) {
-    checks.push({ name: 'pi', level: 'WARN', message: `pi checks failed: ${err instanceof Error ? err.message : String(err)}` });
+  const piRefusal = linuxHost === undefined ? null : linuxM2Refusal(linuxHost);
+  if (piRefusal !== null) {
+    checks.push(...piStageRefusalRows(piRefusal, listCheckNames()));
+  } else {
+    try {
+      checks.push(...piIntegrationChecks({ ...options.pi, typecheck: options.live === true }));
+    } catch (err) {
+      checks.push({ name: 'pi', level: 'WARN', message: `pi checks failed: ${err instanceof Error ? err.message : String(err)}` });
+    }
+    const piHome = qlbHomeDir();
+    checks.push(piExtensionDriftCheck({
+      home: piHome,
+      appDir: piReleaseAppDir(piHome),
+      dbPath: config.dbPath,
+    }));
+    checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
+    checks.push(piEvidenceGapCheck(config.dbPath));
+    checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));
   }
-  const piHome = qlbHomeDir();
-  checks.push(piExtensionDriftCheck({
-    home: piHome,
-    appDir: piReleaseAppDir(piHome),
-    dbPath: config.dbPath,
-  }));
-  checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
-  checks.push(piEvidenceGapCheck(config.dbPath));
-  checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));
 
   const providers = inspectProviders(config, options.command);
   if (options.live) {

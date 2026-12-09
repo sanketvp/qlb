@@ -202,7 +202,7 @@ describe('doctor wiring (M2 rows)', () => {
     writeProcSelf(s, String(process.pid));
     const rows = await linuxReport(s, 'm2', []);
     const stale = rows.find((row) => row.name === 'pi:stale-sessions');
-    assert.equal(stale?.level, 'WARN', stale?.message);
+    assert.equal(stale?.level, 'WARN', String(stale?.message));
     assert.match(stale!.message, /deployment or Anthropic migration time is absent/);
     assert.ok(rows.filter(isPiRow).every((row) => row.code !== 'linux-m2-pending'));
     assert.equal(rows.find((row) => row.name === 'codex:credential-store')?.level, 'PASS');
