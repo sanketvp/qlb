@@ -106,6 +106,11 @@ import { claudeLocksCheck } from './checks/claude-locks';
 import { strayTempDirectories, strayTempsCheck } from './checks/fs-stray-temps';
 import { backupsCheck } from './checks/fs-backups';
 import { libsecretStashChecks } from './checks/stash-libsecret';
+import { linuxDoctorHost, type LinuxDoctorHost } from './checks/_linux-host';
+import { linuxAgentEnvCheck } from './checks/linux-agent-env';
+import { linuxCredentialPinCheck } from './checks/linux-credential-pin';
+import { linuxDepsCheck } from './checks/linux-deps';
+import { linuxServiceCheck } from './checks/linux-service';
 import { stashRootFor } from './single-stash';
 import { appendHealthLog } from './health-log';
 import { redactJson, redactSecrets } from './redact';
@@ -713,6 +718,8 @@ export async function doctorQlb(
     hermes?: HermesIntegrationOptions;
     /** Tests inject the Pi agent dir, extension dir and location; production resolves them per call. */
     pi?: Pick<PiIntegrationOptions, 'agentDir' | 'extensionDir' | 'pi'>;
+    /** Tests inject the Linux host; under QLB_TEST_MODE without it, the Linux rows are not emitted. */
+    linuxHost?: LinuxDoctorHost;
   } = {},
 ): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
@@ -997,6 +1004,16 @@ export async function doctorQlb(
     lifecyclePhaseCheck(lifecycle),
     relogin7dCheck(config.dbPath, phase),
   );
+  // Elsewhere the registry fills each with its "not applicable on this host" row.
+  const linuxHost = linuxDoctorHost(hostPlatform, options.linuxHost);
+  if (linuxHost !== undefined) {
+    checks.push(
+      guardCheck('linux:credential-pin', () => linuxCredentialPinCheck(config.dbPath, lifecycle, linuxHost)),
+      guardCheck('linux:service', () => linuxServiceCheck(linuxHost)),
+      guardCheck('linux:agent-env', () => linuxAgentEnvCheck(config, linuxHost)),
+      guardCheck('linux:deps', () => linuxDepsCheck(linuxHost)),
+    );
+  }
 
   const owned = migrations.filter((m) => m.state === 'QLB_OWNED' || m.state === 'RETIRED');
   if (owned.length > 0 && accounts.length > 0) {

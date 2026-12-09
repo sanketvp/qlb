@@ -536,8 +536,11 @@ export const FLOCK_HELPER = [
 
 export type FlockHelperSpawner = (lockPath: string, lockDirectory: string) => ChildProcess;
 
+/** The interpreter that holds `qlb auto`'s fcntl lock. */
+export const FLOCK_HELPER_PYTHON = '/usr/bin/python3';
+
 function spawnFlockHelper(lockPath: string, lockDirectory: string): ChildProcess {
-  return spawn('/usr/bin/python3', ['-I', '-c', FLOCK_HELPER, lockPath], {
+  return spawn(FLOCK_HELPER_PYTHON,['-I', '-c', FLOCK_HELPER, lockPath], {
     cwd: lockDirectory,
     stdio: ['pipe', 'pipe', 'ignore'],
   });
