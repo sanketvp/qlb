@@ -40,7 +40,6 @@ const CODE_INJECTING_FORMS = [
   '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
   '-i', '--interactive', '-',
 ];
-/** Node options whose separate value can be the RPC entry while Node runs the next word as the script. */
 const ENTRY_HIDING_OPTIONS = ['--diagnostic-dir', '--report-dir', '--redirect-warnings', '--watch-path'];
 const INSTALLED_PI_ROOT = process.env.QLB_TEST_PI_ROOT ?? resolvePiPackageRoot() ?? '/nonexistent-pi';
 
@@ -66,8 +65,8 @@ function writePiPackage(entries: Array<'dist' | 'bundle'> = ['dist', 'bundle'], 
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name }));
   const distEntry = join(root, 'dist', 'rpc-entry.js');
   const bundleEntry = join(root, 'dist', 'bundle', 'rpc-entry.js');
-  if (entries.includes('dist')) writeFileSync(distEntry, 'setInterval(() => {}, 1000);\n');
-  if (entries.includes('bundle')) writeFileSync(bundleEntry, 'setInterval(() => {}, 1000);\n');
+  if (entries.includes('dist')) writeFileSync(distEntry, SILENT_ENTRY);
+  if (entries.includes('bundle')) writeFileSync(bundleEntry, SILENT_ENTRY);
   return {
     tempDir,
     root: realpathSync(root),
@@ -96,6 +95,7 @@ const LIVE_LOOKUP_MS = 60_000;
 /** The Linux port stage the `/proc` reader opens at. macOS ignores the stage. */
 const OPEN: LinuxPortSite = { platform: process.platform, stage: 'm2' };
 const LINUX_ONLY = { skip: process.platform !== 'linux' && 'reads the real /proc' };
+const SILENT_ENTRY = 'setInterval(() => {}, 1000);\n';
 const READY = "process.stdout.write('ready\\n');\nsetInterval(() => {}, 1000);\n";
 const TITLED_READY = `process.title = 'pi-rpc';\n${READY}`;
 
@@ -214,7 +214,7 @@ describe('piRpcCallAllowed', () => {
     mkdirSync(join(root, 'dist'), { recursive: true });
     writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent' }));
     const script = join(root, 'dist', 'rpc-entry.js');
-    writeFileSync(script, 'setInterval(() => {}, 1000);\n');
+    writeFileSync(script, SILENT_ENTRY);
     const resolvedRoot = realpathSync(root);
     const resolvedScript = realpathSync(script);
     assert.equal(allowed(argvParent(`node "${resolvedScript}"`), resolvedRoot), true);
@@ -295,7 +295,7 @@ describe('piRpcCallAllowed', () => {
   it('rejects an RPC entry that resolves outside the package', () => {
     const fixture = writePiPackage([]);
     const outside = join(fixture.tempDir, 'outside.js');
-    writeFileSync(outside, 'setInterval(() => {}, 1000);\n');
+    writeFileSync(outside, SILENT_ENTRY);
     symlinkSync(outside, fixture.distEntry);
     const node = writeExecutable('node', ELF);
     assert.equal(allowed(titleParent(node), fixture.root, PI_SIGNALS), false);
@@ -307,8 +307,8 @@ describe('piRpcCallAllowed', () => {
     const node = writeExecutable('node', ELF);
     const cli = join(fixture.root, 'dist', 'cli.js');
     const runtime = join(fixture.root, 'dist', 'bundle', 'cli-runtime.js');
-    writeFileSync(cli, 'setInterval(() => {}, 1000);\n');
-    writeFileSync(runtime, 'setInterval(() => {}, 1000);\n');
+    writeFileSync(cli, SILENT_ENTRY);
+    writeFileSync(runtime, SILENT_ENTRY);
     const spoofs: PiRpcParent[] = [
       { comm: 'pi', ucomm: 'node', command: 'pi', textExecutable: node },
       { comm: 'pi-rpc-evil', ucomm: 'node', command: 'pi-rpc-evil', textExecutable: node },
@@ -508,7 +508,6 @@ describe('piRpcCallAllowed live parent', () => {
     writeFileSync(decoy, READY);
     try {
       for (const option of ENTRY_HIDING_OPTIONS) {
-        // The entry prints nothing, so the child's first output is the decoy running.
         await withChild({ file: process.execPath, args: [option, fixture.distEntry, decoy], ready: 'output' }, (pid) => {
           const { parent, slow } = liveParent(pid);
           if (slow) {

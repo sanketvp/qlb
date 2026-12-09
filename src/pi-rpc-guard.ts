@@ -190,7 +190,7 @@ function scriptFromNodeCommand(command: string): string | null {
   if (executable !== basename(executable) && !executable.startsWith('/')) return null;
   if (executable.startsWith('/') && !isNodeExecutable(executable)) return null;
 
-  // Pi's RPC entry starts under `#!/usr/bin/env node`, so no Node option may precede the script. A value-taking option
+  // Pi's RPC entry has the shebang `#!/usr/bin/env node`, so no Node option may precede the script. A value-taking option
   // such as `--diagnostic-dir <entry> <decoy>` would make the entry look like the script while Node runs the decoy.
   const scriptIndex = args[0] === '--' ? 1 : 0;
   const script = args[scriptIndex];
