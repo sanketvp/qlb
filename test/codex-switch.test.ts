@@ -5081,7 +5081,7 @@ describe('scenario 6 end to end and command contract — C6-26', () => {
       const aPrimeFingerprint = codexFingerprint(aPrime);
       const holder: CodexProcess = { pid: 4411, lstart: 'Tue Nov 14 21:00:00 2023', host: 'codex' };
       const beforeB = h.slots.readSlot('b:account').document;
-      const decision = { leftHeadroom: 8, leftRecoveryAt: 1_700_000_360_000, leftTrigger: 'proactive' };
+      const decision = { leftHeadroom: 8, leftRecoveryAt: 1_700_000_360_000, leftTrigger: 'proactive' as const };
       const input: SwitchCodexInput = { target: 'b:account', trigger: 'proactive', decision };
       h.store.setConfig('codex.l13VerifiedAt', '1');
       openStage2(h.store);

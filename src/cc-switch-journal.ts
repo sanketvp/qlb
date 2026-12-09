@@ -2,33 +2,31 @@ import { closeSync, fsyncSync, linkSync, lstatSync, openSync, unlinkSync, writeS
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { type JsonObject } from './anthropic-oauth';
-import { type AutoswitchSwitchDecision } from './autoswitch';
 import { type ClaudeCredentialClassificationKind } from './cc-classify';
 import { type ClaudeSlot, type ClaudeSlotBackend } from './cc-slots';
 import { isCredentialNotFound } from './credential-backends';
 import { errno } from './fsutil';
 import { QLB_KEYCHAIN_ACCOUNT } from './keychain';
-import { assertNotSymlink, switchJournalStore, type HeldSwitchJournalOwner, type SwitchJournalOptions, type SwitchJournalRead } from './switch-journal';
+import {
+  assertNotSymlink, isSwitchAttemptId, isSwitchDecisionTrigger, SWITCH_DECISION_TRIGGERS, switchJournalStore,
+  type HeldSwitchJournalOwner, type SwitchDecisionTrigger, type SwitchJournalOptions, type SwitchJournalRead,
+} from './switch-journal';
 
 const JOURNAL_FILE = 'switch-anthropic.json';
 const OWNER_LOCK_STALENESS_MS = 300_000;
 const OWNER_LOCK_TIMEOUT_MS = 10_000;
 const STAGED_PREFIX = 'qlb:anthropic:staged-rollback:';
-const JOURNAL_DECISION_TRIGGER_ALLOWLIST: Record<AutoswitchSwitchDecision['leftTrigger'], true> = {
-  proactive: true, 'at-limit': true, failover: true, 'consume-first': true, parked: true,
-};
-const JOURNAL_TRIGGER_ALLOWLIST = new Set(['manual', ...Object.keys(JOURNAL_DECISION_TRIGGER_ALLOWLIST)]);
+const JOURNAL_TRIGGER_ALLOWLIST = new Set<string>(['manual', ...SWITCH_DECISION_TRIGGERS]);
 const OUTGOING_KIND_ALLOWLIST: Record<ClaudeCredentialClassificationKind, true> = {
   'own-bytes': true, 'own-family': true, 'own-rotated': true, foreign: true, 'foreign-synced': true,
   wiped: true, alien: true, 'known-foreign': true, unresolved: true,
 };
-const MAX_ATTEMPT_ID_LENGTH = 4 * 1024;
 const MAX_BINDING_JSON_BYTES = 16 * 1024;
 
 export type ClaudeSwitchDecision = {
   leftHeadroom: number | null;
   leftRecoveryAt: number | null;
-  leftTrigger: string | null;
+  leftTrigger: SwitchDecisionTrigger | null;
 };
 
 export interface ClaudeSwitchJournal {
@@ -114,7 +112,7 @@ function isOutgoingKind(value: unknown): value is ClaudeCredentialClassification
 function parsedDecision(value: unknown): ClaudeSwitchDecision | null {
   if (!isRecord(value) || !nullableFiniteNumber(value.leftHeadroom)
     || !nullableFiniteNumber(value.leftRecoveryAt)
-    || (value.leftTrigger !== null && (!isString(value.leftTrigger) || !Object.hasOwn(JOURNAL_DECISION_TRIGGER_ALLOWLIST, value.leftTrigger)))) return null;
+    || (value.leftTrigger !== null && !isSwitchDecisionTrigger(value.leftTrigger))) return null;
   return {
     leftHeadroom: value.leftHeadroom,
     leftRecoveryAt: value.leftRecoveryAt,
@@ -131,7 +129,7 @@ function validBindingJson(value: string | null): boolean {
 /** Parse only the credential-free, allowlisted v1 journal shape. */
 export function parseClaudeSwitchJournal(value: unknown, expected: ClaudeSwitchJournalExpected): ClaudeSwitchJournal | null {
   if (!isRecord(value) || value.v !== 1 || value.provider !== 'anthropic'
-    || !isString(value.attemptId) || value.attemptId.length === 0 || value.attemptId.length > MAX_ATTEMPT_ID_LENGTH
+    || !isSwitchAttemptId(value.attemptId)
     || !isString(value.from) || !isString(value.to) || !isString(value.trigger)
     || !isString(value.by) || typeof value.republish !== 'boolean' || typeof value.injected !== 'boolean'
     || !nullableString(value.detail) || (value.outgoingKind !== null && !isOutgoingKind(value.outgoingKind))

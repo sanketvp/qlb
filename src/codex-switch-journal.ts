@@ -1,7 +1,10 @@
 import type { CodexIdentity } from './codex-auth';
 import type { CodexProcess } from './codex-sessions';
 import { fsyncDirIfSupported } from './fsutil';
-import { switchJournalStore, type HeldSwitchJournalOwner, type SwitchJournalOptions, type SwitchJournalRead } from './switch-journal';
+import {
+  isSwitchAttemptId, isSwitchDecisionTrigger, switchJournalStore,
+  type HeldSwitchJournalOwner, type SwitchDecisionTrigger, type SwitchJournalOptions, type SwitchJournalRead,
+} from './switch-journal';
 
 export const CODEX_SWITCH_JOURNAL_STALENESS_MS = 5 * 60_000;
 export const CODEX_SWITCH_JOURNAL_TIMEOUT_MS = 10_000;
@@ -15,7 +18,7 @@ export interface CodexSwitchJournal {
   target: { identity: CodexIdentity; fingerprint: string };
   adoptingTarget: string[];
   trigger: string;
-  decision: { leftHeadroom: number | null; leftRecoveryAtMs: number | null; leftTrigger: string | null } | null;
+  decision: { leftHeadroom: number | null; leftRecoveryAtMs: number | null; leftTrigger: SwitchDecisionTrigger | null } | null;
   openSessions: CodexProcess[];
   outgoing: { sha256: string; inode: number };
   publishedAt: number;
@@ -48,7 +51,7 @@ export function isCodexProcess(value: unknown): value is CodexProcess {
 
 /** Parse only the v2 credential-free shape; old or partial records fail closed. */
 function parseCodexSwitchJournal(value: unknown): CodexSwitchJournal | null {
-  if (!isRecord(value) || value.v !== 2 || !nonEmptyString(value.attemptId)
+  if (!isRecord(value) || value.v !== 2 || !isSwitchAttemptId(value.attemptId)
     || !nonEmptyString(value.from) || !nonEmptyString(value.to) || !nonEmptyString(value.trigger)
     || !isRecord(value.target) || !isRecord(value.target.identity)
     || !nonEmptyString(value.target.identity.chatgpt_user_id) || !nonEmptyString(value.target.identity.account_id)
@@ -65,10 +68,10 @@ function parseCodexSwitchJournal(value: unknown): CodexSwitchJournal | null {
   else if (isRecord(value.decision)
     && (value.decision.leftHeadroom === null || finiteNumber(value.decision.leftHeadroom))
     && (value.decision.leftRecoveryAtMs === null || finiteNumber(value.decision.leftRecoveryAtMs))
-    && (value.decision.leftTrigger === null || nonEmptyString(value.decision.leftTrigger))) {
+    && (value.decision.leftTrigger === null || isSwitchDecisionTrigger(value.decision.leftTrigger))) {
     decision = { leftHeadroom: value.decision.leftHeadroom as number | null,
       leftRecoveryAtMs: value.decision.leftRecoveryAtMs as number | null,
-      leftTrigger: value.decision.leftTrigger as string | null };
+      leftTrigger: value.decision.leftTrigger };
   } else return null;
   let unresolved: CodexSwitchJournal['unresolved'];
   if (value.unresolved !== undefined) {

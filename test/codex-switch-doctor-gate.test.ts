@@ -1,7 +1,7 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,7 @@ import { codexFirstSwitchCheck } from '../src/checks/codex-first-switch';
 import { codexSlotsCheck } from '../src/checks/codex-slots';
 import { relogin7dCheck } from '../src/checks/relogin-7d';
 import { readCodexAuthStableWithStat, codexFingerprint, type CodexAuthDocument } from '../src/codex-auth';
+import { codexLockPaths } from '../src/codex-consume';
 import { importActiveCodexSlot } from '../src/codex-slots';
 import { switchCodex, type CodexSwitchDeps } from '../src/codex-switch';
 import { codexSwitchJournalPath, writeCodexSwitchJournal } from '../src/codex-switch-journal';
@@ -209,6 +210,21 @@ describe('pre-switch Codex doctor gate (U9)', () => {
       assert.equal(switchRows(h), 0);
       assert.equal(live(h), before);
       assert.equal(h.store.getCodexActiveLogin(), 'a:account');
+    } finally { close(h); }
+  });
+
+  it('a gate refused switch-busy before the target is checked stores an unknown target as the placeholder (SAN-198)', async () => {
+    const h = harness();
+    try {
+      stageStart(h, 1, []);
+      invalidReceipt(h);
+      mkdirSync(codexLockPaths(h.store.dbPath, '').switch, { recursive: true });
+      const typed = `typed-${'x'.repeat(4_096)}`;
+      const result = await switchCodex(h.deps(), { target: typed, trigger: 'manual' });
+      assert.equal(result.reason, 'switch-busy');
+      const rows = h.db.prepare('SELECT to_account, detail, steps_json FROM switch_log').all() as Array<{ to_account: string; detail: string; steps_json: string }>;
+      assert.deepEqual(rows.map((row) => [row.to_account, row.detail, JSON.parse(row.steps_json).targetLength]),
+        [['<unknown-target>', 'switch-busy', typed.length]]);
     } finally { close(h); }
   });
 
