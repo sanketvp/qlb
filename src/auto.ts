@@ -364,13 +364,14 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     }
   };
   let stopError: Error | undefined;
-  const observeStop = (): Error | undefined => {
+  // SIGTERM or a lost lease stops the loop, and no further step starts after either.
+  const stopRequested = (): boolean => {
     const error = dependencies.stopIf?.();
     if (error !== undefined) {
       stopError ??= error;
       onTerm();
     }
-    return stopError;
+    return stopping;
   };
   dependencies.stopWhen?.then((error) => {
     stopError ??= error;
@@ -408,7 +409,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     // Let an already-resolved stop promise run before the first loop iteration.
     await Promise.resolve();
     do {
-      if (observeStop() !== undefined) break;
+      if (stopRequested()) break;
       // Until the check below runs, a C-swap process counts as alive.
       let cswapAlive = true;
       try {
@@ -443,10 +444,10 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
             redactedLog(log, 'auto: stay(cswap-alive)');
           } else {
             await binding.reconcile();
-            if (observeStop() !== undefined) break;
+            if (stopRequested()) break;
             const accounts = await binding.poll(usageInjection);
             // This is the final point before a tick that can switch credentials.
-            if (observeStop() !== undefined) break;
+            if (stopRequested()) break;
             const tick = await binding.tick(accounts, usageInjection);
             recordTick();
             result.ticks += 1;
@@ -460,7 +461,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
         if (isInstanceOf(error, AutoAdmissionRefused)) throw error;
         redactedLog(log, `auto: tick error: ${redactError(error, [])}`);
       }
-      if (codexTickEnabled && observeStop() === undefined && !stopping) startCodexTick(cswapAlive);
+      if (codexTickEnabled && !stopRequested()) startCodexTick(cswapAlive);
       // A single pass has no next pass to keep on time.
       if (options.once) await codexInFlight;
       if (options.once || stopping) break;
