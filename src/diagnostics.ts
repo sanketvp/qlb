@@ -9,7 +9,7 @@ import {
   type HelperSigningState,
 } from './helper-signing';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { consumeMarkerPathFor, CSWAP_ANTHROPIC_STORE } from './cswap-consume';
 import { builtInAdapters } from './adapters';
 import { CONFIG_ENV_VARS, OPENROUTER_KEYCHAIN_SERVICE, codexAuthPathSetting, resolveCodexAuthPath, type QlbConfig } from './config';
@@ -1117,7 +1117,9 @@ async function doctorRows(config: QlbConfig, options: DoctorOptions): Promise<Do
       appDir: piReleaseAppDir(piHome),
       dbPath: config.dbPath,
     }));
-    checks.push(piStaleSessionsCheck({ dbPath: config.dbPath, list: options.piProcessList }));
+    checks.push(piStaleSessionsCheck({
+      dbPath: config.dbPath, list: options.piProcessList, procRoot: linuxHost === undefined ? undefined : join(linuxHost.root, 'proc'),
+    }));
     checks.push(piEvidenceGapCheck(config.dbPath));
     checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));
   }

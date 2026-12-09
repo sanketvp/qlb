@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import type { DoctorCheck } from '../diagnostics';
+import { listProcProcesses, parseProcIdentity, readProcScope, type ProcScope } from '../process-sighting';
 import { check } from './_check';
 
 export default check('pi:stale-sessions');
@@ -13,7 +15,8 @@ export interface PiProcess {
   startedAtMs: number;
 }
 
-const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.extensionHash', 'pi.anthropic.migratedAt'] as const;
+/** `pi.deployedBoot` is the deploy moment as a `/proc` start (`procNow`), which only a Linux deploy records. */
+const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.deployedBoot', 'pi.extensionHash', 'pi.anthropic.migratedAt'] as const;
 
 export type PiDeployRecord = Readonly<Record<(typeof PI_DEPLOY_RECORD_KEYS)[number], string | null>>;
 
@@ -111,39 +114,94 @@ function deploymentThreshold(record: PiDeployRecord): DeploymentThreshold {
   return values.length > 0 ? { state: 'recorded', atMs: Math.max(...values) } : { state: 'absent' };
 }
 
-export function piStaleSessionsCheck(options: { dbPath: string; list?: () => string }): DoctorCheck {
+/** With `procRoot` (Linux), Pi starts are read from `/proc` as boot ticks; otherwise from `ps` as wall time. */
+export function piStaleSessionsCheck(options: { dbPath: string; list?: () => string; procRoot?: string }): DoctorCheck {
   const scanned = readPiDeployRecordAt(options.dbPath);
-  const scan = scanPiStaleSessions(scanned, options.list);
+  const scan = options.procRoot === undefined ? scanPiStaleSessions(scanned, options.list) : scanPiStaleSessionsByBoot(scanned, options.procRoot);
   return confirmPiDeployRecord(scan, scanned, readPiDeployRecordAt(options.dbPath));
 }
 
-export function scanPiStaleSessions(record: PiDeployRecord, list: () => string = listProcesses): DoctorCheck {
-  const threshold = deploymentThreshold(record);
-  if (threshold.state === 'absent') {
-    return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: Pi deployment or Anthropic migration time is absent' };
-  }
-  if (threshold.state === 'pending') {
-    return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: the last qlb pi deploy did not record; run qlb pi deploy again' };
-  }
+function unknown(why: string): DoctorCheck {
+  return { name: 'pi:stale-sessions', level: 'WARN', message: `unknown: ${why}` };
+}
 
-  let parsed: ReturnType<typeof parseProcesses>;
+const PENDING = 'the last qlb pi deploy did not record; run qlb pi deploy again';
+const ABSENT = 'Pi deployment or Anthropic migration time is absent';
+
+/** The argv `/proc/<pid>/cmdline` holds, joined as `ps` joins it; null for a pid that has ended or shows none (a kernel thread). */
+function readCmdline(procRoot: string, pid: number): string | null {
+  let raw: string;
   try {
-    parsed = parseProcesses(list());
-  } catch {
-    return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: unable to list Pi processes' };
+    raw = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ESRCH') return null;
+    throw error;
   }
-  if (parsed.malformed) {
-    return { name: 'pi:stale-sessions', level: 'WARN', message: 'unknown: process list contained unparseable data' };
+  const argv = raw.replace(/\0+$/, '').split('\0').join(' ');
+  return argv === '' ? null : argv;
+}
+
+/**
+ * Linux: procps renders a start time from a boot time it derives from the wall clock, so a clock step moves it. This
+ * compares each Pi's `/proc/<pid>/stat` start with the boot ticks `qlb pi deploy` recorded on the same boot and time
+ * namespace. A record from another boot, or an Anthropic migration (wall time only), proves nothing either way.
+ */
+export function scanPiStaleSessionsByBoot(record: PiDeployRecord, procRoot: string): DoctorCheck {
+  const threshold = deploymentThreshold(record);
+  if (threshold.state === 'pending') return unknown(PENDING);
+  if (threshold.state === 'absent') return unknown(ABSENT);
+  const migratedAt = Number(record['pi.anthropic.migratedAt']);
+  if (Number.isFinite(migratedAt) && migratedAt > 0) {
+    return unknown('the Anthropic migration records wall time only, which this check does not compare on Linux');
+  }
+  const deployed = parseProcIdentity(record['pi.deployedBoot'] ?? '');
+  if (deployed === null) return unknown('the Pi deployment has no boot-relative record; run qlb pi deploy again');
+  const onDeployClock = (scope: ProcScope): boolean => scope.bootId === deployed.bootId && scope.timeNs === deployed.timeNs;
+  const scope = readProcScope(procRoot);
+  if (scope === null) return unknown('unable to list Pi processes');
+  if (!onDeployClock(scope)) {
+    return unknown('the Pi deployment was recorded on another boot or time namespace; run qlb pi deploy again');
   }
 
-  // ps and pi.deployedAt are both floored to the second, so an equal start may predate the deployment.
-  const stale = parsed.processes.filter((process) => process.startedAtMs <= threshold.atMs);
+  const stale: Array<{ pid: number; startedAt: string }> = [];
+  try {
+    for (const { pid, identity } of listProcProcesses(procRoot)) {
+      const started = parseProcIdentity(identity);
+      if (started === null || !onDeployClock(started)) return unknown('unable to list Pi processes');
+      const argv = readCmdline(procRoot, pid);
+      if (argv !== null && isPiCommand(argv) && started.ticks <= deployed.ticks) stale.push({ pid, startedAt: identity });
+    }
+  } catch {
+    return unknown('unable to list Pi processes');
+  }
+  return staleRow(stale);
+}
+
+function staleRow(stale: Array<{ pid: number; startedAt: string }>): DoctorCheck {
   if (stale.length === 0) {
     return { name: 'pi:stale-sessions', level: 'PASS', message: 'no stale Pi sessions found' };
   }
   return {
     name: 'pi:stale-sessions', level: 'WARN',
     message: `${stale.length} stale Pi session${stale.length === 1 ? '' : 's'} must be restarted`,
-    detail: stale.map(({ pid, startedAt }) => ({ pid, startedAt })),
+    detail: stale,
   };
+}
+
+export function scanPiStaleSessions(record: PiDeployRecord, list: () => string = listProcesses): DoctorCheck {
+  const threshold = deploymentThreshold(record);
+  if (threshold.state === 'absent') return unknown(ABSENT);
+  if (threshold.state === 'pending') return unknown(PENDING);
+
+  let parsed: ReturnType<typeof parseProcesses>;
+  try {
+    parsed = parseProcesses(list());
+  } catch {
+    return unknown('unable to list Pi processes');
+  }
+  if (parsed.malformed) return unknown('process list contained unparseable data');
+
+  // ps and pi.deployedAt are both floored to the second, so an equal start may predate the deployment.
+  return staleRow(parsed.processes.filter((process) => process.startedAtMs <= threshold.atMs).map(({ pid, startedAt }) => ({ pid, startedAt })));
 }
