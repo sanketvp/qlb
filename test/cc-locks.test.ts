@@ -537,8 +537,6 @@ describe('Claude Code proper-lockfile locks', () => {
     let armed = false;
     let claudeMtime: bigint | undefined;
     try {
-      // Claude Code's takeover lands just after the holder's next look at the
-      // lock, so only the touch itself decides which directory it refreshes.
       fs.statSync = (...args: any[]) => {
         const seen = originalStatSync(...args);
         if (armed && String(args[0]) === lock) {
@@ -574,8 +572,6 @@ describe('Claude Code proper-lockfile locks', () => {
       await withProperLockfile(lock, { touchIntervalMs: 60_000 }, async () => {
         const pinned = originalStatSync(lock, { bigint: true });
         claudeMtime = claudeCodeTakesOver(lock);
-        // Model a filesystem that hands the replacement the removed directory's
-        // dev/ino pair; this must not rely on a filesystem allocator's behaviour.
         fs.statSync = (...args: any[]) => {
           const seen = originalStatSync(...args);
           if (String(args[0]) !== lock) return seen;
@@ -749,8 +745,6 @@ describe('Claude Code proper-lockfile locks', () => {
           const pinned = originalStatSync(lock, { bigint: true });
           await rm(lock, { recursive: true });
           await mkdir(lock);
-          // Model Linux immediately reusing the deleted directory's dev/ino pair;
-          // this must not rely on a filesystem allocator's behaviour.
           fs.statSync = (...args: any[]) => {
             const seen = originalStatSync(...args);
             if (String(args[0]) !== lock) return seen;

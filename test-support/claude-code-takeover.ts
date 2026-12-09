@@ -2,7 +2,7 @@ import { mkdirSync, rmdirSync, statSync, utimesSync } from 'node:fs';
 
 /**
  * Claude Code's proper-lockfile reclaims a lock it judged stale: it removes
- * the directory, creates its own and stamps it. Returns the mtime it left (ns).
+ * the directory, creates its own and stamps it.
  */
 export function claudeCodeTakesOver(lockDir: string): bigint {
   rmdirSync(lockDir);

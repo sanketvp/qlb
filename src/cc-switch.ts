@@ -28,7 +28,7 @@ import {
   writeLiveClaudeCredentials,
   type ClaudeCredentialsOptions,
 } from './cc-credentials';
-import { ClaudeCodeLockTimeout, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, ProperLockfileCompromised, assertClaudeConfigLockHeld, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock, type HeldClaudeConfigLock, type HeldClaudeCredentialLocks } from './cc-locks';
+import { ClaudeCodeLockTimeout, ClaudeLockLost, ClaudeSwitchLockLost, ClaudeSwitchWriteFence, ProperLockfileCompromised, assertClaudeConfigLockHeld, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock, type HeldClaudeConfigLock, type HeldClaudeCredentialLocks } from './cc-locks';
 import { claudePaths } from './cc-paths';
 import { consumeClaudeSlot, defaultStashTimestamp, type ConsumeGateDeps } from './cc-consume';
 import {
@@ -339,6 +339,7 @@ export function classifySwitchError(error: unknown): string {
   if (isSecurityTimeout(error)) return 'keychain-timeout';
   if (error instanceof ClaudeCodeLockTimeout || error instanceof ProperLockfileCompromised) return 'lock-timeout';
   if (error instanceof ClaudeSwitchLockLost) return 'lock-lost';
+  if (error instanceof ClaudeLockLost) return 'claude-lock-lost';
   if (error instanceof ClaudeConfigFileError) return 'config-write-failed';
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (message.includes('sqlite') || message.includes('database')) return 'sqlite-error';
