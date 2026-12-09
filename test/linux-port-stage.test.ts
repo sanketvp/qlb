@@ -49,6 +49,11 @@ const GATED: ReadonlyArray<{ form: string[]; name: string; opensAt: 'm1' | 'm2' 
   { form: ['switch', 'openai-codex'], name: 'switch openai-codex', opensAt: 'm2' },
   { form: ['retire', 'native', 'execute', '--harness', 'codex-cli'], name: 'retire native execute', opensAt: 'm2' },
   { form: ['retire', '--native', 'execute', '--harness', 'codex-cli'], name: 'retire execute', opensAt: 'm2' },
+  { form: ['retire', 'native', 'execute', '--harness', '--json', 'codex-cli'], name: 'retire native execute', opensAt: 'm2' },
+  ...['openai-codex', 'xai', 'kimi-coding', 'openrouter'].map((provider) => (
+    { form: ['native-resync', '--provider', provider, '--account', 'acct'], name: 'native-resync', opensAt: 'm2' as const })),
+  { form: ['native-resync', '--provider', '--json', 'openai-codex', '--account', 'acct'], name: 'native-resync', opensAt: 'm2' },
+  { form: ['native-resync', '--db', 'x', '--provider', 'openai-codex', '--account', 'anthropic'], name: 'native-resync', opensAt: 'm2' },
 ];
 
 /** Read-only forms of gated commands and neighbours of them; no stage refuses them. */
@@ -56,6 +61,9 @@ const OPEN: string[][] = [
   ['codex', 'verify-l13', '--status'], ['codex', 'verify-l13', '--status', '--json'], ['pi', 'pool-inventory'],
   ['pi', 'pool-inventory', '--json'], ['pi', 'pool-inventory', '--against', 'slots', '--json'], ['codex', 'stage', 'report'],
   ['retire', 'native', 'status', '--harness', 'codex-cli'], ['retire', 'native', 'execute', '--harness', 'claude-code'],
+  ['retire', 'native', 'execute', '--harness', 'claude-code', '--db', 'codex-cli'], ['retire', '--native', 'execute', '--json', '--harness', 'claude-code'],
+  ['native-resync', '--provider', 'anthropic', '--account', 'openai-codex'], ['native-resync', '--json', '--provider', 'anthropic', '--account', 'acct'],
+  ['native-resync', '--db', 'openai-codex', '--provider', 'anthropic', '--account', 'acct'],
   ['codex', 'pi-status'], ['codex', 'pi-account', 'show'], ['codex', 'gate'], ['codex', 'probe-claims', '--json'], ['gate', 'openai-codex'],
   [], ['export', '--cache-only', '--json'], ['why'], ['doctor'], ['status', '--switches'], ['pi', 'deploy'],
   ['lifecycle', 'status'], ['autox'], ['switch', 'anthropic'], ['codex', 'adds'], ['codex', 'latch'],
