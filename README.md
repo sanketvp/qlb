@@ -31,7 +31,7 @@ QLB ships with five built-in provider adapters (Claude/Anthropic, Codex, Grok/xA
   - **macOS:** Keychain via the `security` CLI (OS-native, strongest of the three)
   - **Windows:** DPAPI via PowerShell (tied to the Windows user login)
   - **Linux:** an AES-256-GCM file at `~/.qlb/credentials-linux.json` whose key lives in `~/.qlb/.credkey` (mode 0600), used only on a host `qlb lifecycle init-greenfield` pinned. It is encrypted at rest but **not** OS-keychain-protected — see [Credential Safety](docs/CREDENTIAL-SAFETY.md).
-- **One machine per account.** QLB keeps its state on each machine and does not coordinate across machines. A Claude or Codex refresh can rotate the refresh token, so two machines refreshing the same login spend each other's tokens. Let QLB manage an account on at most one machine; other machines use different accounts, or leave that account outside QLB. See [One machine per account](docs/CREDENTIAL-SAFETY.md#one-machine-per-account).
+- **One machine per login.** QLB keeps its state on each machine and does not coordinate across machines. A Claude or Codex refresh can rotate the refresh token, so two machines refreshing the same login spend each other's tokens. Two machines may manage the same accounts only when each makes its own logins; never copy a login, a store or a key between machines. See [One machine per login](docs/CREDENTIAL-SAFETY.md#one-machine-per-login).
 
 ## Quickstart
 

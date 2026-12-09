@@ -26,7 +26,7 @@ The Linux file store runs on servers and distros without GNOME Keyring. Do not t
 | `credential-key-foreign` | `.credkey` is missing, cannot be read, or is not the key the pin names: a restored or copied credential file and key. |
 | `credential-backend-unverified` | Code reached the file store without the check. Only a QLB bug can cause this. |
 
-Do not copy a store, a credential file or a key between hosts: each host makes its own logins. The pin does not detect a full clone of a virtual machine, which copies the machine id with the files; the Linux port runbook's clone procedure covers that case.
+Do not copy a store, a credential file or a key between hosts: each host makes its own logins. The pin does not detect a full clone of a virtual machine, which copies the machine id with the files; the clone procedure in [LINUX-PORT-RUNBOOK.md](LINUX-PORT-RUNBOOK.md) covers that case.
 
 ## The default is read-only
 
@@ -118,11 +118,19 @@ When a check rejects a result that the provider already issued, QLB stashes that
 
 One window remains: after the provider spent the token and before QLB stored or stashed the successor, roughly one HTTP round-trip. A hard kill, a power loss, or a response that never arrives in that window loses the grant, and so does a failure of both the write and the stash. The next refresh then reports a dead grant, and the account needs a new login. [ARCHITECTURE.md](ARCHITECTURE.md#credential-ownership-and-the-fenced-refresh) lists the crash points.
 
-## One machine per account
+## One machine per login
 
-Every lock, fence and journal above coordinates processes on one machine. QLB keeps its database, slots and stored credentials per machine and has no cross-machine coordination. A Claude or Codex refresh can rotate the refresh token, so when two machines hold and refresh the same login, one spends a token the other still holds, and that machine's copy dies. Neither machine sees the other's switches either.
+Every lock, fence and journal above coordinates processes on one machine. QLB keeps its database, slots and stored credentials per machine, and machines coordinate nothing: each reads usage and switches on its own. A Claude or Codex refresh can rotate the refresh token, so when two machines hold and refresh the same login, one spends a token the other still holds, and that machine's copy dies. Neither machine sees the other's switches either.
 
-Let QLB manage an account on at most one machine. Other machines use different accounts, or leave that account outside QLB. QLB does not detect a second machine; this rule is the only guard.
+So a login belongs to exactly one machine. Two machines may manage the same accounts only when each makes its own logins: a fresh `/login` in Claude Code or `codex login` on that machine, then `qlb claude add` or `qlb codex add` there. Each login is a separate grant with its own refresh token, so neither machine can spend the other's.
+
+No QLB command moves a credential between machines, and none will be added. Never copy any of these from one machine to another:
+
+- `~/.qlb`: the store, `credentials-linux.json`, `.credkey`, stashes and `backups/`;
+- the live logins: `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.pi/agent/auth.json`;
+- a Keychain item or Keychain export.
+
+QLB cannot tell a copied login from a fresh one, so this rule is the main guard. On Linux, the credential pin also refuses a store or a credential file and key copied from another host (see "The Linux credential pin"), but not a full clone of the virtual machine. [LINUX-PORT-RUNBOOK.md](LINUX-PORT-RUNBOOK.md) has the onboarding (S5) and clone procedures.
 
 ## Proxies fail closed, too
 
