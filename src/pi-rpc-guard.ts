@@ -8,8 +8,8 @@
  * an RPC entry under the located Pi package must all agree.
  *
  * An argv that was not overwritten is accepted only when its script is that
- * package's `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js` and the command
- * carries no code-injecting Node option.
+ * package's `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js`, no Node option
+ * other than `--` comes before it, and no code-injecting option follows it.
  *
  * macOS reads the parent with `ps` and `lsof`. Linux reads `/proc/<pid>` from
  * port stage `m2` and reads no parent before it. There libuv's `prctl` makes
@@ -190,23 +190,12 @@ function scriptFromNodeCommand(command: string): string | null {
   if (executable !== basename(executable) && !executable.startsWith('/')) return null;
   if (executable.startsWith('/') && !isNodeExecutable(executable)) return null;
 
-  let script: string | undefined;
-  let scriptIndex = -1;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index] ?? '';
-    if (isCodeInjectingNodeOption(arg)) return null;
-    if (arg.startsWith('-')) {
-      if (takesSeparateValue(arg)) return null;
-      continue;
-    }
-    script = arg;
-    scriptIndex = index;
-    break;
-  }
-  if (!script || !script.startsWith('/') || scriptIndex < 0) return null;
-  for (const arg of args.slice(scriptIndex + 1)) {
-    if (isCodeInjectingNodeOption(arg)) return null;
-  }
+  // Pi's RPC entry starts under `#!/usr/bin/env node`, so no Node option may precede the script. A value-taking option
+  // such as `--diagnostic-dir <entry> <decoy>` would make the entry look like the script while Node runs the decoy.
+  const scriptIndex = args[0] === '--' ? 1 : 0;
+  const script = args[scriptIndex];
+  if (!script?.startsWith('/')) return null;
+  if (args.slice(scriptIndex + 1).some(isCodeInjectingNodeOption)) return null;
   return script;
 }
 
