@@ -109,6 +109,11 @@ const AUDITED_GATE_REFUSAL_CODES = [
   'smoke-token-expired',
   'smoke-token-expiry-unknown',
   'not-implemented',
+  'credential-backend-unpinned',
+  'credential-backend-changed',
+  'credential-host-changed',
+  'credential-key-foreign',
+  'credential-backend-unverified',
 ] as const;
 
 const UNLISTED_STDERR = [

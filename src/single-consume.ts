@@ -2,6 +2,7 @@
 // The lock, Keychain, HTTP transport, clock and durable side effects are injectable.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -137,6 +138,7 @@ function readStoredCredential(provider: SingleConsumeProvider, keychain: Pick<Si
     const bytes = keychain.getSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT);
     return { credential: parseCredential(bytes), bytes };
   } catch (error) {
+    rethrowPinRefusal(error);
     if (error instanceof SingleConsumeFailure) throw error;
     throw new SingleConsumeFailure('credential-unavailable');
   }
@@ -291,7 +293,8 @@ function writePrimary(
       throw new SingleConsumeFailure('cas-conflict');
     }
     let bytes: string;
-    try { bytes = keychain.getSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT); } catch {
+    try { bytes = keychain.getSync(credentialService(provider), QLB_KEYCHAIN_ACCOUNT); } catch (error) {
+      rethrowPinRefusal(error);
       throw new SingleConsumeFailure('cas-conflict');
     }
     if (bytes !== baseline.bytes) throw new SingleConsumeFailure('cas-conflict');

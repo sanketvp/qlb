@@ -20,6 +20,7 @@ import { ClaudeSwitchLockLost, assertSwitchLockStillHeld, withClaudeSwitchLock }
 import { recordRelogin } from './relogin';
 import { ROW_FLOOR_TS_SQL } from './row-floor';
 import { isCredentialNotFound } from './credential-backends';
+import { rethrowPinRefusal } from './credential-pin';
 import { errno } from './fsutil';
 import { KeychainReadBackoff, platformKeychain, qlbKeychainService, QLB_KEYCHAIN_ACCOUNT } from './keychain';
 import {
@@ -1411,7 +1412,9 @@ export class ClaudeSlots {
           await this.backend.set(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT, record);
           try { await updateStash(this.indexRoot(), completedIndex, this.indexOptions()); } catch {}
           return { location: 'keychain' };
-        } catch {}
+        } catch {
+          // The body is an issued successor's only copy, so a failed write, a pin refusal included, falls back to the file.
+        }
       }
     }
     try { await updateStash(this.indexRoot(), { ...index, location: 'file' }, this.indexOptions()); } catch {}
@@ -1444,6 +1447,7 @@ export class ClaudeSlots {
         try {
           keychainText = await this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT);
         } catch (error) {
+          rethrowPinRefusal(error);
           if (!missingItem(error)) throw new Error('unable to check unclaimed credential');
         }
         if (keychainText != null && keychainText !== text) {
@@ -1461,7 +1465,8 @@ export class ClaudeSlots {
         else await recordStash(this.indexRoot(), updated, this.indexOptions());
         await this.files.rm(join(this.options.stashDir, name), { force: true });
         swept += 1;
-      } catch {
+      } catch (error) {
+        rethrowPinRefusal(error);
         retained += 1;
       }
     }
@@ -1784,6 +1789,8 @@ export class ClaudeSlots {
     try {
       await this.backend.get(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT);
     } catch (error) {
+      // stashUnclaimed reads this, a pin refusal included, as a Keychain it cannot use and keeps the issued
+      // successor, its only copy, in the file.
       if (missingItem(error)) return;
       throw new Error('unable to check unclaimed credential');
     }
@@ -1844,6 +1851,7 @@ export class ClaudeSlots {
     const store = (read: () => Promise<string>, absent: (error: unknown) => boolean) => async (): Promise<StashCopy | null> => {
       let text: string;
       try { text = await read(); } catch (error) {
+        rethrowPinRefusal(error);
         return absent(error) ? null : { kind: 'unreadable' };
       }
       const record = parseUnclaimedOrNull(text);
@@ -1857,6 +1865,7 @@ export class ClaudeSlots {
 
   private async deleteUnclaimed(timestamp: string): Promise<void> {
     try { await this.backend.delete(this.unclaimedService(timestamp), QLB_KEYCHAIN_ACCOUNT); } catch (error) {
+      rethrowPinRefusal(error);
       if (!missingItem(error)) throw new Error('unable to remove unclaimed credential');
     }
     await this.files.rm(this.filePath(timestamp), { force: true });

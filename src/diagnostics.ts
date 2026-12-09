@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
+import { pinRefusalOf, rethrowPinRefusal } from './credential-pin';
 import {
   CodesignIncompleteError,
   inspectHelperSigning as inspectHelperSigningAt,
@@ -154,6 +155,8 @@ export interface DoctorReport {
   healthLogId?: number;
   /** Health history append failure, redacted and separate from registered check rows. */
   healthLogError?: string;
+  /** The credential pin refusal that stopped the rows (Linux only); the CLI exits 3 on it. */
+  pinRefusal?: string;
 }
 
 /** WARN rows that block S64; every other WARN and every INFO is advisory. */
@@ -414,6 +417,7 @@ export function inspectProviders(
         ]).trim().length > 0;
       }
     } catch (err) {
+      rethrowPinRefusal(err);
       openrouterKeychainError = err;
       openrouterTimedOut = isSecurityTimeout(err);
     }
@@ -661,6 +665,7 @@ function readEachItemOnce(keychain: Pick<KeychainBackend, 'getSync'>): Pick<Keyc
         try {
           read = { value: keychain.getSync(service, account) };
         } catch (error) {
+          rethrowPinRefusal(error);
           read = { error };
         }
         reads.set(key, read);
@@ -671,56 +676,76 @@ function readEachItemOnce(keychain: Pick<KeychainBackend, 'getSync'>): Pick<Keyc
   };
 }
 
-export async function doctorQlb(
-  config: QlbConfig,
-  options: {
-    live?: boolean;
-    command?: CommandRunner;
-    /** Tests inject MockKeychain. Production defaults to platformKeychain. */
-    keychain?: KeychainBackend;
-    /** Tests inject a fake. Production reads native files / OpenRouter Keychain. */
-    readNativeCredential?: (
-      provider: string,
-      accountId: string,
-    ) => Promise<ResyncCredential | null>;
-    /** Tests inject this bounded host command runner. */
-    hostCommand?: HostCommandRunner;
-    /** Tests inject host process properties without mutating the real process. */
-    hostPlatform?: NodeJS.Platform;
-    hostShell?: string;
-    hostShellExists?: (path: string) => boolean;
-    /** Tests inject a fixture launchctl; under QLB_TEST_MODE without it, launchctl is not probed. */
-    hostLaunchctl?: string;
-    /** Tests may inject recorded Keychain matrix/authorization state without a real store. */
-    configReader?: (key: string) => string | null;
-    /** Tests inject signing metadata rather than requiring a locally built helper. */
-    helperSigning?: () => HelperSigningState | null;
-    /** Tests inject the pinned-identity verifier rather than invoking codesign. */
-    helperIdentityVerifier?: (path: string, pin: string) => HelperIdentityVerification;
-    /** Tests control matrix receipt age without changing the system clock. */
-    now?: () => number;
-    /** Test-only fixture for `ps -axo pid=,lstart=,command=`. */
-    piProcessList?: () => string;
-    /** Injectable seam for the non-credential Claude Code version probe. */
-    claudeVersionRunner?: ClaudeVersionRunner;
-    /** Tests inject a stable read; production reads lifecycle once per report. */
-    readLifecyclePhase?: (dbPath: string) => LifecyclePhaseResult;
-    /** Test seam for the non-secret Claude unclaimed-stash index root. */
-    claudeUnclaimedStashDir?: string;
-    /** H2 process-table seam; production uses the shared S24 resolver. */
-    cswapProcesses?: () => CswapProcess[];
-    /** H2 LaunchAgent seam; production runs `launchctl print` only outside test mode. */
-    cswapAgentStatus?: () => CswapAgentStatus;
-    /** The CLI enables the append-only v5 health history; library callers default read-only. */
-    appendHealthLog?: boolean;
-    /** Tests inject Hermes paths and runner; production resolves them per call from the environment. */
-    hermes?: HermesIntegrationOptions;
-    /** Tests inject the Pi agent dir, extension dir and location; production resolves them per call. */
-    pi?: Pick<PiIntegrationOptions, 'agentDir' | 'extensionDir' | 'pi'>;
-    /** Tests inject the Linux host; under QLB_TEST_MODE without it, the Linux rows are not emitted. */
-    linuxHost?: LinuxDoctorHost;
-  } = {},
-): Promise<DoctorReport> {
+interface DoctorOptions {
+  live?: boolean;
+  command?: CommandRunner;
+  /** Tests inject MockKeychain. Production defaults to platformKeychain. */
+  keychain?: KeychainBackend;
+  /** Tests inject a fake. Production reads native files / OpenRouter Keychain. */
+  readNativeCredential?: (
+    provider: string,
+    accountId: string,
+  ) => Promise<ResyncCredential | null>;
+  /** Tests inject this bounded host command runner. */
+  hostCommand?: HostCommandRunner;
+  /** Tests inject host process properties without mutating the real process. */
+  hostPlatform?: NodeJS.Platform;
+  hostShell?: string;
+  hostShellExists?: (path: string) => boolean;
+  /** Tests inject a fixture launchctl; under QLB_TEST_MODE without it, launchctl is not probed. */
+  hostLaunchctl?: string;
+  /** Tests may inject recorded Keychain matrix/authorization state without a real store. */
+  configReader?: (key: string) => string | null;
+  /** Tests inject signing metadata rather than requiring a locally built helper. */
+  helperSigning?: () => HelperSigningState | null;
+  /** Tests inject the pinned-identity verifier rather than invoking codesign. */
+  helperIdentityVerifier?: (path: string, pin: string) => HelperIdentityVerification;
+  /** Tests control matrix receipt age without changing the system clock. */
+  now?: () => number;
+  /** Test-only fixture for `ps -axo pid=,lstart=,command=`. */
+  piProcessList?: () => string;
+  /** Injectable seam for the non-credential Claude Code version probe. */
+  claudeVersionRunner?: ClaudeVersionRunner;
+  /** Tests inject a stable read; production reads lifecycle once per report. */
+  readLifecyclePhase?: (dbPath: string) => LifecyclePhaseResult;
+  /** Test seam for the non-secret Claude unclaimed-stash index root. */
+  claudeUnclaimedStashDir?: string;
+  /** H2 process-table seam; production uses the shared S24 resolver. */
+  cswapProcesses?: () => CswapProcess[];
+  /** H2 LaunchAgent seam; production runs `launchctl print` only outside test mode. */
+  cswapAgentStatus?: () => CswapAgentStatus;
+  /** The CLI enables the append-only v5 health history; library callers default read-only. */
+  appendHealthLog?: boolean;
+  /** Tests inject Hermes paths and runner; production resolves them per call from the environment. */
+  hermes?: HermesIntegrationOptions;
+  /** Tests inject the Pi agent dir, extension dir and location; production resolves them per call. */
+  pi?: Pick<PiIntegrationOptions, 'agentDir' | 'extensionDir' | 'pi'>;
+  /** Tests inject the Linux host; under QLB_TEST_MODE without it, the Linux rows are not emitted. */
+  linuxHost?: LinuxDoctorHost;
+}
+
+/**
+ * `qlb doctor`'s report. On Linux a credential pin refusal stops the remaining rows, so the report then holds the
+ * `linux:credential-pin` row, which names the fix, and `pinRefusal`, on which the CLI exits 3. Elsewhere it propagates.
+ */
+export async function doctorQlb(config: QlbConfig, options: DoctorOptions = {}): Promise<DoctorReport> {
+  try {
+    return await doctorRows(config, options);
+  } catch (error) {
+    const refusal = pinRefusalOf(error);
+    const linuxHost = linuxDoctorHost(options.hostPlatform ?? process.platform, options.linuxHost);
+    if (refusal === null || linuxHost === undefined) throw error;
+    const lifecycle = (options.readLifecyclePhase ?? lifecyclePhase)(config.dbPath);
+    const rows: DoctorCheck[] = [
+      guardCheck('linux:credential-pin', () => linuxCredentialPinCheck(config.dbPath, lifecycle, linuxHost)),
+      { name: 'doctor:credential-rows', level: 'FAIL', message: `${refusal.message}; the remaining rows were not evaluated` },
+    ];
+    const checks = rows.map((check) => ({ ...check, message: redactSecrets(check.message, []) }));
+    return { command: 'doctor', overall: 'FAIL', checks, providers: [], s64: { overall: 'FAIL', autoAgent: 'FAIL' }, pinRefusal: refusal.code };
+  }
+}
+
+async function doctorRows(config: QlbConfig, options: DoctorOptions): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
   const keychain = options.keychain ?? platformKeychain;
   let migrations: Array<{ store: string; state: string; detail_json?: string }> = [];

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { rethrowPinRefusal } from '../credential-pin';
 import { dirname, join } from 'node:path';
 
 import { accessTokenFingerprint, isOAuthTokenExpired, parseCredentialBlob, type HttpRequestDescription } from '../anthropic-oauth';
@@ -302,7 +303,7 @@ export function createAnthropicGate(deps: AnthropicGateDeps = {}, initialContext
 
         let live: string;
         try { live = await readLiveClaudeCredentials(configured.live); }
-        catch { throw new GateFailure('keychain-unavailable'); }
+        catch (error) { rethrowPinRefusal(error); throw new GateFailure('keychain-unavailable'); }
         const parts = credentialParts(live);
         if (!parts) throw new GateFailure('no-credentials');
 

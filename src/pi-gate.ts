@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { ParentCheckTimeout, tokenCallAllowed } from './token-guard';
+import { pinRefusalOf } from './credential-pin';
 import { resolveCswapCheck } from './cc-resync';
 import type { CswapProcess } from './cswap-processes';
 import { errno } from './fsutil';
@@ -458,6 +459,11 @@ export async function runPiGate(providerName: string, deps: PiGateDeps): Promise
     }
     return 0;
   } catch (error) {
+    const refusal = pinRefusalOf(error);
+    if (refusal !== null) {
+      deps.stderr?.(refusal.code);
+      return 3;
+    }
     const code = failureCode(error);
     deps.stderr?.(code);
     return error instanceof GateAdmissionRefused || error instanceof GateRefused || code === 'missing-provider-gate' || isLifecycleRefusal(code) ? 3 : 1;
