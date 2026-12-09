@@ -21,6 +21,13 @@ const VALUE = JSON.stringify({ claudeAiOauth: { refreshToken: 'pin-refresh-marke
 const OTHER_MACHINE_ID = 'fedcba9876543210fedcba9876543210';
 const PIN_KEY = 'credentials.backend';
 
+/** One command line per legacy command whose parser takes `--db` and opens that store in place of the configured one. */
+const DB_OVERRIDE_COMMAND_LINES: readonly string[][] = [
+  ['migrate', 'status'], ['policy', 'list'], ['codex', 'gate'], ['proxy'], ['consume', 'status'], ['retire', '--native', 'plan'],
+  ['retire', 'native', 'plan'], ['native-resync', '--provider', 'anthropic', '--account', 'a'], ['override', 'list'], ['accounts', 'list'],
+  ['audit'],
+];
+
 interface Site { home: string; qlbDir: string; dbPath: string; host: FakeHost }
 
 function site(): Site {
@@ -205,6 +212,56 @@ describe('the Linux credential pin check', () => {
     await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', s.dbPath, '--db', copied]), 'credential-backend-unpinned');
     await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', copied, '--db', s.dbPath]), 'credential-backend-unpinned');
     assert.equal(linuxBackend(s, ['native-resync', '--db', s.dbPath]).getSync(SERVICE, ACCOUNT), VALUE);
+  });
+
+  it('checks only the --db store for a command that opens it in place of the configured one', () => {
+    const s = site();
+    const elsewhere = join(s.home, 'elsewhere.db');
+    const outcome = initGreenfield({ attested: true, dbPath: elsewhere, home: s.home, env: { QLB_TEST_MODE: '1', QLB_HOME: s.home } },
+      { ...s.host.deps(), site: { platform: 'linux', stage: 'm1' } });
+    assert.equal(outcome.kind, 'initialised', JSON.stringify(outcome));
+    assert.equal(existsSync(s.dbPath), false, 'the configured store is absent');
+    for (const words of DB_OVERRIDE_COMMAND_LINES) {
+      const backend = linuxBackend(s, [...words, '--db', elsewhere]);
+      backend.setSync(SERVICE, ACCOUNT, VALUE);
+      assert.equal(backend.getSync(SERVICE, ACCOUNT), VALUE, words.join(' '));
+      backend.deleteSync(SERVICE, ACCOUNT);
+    }
+    const moved = linuxBackend(s, ['--db-path', join(s.home, 'unpinned-default.db'), 'native-resync', '--db', elsewhere]);
+    moved.setSync(SERVICE, ACCOUNT, VALUE);
+    assert.equal(moved.getSync(SERVICE, ACCOUNT), VALUE, '--db replaces a --db-path store too');
+    assert.equal(existsSync(s.dbPath), false, 'the check creates no store');
+  });
+
+  it('refuses an unpinned --db store though the configured store is pinned', async () => {
+    const s = pinnedSite();
+    linuxBackend(s).setSync(SERVICE, ACCOUNT, VALUE);
+    const copied = join(s.home, 'copied.db');
+    openStore(copied).close();
+    for (const words of DB_OVERRIDE_COMMAND_LINES) {
+      await assertEveryCallRefuses(s, linuxBackend(s, [...words, '--db', copied]), 'credential-backend-unpinned');
+    }
+  });
+
+  it('checks the configured store when the command line names no --db store', async () => {
+    const pinned = pinnedSite();
+    assert.throws(() => linuxBackend(pinned, ['native-resync', '--provider', 'anthropic']).getSync(SERVICE, ACCOUNT), (error) => isCredentialNotFound(error));
+    linuxBackend(pinned, ['native-resync', '--db']).setSync(SERVICE, ACCOUNT, VALUE);
+    assert.equal(linuxBackend(pinned, ['native-resync']).getSync(SERVICE, ACCOUNT), VALUE);
+    const unpinned = site();
+    await assertEveryCallRefuses(unpinned, linuxBackend(unpinned, ['native-resync', '--provider', 'anthropic']), 'credential-backend-unpinned');
+    await assertEveryCallRefuses(unpinned, linuxBackend(unpinned, ['native-resync', '--db']), 'credential-backend-unpinned');
+  });
+
+  it('checks the configured store and every --db for a command line that does not replace the configured store', async () => {
+    const s = site();
+    const elsewhere = join(s.home, 'elsewhere.db');
+    const outcome = initGreenfield({ attested: true, dbPath: elsewhere, home: s.home, env: { QLB_TEST_MODE: '1', QLB_HOME: s.home } },
+      { ...s.host.deps(), site: { platform: 'linux', stage: 'm1' } });
+    assert.equal(outcome.kind, 'initialised', JSON.stringify(outcome));
+    for (const words of [['status'], ['--json', 'native-resync'], ['gate', '--codex'], ['retire', 'cswap'], ['--db', elsewhere, 'native-resync'], ['switch', 'anthropic']]) {
+      await assertEveryCallRefuses(s, linuxBackend(s, [...words, '--db', elsewhere]), 'credential-backend-unpinned');
+    }
   });
 
   it('removes key leftovers of dead processes on a pinned save', () => {
