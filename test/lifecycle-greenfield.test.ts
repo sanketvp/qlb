@@ -125,6 +125,9 @@ const FENCED_FORMS: Array<{ argv: string[]; env?: NodeJS.ProcessEnv; mac: 'runs'
   { argv: ['lifecycle', 'drill-done', '--json'], mac: 'runs' },
   { argv: ['keychain', 'authorize', 'cswap'], mac: 'runs' },
   { argv: ['keychain', 'check-launchd', '--live', '--json'], mac: 'runs' },
+  { argv: ['pi', 'pool-inventory'], mac: 'runs' },
+  { argv: ['pi', 'pool-inventory', '--json'], mac: 'runs' },
+  { argv: ['pi', 'pool-inventory', '--against', 'cswap', '--json'], mac: 'runs' },
 ];
 
 function everyOperation(): LifecycleOperation[] {
@@ -140,6 +143,71 @@ const FENCED_FAMILIES = [
 
 function inFencedFamily(operation: string): boolean {
   return FENCED_FAMILIES.some((family) => operation === family || operation.startsWith(`${family}:`));
+}
+
+// TypeScript 7 exposes only its token scanner (see test/consume-closure.test.ts).
+const tsAst = require('typescript/unstable/ast') as {
+  createScanner: (skipTrivia: boolean, languageVariant: number, text: string) => {
+    scan(): number;
+    getTokenValue(): string;
+    getTokenStart(): number;
+    getTokenEnd(): number;
+    reScanTemplateToken(isTaggedTemplate: boolean): number;
+    reScanSlashToken(): number;
+  };
+  SyntaxKind: Record<string, number>;
+};
+const KIND = tsAst.SyntaxKind;
+const EXPRESSION_END = new Set([
+  'Identifier', 'NumericLiteral', 'StringLiteral', 'NoSubstitutionTemplateLiteral', 'TemplateTail', 'RegularExpressionLiteral',
+  'CloseParenToken', 'CloseBracketToken', 'CloseBraceToken', 'ThisKeyword', 'SuperKeyword', 'TrueKeyword', 'FalseKeyword', 'NullKeyword',
+].map((name) => KIND[name]!));
+
+interface SourceLiteral { line: number; text: string; substitutions: string[] }
+
+/** Every string and template literal in `source`; a template keeps each `${…}` as its source text. Comments are skipped. */
+function sourceLiterals(source: string): SourceLiteral[] {
+  const scanner = tsAst.createScanner(true, 0, source);
+  const literals: SourceLiteral[] = [];
+  const open: Array<{ literal: SourceLiteral; from: number } | 'brace'> = [];
+  const lineAt = (at: number) => source.slice(0, at).split('\n').length;
+  let previous = KIND.Unknown;
+  for (let token = scanner.scan(); token !== KIND.EndOfFile; previous = token, token = scanner.scan()) {
+    if ((token === KIND.SlashToken || token === KIND.SlashEqualsToken) && !EXPRESSION_END.has(previous)) token = scanner.reScanSlashToken();
+    const top = open.at(-1);
+    if (token === KIND.CloseBraceToken && top !== undefined && top !== 'brace') {
+      open.pop();
+      const substitution = source.slice(top.from, scanner.getTokenStart()).trim();
+      top.literal.substitutions.push(substitution);
+      token = scanner.reScanTemplateToken(false);
+      top.literal.text += `\${${substitution}}${scanner.getTokenValue()}`;
+      if (token === KIND.TemplateMiddle) open.push({ literal: top.literal, from: scanner.getTokenEnd() });
+    } else if (token === KIND.StringLiteral || token === KIND.NoSubstitutionTemplateLiteral || token === KIND.TemplateHead) {
+      const literal = { line: lineAt(scanner.getTokenStart()), text: scanner.getTokenValue(), substitutions: [] };
+      literals.push(literal);
+      if (token === KIND.TemplateHead) open.push({ literal, from: scanner.getTokenEnd() });
+    } else if (token === KIND.OpenBraceToken) open.push('brace');
+    else if (token === KIND.CloseBraceToken) open.pop();
+  }
+  return literals;
+}
+
+const LIFECYCLE_UPDATE = /\bupdate\s+(?:or\s+\w+\s+)?(?:\w+\s*\.\s*)?["`[]?lifecycle["`\]]?(?![\w.])/i;
+
+/** The guard holds only as a `${NOT_GREENFIELD}` substitution that the WHERE clause ANDs in, with no top-level OR. */
+function guardedUpdate(literal: SourceLiteral): boolean {
+  if (!literal.substitutions.includes('NOT_GREENFIELD')) return false;
+  let flat = literal.text.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, '');
+  while (/\([^()]*\)/.test(flat)) flat = flat.replace(/\([^()]*\)/g, '');
+  const where = /\bwhere\b/i.exec(flat);
+  if (!where) return false;
+  const clause = flat.slice(where.index + where[0].length);
+  return /\band\s+\$\{\s*NOT_GREENFIELD\s*\}/i.test(clause) && !/\bor\b/i.test(clause);
+}
+
+/** Lines of the SQL literals in `source` that update the lifecycle table without the greenfield guard. */
+function unguardedLifecycleUpdates(source: string): number[] {
+  return sourceLiterals(source).filter((literal) => LIFECYCLE_UPDATE.test(literal.text) && !guardedUpdate(literal)).map((literal) => literal.line);
 }
 
 describe('greenfield lifecycle marker (G2a)', () => {
@@ -205,15 +273,51 @@ describe('greenfield lifecycle marker (G2a)', () => {
         const path = join(dir, name);
         if (statSync(path).isDirectory()) { walk(path); continue; }
         if (!name.endsWith('.ts')) continue;
-        const text = readFileSync(path, 'utf8');
-        for (let at = text.indexOf('UPDATE lifecycle'); at >= 0; at = text.indexOf('UPDATE lifecycle', at + 1)) {
-          const statement = text.slice(at, text.indexOf('.run(', at));
-          if (!statement.includes('NOT_GREENFIELD')) unguarded.push(`${relative(src, path)}:${text.slice(0, at).split('\n').length}`);
-        }
+        for (const line of unguardedLifecycleUpdates(readFileSync(path, 'utf8'))) unguarded.push(`${relative(src, path)}:${line}`);
       }
     };
     walk(src);
     assert.deepEqual(unguarded, []);
+  });
+
+  it('the lifecycle UPDATE scan flags each bypass of the guard', () => {
+    const bypasses: Record<string, string> = {
+      'lowercase SQL': 'db.prepare(`update lifecycle set note = ? where id = ?`).run(1, 2);',
+      'guard only in a comment': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ?`).run(1, 2); // AND ${NOT_GREENFIELD}',
+      'guard outside the SQL literal': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ?`, NOT_GREENFIELD).run(1, 2);',
+      'guard as SQL text, not a substitution': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ? -- AND NOT_GREENFIELD`).run(1, 2);',
+      'single-quoted SQL': "db.prepare('UPDATE lifecycle SET note = NULL').run();",
+      'guard in a SQL comment': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ? -- AND ${NOT_GREENFIELD}\n`).run(1, 2);',
+      'guard joined by OR': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ? OR ${NOT_GREENFIELD}`).run(1, 2);',
+      'guard behind a top-level OR': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ? OR state = ? AND ${NOT_GREENFIELD}`).run(1, 2, 3);',
+      'no WHERE clause': 'db.prepare(`UPDATE lifecycle SET note = ${NOT_GREENFIELD}`).run();',
+      'a .get( statement before a guarded .run(': [
+        'db.prepare(`UPDATE lifecycle SET note = ? RETURNING id`).get(1);',
+        'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ? AND ${NOT_GREENFIELD}`).run(1, 2);',
+      ].join('\n'),
+      'quoted table name': 'db.prepare(`UPDATE "lifecycle" SET note = ? WHERE id = ?`).run(1, 2);',
+      'UPDATE OR IGNORE': 'db.prepare(`UPDATE OR IGNORE lifecycle SET note = ? WHERE id = ?`).run(1, 2);',
+      'schema-qualified table': 'db.prepare(`UPDATE main.lifecycle SET note = ? WHERE id = ?`).run(1, 2);',
+    };
+    for (const [name, source] of Object.entries(bypasses)) {
+      assert.deepEqual([name, unguardedLifecycleUpdates(source)], [name, [1]]);
+    }
+  });
+
+  it('the lifecycle UPDATE scan accepts guarded statements and ignores other text', () => {
+    const accepted: Record<string, string> = {
+      'one-line guard': 'db.prepare(`UPDATE lifecycle SET note = ? WHERE id = ? AND ${NOT_GREENFIELD}`).run(1, 2);',
+      'multi-line guard': 'db.prepare(`UPDATE lifecycle SET note = ?\n  WHERE id = ?\n  AND ${ NOT_GREENFIELD }`).run(1, 2);',
+      'parenthesized OR': "db.prepare(`UPDATE lifecycle SET a = ? WHERE id = ? AND (note IS NULL OR note NOT IN (?, ?)) AND ${NOT_GREENFIELD}`).run(1);",
+      'built SET list': "db.prepare(`UPDATE lifecycle SET ${fields.join(', ')} WHERE id = ? AND ${NOT_GREENFIELD}`).run(...values);",
+      'regex literal holding a backtick': 'const re = /`/;\ndb.prepare(`UPDATE lifecycle SET a = 1 WHERE id = ? AND ${NOT_GREENFIELD}`).run(1);',
+      'nested template in a substitution': 'db.prepare(`UPDATE lifecycle SET a = ${`x${1}`} WHERE id = ? AND ${NOT_GREENFIELD}`).run(1);',
+      'comment only': '// UPDATE lifecycle SET note = NULL\n/* update lifecycle */',
+      'other table': 'db.prepare(`UPDATE lifecycle_audit SET note = NULL`).run();',
+    };
+    for (const [name, source] of Object.entries(accepted)) {
+      assert.deepEqual([name, unguardedLifecycleUpdates(source)], [name, []]);
+    }
   });
 
   for (const form of FENCED_FORMS) {
@@ -255,6 +359,20 @@ describe('greenfield lifecycle marker (G2a)', () => {
     });
   }
 
+  it('qlb pi pool-inventory --against slots is not fenced on a greenfield row', async () => {
+    for (const argv of [['pi', 'pool-inventory', '--against', 'slots'], ['pi', 'pool-inventory', '--against', 'slots', '--record', '--json']]) {
+      const resolved = resolveCommand(argv, discoverCommands());
+      assert.ok(resolved);
+      let executed = false;
+      const stderr: string[] = [];
+      const code = await runExecutingCommand({
+        command: { name: resolved.command.name, execute: async () => { executed = true; return 0; } },
+        args: resolved.args,
+      }, context(greenfieldHome(), {}, stderr));
+      assert.deepEqual([argv.join(' '), code, executed, stderr], [argv.join(' '), 0, true, []]);
+    }
+  });
+
   it('the entry check reads a missing store without creating it', async () => {
     const fixture = freshHome();
     const resolved = resolveCommand(['undo', 'cswap', '--dry-run'], discoverCommands());
@@ -280,6 +398,96 @@ describe('greenfield lifecycle marker (G2a)', () => {
     assert.equal(await runExecutingCommand(json, context(fixture, {}, [], stdout)), 0);
     const status = JSON.parse(stdout[0]!) as Record<string, unknown>;
     assert.deepEqual([status.state, status.note, status.greenfield, status.window], ['cutover', 'greenfield', true, null]);
+  });
+});
+
+/** Runs the built CLI on `fixture`; consume and status are legacy commands that never reach runExecutingCommand. */
+function runCli(fixture: Fixture, argv: string[]): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(__dirname, '..', 'src', 'cli.js'), ...argv], {
+    encoding: 'utf8', timeout: 60_000,
+    env: {
+      ...process.env, QLB_TEST_MODE: '1', QLB_HOME: fixture.home, HOME: fixture.home, QLB_DB_PATH: fixture.dbPath,
+      QLB_CONFIG_PATH: join(fixture.home, 'config.json'), QLB_PLUGINS_DIR: join(fixture.home, 'plugins'),
+      QLB_PI_AUTH_JSON_PATH: join(fixture.home, 'missing-pi-auth.json'),
+    },
+  });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function cswapAnthropicState(dbPath: string): unknown {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return (db.prepare("SELECT state FROM migrations WHERE store = 'cswap-anthropic'").get() as { state?: unknown } | undefined)?.state;
+  } finally { db.close(); }
+}
+
+describe('greenfield fences on C-swap consume and window readers (SAN-379)', () => {
+  const consumeForms = (dbPath: string): string[][] => [
+    ['consume', 'enable', '--provider', 'anthropic'],
+    ['consume', 'enable', '--provider', 'anthropic', '--json'],
+    ['consume', 'enable', '--provider', 'anthropic', '--db', dbPath],
+    ['consume', 'disable', '--provider', 'anthropic'],
+    ['consume', 'disable', '--provider', 'anthropic', '--json', '--db', dbPath],
+  ];
+
+  it('qlb consume enable|disable refuses greenfield-no-cswap on a greenfield row and writes nothing', () => {
+    const fixture = greenfieldHome();
+    for (const argv of consumeForms(fixture.dbPath)) {
+      const before = snapshot(fixture.home);
+      const result = runCli(fixture, argv);
+      assert.deepEqual([argv.join(' '), result.status], [argv.join(' '), 3], result.stderr);
+      assert.match(result.stderr, new RegExp(`^qlb consume ${argv[1]}: refused: ${GREENFIELD_NO_CSWAP}$`, 'm'));
+      assertNothingWritten(before, snapshot(fixture.home));
+    }
+    assert.equal(existsSync(join(dirname(fixture.dbPath), 'consume-anthropic.json')), false);
+  });
+
+  it('qlb consume status still answers on a greenfield row', () => {
+    const result = runCli(greenfieldHome(), ['consume', 'status', '--provider', 'anthropic', '--json']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).state, 'NATIVE');
+  });
+
+  it('qlb consume enable and disable on a Mac cutover row are unchanged', () => {
+    const fixture = macCutoverHome();
+    const marker = join(dirname(fixture.dbPath), 'consume-anthropic.json');
+    const enabled = runCli(fixture, ['consume', 'enable', '--provider', 'anthropic', '--json']);
+    assert.equal(enabled.status, 0, enabled.stderr);
+    assert.deepEqual([JSON.parse(enabled.stdout).state, cswapAnthropicState(fixture.dbPath), existsSync(marker)], ['CONSUMED', 'CONSUMED', true]);
+    const disabled = runCli(fixture, ['consume', 'disable', '--provider', 'anthropic', '--json']);
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.deepEqual([JSON.parse(disabled.stdout).state, cswapAnthropicState(fixture.dbPath), existsSync(marker)], ['NATIVE', 'NATIVE', false]);
+  });
+
+  const windowForms = [
+    ['status', '--switches', '--window'],
+    ['status', '--relogins', '--window', '--json'],
+  ];
+
+  it('qlb status --switches|--relogins --window refuses greenfield-no-cswap on a greenfield row', () => {
+    const fixture = greenfieldHome();
+    for (const argv of windowForms) {
+      const before = snapshot(fixture.home);
+      const result = runCli(fixture, argv);
+      assert.deepEqual([argv.join(' '), result.status, result.stdout], [argv.join(' '), 3, ''], result.stderr);
+      assert.match(result.stderr, new RegExp(`^qlb status: refused: ${GREENFIELD_NO_CSWAP}$`, 'm'));
+      assertNothingWritten(before, snapshot(fixture.home));
+    }
+  });
+
+  it('qlb status history without --window still answers on a greenfield row', () => {
+    const result = runCli(greenfieldHome(), ['status', '--switches', '--json']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { switches: [] });
+  });
+
+  it('qlb status --window on a Mac cutover row is unchanged', () => {
+    const fixture = macCutoverHome();
+    for (const argv of windowForms) {
+      const result = runCli(fixture, argv);
+      assert.equal(result.status, 0, result.stderr);
+      assert.doesNotMatch(result.stderr, /greenfield/);
+    }
   });
 });
 
