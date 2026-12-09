@@ -16,6 +16,7 @@ import { undoIncompleteCheck } from '../src/checks/undo-incomplete';
 import { lifecyclePhase } from '../src/lifecycle-read';
 import { runAutoCommand } from '../src/commands/auto';
 import { defaultConfig } from '../src/config';
+import { LINUX_PORT_STAGE, linuxPortRefusal } from '../src/linux-stage';
 import { doctorQlb } from '../src/diagnostics';
 import { MockKeychain } from '../src/keychain';
 import { macosKeychainAccountName } from '../src/keychain-allowlist';
@@ -570,7 +571,9 @@ describe('undo hand-back admission fence (HP-K12-3)', () => {
       before.close();
       const after = new DatabaseSync(f.dbPath, { readOnly: true });
       try { assert.equal(Number((after.prepare('SELECT count(*) AS count FROM usage_polls').get() as { count: number }).count), 0); } finally { after.close(); }
-      assert.deepEqual(f.output, ['ERR:qlb auto: refused: undo-in-progress']);
+      // With the Codex flag on, a Linux host below m2 logs its Codex stage refusal first (docs/LINUX-PORT-RUNBOOK.md).
+      const codexRefusal = linuxPortRefusal({ platform: process.platform, stage: LINUX_PORT_STAGE }, 'm2');
+      assert.deepEqual(f.output, [...(codexRefusal === null ? [] : [`ERR:auto: codex refused: ${codexRefusal}`]), 'ERR:qlb auto: refused: undo-in-progress']);
     } finally { close(f); }
   });
 

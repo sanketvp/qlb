@@ -92,7 +92,8 @@ describe('qlb auto at the Linux port stages', () => {
       ], { env: { QLB_TEST_MODE: '1', QLB_HOME: h.root, HOME: h.root }, stdio: ['ignore', 'pipe', 'pipe'] });
       const result = await startCollecting(child).result();
       assert.equal(result.code, 0, result.stderr);
-      assert.doesNotMatch(result.stderr, /linux-port-dark|linux-m2-pending/);
+      // The shipped flag is on, so the Codex tick is refused at m1 and never built.
+      assert.deepEqual(result.stderr.split('\n').filter((line) => /codex|linux-/.test(line)), ['auto: codex refused: linux-m2-pending']);
       const db = new DatabaseSync(h.config.dbPath, { readOnly: true });
       try {
         assert.ok(db.prepare("SELECT value FROM config WHERE key = 'auto.heartbeatAt'").get(), 'the Anthropic tick wrote its heartbeat');

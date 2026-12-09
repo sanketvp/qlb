@@ -569,7 +569,7 @@ describe('marker-aware doctor rows (G2a)', () => {
       ['lifecycle:window', 'N/A'], ['lifecycle:drill', 'N/A'], ['cswap:agent', 'N/A'], ['codex:first-switch', 'N/A'], ['lifecycle:phase', 'PASS'],
     ]);
     assert.deepEqual(markerAware.map((name) => [name, plain.get(name)?.level]), [
-      ['lifecycle:window', 'WARN'], ['lifecycle:drill', 'WARN'], ['cswap:agent', 'WARN'], ['codex:first-switch', 'INFO'], ['lifecycle:phase', 'PASS'],
+      ['lifecycle:window', 'WARN'], ['lifecycle:drill', 'WARN'], ['cswap:agent', 'WARN'], ['codex:first-switch', 'WARN'], ['lifecycle:phase', 'PASS'],
     ]);
   });
 });

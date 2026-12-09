@@ -572,7 +572,7 @@ describe('qlb codex latch command: locks and production wiring', () => {
     } finally { close(h); }
   });
 
-  it('the default command builds its own deps: a dark build clears a stop and records the flag and build stamp', async () => {
+  it('the default command builds its own deps: the shipped flag-on build clears a stop and records the flag and build stamp', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-codex-latch-default-'));
     try {
       const dbPath = join(root, 'qlb.db');
@@ -591,7 +591,7 @@ describe('qlb codex latch command: locks and production wiring', () => {
       const check = openStore(dbPath);
       try {
         const row = check.readCodexStageLog().events.find((event) => event.kind === 'latch-clear');
-        assert.deepEqual([row?.throughId, row?.flagEnabled, row?.buildStamp], [newestStopId, false, readBuildStamp()]);
+        assert.deepEqual([row?.throughId, row?.flagEnabled, row?.buildStamp], [newestStopId, true, readBuildStamp()]);
       } finally { check.close(); }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

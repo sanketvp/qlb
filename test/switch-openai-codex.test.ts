@@ -55,14 +55,23 @@ describe('qlb switch openai-codex command (C6-24)', () => {
     assert.ok(discoverCommands().some((command) => command.name === 'switch openai-codex'));
   });
 
-  it('the production default prints the not-enabled text, exits 3, and writes nothing', async () => {
+  it('a dark build prints the not-enabled text, exits 3, and writes nothing', async () => {
     let opened = 0;
-    const command = createSwitchOpenAiCodexCommand({ openStore: () => { opened += 1; throw new Error('must not open'); } });
+    const command = createSwitchOpenAiCodexCommand({ enabled: false, openStore: () => { opened += 1; throw new Error('must not open'); } });
     const run = context();
     assert.equal(await command.execute!(['b:account'], run.ctx), 3);
     assert.equal(opened, 0);
     assert.deepEqual(run.stdout, []);
     assert.deepEqual(run.stderr, [DISABLED]);
+  });
+
+  it('the production default is on: it passes the dark gate and opens the store', async () => {
+    let opened = 0;
+    const command = createSwitchOpenAiCodexCommand({ openStore: () => { opened += 1; throw new Error('opened'); } });
+    const run = context();
+    await assert.rejects(async () => command.execute!(['b:account'], run.ctx), /^Error: opened$/);
+    assert.equal(opened, 1);
+    assert.deepEqual(run.stderr, []);
   });
 
   it('enabled: qlb switch openai-codex <B> --json prints outcome ok and exits 0', async () => {
