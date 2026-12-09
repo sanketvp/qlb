@@ -562,6 +562,26 @@ describe('Claude Code proper-lockfile locks', () => {
     }
   });
 
+  it('removes the lock it created and enters nothing when it cannot open that lock', async () => {
+    const home = await tempHome();
+    const lock = join(home, 'unopenable.lock');
+    const fs = require('node:fs') as { openSync: (...args: any[]) => any };
+    const originalOpenSync = fs.openSync;
+    let entered = false;
+    try {
+      fs.openSync = (...args: any[]) => {
+        if (String(args[0]) === lock) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+        return originalOpenSync(...args);
+      };
+      await assert.rejects(withProperLockfile(lock, {}, async () => { entered = true; }), { code: 'EMFILE' });
+      assert.equal(entered, false);
+      assert.equal(existsSync(lock), false, 'a failed acquisition leaves no lock for Claude Code to wait on');
+    } finally {
+      fs.openSync = originalOpenSync;
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   it('leaves Claude Code\'s replacement on release even when stat reports the old inode', async () => {
     const home = await tempHome();
     const lock = join(home, 'reused-inode.lock');
