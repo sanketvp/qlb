@@ -17,7 +17,7 @@ export {
 
 export interface CodexProcess {
   pid: number;
-  /** `ps lstart`, rendered under LC_ALL=C and TZ=UTC; on Linux from stage m2, the `/proc` identity `sightProcess` records. */
+  /** `ps lstart` under LC_ALL=C and TZ=UTC; on Linux from stage m2, the `/proc` identity `sightProcess` records. */
   lstart: string;
   /** Executable basename, suitable for operator-facing status text. */
   host: string;
@@ -261,7 +261,6 @@ export function readCodexSwitchHistory(
 }
 
 export interface CodexSessionsOptions extends PsRunnerOptions {
-  /** The host whose Linux port stage the readers check; this process's by default. */
   site?: LinuxPortSite;
 }
 
@@ -275,7 +274,6 @@ function parseProcessLine(line: string): CodexProcess | null {
   return { pid, lstart: match[2].replace(/\s+/g, ' '), host: executable };
 }
 
-/** On Linux from stage m2 the Codex readers read `/proc`; before it, and on macOS, `ps` and `lsof`. */
 function readsProc({ site = linuxPortSite(), source }: CodexSessionsOptions): boolean {
   return site.platform === 'linux' && linuxPortRefusal(site, 'm2') === null
     && (source ?? identitySource(process.env, site.platform)) === 'proc';
@@ -287,9 +285,9 @@ function readsProc({ site = linuxPortSite(), source }: CodexSessionsOptions): bo
  */
 export async function list(options: CodexSessionsOptions = {}): Promise<CodexProcess[]> {
   if (readsProc(options)) {
-    const processes = listProcProcesses(options.procRoot);
-    if (processes === null) throw new Error('/proc does not name processes as this process sees them');
-    return processes.filter(({ comm }) => comm === 'codex').map(({ pid, lstart }) => ({ pid, lstart, host: 'codex' }));
+    return listProcProcesses(options.procRoot)
+      .filter(({ comm }) => comm === 'codex')
+      .map(({ pid, identity }) => ({ pid, lstart: identity, host: 'codex' }));
   }
   const runPs = options.runPs ?? runPsDefault;
   const output = await runPs('ps', ['-axo', 'pid=,lstart=,comm='], { env: PS_ENV });
@@ -308,7 +306,6 @@ export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness 
   return isProcIdentity(sighting.lstart) || isProcIdentity(lstart) ? 'unknown' : 'exited';
 }
 
-/** Whether the process `recorded` names, by pid and start, still runs. */
 export async function recordedLiveness(
   recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
   options: CodexSessionsOptions = {},
@@ -618,15 +615,11 @@ export function renewers(
   const sets = holderSets(switchLogRows, observations);
 
   return processes.filter((process) => {
-    const startedAt = startTime(process.lstart);
-    // A start with no wall time is ambiguous: an unparseable lstart, or a Linux
-    // /proc identity, whose boot ticks turn into wall time only through the
-    // clock, which can step. Count it as a holder for every queried identity
-    // rather than risking a refresh-token rotation.
-    if (startedAt === null) return true;
+    const wallStart = startTime(process.lstart);
+    if (wallStart === null) return true;
     return sets.some((set) => set.identities.includes(identity)
-      && (set.startsAt === null || startedAt >= set.startsAt)
-      && (set.endsAt === null || startedAt < set.endsAt));
+      && (set.startsAt === null || wallStart >= set.startsAt)
+      && (set.endsAt === null || wallStart < set.endsAt));
   });
 }
 

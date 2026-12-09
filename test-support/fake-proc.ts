@@ -11,7 +11,6 @@ export interface FakeProcess {
   state: string;
   ticks: bigint;
   comm?: string;
-  /** Where `/proc/<pid>/exe` points. */
   exe?: string;
 }
 
@@ -20,7 +19,6 @@ export interface FakeProc {
   pidNs?: string;
   timeNs?: string;
   nspid?: string;
-  /** The `btime` line of `/proc/stat`: the boot time procps derives from the wall clock. */
   btime?: number;
   processes?: Record<number, FakeProcess | string>;
 }

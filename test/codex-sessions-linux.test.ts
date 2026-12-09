@@ -3,7 +3,7 @@ import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -45,7 +45,6 @@ function tempDir(prefix: string): string {
 
 const signal = (answer: ReturnType<PidProbe>): PidProbe => () => answer;
 
-/** A `ps` or `lsof` that records each call and answers `output`, or fails when it is an Error. */
 function recorder(output: string | Error = new Error('not expected to run')): { run: PsRunner; calls: string[][] } {
   const calls: string[][] = [];
   return {
@@ -66,8 +65,9 @@ describe('Codex process list on Linux from stage m2 (SAN-384)', () => {
       [CODEX]: codexAt(TICKS),
       [NODE]: { state: 'S', ticks: 900n, comm: 'node' },
       4300: codexAt(2_000n, { state: 'Z' }),
-      4301: '4301 (codex',
+      4302: '',
     }));
+    mkdirSync(join(root, '4303'));
     const ps = recorder();
     const listed = await list({ site: LINUX_M2, procRoot: root, runPs: ps.run });
     assert.deepEqual(listed, [
@@ -92,6 +92,25 @@ describe('Codex process list on Linux from stage m2 (SAN-384)', () => {
 
   it('fails when /proc cannot be listed', async () => {
     await assert.rejects(list({ site: LINUX_M2, procRoot: join(tempDir('qlb-no-proc-'), 'missing'), runPs: recorder().run }));
+    const root = procRoot(provenReader({ [CODEX]: codexAt(TICKS) }));
+    chmodSync(root, 0o311);
+    try {
+      await assert.rejects(list({ site: LINUX_M2, procRoot: root, runPs: recorder().run }), { code: 'EACCES' });
+    } finally {
+      chmodSync(root, 0o755);
+    }
+  });
+
+  it('fails, rather than drops the pid, when a stat cannot be read or parsed', async () => {
+    const unreadable = procRoot(provenReader({ [CODEX]: codexAt(TICKS), [NODE]: codexAt(TICKS) }));
+    chmodSync(join(unreadable, String(NODE), 'stat'), 0o000);
+    try {
+      await assert.rejects(list({ site: LINUX_M2, procRoot: unreadable, runPs: recorder().run }), { code: 'EACCES' });
+    } finally {
+      chmodSync(join(unreadable, String(NODE), 'stat'), 0o644);
+    }
+    const malformed = procRoot(provenReader({ [CODEX]: codexAt(TICKS), [NODE]: `${NODE} (codex` }));
+    await assert.rejects(list({ site: LINUX_M2, procRoot: malformed, runPs: recorder().run }), /cannot be parsed/);
   });
 });
 
@@ -175,7 +194,6 @@ describe('Codex holders across a Linux clock step (SAN-384)', () => {
     return `${weekday} ${month} ${Number(day)} ${time} ${year}`;
   };
   const startedMs = BTIME * 1_000 + Number(TICKS * HZ_MS);
-  /** A switch from A to B 30 minutes after the process started: by its wall start the process holds A only. */
   const rows: CodexSwitchLogRow[] = [{
     id: 1, provider: 'openai-codex', fromAccountId: A, toAccountId: B, outcome: 'ok',
     publishedAt: startedMs + 30 * 60_000, attemptedAt: startedMs + 30 * 60_000,

@@ -194,9 +194,16 @@ interface ProcStat {
   ticks: bigint;
 }
 
+function statPath(root: string, pid: number): string {
+  return join(root, String(pid), 'stat');
+}
+
 function readProcStat(root: string, pid: number): ProcStat | null {
-  const text = readOrNull(() => readFileSync(join(root, String(pid), 'stat'), 'utf8'));
-  if (text === null) return null;
+  const text = readOrNull(() => readFileSync(statPath(root, pid), 'utf8'));
+  return text === null ? null : parseProcStat(text);
+}
+
+function parseProcStat(text: string): ProcStat | null {
   // The command name (field 2) may hold spaces and parentheses, so the fields start after its last ')'.
   const open = text.indexOf('(');
   const close = text.lastIndexOf(')');
@@ -210,21 +217,37 @@ function readProcStat(root: string, pid: number): ProcStat | null {
 export interface ProcListing {
   pid: number;
   comm: string;
-  /** The `/proc` identity `sightProcess` records. */
-  lstart: string;
+  identity: string;
 }
 
-/** Every process `/proc` lists; null unless this `/proc` names pids as signal 0 does. */
-export function listProcProcesses(root = '/proc'): ProcListing[] | null {
+export function listProcProcesses(root = '/proc'): ProcListing[] {
   const scope = readProcScope(root);
-  if (scope === null || !procfsIsProven(root)) return null;
+  if (scope === null) throw new Error(`${root} shows no boot id, pid namespace or time namespace`);
+  if (!procfsIsProven(root)) throw new Error(`${root} does not number pids as signal 0 does (NSpid)`);
   const processes: ProcListing[] = [];
   for (const entry of readdirSync(root)) {
+    if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
-    const stat = /^\d+$/.test(entry) ? readProcStat(root, pid) : null;
-    if (stat !== null) processes.push({ pid, comm: stat.comm, lstart: formatProcIdentity({ ...scope, ticks: stat.ticks }) });
+    const stat = listedStat(root, pid);
+    if (stat !== null) processes.push({ pid, comm: stat.comm, identity: formatProcIdentity({ ...scope, ticks: stat.ticks }) });
   }
   return processes.sort((left, right) => left.pid - right.pid);
+}
+
+/** Null only for a process that ended while it was listed; any other failed read throws, since that pid may be a holder. */
+function listedStat(root: string, pid: number): ProcStat | null {
+  let text: string;
+  try {
+    text = readFileSync(statPath(root, pid), 'utf8');
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT' || code === 'ESRCH') return null;
+    throw error;
+  }
+  if (text === '') return null;
+  const stat = parseProcStat(text);
+  if (stat === null) throw new Error(`${statPath(root, pid)} cannot be parsed`);
+  return stat;
 }
 
 function readProcFacts(pid: number, options: PsRunnerOptions): Omit<ProcLivenessFacts, 'recorded'> {

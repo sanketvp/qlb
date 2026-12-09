@@ -1619,7 +1619,6 @@ describe('qlb codex verify-l13 on Linux from stage m2 (SAN-384)', () => {
   const roots: string[] = [];
   after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 
-  /** The production readers over a fake /proc; signal 0 finds exactly the pids it holds. */
   function procReaders(processes: NonNullable<FakeProc['processes']>): Partial<VerifyL13Deps> {
     const procRoot = fakeProcRoot(provenReader(processes));
     roots.push(procRoot);
@@ -1651,7 +1650,7 @@ describe('qlb codex verify-l13 on Linux from stage m2 (SAN-384)', () => {
     }
   });
 
-  it('--begin binds pane 1 from the /proc list but refuses a-session-stale, since a /proc start has no wall time to order against the grant', async () => withRig(async (r) => {
+  it('--begin refuses a-session-stale, writing nothing, since a /proc start has no wall time to order against the grant', async () => withRig(async (r) => {
     launchedOnLinux(r);
     const before = r.l13Keys();
     assert.equal(await r.run(['--begin'], procReaders({ [PANE]: pane(), [QLB_PARENT]: parent })), 3);

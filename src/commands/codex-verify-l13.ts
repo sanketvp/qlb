@@ -42,9 +42,7 @@ export interface VerifyL13Deps {
   newAttemptId: () => string;
   journalDir: string;
   listProcesses: () => Promise<CodexProcess[]>;
-  /** One sighting of a pid: its state and start time, which `--launch` records. */
   sightProcess: (pid: number) => Promise<ProcessSighting>;
-  /** Whether a process a launch row records still runs. */
   liveness: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<Liveness>;
   inspectProcess: (pid: number) => Promise<CodexProcessFacts>;
   codexBinary: string | null;
@@ -229,7 +227,7 @@ function readLaunchAt(dbPath: string): CodexPaneLaunch | null {
   }
 }
 
-/** Pane 1 and the `qlb` that launched it, as `ps` shows each pid now; null unless a launch row is open. */
+/** Pane 1 and the `qlb` that launched it, each read now against its launch-row start; null unless a launch row is open. */
 async function sightLaunch(launch: CodexPaneLaunch | null, deps: VerifyL13Deps): Promise<LaunchSighting | null> {
   if (launch === null || launch.endedAt !== null) return null;
   const pane = await deps.liveness(launch);
@@ -237,7 +235,7 @@ async function sightLaunch(launch: CodexPaneLaunch | null, deps: VerifyL13Deps):
   return { pane, supervisor };
 }
 
-/** The retryable refusal for a launch `ps` could not read, which therefore neither binds nor closes; null when it can tell. */
+/** The retryable refusal for a launch whose processes could not be read, which therefore neither binds nor closes; null when it can tell. */
 function unreadLaunch(seen: LaunchSighting | null): string | null {
   if (seen === null || launchLiveness(seen) !== 'unknown') return null;
   return seen.supervisor === 'unknown' ? 'supervisor-unreadable' : 'pane-unreadable';
