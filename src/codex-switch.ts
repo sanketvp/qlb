@@ -71,6 +71,17 @@ function readValidatedTargetSlot(slots: Pick<CodexSlots, 'readSlot'>, accountId:
   }
 }
 
+/** Keys the attempt and journal directory `codexSwitchBinding` minted; a spread copies it with them. */
+export const CODEX_RUN_SEAL: unique symbol = Symbol('codex-run-seal');
+
+/** Refuses deps whose copy replaced the attempt or journal directory their binding minted. Fixture deps carry no seal. */
+export function assertCodexRunSealed(deps: Pick<CodexSwitchDeps, 'attempt' | 'journalDir' | typeof CODEX_RUN_SEAL>): void {
+  const seal = deps[CODEX_RUN_SEAL];
+  if (seal !== undefined && (deps.attempt !== seal.attempt || deps.journalDir !== seal.journalDir)) {
+    throw new Error('Codex engine deps replaced the attempt or journal directory codexSwitchBinding minted');
+  }
+}
+
 export interface CodexSwitchDeps {
   store: Pick<Store, 'getCodexActiveLogin' | 'getCodexSlot' | 'getConfig' | 'hasConfig' | 'recordSwitch'
     | 'recordCodexObservation' | 'setActiveLogin' | 'commitCodexSwitch' | 'findCommittedSwitchByAttempt'
@@ -127,8 +138,11 @@ export interface CodexSwitchDeps {
   };
   /** Foreground watch timer; injected so switch tests do not wait for wall-clock time. */
   sleep?: (ms: number) => Promise<void>;
-  /** Owner identity is injected by the command/test harness; a journal only needs it if it survives this attempt. */
+  /** A fixed journal owner for fixtures. Unset, the journal records this process and `ownStartTime`, read when it is written. */
   journalOwner?: Pick<CodexProcess, 'pid' | 'lstart'>;
+  /** This process's `ps` start time, or '' when `ps` cannot show it. Defaults to `ownStartTime`. */
+  ownStartTime?: () => Promise<string>;
+  readonly [CODEX_RUN_SEAL]?: Readonly<Pick<CodexSwitchDeps, 'attempt' | 'journalDir'>>;
   journalOptions?: CodexSwitchJournalOptions;
   /** Fixture-only crash checkpoints in reconciliation. */
   crashAt?: (checkpoint: string) => void;
@@ -1138,6 +1152,7 @@ export async function reconcileCodexRecoveryLocked(
   deps: CodexSwitchDeps,
   assertHeld: () => void,
 ): Promise<{ state: 'clear' } | { state: 'fenced'; reason: string; message: string; accounts: Set<string> | '*'; retryAt?: number }> {
+  assertCodexRunSealed(deps);
   if (!deps.journalDir || !deps.slots || !deps.keychain || !deps.list) throw new Error('Codex recovery dependencies are required');
   const slots = deps.slots;
   const keychain = deps.keychain;
@@ -1393,6 +1408,7 @@ export async function reconcileCodexRecoveryLocked(
 
 /** Take switch → auth, then perform the sole journal/fence clearing path. */
 export async function reconcileCodexRecovery(deps: CodexSwitchDeps): Promise<Awaited<ReturnType<typeof reconcileCodexRecoveryLocked>>> {
+  assertCodexRunSealed(deps);
   // No durable artifact means there is nothing to clear. This fast read avoids
   // serializing ordinary switches; a journal racing in after it is still seen
   // by freshen/phase L under the switch lock.
@@ -1461,6 +1477,7 @@ export function codexAuthFileIdentity(authPath: string | undefined): string | nu
 
 /** One locked, phase-safe observation of a committed switch's live Codex file. */
 export async function codexWatchTick(deps: CodexSwitchDeps, watch: CodexWatch): Promise<CodexWatchTickResult> {
+  assertCodexRunSealed(deps);
   const startedAtOrAfterUntil = deps.now() >= watch.until;
   const admitted = await deps.admitted?.(watch.trigger) ?? { ok: true };
   if (!deps.dbPath) throw new Error('Codex switch lock requires dbPath');
@@ -1704,6 +1721,7 @@ async function foregroundCodexWatchChecks(deps: CodexSwitchDeps, result: CodexSw
 
 /** C8 consumer: process only due persisted watches; foreground switching never calls this. */
 export async function runDueCodexWatches(deps: CodexSwitchDeps, now: number): Promise<void> {
+  assertCodexRunSealed(deps);
   // Record a stop from any verdict written here now, even when a later tick throws.
   try { await runDueCodexWatchTicks(deps, now); } finally { sweepAfterCommit(deps); }
 }
@@ -1785,6 +1803,7 @@ export function codexOldAccountLine(oldAccountAlias: string, session: CodexOldAc
 
 /** C6-18: switch through the journaled publication; C6-20 supplies recovery. */
 export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput): Promise<CodexSwitchResult> {
+  assertCodexRunSealed(deps);
   let recordedFrom = deps.store.getCodexActiveLogin();
   const admitted = await deps.admitted?.(input.trigger) ?? { ok: true };
   if (!admitted.ok) return switchResult(recordedFrom, admitted.reason ?? admitted.code ?? 'not-admitted');
@@ -1865,12 +1884,13 @@ export async function switchCodex(deps: CodexSwitchDeps, input: SwitchCodexInput
             return { result: switchRefusal(deps, input, 'target-slot-split') };
           }
           if (!expiresAfter(target.document, deps.now() + 300_000)) return { retryFreshen: true };
+          // C6-10 owner identity: this process's `ps` start time, which provenLiveness compares. Read before the last live
+          // observation, so no `ps` runs between that observation and the rename.
+          const owner = deps.journalOwner ?? { pid: process.pid, lstart: await (deps.ownStartTime ?? ownStartTime)() };
           const sessions = await deps.list!(); const cas = await deps.readLive();
           if (!sameLiveObservation({ status: 'ok', doc: outgoing.document, sha256: outgoing.sha256, inode: outgoing.inode }, cas)) continue;
           assertHeld();
           const decision = journalDecision(input.decision);
-          // C6-10 owner identity: this process's `ps` start time, which provenLiveness compares.
-          const owner = deps.journalOwner ?? { pid: process.pid, lstart: await ownStartTime() };
           return withCodexSwitchJournalOwner(options, async (held) => {
             assertHeld(); held.assertHeld();
             await deps.hooks?.beforeJournal?.();

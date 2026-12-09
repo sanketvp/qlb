@@ -7,9 +7,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
+import { runCodexPiAccountCommand } from '../src/commands/codex-pi-account';
+import { runCodexPiStatusCommand } from '../src/commands/codex-pi-status';
 import { cacheOnlyExport } from '../src/export';
 import { beginCutover } from '../src/lifecycle';
 import { openStore } from '../src/store';
+import {
+  ACCOUNT_A, ACCOUNT_B, EMAIL, PREFIX_A, PREFIX_B, SLOT_A, SLOT_B, USER,
+  context, inFixture, piEntry, seedDb, writePiAuth,
+} from '../test-support/pi-codex-fixtures';
 
 const cliPath = join(__dirname, '..', 'src', 'cli.js');
 const frozenNow = join(__dirname, '..', 'test-support', 'frozen-now.js');
@@ -245,6 +251,7 @@ describe('cache-only export', () => {
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(JSON.parse(result.stdout).surfaces, []);
     assert.equal(JSON.parse(result.stdout).readings[0].accountId, 'legacy-anthropic');
+    assert.equal('piCodex' in JSON.parse(result.stdout), false);
   });
 
   it('omits target mappings until an inventory is recorded', () => {
@@ -353,7 +360,7 @@ describe('cache-only export', () => {
     writeFileSync(guard, `
 const Module = require('node:module');
 const load = Module._load;
-const allowed = new Set(['./export', './config', './home', './schema-version', './usage-freshness']);
+const allowed = new Set(['./export', './config', './home', './schema-version', './usage-freshness', './pi-codex-observation']);
 Module._load = function(request, parent, isMain) {
   if (!isMain && !request.startsWith('node:') && !allowed.has(request)) {
     throw new Error('forbidden module loaded: ' + request);
@@ -391,4 +398,104 @@ for (const name of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execF
     assert.ok((spent.user + spent.system) / 1_000 < 200);
     assert.ok(elapsedMs < 5_000, `export took ${elapsedMs} ms`);
   });
+});
+
+describe('cache-only export: the Pi Codex block (SAN-210 S3)', () => {
+  const NOW = 1_800_000_000_000;
+  const EXPECTED = 'pi.codex.expectedAccount';
+  const OBSERVATION = 'pi.codex.observation';
+  const READING = { usedPct: 42, resetAtMs: NOW + 3_600_000, windowMin: 300, source: 'provider-poll', confidence: 'authoritative' };
+  const NONE = { status: 'none', slotIdPrefix: null, managedSlot: null, observedAtMs: null, nextEligibleAtMs: null, lastOk: null };
+
+  function observation(slotId: string | null, fields: { status?: string; fetchedAtMs?: number } = {}): string {
+    return JSON.stringify({
+      v: 1, slotId, managedSlot: slotId !== null, status: fields.status ?? 'ok', observedAtMs: NOW - 60_000,
+      lastAttemptAtMs: NOW - 61_000, retryAfterUntilMs: null, nextEligibleAtMs: NOW - 1_000,
+      lastOk: slotId === null ? null : { slotId, fetchedAtMs: fields.fetchedAtMs ?? NOW - 60_000, readings: [READING] },
+    });
+  }
+
+  async function piCodexFor(config: Record<string, string>) {
+    let block: unknown;
+    await inFixture((f) => {
+      seedDb(f, [SLOT_A], config);
+      block = cacheOnlyExport(NOW, f.dbPath).piCodex;
+    });
+    return block;
+  }
+
+  it('shows the last observation, the expected account and their match, with prefixes only', async () => {
+    const block = await piCodexFor({ [EXPECTED]: SLOT_A, [OBSERVATION]: observation(SLOT_A) });
+    assert.deepEqual(block, {
+      status: 'ok', slotIdPrefix: PREFIX_A, managedSlot: true, observedAtMs: NOW - 60_000, nextEligibleAtMs: NOW - 1_000,
+      expectedSlotIdPrefix: PREFIX_A, configuredMatch: 'match',
+      lastOk: { slotIdPrefix: PREFIX_A, fetchedAtMs: NOW - 60_000, readings: [READING], stale: false, routingAuthority: 'display-only' },
+    });
+    for (const id of [SLOT_A, ACCOUNT_A, USER]) assert.equal(JSON.stringify(block).includes(id), false, `${id} exported`);
+  });
+
+  it('compares the expected account with the observation: mismatch, unknown and unset', async () => {
+    assert.deepEqual(await piCodexFor({ [EXPECTED]: SLOT_A, [OBSERVATION]: observation(SLOT_B) }), {
+      status: 'ok', slotIdPrefix: PREFIX_B, managedSlot: true, observedAtMs: NOW - 60_000, nextEligibleAtMs: NOW - 1_000,
+      expectedSlotIdPrefix: PREFIX_A, configuredMatch: 'mismatch',
+      lastOk: { slotIdPrefix: PREFIX_B, fetchedAtMs: NOW - 60_000, readings: [READING], stale: false, routingAuthority: 'display-only' },
+    });
+    assert.deepEqual(await piCodexFor({ [EXPECTED]: SLOT_A, [OBSERVATION]: observation(null, { status: 'no-pi-login' }) }), {
+      status: 'no-pi-login', slotIdPrefix: null, managedSlot: false, observedAtMs: NOW - 60_000, nextEligibleAtMs: NOW - 1_000,
+      expectedSlotIdPrefix: PREFIX_A, configuredMatch: 'unknown', lastOk: null,
+    });
+    assert.deepEqual(await piCodexFor({ [OBSERVATION]: observation(SLOT_A) }), {
+      status: 'ok', slotIdPrefix: PREFIX_A, managedSlot: true, observedAtMs: NOW - 60_000, nextEligibleAtMs: NOW - 1_000,
+      expectedSlotIdPrefix: null, configuredMatch: 'unset',
+      lastOk: { slotIdPrefix: PREFIX_A, fetchedAtMs: NOW - 60_000, readings: [READING], stale: false, routingAuthority: 'display-only' },
+    });
+  });
+
+  it('with no observation row the status is none, and an expected account is unknown', async () => {
+    assert.deepEqual(await piCodexFor({}), { ...NONE, expectedSlotIdPrefix: null, configuredMatch: 'unset' });
+    assert.deepEqual(await piCodexFor({ [EXPECTED]: SLOT_A }), { ...NONE, expectedSlotIdPrefix: PREFIX_A, configuredMatch: 'unknown' });
+  });
+
+  it('a malformed observation row is unknown', async () => {
+    for (const text of ['{', JSON.stringify({ v: 2 }), JSON.stringify({ ...JSON.parse(observation(SLOT_A)), observedAtMs: 'soon' })]) {
+      assert.deepEqual(await piCodexFor({ [EXPECTED]: SLOT_A, [OBSERVATION]: text }), {
+        ...NONE, status: 'unknown', expectedSlotIdPrefix: PREFIX_A, configuredMatch: 'unknown',
+      }, text);
+    }
+  });
+
+  it('marks lastOk stale only past 5 minutes, or when it is in the future', async () => {
+    const staleAt = async (fetchedAtMs: number) => (await piCodexFor({ [OBSERVATION]: observation(SLOT_A, { fetchedAtMs }) }) as { lastOk: { stale: boolean } }).lastOk.stale;
+    assert.equal(await staleAt(NOW - 300_000), false);
+    assert.equal(await staleAt(NOW - 300_001), true);
+    assert.equal(await staleAt(NOW + 1), true);
+  });
+
+  it('follows pi-account set --current and clear, and keeps the observation\'s basis when Pi has moved on', () => inFixture(async (f) => {
+    writePiAuth(f, piEntry(ACCOUNT_A));
+    seedDb(f, [SLOT_A], { [OBSERVATION]: observation(SLOT_A) });
+    const match = () => (cacheOnlyExport(NOW, f.dbPath).piCodex as { configuredMatch: string } | undefined)?.configuredMatch;
+    assert.equal(match(), 'unset');
+    assert.equal(await runCodexPiAccountCommand(['set', '--current'], context(f)), 0);
+    assert.equal(match(), 'match');
+    writePiAuth(f, piEntry(ACCOUNT_B));
+    assert.equal(match(), 'match', 'the export compares with the last observation, not with Pi now');
+    assert.equal(await runCodexPiStatusCommand([], context(f), { now: () => NOW }), 0);
+    assert.ok(f.out.includes('configuredMatch: mismatch'), 'pi-status compares with Pi now');
+    assert.equal(await runCodexPiAccountCommand(['clear'], context(f)), 0);
+    assert.equal(match(), 'unset');
+  }));
+
+  it('the CLI export prints the block and leaves the database unchanged', () => inFixture((f) => {
+    seedDb(f, [SLOT_A], { [EXPECTED]: SLOT_A, [OBSERVATION]: observation(SLOT_A) });
+    const wal = () => { try { return readFileSync(`${f.dbPath}-wal`).length; } catch { return 0; } };
+    const before = { hash: hash(f.dbPath), wal: wal() };
+    const result = runExport(f.dbPath, frozenNow, { QLB_TEST_NOW: String(NOW) });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual({ hash: hash(f.dbPath), wal: wal() }, before);
+    const body = JSON.parse(result.stdout) as { piCodex?: { configuredMatch: string; status: string } };
+    assert.equal(body.piCodex?.status, 'ok');
+    assert.equal(body.piCodex?.configuredMatch, 'match');
+    for (const id of [SLOT_A, SLOT_B, ACCOUNT_A, ACCOUNT_B, USER, EMAIL]) assert.equal(result.stdout.includes(id), false, `${id} exported`);
+  }));
 });

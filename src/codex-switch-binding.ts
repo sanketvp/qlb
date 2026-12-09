@@ -14,7 +14,7 @@ import { CODEX_REFRESH_DEADLINE_MS, sendCodexRefresh } from './codex-consume';
 import { list as listCodexSessions } from './codex-sessions';
 import { CodexSlots } from './codex-slots';
 import { readBuildStamp } from './codex-stop';
-import { CODEX_SWITCH_COMMAND_ENABLED, withCodexSwitchLocks, type CodexSwitchDeps } from './codex-switch';
+import { CODEX_RUN_SEAL, CODEX_SWITCH_COMMAND_ENABLED, withCodexSwitchLocks, type CodexSwitchDeps } from './codex-switch';
 import { codexSwitchJournalDir } from './codex-switch-journal';
 import { resolveCodexAuthPath } from './config';
 import { listCswapProcesses } from './cswap-processes';
@@ -34,7 +34,10 @@ export interface CodexSwitchBindingOptions {
   autoLog?: (line: string) => void;
 }
 
-/** One set of engine deps: the switch engine's and the active refresh's, frozen so no caller can replace a field. */
+/**
+ * One set of engine deps: the switch engine's and the active refresh's, frozen so no caller can replace a field, and
+ * sealed so an engine entry refuses a copy that replaces the attempt or journal directory.
+ */
 export type CodexProductionDeps = Readonly<CodexSwitchDeps & CodexActiveDeps & { store: Store }>;
 
 /** How a caller that may be stopped ends its Codex work. */
@@ -85,14 +88,13 @@ export function codexSwitchBinding(
     withCodexSwitchLocks({ dbPath, authLockOptions }, fn));
   const switchDeps = async (store: Store, cancel?: CodexEngineCancel): Promise<CodexProductionDeps> => {
     const authPath = resolveCodexAuthPath(ctx.env, ctx.config);
-    // Captured before the engine can write a journal, so recovery can tell this process from a recycled pid.
-    const lstart = await (options.ownStartTime ?? ownStartTime)();
+    const attempt = (options.randomUUID ?? randomUUID)();
     return Object.freeze(mark({
       store,
       readLive: () => readCodexAuthStableWithStat(authPath),
       cswapProcesses: listCswapProcesses,
       now,
-      attempt: (options.randomUUID ?? randomUUID)(),
+      attempt,
       dbPath: store.dbPath,
       slots: new CodexSlots({ keychain: platformKeychain }),
       keychain: platformKeychain,
@@ -112,8 +114,10 @@ export function codexSwitchBinding(
       buildStamp: readBuildStamp(),
       // Lifecycle id 0 is the synthetic pre-cutover row: no lifecycle.
       lifecycleId: () => phase(store).id || null,
-      journalOwner: { pid: process.pid, lstart },
+      // Read only when a journal is written, so a caller that never publishes never runs `ps`.
+      ownStartTime: options.ownStartTime ?? ownStartTime,
       autoLog: options.autoLog,
+      [CODEX_RUN_SEAL]: Object.freeze({ attempt, journalDir }),
     } satisfies CodexSwitchDeps & CodexActiveDeps));
   };
   return Object.freeze(mark({ flagEnabled, now, journalDir, authLockOptions, withLocks, switchDeps }));

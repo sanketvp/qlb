@@ -1,6 +1,11 @@
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from './config';
+import {
+  configuredMatchObserved, isPiCodexReadingStale, parsePiCodexObservation, slotIdPrefix,
+  PI_CODEX_EXPECTED_ACCOUNT_KEY, PI_CODEX_OBSERVATION_KEY,
+  type ConfiguredMatch, type PiCodexReading, type PiCodexStatus,
+} from './pi-codex-observation';
 import { newerSchemaMessage, readUserVersion, SCHEMA_VERSION } from './schema-version';
 import {
   currentProviderObservation,
@@ -68,10 +73,31 @@ export type CacheExportSurface = {
   members: CacheExportSurfaceMember[];
 };
 
+/** Pi's Codex login as of its last `qlb codex pi-status --probe` (SAN-210). Account ids are prefixes only. */
+export type CacheExportPiCodex = {
+  /** `none` before the first probe; `unknown` when the stored row cannot be read. */
+  status: PiCodexStatus | 'none' | 'unknown';
+  slotIdPrefix: string | null;
+  managedSlot: boolean | null;
+  observedAtMs: number | null;
+  nextEligibleAtMs: number | null;
+  expectedSlotIdPrefix: string | null;
+  /** The expected account against the last observation's account, not against Pi's live login. */
+  configuredMatch: ConfiguredMatch;
+  lastOk: {
+    slotIdPrefix: string;
+    fetchedAtMs: number;
+    readings: PiCodexReading[];
+    stale: boolean;
+    routingAuthority: 'display-only';
+  } | null;
+};
+
 export type CacheExport = {
   exportedAt: number;
   readings: CacheExportReading[];
   surfaces: CacheExportSurface[];
+  piCodex?: CacheExportPiCodex;
 };
 
 function exportDbPath(): string {
@@ -92,6 +118,31 @@ function readingFromRow(row: SnapshotRow): BucketReading {
     source: row.source,
     confidence: row.confidence,
     fetchedAt: row.fetched_at,
+  };
+}
+
+function piCodexBlock(db: DatabaseSync, now: number): CacheExportPiCodex {
+  const read = db.prepare('SELECT value FROM config WHERE key = ?');
+  const value = (key: string) => (read.get(key) as { value: string | null } | undefined)?.value ?? null;
+  const expected = value(PI_CODEX_EXPECTED_ACCOUNT_KEY);
+  const observation = parsePiCodexObservation(value(PI_CODEX_OBSERVATION_KEY));
+  const observed = observation !== null && 'v' in observation ? observation : null;
+  const lastOk = observed?.lastOk ?? null;
+  return {
+    status: observation?.status ?? 'none',
+    slotIdPrefix: observed?.slotId == null ? null : slotIdPrefix(observed.slotId),
+    managedSlot: observed?.managedSlot ?? null,
+    observedAtMs: observed?.observedAtMs ?? null,
+    nextEligibleAtMs: observed?.nextEligibleAtMs ?? null,
+    expectedSlotIdPrefix: expected === null ? null : slotIdPrefix(expected),
+    configuredMatch: configuredMatchObserved(expected, observation),
+    lastOk: lastOk === null ? null : {
+      slotIdPrefix: slotIdPrefix(lastOk.slotId),
+      fetchedAtMs: lastOk.fetchedAtMs,
+      readings: lastOk.readings,
+      stale: isPiCodexReadingStale(lastOk.fetchedAtMs, now),
+      routingAuthority: 'display-only',
+    },
   };
 }
 
@@ -198,9 +249,11 @@ export function cacheOnlyExport(now = Date.now(), dbPath = exportDbPath()): Cach
           reading.provider === 'anthropic' && reading.accountId === member.slot_account_id),
       })),
     }] : [];
+    const hasConfig = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'").get());
+    const piCodex = hasConfig ? piCodexBlock(db, now) : undefined;
     db.exec('COMMIT');
     reading = false;
-    return { exportedAt: now, readings, surfaces };
+    return { exportedAt: now, readings, surfaces, ...(piCodex === undefined ? {} : { piCodex }) };
   } finally {
     if (reading) db.exec('ROLLBACK');
     db.close();

@@ -163,19 +163,25 @@ export function codexIdentity(doc: CodexAuthDocument): string | null {
   return identity && codexIdentityKey(identity);
 }
 
+export function codexIdentityFromAccessToken(access: string, bareAccountId?: string): CodexIdentity | null {
+  return identityFromClaims(access, bareAccountId);
+}
+
 /** Returns the S29 slot id from a Pi access grant, or null when its identity is incomplete. */
 export function codexSlotIdFromAccessToken(access: string, bareAccountId?: string): string | null {
-  const identity = identityFromClaims(access, bareAccountId);
+  const identity = codexIdentityFromAccessToken(access, bareAccountId);
   return identity && codexIdentityKey(identity);
 }
 
-/** Returns the access-token JWT expiry in milliseconds, or null for an invalid JWT. */
-export function accessExpiry(doc: CodexAuthDocument): number | null {
-  const payload = decodeJwtPayload(doc.tokens.access_token);
-  const exp = payload?.exp;
+export function accessTokenExpiryMs(accessToken: string): number | null {
+  const exp = decodeJwtPayload(accessToken)?.exp;
   if (typeof exp !== 'number') return null;
   const expiry = Math.floor(exp * 1_000);
   return Number.isSafeInteger(expiry) ? expiry : null;
+}
+
+export function accessExpiry(doc: CodexAuthDocument): number | null {
+  return accessTokenExpiryMs(doc.tokens.access_token);
 }
 
 export function accessIssuedAt(doc: CodexAuthDocument): number | null {

@@ -50,14 +50,20 @@ export function isManagedCodexSlot(db: DatabaseSync, slotId: string): boolean {
   return db.prepare('SELECT 1 FROM codex_slots WHERE account_id = ?').get(slotId) !== undefined;
 }
 
-/** Upserts one of the two Pi Codex config keys, and writes nothing else (plan §3.4). */
-export function writePiCodexKey(dbPath: string, key: PiCodexKey, value: string): PiCodexDbRefusal | { kind: 'written' } {
+export function readCodexBackoffUntilS(db: DatabaseSync, slotId: string): number | null {
+  const row = db.prepare("SELECT backoff_until FROM usage_polls WHERE provider = 'openai-codex' AND account_id = ?").get(slotId) as { backoff_until: unknown } | undefined;
+  const until = row?.backoff_until;
+  return typeof until === 'number' && Number.isFinite(until) ? Math.ceil(until) : null;
+}
+
+/** Upserts one of the two Pi Codex config keys, or deletes it for `null`, and writes nothing else (plan §3.4). */
+export function writePiCodexKey(dbPath: string, key: PiCodexKey, value: string | null): PiCodexDbRefusal | { kind: 'written' } {
   if (!KEYS.includes(key)) throw new Error('pi-codex-db writes only its own keys');
   const opened = openChecked(dbPath, false);
   if (opened.kind !== 'open') return opened;
   try {
-    opened.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, value);
+    if (value === null) opened.db.prepare('DELETE FROM config WHERE key = ?').run(key);
+    else opened.db.prepare('INSERT INTO config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
     return { kind: 'written' };
   } finally {
     opened.db.close();
