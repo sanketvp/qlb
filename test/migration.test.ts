@@ -198,7 +198,7 @@ function setup(kc: KeychainBackend = new MockKeychain()): Harness {
 }
 
 describe('migration state machine — §4.8.3 / §4.8.3a', () => {
-  it('happy path: stage → rehearse (no refresh) → commit → QLB_OWNED', async () => {
+  it('happy path: stage → rehearse (no refresh) → commit → QLB_OWNED', async (t) => {
     const flow = flowBackend();
     const h = setup(flow.backend);
     try {
@@ -243,7 +243,7 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
       assert.equal(accounts.every((account) => account.label === undefined), true);
       assert.equal(qlbWorks(h.kc), true);
       assertSafety(h.poolPath, h.kc);
-      assertReopened(flow, FIXTURE_ACCOUNTS.map((account) => {
+      assertReopened(t, 'migration-commit', flow, FIXTURE_ACCOUNTS.map((account) => {
         const service = qlbKeychainService('anthropic', account.id);
         return { service, account: account.name, value: h.kc.getSync(service, account.name) };
       }), FIXTURE_ACCOUNTS.flatMap((account) => [account.credentials.access, account.credentials.refresh]));

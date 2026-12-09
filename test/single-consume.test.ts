@@ -56,7 +56,7 @@ const NO_JOURNAL: SingleConsumeStore = {
 };
 
 describe('single-account consume gate', () => {
-  it('serializes two concurrent refreshes into one POST and returns the persisted winner', async () => {
+  it('serializes two concurrent refreshes into one POST and returns the persisted winner', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
     const flow = flowBackend();
     const keychain = flow.backend;
@@ -82,7 +82,7 @@ describe('single-account consume gate', () => {
       assert.equal(second.credential.access, 'access-after');
       const persisted = keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT);
       assert.match(persisted, /refresh-after/);
-      assertReopened(flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: persisted }], ['access-after', 'refresh-after']);
+      assertReopened(t, 'single-consume-refresh', flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: persisted }], ['access-after', 'refresh-after']);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -950,7 +950,7 @@ describe('single-account consume gate', () => {
     }
   });
 
-  it('passes the consumed lineage to a callback after adopting a stashed successor', async () => {
+  it('passes the consumed lineage to a callback after adopting a stashed successor', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
     const primary = qlbKeychainService('xai', 'default');
     const flow = flowBackend();
@@ -978,7 +978,7 @@ describe('single-account consume gate', () => {
       assert.deepEqual(edges, [{ fromFp: lineageFp('refresh-before'), toFp: lineageFp('refresh-issued') }]);
       const persisted = keychain.getSync(primary, QLB_KEYCHAIN_ACCOUNT);
       assert.match(persisted, /refresh-issued/);
-      assertReopened(flow, [{ service: primary, account: QLB_KEYCHAIN_ACCOUNT, value: persisted }], ['refresh-before', 'refresh-issued']);
+      assertReopened(t, 'single-consume-stash-adopt', flow, [{ service: primary, account: QLB_KEYCHAIN_ACCOUNT, value: persisted }], ['refresh-before', 'refresh-issued']);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

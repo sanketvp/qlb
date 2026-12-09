@@ -125,7 +125,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     await assert.rejects(backend.get(`qlb:anthropic:unclaimed:${stashId}`, 'qlb'));
   });
 
-  it('falls back to a private file, then sweeps it into Keychain', async () => {
+  it('falls back to a private file, then sweeps it into Keychain', async (t) => {
     const flow = flowBackend();
     const { slots, backend, stashDir } = fixture({ backend: flow.backend });
     backend.failUnclaimedWrites = true;
@@ -140,7 +140,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     const sweptText = await backend.get(service, QLB_KEYCHAIN_ACCOUNT);
     const swept = JSON.parse(sweptText) as { consumedFp: string };
     assert.equal(swept.consumedFp, 'sha256:consumed');
-    assertReopened(flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: sweptText }], ['access-issued', 'refresh-issued']);
+    assertReopened(t, 'claude-stash-sweep', flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: sweptText }], ['access-issued', 'refresh-issued']);
   });
 
   it('falls back after a locked Keychain read and a failed write', async () => {
@@ -359,7 +359,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
     assert.equal((await slots.adoptStashedSuccessor('account-a'))?.credential, credential('issued'));
   });
 
-  it('a fresh instance adopts a prior Keychain stash', async () => {
+  it('a fresh instance adopts a prior Keychain stash', async (t) => {
     const flow = flowBackend();
     const { slots, repository, stashDir } = fixture({ backend: flow.backend });
     await slots.createSlot({ accountId: 'account-a', credential: credential('one'), source: 'cswap-import' });
@@ -368,7 +368,7 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
 
     const fresh = new ClaudeSlots({ backend: flow.reopen(), repository, stashDir, now: () => 1_000 });
     assert.equal((await fresh.adoptStashedSuccessor('account-a'))?.credential, credential('issued'));
-    assertReopened(flow, [{ service: qlbKeychainService('anthropic', 'account-a'), account: QLB_KEYCHAIN_ACCOUNT, value: credential('issued') }], ['access-issued', 'refresh-issued']);
+    assertReopened(t, 'claude-stash-adopt-reopened', flow, [{ service: qlbKeychainService('anthropic', 'account-a'), account: QLB_KEYCHAIN_ACCOUNT, value: credential('issued') }], ['access-issued', 'refresh-issued']);
   });
 
   it('a malformed index row defers adoption with unclaimed credential unavailable', async () => {

@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 
 import { createRawCredentialBackend } from '../src/credential-backends';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
-import { assertReopened, FLOW_BACKEND_ENV, flowBackend, type FlowBackend } from '../test-support/flow-backend';
+import { checkReopened, FLOW_BACKEND_ENV, flowBackend, type FlowBackend } from '../test-support/flow-backend';
 
 const SRC = join(__dirname, '..', '..', 'src');
 const SERVICE = qlbKeychainService('anthropic', 'flow-account');
@@ -24,7 +24,7 @@ describe('flowBackend()', () => {
     const flow = flowBackend();
     const value = JSON.stringify({ claudeAiOauth: { refreshToken: SECRET } });
     flow.backend.setSync(SERVICE, QLB_KEYCHAIN_ACCOUNT, value);
-    assertReopened(flow, [{ service: SERVICE, account: QLB_KEYCHAIN_ACCOUNT, value }], [SECRET]);
+    assert.equal(checkReopened(flow, [{ service: SERVICE, account: QLB_KEYCHAIN_ACCOUNT, value }], [SECRET]), flow.backend.kind === 'linux-file');
     if (flow.backend.kind === 'linux-file') assert.notEqual(flow.reopen(), flow.backend);
   });
 
@@ -33,7 +33,7 @@ describe('flowBackend()', () => {
     const clear = { algo: 'aes-256-gcm', items: { [`${SERVICE}\0${QLB_KEYCHAIN_ACCOUNT}`]: { data: value } } };
     const backend = { getSync: () => value } as unknown as FlowBackend['backend'];
     const flow: FlowBackend = { backend, reopen: () => backend, storeText: () => JSON.stringify(clear) };
-    assert.throws(() => assertReopened(flow, [{ service: SERVICE, account: QLB_KEYCHAIN_ACCOUNT, value }], [SECRET]), /in clear/);
+    assert.throws(() => checkReopened(flow, [{ service: SERVICE, account: QLB_KEYCHAIN_ACCOUNT, value }], [SECRET]), /in clear/);
   });
 });
 

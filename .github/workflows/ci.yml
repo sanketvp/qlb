@@ -117,7 +117,7 @@ jobs:
           chmod +x "$systemd_probe/systemctl"
           export PATH="$systemd_probe:$PATH"
           if [ -z "$EXCLUDE_TESTS" ]; then
-            npm test
+            npm test | tee test.log
           else
             # npm test, minus the files this Pi cannot run.
             export QLB_TEST_MODE=1 QLB_HOME="$(mktemp -d)"
@@ -128,7 +128,7 @@ jobs:
             for f in dist-test/test/*.test.js; do
               case " $EXCLUDE_TESTS " in *" ${f##*/} "*) echo "excluded on Pi $PI_VERSION: $f" ;; *) files+=("$f") ;; esac
             done
-            node --test "${files[@]}"
+            node --test "${files[@]}" | tee test.log
           fi
           if [ -e "$systemd_probe/calls" ]; then
             echo "the suite ran systemctl:" >&2
@@ -136,13 +136,8 @@ jobs:
             exit 1
           fi
       - name: Credential flows must run on the file backend
-        shell: bash
-        run: |
-          export QLB_TEST_MODE=1 QLB_HOME="$(mktemp -d)"
-          node --test --test-reporter=tap dist-test/test/flow-backend.test.js | tee flow-backend.log
-          grep -Eq '^ *# flow backend: linux-file$' flow-backend.log
-          grep -Eq '^# skipped 0$' flow-backend.log
-          grep -Eq '^# fail 0$' flow-backend.log
+        # Every bound flow must report its read-back from the file store in the Test step's log; a skipped one fails here.
+        run: node scripts/check-flow-backend-log.cjs test.log
       - name: Keychain-client suite must run, not skip
         shell: bash
         run: |

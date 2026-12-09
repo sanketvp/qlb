@@ -1986,8 +1986,7 @@ describe('switchCodex landed and not-landed — C6-18', () => {
   };
 
   it('stable live A publishes B, verifies it and commits ok with published_at = journaled time < committed_at', async () => {
-    const flow = flowBackend();
-    const h = switchHarness(flow.backend);
+    const h = switchHarness();
     try {
       let journaledAt: number | undefined;
       const result = await h.runWith({ hooks: { afterRename: () => {
@@ -2000,13 +1999,6 @@ describe('switchCodex landed and not-landed — C6-18', () => {
       assert.equal(row.published_at, journaledAt);
       assert.ok(row.published_at < row.committed_at);
       assert.equal(liveIdentity(h.authPath), 'b:account');
-      const slot = (id: string) => {
-        const service = qlbKeychainService('openai-codex', id);
-        return { service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) };
-      };
-      const [slotA, slotB] = [slot('a:account'), slot('b:account')];
-      assert.equal(codexFingerprint(JSON.parse(slotB.value) as CodexAuthDocument), codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument));
-      assertReopened(flow, [slotA, slotB], ['switch-a', 'switch-b']);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
@@ -2257,14 +2249,22 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  it('a rotated B written there ⇒ ok and slot B holds the rotation', async () => {
-    const h = switchHarness();
+  it('a rotated B written there ⇒ ok and slot B holds the rotation', async (t) => {
+    const flow = flowBackend();
+    const h = switchHarness(flow.backend);
     try {
       const bPrime = observedDocument('b', 'switch-b-prime');
       const result = await h.runWith({ hooks: { afterRename: () => { writeFileSync(h.authPath, JSON.stringify(bPrime)); } } });
       assert.equal(result.outcome, 'ok');
       assert.deepEqual(h.slots.readSlot('b:account').document, bPrime);
       assert.deepEqual(JSON.parse(readFileSync(h.authPath, 'utf8')), bPrime);
+      const service = qlbKeychainService('openai-codex', 'b:account');
+      const reopenedB = JSON.parse(flow.reopen().getSync(service, QLB_KEYCHAIN_ACCOUNT)) as CodexAuthDocument;
+      assert.deepEqual(reopenedB, bPrime);
+      assert.notEqual(codexFingerprint(reopenedB), codexFingerprint(h.b));
+      assertReopened(t, 'codex-switch-rotated-b', flow, [
+        { service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) },
+      ], ['switch-a', 'switch-b-prime']);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 

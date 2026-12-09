@@ -510,7 +510,7 @@ describe('Codex consume gate — AC34', () => {
     }
   });
 
-  it('stashes a successor when opening the transition database fails after its POST, then adopts it', async () => {
+  it('stashes a successor when opening the transition database fails after its POST, then adopts it', async (t) => {
     const flow = flowBackend();
     const h = managedFixture(undefined, flow.backend);
     try {
@@ -540,7 +540,7 @@ describe('Codex consume gate — AC34', () => {
       assert.equal(codexFingerprint(h.slots.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(document('refresh-b', 'access-b')));
       assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
       const service = qlbKeychainService('openai-codex', h.plan.slotId);
-      assertReopened(flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) }], ['refresh-a', 'refresh-b']);
+      assertReopened(t, 'codex-consume-stash-adopt', flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) }], ['refresh-a', 'refresh-b']);
       const reopened = new CodexSlots({ keychain: flow.reopen(), stashDir: join(h.home, 'unclaimed'), now: () => 4 });
       assert.equal(codexFingerprint(reopened.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(document('refresh-b', 'access-b')));
     } finally {

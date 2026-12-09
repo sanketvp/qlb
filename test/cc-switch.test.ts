@@ -422,7 +422,7 @@ function seedJournal(subject: { deps: ClaudeSwitchDeps; paths: ReturnType<typeof
 }
 
 describe('Claude switch transaction (K5-5)', () => {
-  it('a manual switch A→B with own-bytes outgoing commits ok, writes B\'s blob composed with the live shared fields, replaces only oauthAccount, and sets active_login, last_active_at, cooldown and the S45 keys', async () => {
+  it('a manual switch A→B with own-bytes outgoing commits ok, writes B\'s blob composed with the live shared fields, replaces only oauthAccount, and sets active_login, last_active_at, cooldown and the S45 keys', async (t) => {
     const flow = flowBackend();
     const subject = await transactionFixture({ backend: flow.backend });
     const result = await switchClaude(subject.deps, manual);
@@ -442,7 +442,7 @@ describe('Claude switch transaction (K5-5)', () => {
     const slot = async (accountId: string) => ({
       service: qlbKeychainService('anthropic', accountId), account: QLB_KEYCHAIN_ACCOUNT, value: (await subject.slots.readSlot(accountId)).credential,
     });
-    assertReopened(flow, [
+    assertReopened(t, 'claude-switch-publish', flow, [
       { service: subject.paths.keychainService, account: 'fixture-user', value: await subject.backend.get(subject.paths.keychainService, 'fixture-user') },
       await slot('account-a'), await slot('account-b'),
     ], ['fixture-access-b', 'fixture-refresh-b', 'outgoing-access', 'outgoing-refresh']);
