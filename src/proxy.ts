@@ -22,7 +22,8 @@ import {
 import { resolveFromSnapshots, snapshotsFromStore } from './resolve';
 import { config } from './config';
 import { atomicWriteText } from './fsutil';
-import { PS_DEADLINE_MS } from './process-sighting';
+import type { LinuxPortSite } from './linux-stage';
+import { PS_DEADLINE_MS, type IdentitySource } from './process-sighting';
 import { codexHeaderAccountId } from './codex-slots';
 import { claudeCodeIdentityHeaders, ensureClaudeCodeSystemPrefix } from './claude-code-identity';
 import {
@@ -81,6 +82,16 @@ export function processLstart(pid: number): string {
   }
 }
 
+/** The `lstart` that `proxy.json` records for this process, or why the proxy can't publish one. */
+export type ProxyOwnerIdentity = { lstart: string } | { refused: string };
+
+export async function proxyOwnerIdentity(
+  _options: { site?: LinuxPortSite; source?: IdentitySource; procRoot?: string } = {},
+): Promise<ProxyOwnerIdentity> {
+  const lstart = processLstart(process.pid);
+  return lstart === '' ? { refused: 'ps did not show it' } : { lstart };
+}
+
 export type GetCredentialForAccount = (accountId: string) => Promise<string>;
 
 /** Runtime source: `createOwnedCredentialSource` in `./credentials`. Tests inject a mock. */
@@ -111,6 +122,8 @@ export interface ProxyOptions {
   onIdle?: () => void;
   /** Test-only: invoked after listen, before minting/writing proxy.json. */
   pauseAfterListen?: () => Promise<void>;
+  /** The host the Linux port stage is read for. Default: this process's. */
+  site?: LinuxPortSite;
 }
 
 export function tokensEqual(expected: string, provided: string): boolean {
@@ -380,6 +393,7 @@ export class LoopbackProxy {
   private readonly noIdle: boolean;
   private readonly startedBy: string;
   private readonly pauseAfterListen?: () => Promise<void>;
+  private readonly site?: LinuxPortSite;
   private server: http.Server | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlight = 0;
@@ -403,6 +417,7 @@ export class LoopbackProxy {
     };
     this.onIdle = opts.onIdle;
     this.pauseAfterListen = opts.pauseAfterListen;
+    this.site = opts.site;
     this.startedAt = Date.now();
   }
 
@@ -443,13 +458,13 @@ export class LoopbackProxy {
       throw new Error('proxy stopped before ownership publication');
     }
 
-    // Every reader of proxy.json reads an empty lstart as unverifiable: no client would trust this proxy and the
-    // wrapper could never stop it.
-    const lstart = processLstart(process.pid);
-    if (lstart === '') {
+    // A proxy no reader can identify is one no client would trust and the wrapper could never stop.
+    const identity = await proxyOwnerIdentity({ site: this.site });
+    if (!('lstart' in identity)) {
       await this.closeListener();
-      throw new Error('proxy start time unknown: ps did not show it, so proxy.json is not published');
+      throw new Error(`proxy start time unknown: ${identity.refused}, so proxy.json is not published`);
     }
+    const { lstart } = identity;
     this.token = randomBytes(32).toString('hex');
     this.info = {
       port: addr.port,

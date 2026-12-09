@@ -35,6 +35,7 @@ import { LoopbackProxy } from '../src/proxy';
 import { parseGrant } from '../src/refresh-lease';
 import { openStore } from '../src/store';
 import type { Grant } from '../src/types';
+import { OPEN_PORT_SITE } from '../test-support/proxy-identity';
 
 const temps: string[] = [];
 after(() => {
@@ -1575,6 +1576,7 @@ describe('proxy retry-once wiring on upstream 401', () => {
     let cred = 'old-token';
     let resyncCalls = 0;
     const proxy = new LoopbackProxy({
+      site: OPEN_PORT_SITE,
       store,
       infoPath: join(dir, 'proxy.json'),
       idleTimeoutMs: 60_000,
@@ -1637,6 +1639,7 @@ describe('proxy retry-once wiring on upstream 401', () => {
       });
     });
     const proxy = new LoopbackProxy({
+      site: OPEN_PORT_SITE,
       store,
       infoPath: join(dir, 'proxy.json'),
       idleTimeoutMs: 60_000,

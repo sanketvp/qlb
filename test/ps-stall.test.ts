@@ -32,6 +32,18 @@ async function withStalledPsOnPath<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Linux reads identity from /proc; this runs `run` on the `ps` reader, as macOS does. */
+async function withPsIdentity<T>(run: () => Promise<T>): Promise<T> {
+  const saved = process.env.QLB_TEST_PROCESS_IDENTITY;
+  process.env.QLB_TEST_PROCESS_IDENTITY = 'ps';
+  try {
+    return await run();
+  } finally {
+    if (saved === undefined) delete process.env.QLB_TEST_PROCESS_IDENTITY;
+    else process.env.QLB_TEST_PROCESS_IDENTITY = saved;
+  }
+}
+
 function elapsedMs(since: number): number {
   return performance.now() - since;
 }
@@ -80,7 +92,7 @@ describe('a stalled ps cannot hang its caller', () => {
     const proxy = new LoopbackProxy({ store, infoPath, noIdle: true, getCredentialForAccount: async () => 'upstream-secret' });
     const started = performance.now();
     try {
-      await assert.rejects(withStalledPsOnPath(() => proxy.start()), /proxy start time unknown/);
+      await assert.rejects(withStalledPsOnPath(() => withPsIdentity(() => proxy.start())), /proxy start time unknown: ps did not show it/);
       assert.ok(elapsedMs(started) < 10_000, `took ${Math.round(elapsedMs(started))} ms`);
       assert.equal(existsSync(infoPath), false);
       assert.throws(() => proxy.address());

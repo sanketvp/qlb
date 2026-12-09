@@ -23,6 +23,7 @@ import type { KeychainBackend } from '../src/keychain';
 import { setPolicy } from '../src/policy';
 import { LoopbackProxy } from '../src/proxy';
 import { openStore } from '../src/store';
+import { OPEN_PORT_SITE } from '../test-support/proxy-identity';
 
 const spies = { tokenPosts: 0, cswapSpawns: 0, securityWrites: 0, securityFinds: 0 };
 
@@ -209,6 +210,7 @@ async function runConsumeThroughProxy(): Promise<ConsumeRun> {
   });
   const dir = mkdtempSync(join(tmpdir(), 'qlb-spy-proxy-'));
   const proxy = new LoopbackProxy({
+    site: OPEN_PORT_SITE,
     store,
     infoPath: join(dir, 'proxy.json'),
     idleTimeoutMs: 60_000,
