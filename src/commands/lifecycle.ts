@@ -5,6 +5,7 @@ import {
   type AcquireFlock, type AgentControlDeps,
 } from '../auto-agent-control';
 import { readClaudeVersion } from '../claude-version';
+import type { GreenfieldDeps } from '../greenfield';
 import { productionTryAcquireLock } from '../cswap-agent';
 import {
   CSWAP_RESTORE_PENDING, FINISH_CSWAP_RESTORE_FIRST, FINISH_RETIREMENT_FIRST, RETIREMENT_IN_PROGRESS, closeLifecycle, cutoverWindow, markDrillDone,
@@ -16,6 +17,7 @@ import type { CommandContext, CommandDefinition } from '../registry';
 
 export interface LifecycleCommandDeps extends AgentControlDeps {
   acquireFlock?: AcquireFlock;
+  greenfield?: GreenfieldDeps;
 }
 
 function emit(ctx: CommandContext, json: boolean, value: unknown, message: string): void {
