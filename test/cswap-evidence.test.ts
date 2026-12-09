@@ -34,7 +34,6 @@ class Host {
 
   constructor() {
     this.mkdir(HOME);
-    this.write('/etc/passwd', 'root:x:0:0:root:/root:/bin/bash\nu:x:1000:1000::/home/u:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/sh\n');
   }
 
   real(path: string): string {
@@ -134,15 +133,16 @@ test('XDG_DATA_HOME=~/data is expanded before the absoluteness test', () => {
   assertSurface(host.probe(), 'data-dir', 'present', '/home/u/data/claude-swap');
 });
 
-test('XDG_DATA_HOME=~bob/data expands through passwd, and an unknown user is unknown', () => {
-  const known = new Host();
-  known.env.XDG_DATA_HOME = '~bob/data';
-  known.mkdir('/home/bob/data/claude-swap');
-  assertSurface(known.probe(), 'data-dir', 'present', '/home/bob/data/claude-swap');
+test("XDG_DATA_HOME=~name/data is unknown: the probe does not resolve another user's home", () => {
+  const host = new Host();
+  host.env.XDG_DATA_HOME = '~bob/data';
+  assertSurface(host.probe(), 'data-dir', 'unknown', '~bob/data');
+});
 
-  const unknown = new Host();
-  unknown.env.XDG_DATA_HOME = '~nobody-here/data';
-  assertSurface(unknown.probe(), 'data-dir', 'unknown', '~nobody-here');
+test('a system unit with User= and a relative XDG_DATA_HOME is unknown', () => {
+  const host = new Host();
+  host.write('/etc/systemd/system/sync.service', '[Service]\nUser=bob\nEnvironment=XDG_DATA_HOME=~/data\nExecStart=/usr/bin/true\n');
+  assertSurface(host.probe(), 'data-dir', 'unknown', '/etc/systemd/system/sync.service');
 });
 
 test('a relative or empty XDG_DATA_HOME falls back to the default', () => {
