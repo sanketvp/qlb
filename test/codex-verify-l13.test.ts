@@ -33,7 +33,7 @@ import { openStore, openStoreConnection } from '../src/store';
 
 const NOW = 1_700_000_000_000;
 const DAY_MS = 24 * 60 * 60 * 1_000;
-const RECEIPT_MESSAGE = 'automatic Codex switching stays off until qlb codex verify-l13 --complete records the C9 receipt (X2 step 4b)';
+const RECEIPT_MESSAGE = 'automatic Codex switching stays off: this build cannot record the C9 receipt (D33 none); manual switching needs no receipt';
 const DARK = { name: 'codex:first-switch', level: 'INFO', message: 'Codex switching is off (dark); no first-switch receipt needed yet' };
 
 function fixture(state: LifecycleState, cutoverAt: number | null = null): { home: string; dbPath: string } {
@@ -246,6 +246,57 @@ describe('H13 codex:first-switch in doctor while Codex switching is dark', () =>
       }
     }
     assert.deepEqual(codexFirstSwitchDoctorCheck('unused.db', { available: false, phase: 'unknown', reason: 'fixture' }, NOW, false), DARK);
+  });
+
+  it('no doctor row names a verify-l13 mode this build refuses not-implemented', async () => {
+    const rows: Array<{ level: string; code?: string; message: string }> = [];
+    for (const flag of [false, true]) {
+      rows.push(codexFirstSwitchDoctorCheck('unused.db', { available: false, phase: 'unknown', reason: 'fixture' }, NOW, flag));
+      for (const state of LIFECYCLE_STATES) {
+        for (const cutoverAt of [null, NOW - DAY_MS, NOW - 4 * DAY_MS]) {
+          for (const receipt of [null, String(NOW - DAY_MS), 'not-a-time']) {
+            const subject = fixture(state, cutoverAt);
+            try {
+              if (receipt !== null) {
+                const db = openStoreConnection(subject.dbPath);
+                try { db.prepare("INSERT INTO config (key, value) VALUES ('codex.l13VerifiedAt', ?)").run(receipt); } finally { db.close(); }
+              }
+              rows.push(codexFirstSwitchDoctorCheck(subject.dbPath, { available: true, phase: state }, NOW, flag));
+            } finally {
+              rmSync(subject.home, { recursive: true, force: true });
+            }
+          }
+        }
+      }
+    }
+    for (const state of LIFECYCLE_STATES) {
+      const home = mkdtempSync(join(tmpdir(), 'qlb-codex-verify-l13-rows-'));
+      try {
+        const dbPath = join(home, '.qlb', 'qlb.db');
+        mkdirSync(join(home, '.qlb'), { recursive: true });
+        openStore(dbPath).close();
+        const db = openStoreConnection(dbPath);
+        try {
+          db.prepare('INSERT INTO lifecycle (state, began_at, cutover_at) VALUES (?, ?, ?)').run(state, Date.now() - 5 * DAY_MS, Date.now() - 4 * DAY_MS);
+        } finally {
+          db.close();
+        }
+        const result = spawnSync(process.execPath, [join(__dirname, '..', 'src', 'cli.js'), 'doctor', '--json'], { encoding: 'utf8', env: isolatedEnv(home) });
+        assert.ok(result.status === 0 || result.status === 1, result.stderr);
+        rows.push(...(JSON.parse(result.stdout) as { checks: Array<{ level: string; code?: string; message: string }> }).checks);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    }
+    assert.ok(rows.some((row) => row.level === 'WARN' && row.code === 'receipt-overdue'), 'the matrix reaches receipt-overdue');
+    assert.ok(rows.some((row) => row.level === 'INFO' && row.message !== DARK.message), 'the matrix reaches the flag-on INFO row');
+    const modes = new Set(rows.flatMap((row) => [...row.message.matchAll(/verify-l13 --([a-z-]+)/g)].map((match) => match[1]!)));
+    for (const mode of modes) {
+      await withRig(async (r) => {
+        await r.run([`--${mode}`], { flagEnabled: false });
+        assert.ok(!stderrOf(r).includes('refused: not-implemented'), `a doctor row names qlb codex verify-l13 --${mode}, which refuses: ${stderrOf(r)}`);
+      });
+    }
   });
 
   it('keeps the overdue WARN once the flag is on and the receipt is missing', () => {

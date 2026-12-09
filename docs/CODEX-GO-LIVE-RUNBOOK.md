@@ -15,7 +15,7 @@ What that means for you:
 - Use `qlb switch openai-codex <slot-id>` to switch. "Switching manually" lists what it answers.
 - `qlb codex stage start` refuses every stage. A dark build answers `flag-off`, and a flag-on build answers `precondition-failing`. "Starting a stage" shows both refusals.
 - No stage run means the stop sweep is not armed, so a failed or reverted manual switch records no stop and sets no latch. Read `qlb doctor` instead. On any `codex:*` FAIL, follow steps 1 to 4 of "Back to dark after a stop".
-- With the flag on in `cutover`, `codex:first-switch` WARN `receipt-overdue` appears three days after cutover and stays, because no receipt can be written. It is expected in this build. Its message names `qlb codex verify-l13 --complete`, which this build does not have.
+- With the flag on in `cutover`, `codex:first-switch` WARN `receipt-overdue` appears three days after cutover and stays, because no receipt can be written. It is expected in this build, and its message says so: `automatic Codex switching stays off: this build cannot record the C9 receipt (D33 none); manual switching needs no receipt — overdue`.
 - These sections are not available in this build: "Before Stage 1: the C9 rehearsal", "Starting a stage", and "An L13 finding or proof-gap".
 
 ## How the stages work

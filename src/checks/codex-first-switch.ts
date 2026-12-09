@@ -7,6 +7,7 @@ import type { LifecyclePhaseResult } from './lifecycle-phase';
 export default check('codex:first-switch');
 
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1_000;
+const NO_RECEIPT = 'automatic Codex switching stays off: this build cannot record the C9 receipt (D33 none); manual switching needs no receipt';
 
 function printableUnknownLifecyclePhase(phase: string): string {
   return /^[a-z-]+$/.test(phase) ? phase : 'unknown';
@@ -33,7 +34,7 @@ export function codexFirstSwitchCheck(
         return {
           name: 'codex:first-switch',
           level: 'INFO',
-          message: 'automatic Codex switching stays off until qlb codex verify-l13 --complete records the C9 receipt (X2 step 4b)',
+          message: NO_RECEIPT,
         };
       case 'retired':
         return {
@@ -74,11 +75,10 @@ export function codexFirstSwitchCheck(
         return { name: 'codex:first-switch', level: 'WARN', code: 'cutover-at-missing', message: 'cutover_at missing' };
       }
 
-      const message = 'automatic Codex switching stays off until qlb codex verify-l13 --complete records the C9 receipt (X2 step 4b)';
       if (now - lifecycleRow.cutoverAt <= THREE_DAYS_MS) {
-        return { name: 'codex:first-switch', level: 'INFO', message };
+        return { name: 'codex:first-switch', level: 'INFO', message: NO_RECEIPT };
       }
-      return { name: 'codex:first-switch', level: 'WARN', code: 'receipt-overdue', message: `${message} — overdue` };
+      return { name: 'codex:first-switch', level: 'WARN', code: 'receipt-overdue', message: `${NO_RECEIPT} — overdue` };
     } finally {
       db.close();
     }
