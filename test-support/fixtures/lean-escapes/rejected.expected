@@ -1,0 +1,15 @@
+rejected.lean:1:25: sorry
+rejected.lean:2:25: admit
+rejected.lean:3:1: axiom
+rejected.lean:4:29: native_decide
+rejected.lean:5:1: unsafe
+rejected.lean:6:3: implemented_by
+rejected.lean:7:3: extern
+rejected.lean:8:1: opaque
+rejected.lean:9:22: sorryAx
+rejected.lean:10:18: skipKernelTC
+rejected.lean:11:31: sorry
+rejected.lean:12:30: sorry
+rejected.lean:13:39: sorry
+rejected.lean:14:45: sorry
+rejected.lean:15:34: sorry

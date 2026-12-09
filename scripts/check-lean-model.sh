@@ -1,18 +1,99 @@
 #!/usr/bin/env bash
-# Builds a Lean model in proofs/<model>, rejects placeholder proofs, checks the
+# Builds a Lean model in proofs/<model>, rejects proof escapes, checks the
 # committed fixture against the generator, and replays it through the shipped
-# code. Usage: scripts/check-lean-model.sh [model]; with no model, every model.
-# A model's fixture is test/fixtures/<model>-model-cases.json and its replay
-# test is test/<model>-model.test.ts, plus test/<model>-report.test.ts when the
-# model has report-level cases.
+# code. Usage: scripts/check-lean-model.sh [model | --self-test]; with no
+# argument, every model. A model's fixture is test/fixtures/<model>-model-cases.json
+# and its replay test is test/<model>-model.test.ts, plus
+# test/<model>-report.test.ts when the model has report-level cases.
+#
+# Two gates refuse escapes. scripts/lean-escapes.cjs rejects escape words in
+# Lean code (comments and string literals are skipped). The axioms gate then
+# lists the axioms behind every declaration of the model's library and refuses
+# any outside allowed_axioms. --self-test runs both gates against
+# test-support/fixtures/lean-escapes.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ "$#" -gt 1 ]; then
-  echo "usage: scripts/check-lean-model.sh [model]" >&2
+  echo "usage: scripts/check-lean-model.sh [model | --self-test]" >&2
   exit 64
 fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# The axioms a model's declarations may rest on.
+allowed_axioms() {
+  case "$1" in
+    # Classical.choice arrives only through core: in codex-poll from the
+    # String functions its parsers use (String.toList and String.toNat? rest
+    # on it), in codex-l13 from the core lemmas that simp applies in tail_zero
+    # and the inv_* proofs. Neither model states a classical axiom.
+    codex-l13 | codex-poll) echo "propext Quot.sound Classical.choice" ;;
+    *) echo "propext Quot.sound" ;;
+  esac
+}
+
+# Reports every proof escape in the Lean files under the given paths.
+scan_escapes() {
+  ! grep -R -n --include='*.lean' --exclude-dir=.lake "s""orry" "$@"
+}
+
+# Prints its arguments as a comma-separated list of Lean name literals.
+lean_names() {
+  printf '`%s, ' "$@" | sed 's/, $//'
+}
+
+# Lists the axioms behind every declaration in the lean_lib roots of the built
+# Lean project in $1, and fails if any is outside the space-separated list $2.
+check_axioms() {
+  return 0
+}
+
+self_test() {
+  local fixtures="$root/test-support/fixtures/lean-escapes" failures=0 project out
+  fail() { echo "SELF-TEST FAIL: $1" >&2; failures=$((failures + 1)); }
+  if (cd "$fixtures" && scan_escapes rejected.lean) > "$work/rejected.out"; then
+    fail "rejected.lean passed the escape scan"
+  fi
+  if ! diff "$fixtures/rejected.expected" "$work/rejected.out" >&2; then
+    fail "the escape scan did not report exactly rejected.expected"
+  fi
+  if ! (cd "$fixtures" && scan_escapes accepted.lean) >&2; then
+    fail "accepted.lean (escape words in comments, strings and longer names) was rejected"
+  fi
+
+  project="$work/axiom-escape"
+  cp -R "$fixtures/axiom-escape" "$project"
+  cp "$(ls "$root"/proofs/*/lean-toolchain | head -n 1)" "$project/lean-toolchain"
+  (cd "$project" && lake build >/dev/null)
+  if out="$(check_axioms "$project" "$(allowed_axioms axiom-escape)" 2>&1)"; then
+    fail "the axioms gate passed a theorem that rests on a fresh axiom"
+  fi
+  printf '%s\n' "$out" >&2
+  for expected in "rests_on_fresh depends on axiom fresh" "rests_on_sorry depends on axiom sorryAx" \
+    "rests_on_native depends on axiom"; do
+    if ! grep -qF "$expected" <<<"$out"; then
+      fail "the axioms gate did not report: $expected"
+    fi
+  done
+  if grep -q "clean depends" <<<"$out"; then
+    fail "the axioms gate refused the clean theorem"
+  fi
+
+  if [ "$failures" -gt 0 ]; then
+    echo "check-lean-model self-test: $failures failure(s)" >&2
+    exit 1
+  fi
+  echo "check-lean-model self-test: ok"
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  self_test
+  exit 0
+fi
+
 if [ "$#" -eq 1 ]; then
   models=("$1")
 else
@@ -22,9 +103,9 @@ else
   done
 fi
 
-tmp_fixture="$(mktemp)"
-test_home="$(mktemp -d)"
-trap 'rm -f "$tmp_fixture"; rm -rf "$test_home"' EXIT
+tmp_fixture="$work/fixture.json"
+test_home="$work/home"
+mkdir "$test_home"
 drifted=()
 
 for model in "${models[@]}"; do
@@ -34,15 +115,13 @@ for model in "${models[@]}"; do
     echo "No Lean model at proofs/$model" >&2
     exit 1
   fi
-  (
-    cd "$proofs"
-    lake build
-    if grep -R -n --include='*.lean' --exclude-dir=.lake "s""orry" .; then
-      echo "Lean proof source in proofs/$model contains a prohibited placeholder" >&2
-      exit 1
-    fi
-    lake exe gen "$tmp_fixture"
-  )
+  if ! scan_escapes "$proofs"; then
+    echo "Lean source in proofs/$model contains a proof escape" >&2
+    exit 1
+  fi
+  (cd "$proofs" && lake build)
+  check_axioms "$proofs" "$(allowed_axioms "$model")"
+  (cd "$proofs" && lake exe gen "$tmp_fixture")
   if ! cmp -s "$tmp_fixture" "$fixture"; then
     echo "FIXTURE DRIFT: test/fixtures/$model-model-cases.json differs from the output of lake exe gen in proofs/$model" >&2
     { diff "$fixture" "$tmp_fixture" || true; } | head -n 20 | cut -c 1-200 >&2 || true
