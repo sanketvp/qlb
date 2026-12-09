@@ -18,7 +18,6 @@ export type PinComparison = 'match' | 'credential-backend-changed' | 'credential
 
 export type CredentialPinRefusal = 'credential-backend-unpinned' | Exclude<PinComparison, 'match'> | 'credential-backend-unverified';
 
-/** A Linux credential call refused by the pin check (plan r3, C3). It exits 3 and never reads as an absent item. */
 export class CredentialPinRefused extends Error {
   readonly exitCode = 3;
 
@@ -34,7 +33,6 @@ function reasonOf(error: unknown): string {
   return (error as NodeJS.ErrnoException | undefined)?.code ?? (error instanceof Error ? error.message : String(error));
 }
 
-/** The pin row of the store at `dbPath`, read without creating or migrating it: absent with no store or no row. */
 export function readStoredPin(dbPath: string): StoredPin {
   try {
     lstatSync(dbPath);
@@ -71,8 +69,8 @@ export function parseCredentialPin(raw: string): CredentialPin | null {
     : null;
 }
 
-/** How a stored pin (null when malformed) compares with this host's backend, machine id and key id (null when there is no usable key). */
-export function comparePin(pin: CredentialPin | null, host: { kind: CredentialBackendKind; machineId: string; keyId: string | null }): PinComparison {
+/** How a stored pin (null when malformed) compares with this host's backend, machine id (null when unreadable) and key id (null when there is no usable key). */
+export function comparePin(pin: CredentialPin | null, host: { kind: CredentialBackendKind; machineId: string | null; keyId: string | null }): PinComparison {
   if (pin === null || pin.kind !== host.kind) return 'credential-backend-changed';
   if (pin.machineId !== host.machineId) return 'credential-host-changed';
   return pin.keyId === host.keyId ? 'match' : 'credential-key-foreign';

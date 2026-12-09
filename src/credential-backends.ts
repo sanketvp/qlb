@@ -558,10 +558,6 @@ interface LinuxFileStore {
 
 let pinnedLinuxStore: (dir: string, key: Buffer) => LinuxEncryptedFileBackend;
 
-/**
- * The Linux file store. Only `openPinnedLinuxStore` hands out one bound to the key the pin names; any other instance
- * refuses `credential-backend-unverified` outside test mode, where tests keep the store's own key (made when missing).
- */
 export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
   readonly kind = 'linux-file' as const;
   readonly filePath: string;
@@ -588,6 +584,7 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
     const pinned = this.verifiedKey();
     try {
       this.locked(() => {
+        if (pinned !== null) removeDeadKeyLeftovers(this.keyPath);
         const key = pinned ?? loadKeyUnderLock(this.keyPath, this.filePath);
         syncKeyDirectory(this.keyPath);
         const store = readLinuxStore(this.filePath);
@@ -636,7 +633,6 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
     }
   }
 
-  /** The key the pin check verified, or null for a test store, which keeps its own key. */
   private verifiedKey(): Buffer | null {
     if (this.#pinnedKey !== null || isQlbTestMode()) return this.#pinnedKey;
     throw new CredentialPinRefused('credential-backend-unverified', `the credential store in ${this.dir} was opened without the credential pin check`);
@@ -659,45 +655,49 @@ export class LinuxEncryptedFileBackend extends SyncCredentialBackend {
 }
 
 export interface LinuxPinSite {
-  /** The directory holding `.credkey` and `credentials-linux.json`. */
   dir: string;
-  dbPath: string;
-  /** The filesystem root the machine id is read under: `/`, or a test fixture. */
+  dbPaths: readonly [string, ...string[]];
   root: string;
 }
 
+type PinnedHost = { kind: 'linux-file'; machineId: string | null; keyId: string | null };
+
 const PIN_REMEDY = 'these credentials were not made for this host and store; see docs/CREDENTIAL-SAFETY.md, "The Linux credential pin"';
 
-/**
- * The one check in front of every Linux credential call (plan r3, C3). The pin `qlb lifecycle init-greenfield` wrote must
- * name the Linux file store, this host's machine id, and the id of the `.credkey` on disk. Only this check hands out the
- * store, bound to the key it verified, so no call can reach the store first.
- */
 export function openPinnedLinuxStore(site: LinuxPinSite): LinuxEncryptedFileBackend {
-  const stored = readStoredPin(site.dbPath);
+  const keyPath = join(site.dir, LINUX_CRED_KEY_FILENAME);
+  const key = readUsableKey(keyPath);
+  const host: PinnedHost = { kind: 'linux-file', machineId: readMachineId(site.root), keyId: key === null ? null : credentialKeyId(key) };
+  for (const dbPath of site.dbPaths) refuseUnlessPinned(dbPath, host, keyPath);
+  return pinnedLinuxStore(site.dir, key!);
+}
+
+function readUsableKey(keyPath: string): Buffer | null {
+  try {
+    const key = readKeyFile(keyPath);
+    return key?.length === KEY_BYTES ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+function refuseUnlessPinned(dbPath: string, host: PinnedHost, keyPath: string): void {
+  const stored = readStoredPin(dbPath);
   if (stored.kind === 'absent') {
-    throw new CredentialPinRefused('credential-backend-unpinned', `${site.dbPath} holds no credential pin; a new Linux host runs qlb lifecycle init-greenfield first`);
+    throw new CredentialPinRefused('credential-backend-unpinned', `${dbPath} holds no credential pin; a new Linux host runs qlb lifecycle init-greenfield first`);
   }
   if (stored.kind === 'unreadable') {
-    throw new CredentialPinRefused('credential-backend-unpinned', `the credential pin in ${site.dbPath} could not be read (${stored.reason})`);
+    throw new CredentialPinRefused('credential-backend-unpinned', `the credential pin in ${dbPath} could not be read (${stored.reason})`);
   }
-  const machineId = readMachineId(site.root);
-  if (machineId === null) {
-    throw new CredentialPinRefused('credential-host-changed', 'this host\'s machine id could not be read');
-  }
-  const keyPath = join(site.dir, LINUX_CRED_KEY_FILENAME);
-  const found = readKeyFile(keyPath);
-  const key = found?.length === KEY_BYTES ? found : null;
-  const pin = typeof stored.value === 'string' ? parseCredentialPin(stored.value) : null;
-  const comparison = comparePin(pin, { kind: 'linux-file', machineId, keyId: key === null ? null : credentialKeyId(key) });
+  const comparison = comparePin(typeof stored.value === 'string' ? parseCredentialPin(stored.value) : null, host);
   switch (comparison) {
-    case 'match': return pinnedLinuxStore(site.dir, key!);
+    case 'match': return;
     case 'credential-backend-changed':
-      throw new CredentialPinRefused(comparison, `the credential pin in ${site.dbPath} names a backend other than the Linux file store, or does not parse; ${PIN_REMEDY}`);
+      throw new CredentialPinRefused(comparison, `the credential pin in ${dbPath} names a backend other than the Linux file store, or does not parse; ${PIN_REMEDY}`);
     case 'credential-host-changed':
-      throw new CredentialPinRefused(comparison, `the credential pin in ${site.dbPath} was written on another host; ${PIN_REMEDY}`);
+      throw new CredentialPinRefused(comparison, `the credential pin in ${dbPath} was written on another host, or this host's machine id could not be read; ${PIN_REMEDY}`);
     case 'credential-key-foreign':
-      throw new CredentialPinRefused(comparison, `${keyPath} is missing, or is not the key the credential pin in ${site.dbPath} names; ${PIN_REMEDY}`);
+      throw new CredentialPinRefused(comparison, `${keyPath} is missing, unreadable, or not the key the credential pin in ${dbPath} names; ${PIN_REMEDY}`);
   }
 }
 
@@ -1100,7 +1100,6 @@ export class WindowsDpapiBackend extends SyncCredentialBackend {
 
 // --- dispatch --------------------------------------------------------------
 
-/** The backend a platform stores QLB credentials in. Linux uses the file store whatever is installed (plan r3, D3). */
 export function selectBackendKind(opts: { platform: NodeJS.Platform }): Exclude<CredentialBackendKind, 'linux-libsecret' | 'test-memory'> {
   switch (opts.platform) {
     case 'darwin':
@@ -1112,7 +1111,6 @@ export function selectBackendKind(opts: { platform: NodeJS.Platform }): Exclude<
   }
 }
 
-/** The Linux credential backend: each call first runs the pin check, which alone hands out the store the call uses. */
 class PinCheckedLinuxBackend extends SyncCredentialBackend {
   readonly kind = 'linux-file' as const;
 
@@ -1133,10 +1131,15 @@ class PinCheckedLinuxBackend extends SyncCredentialBackend {
   }
 }
 
+/** The stores a command opens in place of the configured one: the value after each `--db`. */
+function commandLineStores(argv: readonly string[]): string[] {
+  return argv.flatMap((arg, i) => (arg === '--db' && i + 1 < argv.length ? [argv[i + 1]] : []));
+}
+
 export interface CreateCredentialBackendOptions {
   /** Injectable only for backend-dispatch tests; production uses process.env. */
   env?: NodeJS.ProcessEnv;
-  /** Injectable only for tests: where the Linux pin check reads the machine id. Production reads it under `/`. */
+  argv?: string[];
   root?: string;
 }
 
@@ -1150,12 +1153,12 @@ export function createRawCredentialBackend(
   switch (selectBackendKind({ platform: host.platform })) {
     case 'macos-keychain':
       return new MacosKeychainBackend({ execFileSync: macosKeychainExec(host) });
-    case 'linux-file':
-      return new PinCheckedLinuxBackend(() => openPinnedLinuxStore({
-        dir: qlbDir,
-        dbPath: resolveConfig({ env: options.env, home: homeDir(), warn: () => {} }).dbPath,
-        root: options.root ?? '/',
-      }));
+    case 'linux-file': {
+      const argv = options.argv ?? process.argv.slice(2);
+      const configured = resolveConfig({ argv, env: options.env, home: homeDir(), warn: () => {} }).dbPath;
+      const site: LinuxPinSite = { dir: qlbDir, dbPaths: [configured, ...commandLineStores(argv)], root: options.root ?? '/' };
+      return new PinCheckedLinuxBackend(() => openPinnedLinuxStore(site));
+    }
     case 'windows-dpapi':
       return new WindowsDpapiBackend({
         filePath: join(qlbDir, WINDOWS_CREDENTIALS_FILENAME),

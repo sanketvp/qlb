@@ -37,9 +37,9 @@ function pinnedSite(): Site {
   return s;
 }
 
-function linuxBackend(s: Site): CredentialBackend {
+function linuxBackend(s: Site, argv: string[] = []): CredentialBackend {
   const host = { ...defaultCredentialBackendHost(), platform: 'linux' as const, homedir: () => s.home };
-  const options = { env: { HOME: s.home, PATH: process.env.PATH }, root: s.host.root };
+  const options = { argv, env: { HOME: s.home, PATH: process.env.PATH }, root: s.host.root };
   return createRawCredentialBackend(host, options);
 }
 
@@ -194,6 +194,17 @@ describe('the Linux credential pin check', () => {
     backend.setSync(SERVICE, ACCOUNT, VALUE);
     writeFileSync(defaultConfig(s.home).configPath, JSON.stringify({ dbPath: join(s.home, 'unpinned.db') }));
     assert.equal(backend.getSync(SERVICE, ACCOUNT), VALUE);
+  });
+
+  it('requires the pin in every store the command line names with --db as well', async () => {
+    const s = pinnedSite();
+    linuxBackend(s).setSync(SERVICE, ACCOUNT, VALUE);
+    const copied = join(s.home, 'copied.db');
+    openStore(copied).close();
+    await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', copied]), 'credential-backend-unpinned');
+    await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', s.dbPath, '--db', copied]), 'credential-backend-unpinned');
+    await assertEveryCallRefuses(s, linuxBackend(s, ['native-resync', '--db', copied, '--db', s.dbPath]), 'credential-backend-unpinned');
+    assert.equal(linuxBackend(s, ['native-resync', '--db', s.dbPath]).getSync(SERVICE, ACCOUNT), VALUE);
   });
 
   it('removes key leftovers of dead processes on a pinned save', () => {

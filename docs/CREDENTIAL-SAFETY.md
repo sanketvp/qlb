@@ -16,14 +16,14 @@ The Linux file store runs on servers and distros without GNOME Keyring. Do not t
 
 ### The Linux credential pin
 
-`qlb lifecycle init-greenfield` pins the store to its credentials: config `credentials.backend` records the backend (`linux-file`), this host's machine id and the id of `.credkey` (an HMAC that does not reveal the key). Every Linux credential read, write and delete first checks that pin against the store, `/etc/machine-id` (the D-Bus copy only when that file is missing or empty) and the `.credkey` on disk. Only that check hands out the file store, bound to the key it verified, so a refused call reads, writes and creates nothing. Each refusal exits `3`:
+`qlb lifecycle init-greenfield` pins the store to its credentials: config `credentials.backend` records the backend (`linux-file`), this host's machine id and the id of `.credkey` (an HMAC that does not reveal the key). Every Linux credential read, write and delete first checks that pin, in the configured store and in every store the command line names with `--db`, against `/etc/machine-id` (the D-Bus copy only when that file is missing or empty) and the `.credkey` on disk. Only that check hands out the file store, bound to the key it verified, so a refused call reads, writes and creates nothing. Each refusal exits `3`:
 
 | Refusal | Meaning |
 |---|---|
-| `credential-backend-unpinned` | The store has no pin (a new host before `init-greenfield`, or a store copied from a Mac), or the pin cannot be read. |
+| `credential-backend-unpinned` | A store has no pin (a new host before `init-greenfield`, or a store copied from a Mac), or its pin cannot be read. |
 | `credential-backend-changed` | The pin names a backend other than the Linux file store, or does not parse. |
 | `credential-host-changed` | The pin was written on another host, or this host's machine id cannot be read. |
-| `credential-key-foreign` | `.credkey` is missing or is not the key the pin names: a restored or copied credential file and key. |
+| `credential-key-foreign` | `.credkey` is missing, cannot be read, or is not the key the pin names: a restored or copied credential file and key. |
 | `credential-backend-unverified` | Code reached the file store without the check. Only a QLB bug can cause this. |
 
 Do not copy a store, a credential file or a key between hosts: each host makes its own logins. The pin does not detect a full clone of a virtual machine, which copies the machine id with the files; the Linux port runbook's clone procedure covers that case.
