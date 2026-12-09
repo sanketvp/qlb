@@ -1,3 +1,5 @@
+import { parseVerifyL13Args } from './codex-verify-l13-args';
+
 /** How far the Linux port is open. G13a sets `m1` and G13b sets `m2`; macOS ignores it. */
 export type LinuxPortStage = 'dark' | 'm1' | 'm2';
 export const LINUX_PORT_STAGE: LinuxPortStage = 'dark';
@@ -20,14 +22,33 @@ export function linuxPortRefusal(site: LinuxPortSite, opensAt: OpensAt): LinuxPo
   return site.stage === 'dark' ? 'linux-port-dark' : 'linux-m2-pending';
 }
 
-/** The commands a Linux build runs only from a stage, by their leading words after the config flags. */
-const LINUX_GATED: ReadonlyArray<{ words: readonly string[]; opensAt: OpensAt }> = [
+/**
+ * The commands a Linux build runs only from a stage. A command's words match with every option token (`-…`) skipped,
+ * so an option between or around them cannot carry a form past the gate that `app` would still resolve: some commands
+ * drop `--json` wherever it sits before reading their subcommand. `readsOnly` gets the arguments after the last word and
+ * names the forms that stay open.
+ */
+const LINUX_GATED: ReadonlyArray<{ words: readonly string[]; opensAt: OpensAt; readsOnly?: (args: readonly string[]) => boolean }> = [
   { words: ['auto'], opensAt: 'm1' },
   { words: ['lifecycle', 'init-greenfield'], opensAt: 'm1' },
   { words: ['migrate'], opensAt: 'm2' },
   { words: ['pi', 'migrate'], opensAt: 'm2' },
   { words: ['pi', 'rollback'], opensAt: 'm2' },
   { words: ['pi', 'repair'], opensAt: 'm2' },
+  { words: ['pi', 'pool-inventory'], opensAt: 'm2', readsOnly: (args) => !args.includes('--record') },
+  // Every Codex credential write, and every path to the one Codex refresh step (`consumeCodexSlot`).
+  { words: ['codex', 'add'], opensAt: 'm2' },
+  { words: ['codex', 'import-active'], opensAt: 'm2' },
+  { words: ['codex', 'repair'], opensAt: 'm2' },
+  { words: ['codex', 'refresh'], opensAt: 'm2' },
+  { words: ['codex', 'verify-l13'], opensAt: 'm2', readsOnly: (args) => parseVerifyL13Args(args)?.action === 'status' },
+  { words: ['codex', 'stage', 'start'], opensAt: 'm2' },
+  { words: ['codex', 'stage', 'close'], opensAt: 'm2' },
+  { words: ['codex', 'latch', 'clear'], opensAt: 'm2' },
+  { words: ['switch', 'openai-codex'], opensAt: 'm2' },
+  // Retiring Codex's native login renames its auth.json; `retire --native` is the legacy spelling.
+  { words: ['retire', 'native', 'execute'], opensAt: 'm2', readsOnly: (args) => !args.includes('codex-cli') },
+  { words: ['retire', 'execute'], opensAt: 'm2', readsOnly: (args) => !args.includes('codex-cli') },
 ];
 
 /** Where test code (`test-support/linux-port-*.ts`) opens the stage; nothing in `src/` writes it. */
@@ -43,10 +64,25 @@ export function linuxPortSite(): LinuxPortSite {
   return { platform: process.platform, stage: isStage(injected) ? injected : LINUX_PORT_STAGE };
 }
 
-/** The gated command `words` start with and why `site` refuses it, or null when it may run. */
-export function linuxPortGate(words: readonly string[], site: LinuxPortSite): { command: string; refusal: LinuxPortRefusal } | null {
-  const gated = LINUX_GATED.find((entry) => entry.words.every((word, i) => words[i] === word));
-  if (gated === undefined) return null;
-  const refusal = linuxPortRefusal(site, gated.opensAt);
-  return refusal === null ? null : { command: gated.words.join(' '), refusal };
+/** The gated command `args` name and why `site` refuses it, or null when it may run. */
+export function linuxPortGate(args: readonly string[], site: LinuxPortSite): { command: string; refusal: LinuxPortRefusal } | null {
+  for (const gated of LINUX_GATED) {
+    const after = argsAfterWords(args, gated.words);
+    if (after === null || gated.readsOnly?.(after)) continue;
+    const refusal = linuxPortRefusal(site, gated.opensAt);
+    return refusal === null ? null : { command: gated.words.join(' '), refusal };
+  }
+  return null;
+}
+
+/** The arguments after `words` when they are the first of `args` that are not options, else null. */
+function argsAfterWords(args: readonly string[], words: readonly string[]): readonly string[] | null {
+  let matched = 0;
+  for (const [index, arg] of args.entries()) {
+    if (arg.startsWith('-')) continue;
+    if (arg !== words[matched]) return null;
+    matched += 1;
+    if (matched === words.length) return args.slice(index + 1);
+  }
+  return null;
 }

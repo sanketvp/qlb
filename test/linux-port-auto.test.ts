@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
-import { runAuto, type AutoDependencies, type LiveBinding } from '../src/auto';
+import { runAuto, type LiveBinding } from '../src/auto';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
 import type { CodexTickBinding } from '../src/auto/openai-codex';
 import { runAutoCommand } from '../src/commands/auto';
@@ -37,7 +37,7 @@ async function once(site: LinuxPortSite): Promise<{ events: string[]; lines: str
     log: (line) => { lines.push(line); }, makeLiveBinding: () => live, codexFlagEnabled: true,
     makeCodexBinding: () => { events.push('codex:build'); return codex; },
     linuxSite: site,
-  } as AutoDependencies);
+  });
   return { events, lines };
 }
 
@@ -71,7 +71,7 @@ describe('qlb auto at the Linux port stages', () => {
       const code = await runAutoCommand(['--dry-run'], ctx, {
         acquireFlock: async () => { throw new Error('a dry run takes no lock'); },
         runAuto: async (_options, dependencies) => {
-          seen.push((dependencies as { linuxSite?: unknown }).linuxSite);
+          seen.push(dependencies.linuxSite);
           return { ticks: 1, decisions: [], executed: [] };
         },
       });
