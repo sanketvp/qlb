@@ -12,6 +12,8 @@ export interface FakeProcess {
   ticks: bigint;
   comm?: string;
   exe?: string;
+  /** The argv `/proc/<pid>/cmdline` holds, each followed by a NUL as the kernel writes it. */
+  cmdline?: string[];
 }
 
 export interface FakeProc {
@@ -43,6 +45,9 @@ export function fakeProcRoot(spec: FakeProc): string {
     mkdirSync(join(root, pid));
     writeFileSync(join(root, pid, 'stat'), typeof process === 'string' ? process : statLine(Number(pid), process));
     if (typeof process !== 'string' && process.exe !== undefined) symlinkSync(process.exe, join(root, pid, 'exe'));
+    if (typeof process !== 'string' && process.cmdline !== undefined) {
+      writeFileSync(join(root, pid, 'cmdline'), process.cmdline.map((arg) => `${arg}\0`).join(''));
+    }
   }
   return root;
 }

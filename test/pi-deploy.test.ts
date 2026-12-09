@@ -500,3 +500,44 @@ describe('qlb pi deploy (P12)', () => {
     assert.deepEqual((check.detail as Array<{ pid: number }>).map((entry) => entry.pid), [401, 402, 403, 407, 408, 409, 410]);
   });
 });
+
+describe('qlb pi deploy boot record (Linux)', () => {
+  const NOW = 1_700_000_000_000;
+  const keys = (dbPath: string): Record<string, string | null> => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare("SELECT key, value FROM config WHERE key LIKE 'pi.%' ORDER BY key").all() as Array<{ key: string; value: string }>;
+      return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+    } finally {
+      db.close();
+    }
+  };
+
+  it('records the deploy moment as boot ticks beside the unchanged wall time', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-')));
+    const result = deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => 'proc:fixture-point' });
+    assert.deepEqual(keys(f.dbPath), {
+      'pi.deployPending': '', 'pi.deployedAt': '1700000000', 'pi.deployedBoot': 'proc:fixture-point', 'pi.extensionHash': result.hash,
+    });
+  });
+
+  it('clears an older boot record when this deploy cannot read its boot ticks', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-clear-')));
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => 'proc:older' });
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW + 10_000, bootPoint: () => null });
+    assert.equal(keys(f.dbPath)['pi.deployedBoot'], '');
+  });
+
+  it('writes exactly the macOS keys where processes are read through ps', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-mac-')));
+    const saved = process.env.QLB_TEST_PROCESS_IDENTITY;
+    process.env.QLB_TEST_PROCESS_IDENTITY = 'ps';
+    try {
+      const result = deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW });
+      assert.deepEqual(keys(f.dbPath), { 'pi.deployPending': '', 'pi.deployedAt': '1700000000', 'pi.extensionHash': result.hash });
+    } finally {
+      if (saved === undefined) delete process.env.QLB_TEST_PROCESS_IDENTITY;
+      else process.env.QLB_TEST_PROCESS_IDENTITY = saved;
+    }
+  });
+});
