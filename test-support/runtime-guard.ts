@@ -96,7 +96,30 @@ process.kill = ((pid: number, signal?: string | number) => {
   return signalProcess(pid, signal);
 }) as typeof process.kill;
 
-const isOptedInKeychainSuite = process.env.QLB_REAL_KEYCHAIN_TESTS === '1'
+/**
+ * In-process code never meets the Linux port stage gate in `src/cli.ts`, so a QLB CLI child a test starts runs past
+ * it too: this preloads `linux-port-open` into it. A test that names its own stage or platform preload keeps it.
+ */
+const OPEN_STAGE_PRELOAD = join(__dirname, 'linux-port-open.js');
+const STAGE_PRELOAD = /[/\\]test-support[/\\](linux-platform|darwin-platform|linux-port-[\w-]+)\.js$/;
+
+function withOpenLinuxStage(file: unknown, args: unknown): unknown {
+  if (file !== process.execPath || !Array.isArray(args)) return args;
+  const words = args.filter((arg): arg is string => typeof arg === 'string');
+  if (!words.some((arg) => /[/\\]cli\.js$/.test(arg)) || words.some((arg) => STAGE_PRELOAD.test(arg))) return args;
+  return ['--require', OPEN_STAGE_PRELOAD, ...args];
+}
+
+// The real module object: `import * as` gives a copy under esModuleInterop, and tests read these exports per call.
+const childProcessModule = require('node:child_process') as Record<'spawn' | 'spawnSync' | 'execFile' | 'execFileSync', (...args: unknown[]) => unknown>;
+for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync'] as const) {
+  const original = childProcessModule[name];
+  const wrapped = (file: unknown, args: unknown, ...rest: unknown[]) => original(file, withOpenLinuxStage(file, args), ...rest);
+  // Keeps `execFile`'s util.promisify.custom, which src/ promisifies at load.
+  childProcessModule[name] = Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(original));
+}
+
+const isOptedInKeychainSuite =process.env.QLB_REAL_KEYCHAIN_TESTS === '1'
   && require.main !== undefined && basename(require.main.filename) === 'keychain-real.test.js';
 
 if (!isOptedInKeychainSuite) {
