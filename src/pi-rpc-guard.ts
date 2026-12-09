@@ -25,6 +25,7 @@ import { basename, join, relative } from 'node:path';
 
 import { linuxPortRefusal, linuxPortSite, type LinuxPortSite } from './linux-stage';
 import { locatePi } from './pi-integration';
+import { procfsIsProven } from './process-sighting';
 
 const PI_PACKAGE_NAME = '@earendil-works/pi-coding-agent';
 const PI_RPC_TITLE = 'pi-rpc';
@@ -370,13 +371,18 @@ export function readProcParent(procDir: string, timeoutMs = EXEC_TIMEOUT_MS): Pi
 }
 
 /**
- * The parent as `ps` and `lsof` show it, or on Linux as `/proc` does from port stage `m2` (null before it). Null when
- * any lookup fails or runs past `timeoutMs`.
+ * The parent as `ps` and `lsof` show it, or on Linux as `procRoot` does from port stage `m2` (null before it, and null
+ * when that procfs doesn't number pids as this process does). Null when any lookup fails or runs past `timeoutMs`.
  */
-export function readPiRpcParent(pid: number, timeoutMs = EXEC_TIMEOUT_MS, site: LinuxPortSite = linuxPortSite()): PiRpcParent | null {
+export function readPiRpcParent(
+  pid: number,
+  timeoutMs = EXEC_TIMEOUT_MS,
+  { site = linuxPortSite(), procRoot = '/proc' }: { site?: LinuxPortSite; procRoot?: string } = {},
+): PiRpcParent | null {
   if (!Number.isInteger(pid) || pid <= 1) return null;
   if (site.platform === 'linux') {
-    return linuxPortRefusal(site, 'm2') === null ? readProcParent(`/proc/${pid}`, timeoutMs) : null;
+    if (linuxPortRefusal(site, 'm2') !== null || !procfsIsProven(procRoot)) return null;
+    return readProcParent(join(procRoot, String(pid)), timeoutMs);
   }
   const comm = psField(pid, 'comm=', timeoutMs);
   const ucomm = psField(pid, 'ucomm=', timeoutMs);

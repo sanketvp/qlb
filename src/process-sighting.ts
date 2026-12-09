@@ -179,7 +179,8 @@ function readProcScope(root: string): ProcScope | null {
   return { bootId, pidNs, timeNs };
 }
 
-function procfsIsProven(root: string): boolean {
+/** `root`'s `self/status` `NSpid:` is one field equal to this pid, so `root/<pid>` numbers pids as `process.ppid` and signal 0 do. */
+export function procfsIsProven(root: string): boolean {
   const status = readOrNull(() => readFileSync(join(root, 'self', 'status'), 'utf8'));
   const fields = status === null ? null : /^NSpid:[ \t]*(.*)$/m.exec(status)?.[1].trim().split(/\s+/);
   return fields?.length === 1 && fields[0] === String(process.pid);

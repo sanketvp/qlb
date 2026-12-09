@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import type { LinuxPortSite } from '../src/linux-stage';
+import type { LinuxPortSite, LinuxPortStage } from '../src/linux-stage';
 import {
   isPiRpcParent,
   nodeExecutableFromLsof,
@@ -101,13 +101,16 @@ const TITLED_READY = `process.title = 'pi-rpc';\n${READY}`;
  */
 function liveParent(pid: number, site: LinuxPortSite = OPEN): { parent: PiRpcParent | null; slow: boolean } {
   const began = performance.now();
-  const parent = readPiRpcParent(pid, LIVE_LOOKUP_MS, site);
+  const parent = readPiRpcParent(pid, LIVE_LOOKUP_MS, { site });
   return { parent, slow: parent === null && performance.now() - began >= LIVE_LOOKUP_MS };
 }
 
 /** A `/proc/<pid>` directory holding `comm`, `cmdline` and the `exe` link. */
-function procRecord(record: { comm: string; cmdline: string | Buffer; exe: string }): string {
-  const dir = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-proc-'));
+function procRecord(
+  record: { comm: string; cmdline: string | Buffer; exe: string },
+  dir = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-proc-')),
+): string {
+  mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'comm'), record.comm);
   writeFileSync(join(dir, 'cmdline'), record.cmdline);
   symlinkSync(record.exe, join(dir, 'exe'));
@@ -574,6 +577,27 @@ describe('readProcParent: a Linux /proc record', () => {
   });
 });
 
+describe('readPiRpcParent at a Linux site', () => {
+  it('reads a proc root only from port stage m2, and only when its NSpid shows it numbers pids as this process does', () => {
+    const fixture = writePiPackage(['dist']);
+    const pid = 4242;
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-procfs-'));
+    mkdirSync(join(root, 'self'));
+    procRecord({ comm: 'pi-rpc\n', cmdline: `pi-rpc${'\0'.repeat(20)}`, exe: writeExecutable('node', ELF) }, join(root, String(pid)));
+    const read = (stage: LinuxPortStage, nspid: string | null): PiRpcParent | null => {
+      writeFileSync(join(root, 'self', 'status'), `Name:\tnode\n${nspid === null ? '' : `NSpid:\t${nspid}\n`}Threads:\t7\n`);
+      return readPiRpcParent(pid, 2_000, { site: { platform: 'linux', stage }, procRoot: root });
+    };
+    const own = String(process.pid);
+    assert.equal(allowed(read('m2', own), fixture.root, PI_SIGNALS), true);
+    assert.equal(read('dark', own), null, 'dark');
+    assert.equal(read('m1', own), null, 'm1');
+    assert.equal(read('m2', `${process.pid + 7}\t${process.pid}`), null, 'a procfs of an outer pid namespace');
+    assert.equal(read('m2', String(process.pid + 1)), null, 'an NSpid of another process');
+    assert.equal(read('m2', null), null, 'no NSpid line');
+  });
+});
+
 describe('readPiRpcParent on Linux', LINUX_ONLY, () => {
   it('reads no parent before port stage m2, and the /proc record at m2', async () => {
     const fixture = writePiPackage();
@@ -582,9 +606,9 @@ describe('readPiRpcParent on Linux', LINUX_ONLY, () => {
     try {
       for (const entry of [fixture.distEntry, fixture.bundleEntry]) {
         await withChild({ file: process.execPath, args: [entry, '--mode', 'rpc'], ready: 'output' }, (pid) => {
-          assert.equal(readPiRpcParent(pid, LIVE_LOOKUP_MS, { platform: 'linux', stage: 'dark' }), null, `dark, ${entry}`);
-          assert.equal(readPiRpcParent(pid, LIVE_LOOKUP_MS, { platform: 'linux', stage: 'm1' }), null, `m1, ${entry}`);
-          const parent = readPiRpcParent(pid, LIVE_LOOKUP_MS, { platform: 'linux', stage: 'm2' });
+          assert.equal(readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: { platform: 'linux', stage: 'dark' } }), null, `dark, ${entry}`);
+          assert.equal(readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: { platform: 'linux', stage: 'm1' } }), null, `m1, ${entry}`);
+          const parent = readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: { platform: 'linux', stage: 'm2' } });
           assert.equal(allowed(parent, fixture.root, PI_SIGNALS), true, `m2, ${entry}`);
         });
       }
@@ -613,7 +637,7 @@ describe('readPiRpcParent on Linux', LINUX_ONLY, () => {
     try {
       for (const [label, start] of spoofs) {
         await withChild(start, (pid) => {
-          assert.equal(allowed(readPiRpcParent(pid, LIVE_LOOKUP_MS, OPEN), fixture.root, PI_SIGNALS), false, label);
+          assert.equal(allowed(readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: OPEN }), fixture.root, PI_SIGNALS), false, label);
         });
       }
     } finally {
