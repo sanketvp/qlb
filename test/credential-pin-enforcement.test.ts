@@ -29,7 +29,6 @@ function site(): Site {
   return { home, qlbDir: join(home, '.qlb'), dbPath: defaultConfig(home).dbPath, host: new FakeHost(root) };
 }
 
-/** A home `qlb lifecycle init-greenfield` pinned to this host and its key. */
 function pinnedSite(): Site {
   const s = site();
   const outcome = initGreenfield({ attested: true, dbPath: s.dbPath, home: s.home, env: { QLB_TEST_MODE: '1', QLB_HOME: s.home } },
@@ -38,17 +37,13 @@ function pinnedSite(): Site {
   return s;
 }
 
-/** The credential backend production QLB builds on Linux for `s`: no test mode, the machine id read under the fake root. */
 function linuxBackend(s: Site): CredentialBackend {
   const host = { ...defaultCredentialBackendHost(), platform: 'linux' as const, homedir: () => s.home };
   const options = { env: { HOME: s.home, PATH: process.env.PATH }, root: s.host.root };
   return createRawCredentialBackend(host, options);
 }
 
-/**
- * Every file under `dir` with its bytes, so a refused call can be shown to have changed nothing. A read of a WAL store
- * may leave SQLite's `-shm` and `-wal` sidecars, which hold no data of their own here.
- */
+/** A read of a WAL store may leave SQLite's `-shm` and `-wal` sidecars, which hold no data of their own here. */
 function snapshot(dir: string): Record<string, string> {
   if (!existsSync(dir)) return {};
   return Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -71,7 +66,6 @@ function assertRefusal(error: unknown, code: string): true {
   return true;
 }
 
-/** Every get, set and delete refuses `code` and leaves the credential directory and the store unchanged. */
 async function assertEveryCallRefuses(s: Site, backend: CredentialBackend, code: string): Promise<void> {
   const before = { dir: snapshot(s.qlbDir), db: fileHex(s.dbPath) };
   assert.throws(() => backend.getSync(SERVICE, ACCOUNT), (error) => assertRefusal(error, code), 'getSync');
@@ -95,7 +89,6 @@ function readPin(s: Site): Record<string, unknown> {
   } finally { db.close(); }
 }
 
-/** A credential directory another store wrote: its own key and an item encrypted with it. */
 function foreignPair(): string {
   const dir = mkdtempSync(join(process.env.QLB_HOME!, 'pin-foreign-'));
   new LinuxEncryptedFileBackend({ dir }).setSync(SERVICE, ACCOUNT, VALUE);
@@ -188,6 +181,28 @@ describe('the Linux credential pin check', () => {
     rmSync(join(missing.qlbDir, LINUX_CRED_KEY_FILENAME));
     await assertEveryCallRefuses(missing, linuxBackend(missing), 'credential-key-foreign');
     assert.equal(existsSync(join(missing.qlbDir, LINUX_CRED_KEY_FILENAME)), false, 'no key is made in place of the pinned one');
+
+    const unreadable = pinnedSite();
+    rmSync(join(unreadable.qlbDir, LINUX_CRED_KEY_FILENAME));
+    mkdirSync(join(unreadable.qlbDir, LINUX_CRED_KEY_FILENAME));
+    await assertEveryCallRefuses(unreadable, linuxBackend(unreadable), 'credential-key-foreign');
+  });
+
+  it('reads the pin from the store resolved when the backend was built, not one a later config names', () => {
+    const s = pinnedSite();
+    const backend = linuxBackend(s);
+    backend.setSync(SERVICE, ACCOUNT, VALUE);
+    writeFileSync(defaultConfig(s.home).configPath, JSON.stringify({ dbPath: join(s.home, 'unpinned.db') }));
+    assert.equal(backend.getSync(SERVICE, ACCOUNT), VALUE);
+  });
+
+  it('removes key leftovers of dead processes on a pinned save', () => {
+    const s = pinnedSite();
+    const deadPid = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+    const dead = join(s.qlbDir, `.qlb-${LINUX_CRED_KEY_FILENAME}.${deadPid}.${'d'.repeat(16)}.tmp`);
+    writeFileSync(dead, 'leftover', { mode: 0o600 });
+    linuxBackend(s).setSync(SERVICE, ACCOUNT, VALUE);
+    assert.equal(existsSync(dead), false);
   });
 
   it('runs before every call, not once per backend', async () => {
