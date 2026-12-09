@@ -4,7 +4,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -188,16 +188,43 @@ function procfsIsProven(root: string): boolean {
 const STAT_STATE = 3;
 const STAT_STARTTIME = 22;
 
-function readProcStat(root: string, pid: number): ProcLivenessFacts['stat'] {
+interface ProcStat {
+  comm: string;
+  state: string;
+  ticks: bigint;
+}
+
+function readProcStat(root: string, pid: number): ProcStat | null {
   const text = readOrNull(() => readFileSync(join(root, String(pid), 'stat'), 'utf8'));
   if (text === null) return null;
   // The command name (field 2) may hold spaces and parentheses, so the fields start after its last ')'.
+  const open = text.indexOf('(');
   const close = text.lastIndexOf(')');
-  if (close < 0) return null;
+  if (open < 0 || close < open) return null;
   const fields = text.slice(close + 1).trim().split(' ');
   const state = fields[0] ?? '';
   const ticks = fields[STAT_STARTTIME - STAT_STATE] ?? '';
-  return /^[A-Za-z]$/.test(state) && /^\d+$/.test(ticks) ? { state, ticks: BigInt(ticks) } : null;
+  return /^[A-Za-z]$/.test(state) && /^\d+$/.test(ticks) ? { comm: text.slice(open + 1, close), state, ticks: BigInt(ticks) } : null;
+}
+
+export interface ProcListing {
+  pid: number;
+  comm: string;
+  /** The `/proc` identity `sightProcess` records. */
+  lstart: string;
+}
+
+/** Every process `/proc` lists; null unless this `/proc` names pids as signal 0 does. */
+export function listProcProcesses(root = '/proc'): ProcListing[] | null {
+  const scope = readProcScope(root);
+  if (scope === null || !procfsIsProven(root)) return null;
+  const processes: ProcListing[] = [];
+  for (const entry of readdirSync(root)) {
+    const pid = Number(entry);
+    const stat = /^\d+$/.test(entry) ? readProcStat(root, pid) : null;
+    if (stat !== null) processes.push({ pid, comm: stat.comm, lstart: formatProcIdentity({ ...scope, ticks: stat.ticks }) });
+  }
+  return processes.sort((left, right) => left.pid - right.pid);
 }
 
 function readProcFacts(pid: number, options: PsRunnerOptions): Omit<ProcLivenessFacts, 'recorded'> {
