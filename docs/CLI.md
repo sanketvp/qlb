@@ -194,7 +194,7 @@ On Linux the loop runs under the `systemd --user` unit `qlb-auto.service`, which
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` appear only when they were set in the shell that ran `install-agent`. The unit has `Restart=on-failure`, `RestartSec=60`, `RestartPreventExitStatus=78`, `StartLimitIntervalSec=0`, `KillSignal=SIGTERM`, `KillMode=mixed`, `TimeoutStopSec=60`, `UMask=0077`, stdout and stderr appended to `~/.qlb/auto.log`, and `[Install] WantedBy=default.target`.
 
-The `--expect-*` flags hold the five paths the agent must resolve for itself: QLB's home, the store, `config.json`, Claude Code's config directory and Codex's `auth.json`. They are accepted by any loop form, all five or none, each an absolute path. Before it opens a store, takes a lock or polls, `qlb auto` compares them with its own resolution. On any difference it prints `qlb auto: refused: agent-env-mismatch (<field>, ...)` to stderr and exits `78`, and systemd does not restart it. A `dbPath` changed in `config.json` after the install is such a difference. Run `install-agent` again to adopt it.
+The `--expect-*` flags hold the five paths the agent must resolve for itself: QLB's home, the store, `config.json`, Claude Code's config directory and Codex's `auth.json`. They are accepted by any loop form, all five or none, each an absolute path. Before it loads any adapter or plugin, opens a store, takes a lock or polls, `qlb auto` compares them with its own resolution. On any difference it prints `qlb auto: refused: agent-env-mismatch (<field>, ...)` to stderr and exits `78`, and systemd does not restart it. A `dbPath` changed in `config.json` after the install is such a difference. Run `install-agent` again to adopt it.
 
 On Linux `install-agent` runs these steps:
 

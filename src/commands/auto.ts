@@ -1,15 +1,16 @@
 import { chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, join } from 'node:path';
 
+import { AGENT_ENV_MISMATCH_EXIT, agentEnvRefusal, agentPathsMismatch, parseExpectedPaths, resolveAgentPaths, type AgentPaths } from '../agent-paths';
 import { anthropicModelScope, AUTO_EXIT_TIMEOUT_S, AutoAdmissionRefused, operatorAnthropicModelScope, readOnlyStore, runAuto, type AutoDependencies, type AutoRunResult, type RunAutoOptions } from '../auto';
 import { projectDrillFailover, type DrillFailover, type DrillFailoverForecast } from '../auto/anthropic';
 
 import {
-  AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, agentClock, agentObserver, agentPathsMismatch, AUTO_AGENT_UNIT, autoAgentPlistPath, autoLockPath, bootoutAutoAgent,
-  bootstrapAndObserve, describeAgent, launchctlExec, observeAgentOnce, probeAutoService, readStartRecord, resolveAgentPaths,
+  agentClock, agentObserver, AUTO_AGENT_UNIT, autoAgentPlistPath, autoLockPath, bootoutAutoAgent,
+  bootstrapAndObserve, describeAgent, launchctlExec, observeAgentOnce, probeAutoService, readStartRecord,
   tryAcquireDrillLock, waitForAgentReady,
-  type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentPaths, type AgentState, type LaunchctlExec,
+  type AcquireFlock, type AgentClock, type AgentControlDeps, type AgentState, type LaunchctlExec,
 } from '../auto-agent-control';
 import {
   autoAgentUnitPath, mapSystemdShow, probeSystemdAgent, renderAutoSystemdUnit, showSystemdAgent, systemctl, UnitPathUnsafe,
@@ -40,12 +41,9 @@ export interface AutoCommandDeps extends AgentControlDeps {
 
 const AUTO_LOCK_WAIT_MS = 60_000;
 const AUTO_LOCK_SETTLE_MS = 75_000;
-/** EX_CONFIG: the agent's paths differ from its unit's; the unit's `RestartPreventExitStatus` keeps it stopped. */
-const AGENT_ENV_MISMATCH_EXIT = 78;
 const SYSTEMCTL_CHANGE_TIMEOUT_MS = 30_000;
 /** Longer than the unit's `TimeoutStopSec`, so a stop that ends in SIGKILL still returns before this. */
 const SYSTEMCTL_STOP_TIMEOUT_MS = 90_000;
-const EXPECT_FIELDS = new Map(AGENT_PATH_FIELDS.map((field) => [AGENT_PATH_FLAGS[field], field]));
 
 const defaultDeps: AutoCommandDeps = { runAuto, acquireFlock: productionTryAcquireLock };
 
@@ -53,28 +51,8 @@ function usesSystemd(deps: AutoCommandDeps): boolean {
   return (deps.platform ?? process.platform) === 'linux';
 }
 
-/** Splits off the `--expect-*` pairs: all of them or none, each once, each an absolute path. */
-function parseExpected(args: string[]): { expected?: AgentPaths; rest: string[] } | null {
-  const found: Partial<AgentPaths> = {};
-  const rest: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const field = EXPECT_FIELDS.get(args[i]!);
-    if (field === undefined) {
-      rest.push(args[i]!);
-      continue;
-    }
-    const value = args[i + 1];
-    if (value === undefined || !isAbsolute(value) || field in found) return null;
-    found[field] = value;
-    i += 1;
-  }
-  const count = Object.keys(found).length;
-  if (count === 0) return { rest };
-  return count === EXPECT_FIELDS.size ? { expected: found as AgentPaths, rest } : null;
-}
-
 function parse(args: string[]): AutoCommandOptions | null {
-  const split = parseExpected(args);
+  const split = parseExpectedPaths(args);
   if (split === null) return null;
   const { rest } = split;
   const known = new Set(['--once', '--dry-run', '--json']);
@@ -714,11 +692,11 @@ export async function runAutoCommand(
     return 2;
   }
 
-  // Before any store, lock or poll: an agent whose paths changed since its unit was installed must not run on either.
+  // `src/cli.ts` refuses this before any plugin loads; checked again for callers that skip the CLI entry.
   if (options.expected !== undefined) {
-    const differs = agentPathsMismatch(options.expected, resolveAgentPaths(ctx.home, ctx.env, ctx.config));
-    if (differs.length > 0) {
-      ctx.stderr(`qlb auto: refused: agent-env-mismatch (${differs.join(', ')})`);
+    const refusal = agentEnvRefusal(options.expected, ctx.home, ctx.env, ctx.config);
+    if (refusal !== null) {
+      ctx.stderr(refusal);
       return AGENT_ENV_MISMATCH_EXIT;
     }
   }

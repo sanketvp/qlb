@@ -2,8 +2,9 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import type { AgentPaths } from './agent-paths';
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
-import { AGENT_TICK_KEY, agentTickValue, type AgentBuild, type AgentPaths } from './auto-agent-control';
+import { AGENT_TICK_KEY, agentTickValue, type AgentBuild } from './auto-agent-control';
 import {
   anthropicBreakerRowsDrill, anthropicTick, pollAnthropic,
   type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult, type BreakerRowsDrillResult,

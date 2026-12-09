@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 
+import { AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, type AgentPaths } from './agent-paths';
 import { AUTO_EXIT_TIMEOUT_S } from './auto';
-import { AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, AUTO_AGENT_UNIT, type AgentPaths, type LaunchctlExec, type ServiceProbe } from './auto-agent-control';
+import { AUTO_AGENT_UNIT, type LaunchctlExec, type ServiceProbe } from './auto-agent-control';
 
 const SYSTEMCTL = '/usr/bin/systemctl';
 const SHOW_TIMEOUT_MS = 5_000;

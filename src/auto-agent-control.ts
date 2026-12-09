@@ -3,9 +3,8 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
+import type { AgentPaths } from './agent-paths';
 import type { CswapLockRelease } from './cswap-agent';
-import { claudeConfigHome } from './cc-paths';
-import { resolveCodexAuthPath, type QlbConfig } from './config';
 import { openStoreConnection, readConfig } from './store';
 
 export const AGENT_TICK_KEY = 'auto.agentTick';
@@ -66,30 +65,6 @@ export function readStartRecord(readTick: () => string | null): StartRecord {
 /** `paths` is recorded only by an agent that checked them against its unit's `--expect-*` flags. */
 export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild, paths?: AgentPaths): string {
   return JSON.stringify({ pid, seq, at, ...(build === undefined ? {} : { build }), ...(paths === undefined ? {} : { paths }) });
-}
-
-/** The paths an agent works on, as it resolves them for itself. */
-export interface AgentPaths { qlbHome: string; dbPath: string; configPath: string; claudeConfigDir: string; codexAuthPath: string }
-
-/** The flags the installed unit passes so the agent can compare its own resolution with the install's. */
-export const AGENT_PATH_FLAGS: Readonly<Record<keyof AgentPaths, string>> = {
-  qlbHome: '--expect-qlb-home', dbPath: '--expect-db', configPath: '--expect-config',
-  claudeConfigDir: '--expect-claude-config', codexAuthPath: '--expect-codex-auth',
-};
-export const AGENT_PATH_FIELDS = Object.keys(AGENT_PATH_FLAGS) as ReadonlyArray<keyof AgentPaths>;
-
-export function resolveAgentPaths(
-  home: string, env: NodeJS.ProcessEnv, config: Pick<QlbConfig, 'dbPath' | 'configPath' | 'codexAuthJsonPath'>,
-): AgentPaths {
-  return {
-    qlbHome: home, dbPath: config.dbPath, configPath: config.configPath,
-    claudeConfigDir: claudeConfigHome({ home, env }), codexAuthPath: resolveCodexAuthPath(env, config),
-  };
-}
-
-/** The fields whose resolved path differs from the expected one, in `AGENT_PATH_FLAGS` order. */
-export function agentPathsMismatch(expected: AgentPaths, resolved: AgentPaths): Array<keyof AgentPaths> {
-  return AGENT_PATH_FIELDS.filter((field) => expected[field] !== resolved[field]);
 }
 
 const isSafeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);

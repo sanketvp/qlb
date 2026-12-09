@@ -6,11 +6,10 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, resolveAgentPaths, type AgentPaths } from '../src/agent-paths';
 import { runAuto } from '../src/auto';
 import type { AnthropicTickResult } from '../src/auto/anthropic';
-import {
-  AGENT_PATH_FIELDS, AGENT_PATH_FLAGS, AGENT_TICK_KEY, agentTickValue, resolveAgentPaths, type AgentPaths, type LaunchctlExec,
-} from '../src/auto-agent-control';
+import { AGENT_TICK_KEY, agentTickValue, type LaunchctlExec } from '../src/auto-agent-control';
 import { probeSystemdAgent, renderAutoSystemdUnit } from '../src/auto-agent-systemd';
 import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import { resolveConfig } from '../src/config';
@@ -432,6 +431,18 @@ describe('the agent checks its own paths before it opens a store (G10)', () => {
     assert.deepEqual(resolveAgentPaths(home, env, resolveConfig({ argv: [], env, home, warn: () => {} })), {
       ...defaultPaths(home), dbPath: '/d/qlb.db', claudeConfigDir: '/c', codexAuthPath: '/x/auth.json',
     });
+  });
+
+  it('the command itself refuses a differing path before any store, lock or loop, for a caller that skips the CLI entry', async () => {
+    const { root, home } = scratchHome();
+    try {
+      const out: Out = { stdout: [], stderr: [] };
+      const code = await runAutoCommand(expectArgs(defaultPaths(home)), context(home, { QLB_DB_PATH: join(home, 'moved', 'qlb.db') }, out), {
+        ...notRun, platform: 'linux',
+      });
+      assert.deepEqual([code, out], [78, { stdout: [], stderr: ['qlb auto: refused: agent-env-mismatch (dbPath)'] }]);
+      assert.deepEqual(readdirSync(home), []);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('refuses a partial, repeated or relative --expect-* set as a usage error', async () => {
