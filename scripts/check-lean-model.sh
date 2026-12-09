@@ -29,8 +29,9 @@ allowed_axioms() {
     # Classical.choice arrives only through core: in codex-poll from the
     # String functions its parsers use (String.toList and String.toNat? rest
     # on it), in codex-l13 from the core lemmas that simp applies in tail_zero
-    # and the inv_* proofs. Neither model states a classical axiom.
-    codex-l13 | codex-poll) echo "propext Quot.sound Classical.choice" ;;
+    # and the inv_* proofs, and in process-identity only from Gen's
+    # String.toUpper. None of them states a classical axiom.
+    codex-l13 | codex-poll | process-identity) echo "propext Quot.sound Classical.choice" ;;
     *) echo "propext Quot.sound" ;;
   esac
 }
