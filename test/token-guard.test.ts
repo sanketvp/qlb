@@ -10,8 +10,10 @@ import { describe, it } from 'node:test';
 import {
   INTERACTIVE_PI_PROCESS_TITLE,
   isNodeProcessTitle,
+  psParent,
   tokenCallAllowed,
   type ParentProcess,
+  type PsBinary,
 } from '../src/token-guard';
 import type { PiRpcParent } from '../src/pi-rpc-guard';
 import { createCommandContext, runExecutingCommand } from '../src/app';
@@ -280,6 +282,57 @@ describe('S30 token-call guard', () => {
   });
 });
 
+/** A `ps` that prints `fields` as the `comm=`, `ucomm=` and `command=` columns of any pid. */
+function fixturePs(fields: { comm: string; ucomm: string; command: string }): PsBinary {
+  const dir = mkdtempSync(join(tmpdir(), 'qlb-fixture-ps-'));
+  for (const [name, value] of Object.entries(fields)) writeFileSync(join(dir, name), `${value}\n`);
+  const binary = join(dir, 'ps');
+  writeFileSync(binary, [
+    '#!/bin/sh',
+    'for arg in "$@"; do case "$arg" in comm=|ucomm=|command=) exec /bin/cat "$(dirname "$0")/${arg%=}" ;; esac; done',
+    'exit 1',
+    '',
+  ].join('\n'));
+  chmodSync(binary, 0o755);
+  return { binary, deadlineMs: 10_000 };
+}
+
+describe('psParent: what ps shows of an untitled parent', { skip: process.platform === 'win32' && 'runs a shell ps' }, () => {
+  it('reads no parent from a command with a space, since ps joins argv words that may hold spaces or quotes', () => {
+    const { root, script } = fakePiScript();
+    const commands: Array<[string, string]> = [
+      ['one word that climbs from the script to a decoy', `node ${script} /../../../../tmp/decoy`],
+      ['a lone double quote naming a file in the cwd', `node " ${script}`],
+      ['a quoted relative path', `node '${script}'`],
+      ['a file named for the script, a space and more', `node ${script} x.js`],
+      ['Node running the script, which may still be one argv word', `node ${script} --mode rpc`],
+      ['an absolute Node running the script', `${process.execPath} ${script}`],
+    ];
+    for (const [label, command] of commands) {
+      const ps = fixturePs({ comm: 'node', ucomm: 'node', command });
+      assert.equal(psParent(4242, ps), null, label);
+      assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, {
+        parent: () => psParent(4242, ps),
+        piPackageRoot: () => root,
+        isTty: () => false,
+      }), false, label);
+    }
+  });
+
+  it('still reads a titled parent, which is how every Pi from 1.4.0 shows itself to the gate', () => {
+    const { root } = fakePiScript();
+    for (const title of ['pi', 'pi-rpc']) {
+      const parent = { comm: title, ucomm: 'node', command: title };
+      assert.deepEqual(psParent(4242, fixturePs(parent)), parent, title);
+    }
+    assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, {
+      parent: () => psParent(4242, fixturePs({ comm: 'pi', ucomm: 'node', command: 'pi' })),
+      piPackageRoot: () => root,
+      isTty: () => false,
+    }), true);
+  });
+});
+
 describe('S30 token-call guard on a live interactive parent', { skip: process.platform === 'win32' && 'reads ps or /proc' }, () => {
   const PARENT_THAT_SPAWNS_PROBE = [
     "const { spawn } = require('node:child_process');",
@@ -324,9 +377,15 @@ describe('S30 token-call guard on a live interactive parent', { skip: process.pl
     writeFileSync(envFile, `NODE_OPTIONS=--require ${preload}\n`);
     const configFile = join(dir, 'node.config.json');
     writeFileSync(configFile, JSON.stringify({ nodeOptions: { require: [preload] } }));
+    writeFileSync(`${script} x.js`, DECOY);
+    // Linux reads the exact argv from /proc. ps joins argv with spaces, so it shows no untitled parent exactly.
+    const untitled = process.platform === 'linux' ? 'allowed' : 'refused';
     try {
-      assert.equal(await verdict(root, home, [script]), 'allowed', 'the script alone');
-      assert.equal(await verdict(root, home, ['--', script]), 'allowed', '-- before the script');
+      assert.equal(await verdict(root, home, [script]), untitled, 'the script alone');
+      assert.equal(await verdict(root, home, ['--', script]), untitled, '-- before the script');
+      assert.equal(await verdict(root, home, [`${script} ${'/..'.repeat(script.split('/').length)}${decoy}`]), 'decoy;refused',
+        'one argv word that climbs from the script to a decoy');
+      assert.equal(await verdict(root, home, [`${script} x.js`]), 'decoy;refused', 'a file named for the script, a space and more');
       assert.equal(await verdict(root, home, ['--diagnostic-dir', script, decoy]), 'decoy;refused', 'an option naming the script');
       assert.equal(await verdict(root, home, ['--max-old-space-size=64', script]), 'refused', 'an option before the script');
       assert.equal(await verdict(root, home, [script, '--env-file', envFile]), 'decoy;refused', '--env-file after the script');
