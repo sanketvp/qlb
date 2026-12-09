@@ -410,6 +410,42 @@ describe('qlb auto --once (G12)', () => {
     assert.deepEqual(events, ['tick start', 'tick end', 'write auto.heartbeatAt', 'write auto.agentTick', 'close']);
   });
 
+  for (const step of ['reconcile', 'poll'] as const) {
+    it(`SIGTERM during ${step} lets it finish, starts no later step and exits 0 (SAN-369)`, async () => {
+      const signals = new EventEmitter();
+      const events: string[] = [];
+      const during = (name: string) => async (): Promise<void> => {
+        events.push(`${name} start`);
+        if (name === step) signals.emit('SIGTERM');
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        events.push(`${name} end`);
+      };
+      const result = await runAuto({}, {
+        pid: 4242,
+        codexFlagEnabled: true,
+        makeCodexBinding: () => { events.push('codex'); throw new Error('a stopping agent must not start a Codex tick'); },
+        makeLiveBinding: () => ({
+          store: { setConfig: (key: string) => { events.push(`write ${key}`); } },
+          close: () => { events.push('close'); },
+          reconcile: during('reconcile'),
+          poll: async () => { await during('poll')(); return []; },
+          tick: async () => {
+            events.push('tick');
+            return { decision: { kind: 'stay', reason: 'unknown', unhealthyTicks: 0 } };
+          },
+        }),
+        assertAdmitted: () => ({ ok: true }),
+        listCswapProcesses: () => [], log: () => {}, signals: signals as unknown as NodeJS.Process,
+        setTimeout: () => { throw new Error('a stopping agent must not sleep for another tick'); },
+      });
+      assert.equal(result.ticks, 0);
+      assert.deepEqual(result.executed, []);
+      assert.deepEqual(events, step === 'reconcile'
+        ? ['reconcile start', 'reconcile end', 'close']
+        : ['reconcile start', 'reconcile end', 'poll start', 'poll end', 'close']);
+    });
+  }
+
   it('auto --dry-run never writes auto.agentTick (T2a)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-auto-dry-agent-tick-'));
     const home = join(root, 'home');
