@@ -5,7 +5,6 @@ inductive Signal where
   | absent | present | unknown
   deriving Repr, DecidableEq
 
-/-- An owner's `/proc` identity: boot id, pid and time namespace inodes, and start ticks. -/
 structure Identity where
   bootId : Nat
   pidNs : Nat
@@ -13,25 +12,25 @@ structure Identity where
   ticks : Nat
   deriving Repr, DecidableEq
 
-/-- What the owner recorded: a `ps` start or an empty one (`legacy`), a `proc:` string that does not parse,
-such as `proc:unverifiable` (`unverifiable`), or a `proc:` identity. -/
 inductive Recorded where
-  | legacy
-  | unverifiable
+  | notProc
+  | unparsedProc
   | proc (id : Identity)
   deriving Repr, DecidableEq
 
-/-- What one reader sees. Each `/proc` read is `none` when it fails or does not parse. There is no clock. -/
+structure Stat where
+  state : Char
+  ticks : Nat
+  deriving Repr, DecidableEq
+
 structure Facts where
   recorded : Recorded
   bootId : Option Nat
   pidNs : Option Nat
   timeNs : Option Nat
-  /-- The reader's own `NSpid:` is one field equal to its pid. -/
   procfsProven : Bool
   signal : Signal
-  /-- The state letter and start ticks of `/proc/<pid>/stat`. -/
-  stat : Option (Char × Nat)
+  stat : Option Stat
   deriving Repr, DecidableEq
 
 inductive Liveness where
@@ -50,8 +49,7 @@ def runningStates : List Char := ['R', 'S', 'D', 'T', 't', 'W', 'K', 'P', 'I']
 def gone (c : Char) : Bool := goneStates.contains c
 def running (c : Char) : Bool := runningStates.contains c
 
-/-- `procSighting`: what the reader may say of the pid, before any record is compared. -/
-def sight (f : Facts) : Sighting :=
+def procSighting (f : Facts) : Sighting :=
   match f.bootId, f.pidNs, f.timeNs with
   | some b, some p, some t =>
     if !f.procfsProven then .unknown else
@@ -61,35 +59,33 @@ def sight (f : Facts) : Sighting :=
     | .present =>
       match f.stat with
       | none => .unknown
-      | some (c, ticks) =>
-        if gone c then .exited
-        else if running c then .running { bootId := b, pidNs := p, timeNs := t, ticks := ticks }
+      | some s =>
+        if gone s.state then .exited
+        else if running s.state then .running { bootId := b, pidNs := p, timeNs := t, ticks := s.ticks }
         else .unknown
   | _, _, _ => .unknown
 
-/-- `decideProcLiveness`. -/
-def liveness (f : Facts) : Liveness :=
+def decideProcLiveness (f : Facts) : Liveness :=
   match f.recorded with
-  | .legacy => if f.signal = .absent then .dead else .unknown
-  | .unverifiable => .unknown
+  | .notProc => if f.signal = .absent then .dead else .unknown
+  | .unparsedProc => .unknown
   | .proc r =>
     if f.pidNs ≠ some r.pidNs ∨ f.timeNs ≠ some r.timeNs then .unknown else
     match f.bootId with
     | none => .unknown
     | some b =>
       if b ≠ r.bootId then .dead else
-      match sight f with
+      match procSighting f with
       | .exited => .dead
       | .unknown => .unknown
       | .running seen => if seen.ticks = r.ticks then .alive else if r.ticks < seen.ticks then .dead else .unknown
 
-/-- A reading with the wall clock beside it. `livenessAt` never looks at the clock. -/
 structure Reading where
   facts : Facts
   clock : Int
   deriving Repr, DecidableEq
 
-def livenessAt (r : Reading) : Liveness := liveness r.facts
+def decideProcLivenessAt (r : Reading) : Liveness := decideProcLiveness r.facts
 
 /-- The `ps lstart` rule on Linux, for contrast: procps prints the start as (clock − uptime) + ticks,
 re-deriving boot time from the wall clock at every read. -/

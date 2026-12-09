@@ -5,6 +5,8 @@ open ProcessIdentity
 
 private def recordPidNs : Nat := 4026531836
 private def recordTimeNs : Nat := 4026531834
+private def otherPidNs : Nat := 4026532001
+private def otherTimeNs : Nat := 4026532002
 private def recordOwner : Identity := { bootId := 0, pidNs := recordPidNs, timeNs := recordTimeNs, ticks := 1234567 }
 /-- 2^53 + 1, which a Number comparison reads as equal to 2^53. -/
 private def bigOwner : Identity := { recordOwner with ticks := 9007199254740993 }
@@ -29,26 +31,24 @@ private def reads : List Read := [.same, .other, .unreadable]
 private def bootRead : Read → Option Nat
   | .same => some 0 | .other => some 1 | .unreadable => none
 
-/-- Another namespace reads as the record's other namespace inode, so a swapped comparison matches. -/
 private def pidRead : Read → Option Nat
-  | .same => some recordPidNs | .other => some recordTimeNs | .unreadable => none
+  | .same => some recordPidNs | .other => some otherPidNs | .unreadable => none
 
 private def timeRead : Read → Option Nat
-  | .same => some recordTimeNs | .other => some recordPidNs | .unreadable => none
+  | .same => some recordTimeNs | .other => some otherTimeNs | .unreadable => none
 
 private inductive StatClass where
   | unreadable | gone | other | runLt | runEq | runGt
 
 private def statClasses : List StatClass := [.unreadable, .gone, .other, .runLt, .runEq, .runGt]
 
-/-- Rotates the state letter of each class by `j`, so the cases use every letter of the small classes. -/
-private def statFor (r : Identity) (j : Nat) : StatClass → Option (Char × Nat)
+private def statFor (r : Identity) (letterIndex : Nat) : StatClass → Option Stat
   | .unreadable => none
-  | .gone => some (goneStates.getD (j % goneStates.length) 'Z', r.ticks)
-  | .other => some (otherStates.getD (j % otherStates.length) 'U', r.ticks)
-  | .runLt => some (runningStates.getD (j % runningStates.length) 'R', r.ticks - 1)
-  | .runEq => some (runningStates.getD (j % runningStates.length) 'R', r.ticks)
-  | .runGt => some (runningStates.getD (j % runningStates.length) 'R', r.ticks + 1)
+  | .gone => some ⟨goneStates.getD (letterIndex % goneStates.length) 'Z', r.ticks⟩
+  | .other => some ⟨otherStates.getD (letterIndex % otherStates.length) 'U', r.ticks⟩
+  | .runLt => some ⟨runningStates.getD (letterIndex % runningStates.length) 'R', r.ticks - 1⟩
+  | .runEq => some ⟨runningStates.getD (letterIndex % runningStates.length) 'R', r.ticks⟩
+  | .runGt => some ⟨runningStates.getD (letterIndex % runningStates.length) 'R', r.ticks + 1⟩
 
 private def proofSignals : List (Bool × Signal) :=
   [(true, .absent), (true, .present), (true, .unknown), (false, .absent), (false, .present), (false, .unknown)]
@@ -59,46 +59,53 @@ private structure Case where
   deriving DecidableEq
 
 private def procCase (r : Identity) (boot pid time : Read) (proven : Bool) (signal : Signal)
-    (stat : Option (Char × Nat)) : Case :=
+    (stat : Option Stat) : Case :=
   { recorded := identityText r,
     facts := { recorded := .proc r, bootId := bootRead boot, pidNs := pidRead pid, timeNs := timeRead time,
                procfsProven := proven, signal := signal, stat := stat } }
 
 private def indexed {α : Type} (xs : List α) : List (α × Nat) := xs.zip (List.range xs.length)
 
-/-- Matching namespaces: every boot read, procfs proof, signal and stat class. -/
-private def decisive : List Case :=
+private def matchingNamespaces : List Case :=
   let rows := reads.flatMap fun b => proofSignals.map fun ps => (b, ps)
-  (indexed rows).flatMap fun ((b, proven, signal), j) =>
-    statClasses.map fun sc => procCase recordOwner b .same .same proven signal (statFor recordOwner j sc)
+  (indexed rows).flatMap fun ((b, proven, signal), letterIndex) =>
+    statClasses.map fun sc => procCase recordOwner b .same .same proven signal (statFor recordOwner letterIndex sc)
 
-/-- The 24 boot and namespace reads with a namespace that differs or cannot be read. -/
-private def mismatchedScopes : List (Read × Read × Read) :=
-  reads.flatMap fun p => reads.flatMap fun t =>
-    if p = .same ∧ t = .same then [] else reads.map fun b => (b, p, t)
+private def mismatchedNamespaceReads : List (Read × Read) :=
+  (reads.flatMap fun p => reads.map fun t => (p, t)).filter fun (p, t) => !(p == .same && t == .same)
 
-/-- Each mismatched scope with every stat class and two of the six proof and signal pairs, rotating so that each
-pair meets 8 of the 24 scopes: 288 of the 864 cases. -/
-private def namespaces : List Case :=
-  (indexed mismatchedScopes).flatMap fun ((b, p, t), s) =>
-    [s % 6, (s + 3) % 6].flatMap fun q =>
-      let (proven, signal) := proofSignals.getD q (true, .absent)
-      statClasses.map fun sc => procCase recordOwner b p t proven signal (statFor recordOwner s sc)
+/-- With the namespaces matched, only the same boot, a proven procfs and a present pid make the verdict turn on the
+stat, so that row keeps every stat class. Any other row keeps classes `k` and `k + 3` of six; with `k` the sum of the
+namespace, boot and proof-signal indices, each stat class meets every value of any two of those three. -/
+private def sampledStatClasses (b : Read) (proven : Bool) (signal : Signal) (k : Nat) : List StatClass :=
+  if b == .same && proven && signal == .present then statClasses
+  else [statClasses.getD (k % 6) .unreadable, statClasses.getD ((k + 3) % 6) .unreadable]
 
-/-- Every state letter, on a live owner's reads with equal ticks. -/
+private def mismatchedNamespaceSample : List Case :=
+  (indexed mismatchedNamespaceReads).flatMap fun ((p, t), n) =>
+    (indexed reads).flatMap fun (b, bi) =>
+      (indexed proofSignals).flatMap fun ((proven, signal), q) =>
+        (sampledStatClasses b proven signal (n + bi + q)).map fun sc =>
+          procCase recordOwner b p t proven signal (statFor recordOwner (n + bi + q) sc)
+
 private def letterSweep : List Case :=
-  letters.map fun c => procCase recordOwner .same .same .same true .present (some (c, recordOwner.ticks))
+  letters.map fun c => procCase recordOwner .same .same .same true .present (some ⟨c, recordOwner.ticks⟩)
 
 private def otherRecords : List (Recorded × String) :=
-  [(.legacy, "Mon Nov 13 10:00:00 2023"), (.legacy, ""), (.unverifiable, "proc:unverifiable"),
-   (.unverifiable, "proc:" ++ bootText 0 ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs),
-   (.unverifiable, "proc:" ++ (bootText 0).toUpper ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs ++
-     ":" ++ toString recordOwner.ticks)]
+  [(.notProc, "Mon Nov 13 10:00:00 2023"), (.notProc, ""), (.notProc, "x" ++ identityText recordOwner),
+   (.unparsedProc, "proc:unverifiable"),
+   (.unparsedProc, "proc:" ++ bootText 0 ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs),
+   (.unparsedProc, "proc:" ++ (bootText 0).toUpper ++ ":" ++ toString recordPidNs ++ ":" ++ toString recordTimeNs ++
+     ":" ++ toString recordOwner.ticks),
+   (.unparsedProc, identityText recordOwner ++ ":1")]
 
+/-- Each record with both boot reads and every proof-signal pair; the stat alternates between unreadable and a
+live owner's, so a record read as the owner's identity meets the live case. -/
 private def otherRecordCases : List Case :=
   (indexed otherRecords).flatMap fun ((recorded, text), k) =>
-    [Read.same, .unreadable].flatMap fun b => proofSignals.flatMap fun (proven, signal) =>
-      [StatClass.unreadable, .runEq].map fun sc =>
+    (indexed [Read.same, .unreadable]).flatMap fun (b, bi) =>
+      (indexed proofSignals).map fun ((proven, signal), q) =>
+        let sc := if (bi + q) % 2 == 0 then StatClass.unreadable else .runEq
         { recorded := text,
           facts := { recorded := recorded, bootId := bootRead b, pidNs := pidRead .same, timeNs := timeRead .same,
                      procfsProven := proven, signal := signal, stat := statFor recordOwner k sc } }
@@ -118,9 +125,9 @@ private def signalText : Signal → String
 private def livenessText : Liveness → String
   | .alive => "alive" | .dead => "dead" | .unknown => "unknown"
 
-private def statJson : Option (Char × Nat) → String
+private def statJson : Option Stat → String
   | none => "null"
-  | some (c, t) => "{\"state\":" ++ quoted c.toString ++ ",\"ticks\":" ++ quoted (toString t) ++ "}"
+  | some s => "{\"state\":" ++ quoted s.state.toString ++ ",\"ticks\":" ++ quoted (toString s.ticks) ++ "}"
 
 private def sightingJson : Sighting → String
   | .running id => "{\"state\":\"running\",\"lstart\":" ++ quoted (identityText id) ++ "}"
@@ -136,17 +143,17 @@ private def caseJson (c : Case) : String :=
   ",\"procfsProven\":" ++ (if f.procfsProven then "true" else "false") ++
   ",\"signal\":" ++ quoted (signalText f.signal) ++
   ",\"stat\":" ++ statJson f.stat ++
-  ",\"sighting\":" ++ sightingJson (sight f) ++
-  ",\"liveness\":" ++ quoted (livenessText (liveness f)) ++ "}"
+  ",\"sighting\":" ++ sightingJson (procSighting f) ++
+  ",\"liveness\":" ++ quoted (livenessText (decideProcLiveness f)) ++ "}"
 
 private def maxLines : Nat := 600
 
 def main (args : List String) : IO UInt32 := do
   let output := args.getD 0 "../../test/fixtures/process-identity-model-cases.json"
-  let cases := (decisive ++ namespaces ++ letterSweep ++ otherRecordCases ++ bigTicks).eraseDups
+  let cases := (matchingNamespaces ++ mismatchedNamespaceSample ++ letterSweep ++ otherRecordCases ++ bigTicks).eraseDups
   if cases.length + 2 > maxLines then
     IO.eprintln s!"{cases.length} cases exceed {maxLines} fixture lines"
     return 1
   IO.FS.writeFile output ("[\n" ++ String.intercalate ",\n" (cases.map caseJson) ++ "\n]\n")
-  IO.println s!"decisive {decisive.length}, namespaces {namespaces.length}, letters {letterSweep.length}, other records {otherRecordCases.length}, big ticks {bigTicks.length}; wrote {cases.length} cases"
+  IO.println s!"matching namespaces {matchingNamespaces.length}, mismatched namespaces {mismatchedNamespaceSample.length} of 864, letters {letterSweep.length}, other records {otherRecordCases.length}, big ticks {bigTicks.length}; wrote {cases.length} cases"
   return 0
