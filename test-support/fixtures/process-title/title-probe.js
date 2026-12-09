@@ -33,8 +33,11 @@ const snapshot = {
   executable: executablePath(),
 };
 
+// The checker is the gate's stand-in, so a Linux port stage preload opens the stage there, never in this parent.
+const preload = process.env.QLB_CHECKER_PRELOAD ? ['--require', process.env.QLB_CHECKER_PRELOAD] : [];
 const child = spawnSync(process.execPath, [
   '--disable-warning=ExperimentalWarning',
+  ...preload,
   process.env.QLB_TITLE_CHECKER,
   JSON.stringify(snapshot),
 ], {

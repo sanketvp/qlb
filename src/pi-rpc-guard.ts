@@ -127,7 +127,8 @@ function hasExecutableMagic(path: string): boolean {
   }
 }
 
-function isNodeExecutable(candidate: string): boolean {
+/** A regular, executable ELF or Mach-O file whose realpath is named `node` or `nodejs`. */
+export function isNodeExecutable(candidate: string): boolean {
   if (!candidate.startsWith('/')) return false;
   try {
     const resolved = realpathSync(candidate);
