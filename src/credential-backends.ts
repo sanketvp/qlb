@@ -9,11 +9,12 @@
 // (OpenRouter's `pi-openrouter` item) go through that facade, not these
 // classes directly.
 
-import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
+import { execFileSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import {
   createCipheriv,
   createDecipheriv,
+  createHmac,
   randomBytes,
 } from 'node:crypto';
 import {
@@ -29,7 +30,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteBytes, atomicWriteText, chmodBestEffort, errno, fsyncDirIfSupported, fsyncDirOrWarn, mkdirDurable, processIsAlive } from './fsutil';
+import { atomicWriteBytes, atomicWriteText, chmodBestEffort, errno, fsyncDirIfSupported, fsyncDirOrWarn, isAtomicTempOf, mkdirDurable, processIsAlive } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
 import { resolveConfig } from './config';
 import {
@@ -142,6 +143,26 @@ export function defaultCommandExists(
   } catch {
     return false;
   }
+}
+
+export type CommandPresence = 'present' | 'absent' | 'unknown';
+export type CommandLookup = (file: string, args: string[], options: SpawnSyncOptions) => Pick<SpawnSyncReturns<Buffer>, 'error' | 'status' | 'signal'>;
+
+const COMMAND_LOOKUP_TIMEOUT_MS = 5_000;
+
+/**
+ * Whether `/bin/sh` finds `name` on the PATH. Unlike `defaultCommandExists`, a lookup that failed is not an answer:
+ * status 0 is present, 1 or 127 (bash and dash for a missing command) is absent, and a spawn error, a signal,
+ * a timeout or any other status is unknown.
+ */
+export function commandPresence(name: string, lookup: CommandLookup = spawnSync): CommandPresence {
+  const result = lookup('/bin/sh', ['-c', 'command -v "$1" >/dev/null 2>&1', 'sh', name], {
+    stdio: 'ignore',
+    timeout: COMMAND_LOOKUP_TIMEOUT_MS,
+  });
+  if (result.error !== undefined || result.signal !== null) return 'unknown';
+  if (result.status === 0) return 'present';
+  return result.status === 1 || result.status === 127 ? 'absent' : 'unknown';
 }
 
 export function defaultCredentialBackendHost(): CredentialBackendHost {
@@ -751,6 +772,35 @@ const KEY_LOCK_RETRY_MS = 10;
 const KEY_DIR_SYNC_ATTEMPTS = 3;
 const OWNED_NAME = /^([1-9]\d*)\.[a-f0-9]{16}(?:\.tmp)?$/;
 const OWNERLESS_STAGED_GRACE_MS = 60 * 60_000;
+
+// One-way: the id names a key without revealing it (plan r3, C3 and C10).
+const KEY_ID_LABEL = 'qlb credkey id v1';
+
+function credentialKeyId(key: Buffer): string {
+  return createHmac('sha256', key).update(KEY_ID_LABEL).digest().subarray(0, 16).toString('hex');
+}
+
+/** The id of the Linux file store's key in `dir`, read without creating it; null when there is no 32-byte key. */
+export function readLinuxCredentialKeyId(dir: string): string | null {
+  const key = readKeyFile(join(dir, LINUX_CRED_KEY_FILENAME));
+  return key?.length === KEY_BYTES ? credentialKeyId(key) : null;
+}
+
+/**
+ * Runs `fn` under the Linux file store's credential lock with the id of `dir`'s key, which it adopts or, when missing,
+ * creates. A credential file in `dir` means the key may already protect credentials this run did not make, so `fn`
+ * gets null and no key is read or written. The lock is held until `fn` returns.
+ */
+export function withPinnableLinuxKey<T>(dir: string, fn: (keyId: string | null) => T): T {
+  ensurePrivateDir(dir);
+  const keyPath = join(dir, LINUX_CRED_KEY_FILENAME);
+  return withCredentialLock(keyPath, () => {
+    if (readdirSync(dir).some((name) => name === LINUX_CREDENTIALS_FILENAME || isAtomicTempOf(name, LINUX_CREDENTIALS_FILENAME))) return fn(null);
+    const key = loadKeyUnderLock(keyPath, join(dir, LINUX_CREDENTIALS_FILENAME));
+    syncKeyDirectory(keyPath);
+    return fn(credentialKeyId(key));
+  });
+}
 
 function readKeyFile(keyPath: string): Buffer | null {
   try {

@@ -265,6 +265,12 @@ function insertCuttingOver(db: DatabaseSync, now: number, note: string | null): 
   }
 }
 
+/** The greenfield row: an open cutover with no window or drill. Only `initGreenfield` calls this, inside its transaction. */
+export function insertGreenfieldRow(db: DatabaseSync, now: number): LifecycleRow {
+  const result = db.prepare('INSERT INTO lifecycle (state, began_at, note) VALUES (?, ?, ?)').run('cutover', now, GREENFIELD_NOTE);
+  return rowFromSql(db.prepare('SELECT * FROM lifecycle WHERE id = ?').get(Number(result.lastInsertRowid)) as Record<string, unknown>);
+}
+
 export function beginCutover(store: Store, now: number = Date.now()): LifecycleRow {
   return withDb(store, (db) => insertCuttingOver(db, now, null));
 }

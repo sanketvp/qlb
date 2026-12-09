@@ -50,6 +50,11 @@ export function checkStoreContent(paths: StoreContentPaths): StoreContent {
   return { state: overallTraceState(findings), findings };
 }
 
+/** The content rule for the rows `db` sees: what `checkStoreContent` applies to `qlb.db`, on the caller's connection. */
+export function storeRowsFinding(db: DatabaseSync, label: string): TraceFinding<'database'> {
+  return traceSurface('database', (sink) => checkDatabaseRows(sink, label, db));
+}
+
 export function storeContentRefusal(content: StoreContent): 'store-not-empty' | 'store-state-unknown' | null {
   if (content.state === 'present') return 'store-not-empty';
   return content.state === 'unknown' ? 'store-state-unknown' : null;
