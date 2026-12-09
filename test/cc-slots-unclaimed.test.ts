@@ -8,12 +8,13 @@ import { describe, it } from 'node:test';
 
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend, type ClaudeSlotFileOps } from '../src/cc-slots';
 import { runClaudeRestoreUnclaimedCommand } from '../src/commands/claude-restore-unclaimed';
-import { MockKeychain, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { listStashes, recordStash } from '../src/unclaimed-index';
 import { openStore } from '../src/store';
 import type { CommandContext } from '../src/registry';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 
 const credential = (tag: string, expiresAt = tag === 'issued' ? 2_000 : 1_000): string => buildCredential(tag, { expiresAt });
 const credentialWithRefresh = (tag: string, refreshToken: string, expiresAt: number): string => buildCredential(tag, { refreshToken, expiresAt });
@@ -34,10 +35,11 @@ function failNextCommit(repository: SqliteClaudeSlotRepository): void {
 
 class StashFailingBackend implements ClaudeSlotBackend {
   readonly kind = 'test-memory' as const;
-  readonly inner = new MockKeychain();
   failUnclaimedWrites = false;
   failUnclaimedDeletes = false;
   unclaimedGets = 0;
+
+  constructor(readonly inner: KeychainBackend = new MockKeychain()) {}
 
   async get(service: string, account: string): Promise<string> {
     if (service.includes(':unclaimed:')) this.unclaimedGets += 1;
@@ -60,12 +62,14 @@ function fixture(options: {
   files?: ClaudeSlotFileOps;
   isPendingWriterAlive?: (pid: number) => boolean;
   afterStashReservation?: () => void | Promise<void>;
+  backend?: KeychainBackend;
 } = {}): { slots: ClaudeSlots; backend: StashFailingBackend; repository: InMemoryClaudeSlotRepository; stashDir: string } {
+  const { backend: inner, ...slotOptions } = options;
   const stashDir = join(mkdtempSync(join(tmpdir(), 'qlb-unclaimed-')), 'unclaimed');
-  const backend = new StashFailingBackend();
+  const backend = new StashFailingBackend(inner);
   const repository = new InMemoryClaudeSlotRepository();
   return {
-    slots: new ClaudeSlots({ backend, repository, stashDir, now: () => 1_000, ...options }),
+    slots: new ClaudeSlots({ backend, repository, stashDir, now: () => 1_000, ...slotOptions }),
     backend,
     repository,
     stashDir,
@@ -122,7 +126,8 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
   });
 
   it('falls back to a private file, then sweeps it into Keychain', async () => {
-    const { slots, backend, stashDir } = fixture();
+    const flow = flowBackend();
+    const { slots, backend, stashDir } = fixture({ backend: flow.backend });
     backend.failUnclaimedWrites = true;
     const stored = await slots.stashUnclaimed('2026-10-25T12-00-00Z', credential('issued'), 'sha256:consumed');
     assert.equal(stored.location, 'file');
@@ -131,8 +136,11 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
 
     backend.failUnclaimedWrites = false;
     assert.deepEqual(await slots.sweepUnclaimed(), { swept: 1, retained: 0 });
-    const swept = JSON.parse(await backend.get('qlb:anthropic:unclaimed:2026-10-25T12-00-00Z', 'qlb')) as { consumedFp: string };
+    const service = 'qlb:anthropic:unclaimed:2026-10-25T12-00-00Z';
+    const sweptText = await backend.get(service, QLB_KEYCHAIN_ACCOUNT);
+    const swept = JSON.parse(sweptText) as { consumedFp: string };
     assert.equal(swept.consumedFp, 'sha256:consumed');
+    assertReopened(flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: sweptText }], ['access-issued', 'refresh-issued']);
   });
 
   it('falls back after a locked Keychain read and a failed write', async () => {
@@ -352,13 +360,15 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
   });
 
   it('a fresh instance adopts a prior Keychain stash', async () => {
-    const { slots, backend, repository, stashDir } = fixture();
+    const flow = flowBackend();
+    const { slots, repository, stashDir } = fixture({ backend: flow.backend });
     await slots.createSlot({ accountId: 'account-a', credential: credential('one'), source: 'cswap-import' });
     const current = (await slots.readSlot('account-a')).fingerprint;
     await slots.stashUnclaimed('fresh-keychain', credential('issued'), current, 'account-a');
 
-    const fresh = new ClaudeSlots({ backend, repository, stashDir, now: () => 1_000 });
+    const fresh = new ClaudeSlots({ backend: flow.reopen(), repository, stashDir, now: () => 1_000 });
     assert.equal((await fresh.adoptStashedSuccessor('account-a'))?.credential, credential('issued'));
+    assertReopened(flow, [{ service: qlbKeychainService('anthropic', 'account-a'), account: QLB_KEYCHAIN_ACCOUNT, value: credential('issued') }], ['access-issued', 'refresh-issued']);
   });
 
   it('a malformed index row defers adoption with unclaimed credential unavailable', async () => {

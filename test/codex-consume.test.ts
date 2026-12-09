@@ -23,9 +23,10 @@ import { codexRecoveryFenceState } from '../src/codex-switch';
 import { writeCodexSwitchJournal, type CodexSwitchJournal } from '../src/codex-switch-journal';
 import type { CodexProcess } from '../src/codex-sessions';
 import { CodexSlots, importActiveCodexSlot } from '../src/codex-slots';
-import { MockKeychain } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 
 function jwt(payload: Record<string, unknown>): string {
   return `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
@@ -71,10 +72,9 @@ function recoveryJournal(overrides: Partial<CodexSwitchJournal> = {}): CodexSwit
 
 const ownerToken = /^\.qlb-owner-\d+-[0-9a-f]+$/;
 
-function managedFixture(initial: CodexAuthDocument = document('refresh-a', 'access-a')) {
+function managedFixture(initial: CodexAuthDocument = document('refresh-a', 'access-a'), keychain: KeychainBackend = new MockKeychain()) {
   const home = mkdtempSync(join(tmpdir(), 'qlb-codex-consume-'));
   const store = openStore(join(home, 'qlb.db'));
-  const keychain = new MockKeychain();
   const plan = importActiveCodexSlot(initial, { store, keychain, now: () => 1 });
   return {
     home, store, keychain, plan, initial,
@@ -511,7 +511,8 @@ describe('Codex consume gate — AC34', () => {
   });
 
   it('stashes a successor when opening the transition database fails after its POST, then adopts it', async () => {
-    const h = managedFixture();
+    const flow = flowBackend();
+    const h = managedFixture(undefined, flow.backend);
     try {
       let dbPath = h.store.dbPath;
       const store = { get dbPath(): string { return dbPath; } };
@@ -538,6 +539,10 @@ describe('Codex consume gate — AC34', () => {
       assert.equal(adopted.status, 'fresh');
       assert.equal(codexFingerprint(h.slots.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(document('refresh-b', 'access-b')));
       assert.equal((await listStashes(join(h.home, 'unclaimed'), 'openai-codex', h.plan.slotId)).length, 0);
+      const service = qlbKeychainService('openai-codex', h.plan.slotId);
+      assertReopened(flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) }], ['refresh-a', 'refresh-b']);
+      const reopened = new CodexSlots({ keychain: flow.reopen(), stashDir: join(h.home, 'unclaimed'), now: () => 4 });
+      assert.equal(codexFingerprint(reopened.readSlot(h.plan.slotId, { fresh: true }).document), codexFingerprint(document('refresh-b', 'access-b')));
     } finally {
       h.store.close();
       rmSync(h.home, { recursive: true, force: true });

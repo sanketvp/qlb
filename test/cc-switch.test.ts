@@ -10,7 +10,7 @@ import { ClaudeConfigFileError, mergeSharedCredentialFields, sharedCredentialFie
 import { ClaudeCodeLockTimeout, ProperLockfileCompromised, withClaudeConfigPathLock, withClaudeCredentialLocks, withClaudeSwitchLock } from '../src/cc-locks';
 import { deleteClaudeSwitchJournal, updateClaudeSwitchJournal, withClaudeSwitchJournalOwner } from '../src/cc-switch-journal';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
-import { MockKeychain, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { claudePaths } from '../src/cc-paths';
 import { createSwitchAnthropicCommand } from '../src/commands/switch-anthropic';
 import { defaultConfig } from '../src/config';
@@ -24,6 +24,7 @@ import {
   type ClaudeSwitchDeps,
 } from '../src/cc-switch';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 import { removedSlotItem, unreadableSlotItem, type SlotItemScenario } from '../test-support/security-read-keychain';
 
 const NOW = 1_000_000;
@@ -358,13 +359,13 @@ describe('Claude switch Phase A (K5-4)', () => {
   });
 });
 
-async function transactionFixture(options: { live?: string; target?: string; targetConfig?: unknown; slotBackend?: ClaudeSlotBackend } = {}) {
+async function transactionFixture<B extends KeychainBackend = MockKeychain>(options: { live?: string; target?: string; targetConfig?: unknown; slotBackend?: ClaudeSlotBackend; backend?: B } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'qlb-cc-switch-'));
   const home = join(root, 'home');
   const env = { QLB_TEST_MODE: '1', HOME: home };
   const paths = claudePaths({ home, env });
   mkdirSync(paths.configHome, { recursive: true });
-  const backend = new MockKeychain();
+  const backend = options.backend ?? new MockKeychain() as KeychainBackend as B;
   const slots = new ClaudeSlots({ backend: options.slotBackend ?? backend, repository: new InMemoryClaudeSlotRepository(), stashDir: join(root, 'unclaimed'), now: () => NOW });
   const outgoing = JSON.stringify({ claudeAiOauth: { accessToken: 'outgoing-access', refreshToken: 'outgoing-refresh', expiresAt: NOW + 60 * 60_000 }, mcpOAuth: { shared: 'live' } });
   const target = options.target ?? credential('b');
@@ -422,7 +423,8 @@ function seedJournal(subject: { deps: ClaudeSwitchDeps; paths: ReturnType<typeof
 
 describe('Claude switch transaction (K5-5)', () => {
   it('a manual switch A→B with own-bytes outgoing commits ok, writes B\'s blob composed with the live shared fields, replaces only oauthAccount, and sets active_login, last_active_at, cooldown and the S45 keys', async () => {
-    const subject = await transactionFixture();
+    const flow = flowBackend();
+    const subject = await transactionFixture({ backend: flow.backend });
     const result = await switchClaude(subject.deps, manual);
     assert.equal(result.outcome, 'ok');
     assert.equal(result.from, 'account-a');
@@ -437,6 +439,13 @@ describe('Claude switch transaction (K5-5)', () => {
     assert.deepEqual(config.oauthAccount, { accountUuid: 'account-b' });
     assert.equal(config.retained, 'yes');
     assert.equal((subject.committed as { decision: { leftHeadroom: null } }).decision.leftHeadroom, null);
+    const slot = async (accountId: string) => ({
+      service: qlbKeychainService('anthropic', accountId), account: QLB_KEYCHAIN_ACCOUNT, value: (await subject.slots.readSlot(accountId)).credential,
+    });
+    assertReopened(flow, [
+      { service: subject.paths.keychainService, account: 'fixture-user', value: await subject.backend.get(subject.paths.keychainService, 'fixture-user') },
+      await slot('account-a'), await slot('account-b'),
+    ], ['fixture-access-b', 'fixture-refresh-b', 'outgoing-access', 'outgoing-refresh']);
   });
 
   it('a manual switch with no decision deletes all three auto.anthropic.left* keys and stores no \'undefined\'', async () => {

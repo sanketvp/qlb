@@ -14,7 +14,8 @@ import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/co
 import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, readCodexAuthStableWithStat, writeCodexAuthAtomic, type CodexAuthDocument } from '../src/codex-auth';
 import { repairCodexSlot } from '../src/codex-repair';
 import { CodexStashUnverifiable, importActiveCodexSlot } from '../src/codex-slots';
-import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 import { holderSets, provenLiveness, readCodexSwitchHistory, startTime, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
 import { ownStartTime } from '../src/process-sighting';
 import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
@@ -250,9 +251,8 @@ function switchRows(db: DatabaseSync): Array<Record<string, unknown>> {
     FROM switch_log ORDER BY id`).all() as Array<Record<string, unknown>>).map((row) => ({ ...row }));
 }
 
-function switchHarness() {
+function switchHarness<K extends KeychainBackend = MockKeychain>(keychain: K = new MockKeychain() as KeychainBackend as K) {
   const h = fixture();
-  const keychain = new MockKeychain();
   const authPath = join(h.root, 'auth.json');
   const now = 1_700_000_000_000;
   const a = observedDocument('a', 'switch-a');
@@ -1986,7 +1986,8 @@ describe('switchCodex landed and not-landed — C6-18', () => {
   };
 
   it('stable live A publishes B, verifies it and commits ok with published_at = journaled time < committed_at', async () => {
-    const h = switchHarness();
+    const flow = flowBackend();
+    const h = switchHarness(flow.backend);
     try {
       let journaledAt: number | undefined;
       const result = await h.runWith({ hooks: { afterRename: () => {
@@ -1999,6 +2000,13 @@ describe('switchCodex landed and not-landed — C6-18', () => {
       assert.equal(row.published_at, journaledAt);
       assert.ok(row.published_at < row.committed_at);
       assert.equal(liveIdentity(h.authPath), 'b:account');
+      const slot = (id: string) => {
+        const service = qlbKeychainService('openai-codex', id);
+        return { service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) };
+      };
+      const [slotA, slotB] = [slot('a:account'), slot('b:account')];
+      assert.equal(codexFingerprint(JSON.parse(slotB.value) as CodexAuthDocument), codexFingerprint(JSON.parse(readFileSync(h.authPath, 'utf8')) as CodexAuthDocument));
+      assertReopened(flow, [slotA, slotB], ['switch-a', 'switch-b']);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
