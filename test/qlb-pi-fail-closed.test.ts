@@ -43,6 +43,7 @@ const CAUSES = [
   { name: 'codex-token-expired-renewer-idle', cause: 'codex-token-expired-renewer-idle', code: 1, stderr: 'codex-token-expired-renewer-idle' },
   // S30 guard refusal. runPiGate writes this bare code; it must not collapse to unknown.
   { name: 'token call refused', cause: 'token-call-refused', code: 3, stderr: 'token-call-refused' },
+  { name: 'parent check timed out', cause: 'token-call-ps-timeout', code: 3, stderr: 'token-call-ps-timeout' },
 ] as const;
 
 /**
@@ -54,6 +55,7 @@ const CAUSES = [
 const AUDITED_GATE_REFUSAL_CODES = [
   'unknown-provider',
   'token-call-refused',
+  'token-call-ps-timeout',
   'store-open-failed',
   'lifecycle-refused',
   'lifecycle-unreadable',

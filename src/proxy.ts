@@ -22,6 +22,7 @@ import {
 import { resolveFromSnapshots, snapshotsFromStore } from './resolve';
 import { config } from './config';
 import { atomicWriteText } from './fsutil';
+import { PS_DEADLINE_MS } from './process-sighting';
 import { codexHeaderAccountId } from './codex-slots';
 import { claudeCodeIdentityHeaders, ensureClaudeCodeSystemPrefix } from './claude-code-identity';
 import {
@@ -72,6 +73,8 @@ export function processLstart(pid: number): string {
     return execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: PS_DEADLINE_MS,
+      killSignal: 'SIGKILL',
     }).trim();
   } catch {
     return '';
@@ -440,8 +443,14 @@ export class LoopbackProxy {
       throw new Error('proxy stopped before ownership publication');
     }
 
-    this.token = randomBytes(32).toString('hex');
+    // Every reader of proxy.json reads an empty lstart as unverifiable: no client would trust this proxy and the
+    // wrapper could never stop it.
     const lstart = processLstart(process.pid);
+    if (lstart === '') {
+      await this.closeListener();
+      throw new Error('proxy start time unknown: ps did not show it, so proxy.json is not published');
+    }
+    this.token = randomBytes(32).toString('hex');
     this.info = {
       port: addr.port,
       token: this.token,

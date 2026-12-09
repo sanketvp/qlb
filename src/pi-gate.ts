@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { tokenCallAllowed } from './token-guard';
+import { ParentCheckTimeout, tokenCallAllowed } from './token-guard';
 import { resolveCswapCheck } from './cc-resync';
 import type { CswapProcess } from './cswap-processes';
 import { errno } from './fsutil';
@@ -341,13 +341,21 @@ function appendGateAutoLog(dbPath: string, line: string): void {
 
 /** S30/S54 gate boundary. Credential resolution is deliberately outside the evidence transaction. */
 export async function runPiGate(providerName: string, deps: PiGateDeps): Promise<number> {
-  // Empty stderr becomes "(unknown)" in qlb-pi. Both refusals are fixed and value-free:
+  // Empty stderr becomes "(unknown)" in qlb-pi. These refusals are fixed and value-free:
   // never echo the provider argument, env, parent command, or paths.
   if (!isProvider(providerName)) {
     deps.stderr?.('unknown-provider');
     return 3;
   }
-  if (!(deps.guard ?? tokenCallAllowed)(deps.env)) {
+  let allowed: boolean;
+  try {
+    allowed = (deps.guard ?? tokenCallAllowed)(deps.env);
+  } catch (error) {
+    if (!(error instanceof ParentCheckTimeout)) throw error;
+    deps.stderr?.('token-call-ps-timeout');
+    return 3;
+  }
+  if (!allowed) {
     deps.stderr?.('token-call-refused');
     return 3;
   }
