@@ -1,4 +1,5 @@
 import { expiredClaudeLogin, loginExpiryField, parseCredentialBlob } from '../anthropic-oauth';
+import { rethrowPinRefusal } from '../credential-pin';
 import { LATEST_CLAUDE_REFRESH_SQL } from '../claude-login-expiry';
 import { isCredentialNotFound } from '../credential-backends';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../keychain';
@@ -54,6 +55,7 @@ export function claudeLoginExpiryCheck(
       try {
         credential = keychain.getSync(qlbKeychainService('anthropic', accountId), QLB_KEYCHAIN_ACCOUNT);
       } catch (error) {
+        rethrowPinRefusal(error);
         return { accountId, kind: isCredentialNotFound(error) ? 'removed' : 'unreadable' };
       }
       try {

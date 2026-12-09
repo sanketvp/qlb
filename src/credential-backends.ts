@@ -32,7 +32,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteBytes, atomicWriteText, chmodBestEffort, errno, fsyncDirIfSupported, fsyncDirOrWarn, isAtomicTempOf, mkdirDurable, processIsAlive } from './fsutil';
 import { isSandboxedTestProcess, qlbHomeDir } from './home';
-import { resolveConfig } from './config';
+import { resolveConfig, stripConfigArgs } from './config';
 import { comparePin, CredentialPinRefused, parseCredentialPin, readMachineId, readStoredPin } from './credential-pin';
 import {
   inspectHelperSigning,
@@ -1131,9 +1131,28 @@ class PinCheckedLinuxBackend extends SyncCredentialBackend {
   }
 }
 
-/** The stores a command opens in place of the configured one: the value after each `--db`. */
-function commandLineStores(argv: readonly string[]): string[] {
-  return argv.flatMap((arg, i) => (arg === '--db' && i + 1 < argv.length ? [argv[i + 1]] : []));
+/**
+ * The legacy commands whose `--db <path>` replaces the configured store (`withStore`, `runMigrate`, `runProxy` and the
+ * audit reader in `src/app.ts`), by the leading words that reach their parser: `parseArgs` matches the first word, and
+ * a registry name such as `codex gate` stands for its legacy words.
+ */
+export const DB_OVERRIDE_COMMANDS: readonly (readonly string[])[] = [
+  ['migrate'], ['policy'], ['codex', 'gate'], ['proxy'], ['consume'], ['retire', '--native'], ['retire', 'native'],
+  ['native-resync'], ['override'], ['accounts'], ['audit'],
+];
+
+/**
+ * The stores a command opens, which the pin check reads. A command in `DB_OVERRIDE_COMMANDS` given `--db <path>` opens
+ * that store and never the configured one. Any other command line may open the configured store, so it is checked
+ * together with every store named after `--db`. Every `--db` is checked, since `migrate` reads the last and the others
+ * the first.
+ */
+function pinCheckedStores(argv: readonly string[], configured: string): readonly [string, ...string[]] {
+  const words = stripConfigArgs(['', '', ...argv]).slice(2);
+  const named = words.flatMap((arg, i) => (arg === '--db' && i + 1 < words.length ? [words[i + 1]] : []));
+  const replacesConfigured = DB_OVERRIDE_COMMANDS.some((command) => command.every((word, i) => words[i] === word));
+  const [first, ...rest] = named;
+  return replacesConfigured && first !== undefined ? [first, ...rest] : [configured, ...named];
 }
 
 export interface CreateCredentialBackendOptions {
@@ -1156,7 +1175,7 @@ export function createRawCredentialBackend(
     case 'linux-file': {
       const argv = options.argv ?? process.argv.slice(2);
       const configured = resolveConfig({ argv, env: options.env, home: homeDir(), warn: () => {} }).dbPath;
-      const site: LinuxPinSite = { dir: qlbDir, dbPaths: [configured, ...commandLineStores(argv)], root: options.root ?? '/' };
+      const site: LinuxPinSite = { dir: qlbDir, dbPaths: pinCheckedStores(argv, configured), root: options.root ?? '/' };
       return new PinCheckedLinuxBackend(() => openPinnedLinuxStore(site));
     }
     case 'windows-dpapi':

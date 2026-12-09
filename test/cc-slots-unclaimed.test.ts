@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend, type ClaudeSlotFileOps } from '../src/cc-slots';
 import { runClaudeRestoreUnclaimedCommand } from '../src/commands/claude-restore-unclaimed';
+import { CredentialPinRefused } from '../src/credential-pin';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { listStashes, recordStash } from '../src/unclaimed-index';
@@ -38,18 +39,26 @@ class StashFailingBackend implements ClaudeSlotBackend {
   failUnclaimedWrites = false;
   failUnclaimedDeletes = false;
   unclaimedGets = 0;
+  /** Every unclaimed-item call refuses as an unpinned Linux store does. */
+  refuseUnclaimed = false;
 
   constructor(readonly inner: KeychainBackend = new MockKeychain()) {}
 
+  private refuse(service: string): void {
+    if (this.refuseUnclaimed && service.includes(':unclaimed:')) throw new CredentialPinRefused('credential-backend-unpinned', 'fixture');
+  }
   async get(service: string, account: string): Promise<string> {
     if (service.includes(':unclaimed:')) this.unclaimedGets += 1;
+    this.refuse(service);
     return this.inner.get(service, account);
   }
   async set(service: string, account: string, value: string): Promise<void> {
+    this.refuse(service);
     if (this.failUnclaimedWrites && service.includes(':unclaimed:')) throw new Error('fixture keychain write failed');
     return this.inner.set(service, account, value);
   }
   async delete(service: string, account: string): Promise<void> {
+    this.refuse(service);
     if (this.failUnclaimedDeletes && service.includes(':unclaimed:')) throw new Error('fixture keychain delete failed');
     return this.inner.delete(service, account);
   }
@@ -824,5 +833,25 @@ describe('Claude unclaimed stash and restore (K2 / AC48)', () => {
       'restored unclaimed credential to account-a',
       'ERR:qlb claude restore-unclaimed: warning: stash cleanup pending',
     ]);
+  });
+});
+
+describe('a credential pin refusal in the Claude stash', () => {
+  it('keeps an issued successor in the file when the store refuses, since the body is its only copy', async () => {
+    const { slots, backend, stashDir } = fixture();
+    backend.refuseUnclaimed = true;
+    assert.deepEqual(await slots.stashUnclaimed('refused-stash', credential('issued'), 'sha256:consumed', 'account-a'),
+      { location: 'file', path: join(stashDir, 'refused-stash.json') });
+    assert.equal(JSON.parse(readFileSync(join(stashDir, 'refused-stash.json'), 'utf8')).credential, credential('issued'));
+  });
+
+  it('a sweep surfaces the refusal and leaves the file stash in place', async () => {
+    const { slots, backend, stashDir } = fixture();
+    backend.failUnclaimedWrites = true;
+    await slots.stashUnclaimed('sweep-refused', credential('issued'), 'sha256:consumed', 'account-a');
+    backend.failUnclaimedWrites = false;
+    backend.refuseUnclaimed = true;
+    await assert.rejects(slots.sweepUnclaimed(), (error: unknown) => error instanceof CredentialPinRefused && error.code === 'credential-backend-unpinned');
+    assert.equal(existsSync(join(stashDir, 'sweep-refused.json')), true);
   });
 });

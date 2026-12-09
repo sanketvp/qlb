@@ -2,7 +2,8 @@
 function reportError(err: unknown): void {
   const message = err instanceof Error ? err.message : String(err);
   console.error(`qlb: ${message}`);
-  process.exitCode = 2;
+  const { pinRefusalExitCode } = require('./credential-pin') as typeof import('./credential-pin');
+  process.exitCode = pinRefusalExitCode(err, 2);
 }
 
 function main(): void {

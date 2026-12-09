@@ -2,6 +2,7 @@
 // Credential bytes are stored only in the injected Keychain or a private file.
 
 import { createHash, randomBytes } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -139,7 +140,9 @@ export async function persistStash(
       try {
         keychain.setSync(stashService(provider, stashId), QLB_KEYCHAIN_ACCOUNT, record);
         return;
-      } catch {}
+      } catch {
+        // The body is an issued successor's only copy, so a failed write, a pin refusal included, falls back to the file.
+      }
     }
 
     try { await updateStash(root, { ...entry, location: 'file' }); } catch {}
@@ -193,6 +196,7 @@ async function readStashBody(
   try {
     return { text: keychain.getSync(stashService(provider, entry.stashId), QLB_KEYCHAIN_ACCOUNT), readFrom: 'keychain' };
   } catch (error) {
+    rethrowPinRefusal(error);
     keychainError = error;
   }
   try {
@@ -331,7 +335,8 @@ export async function adoptStashedSuccessor(
     } else {
       try {
         keychain.setSync(primaryService(provider), QLB_KEYCHAIN_ACCOUNT, JSON.stringify(record.credential));
-      } catch {
+      } catch (error) {
+        rethrowPinRefusal(error);
         throw new SingleStashFailure('stash-unreadable');
       }
       installed = record.credential;

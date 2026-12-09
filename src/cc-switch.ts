@@ -1,6 +1,7 @@
 /* Claude switch Phase A and the K5-5 transaction (§4.1). */
 
 import { createHash } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
@@ -239,7 +240,7 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
   const { active, outgoingSlot, targetSlot } = checked;
   const paths = deps.live.paths ?? claudePaths({ home: deps.live.home ?? deps.home, env: deps.live.env ?? deps.env }); const live = deps.live.paths ? deps.live : { ...deps.live, paths };
   let config: JsonObject; try { config = deps.readConfig(paths.globalConfigPath); } catch { return { kind: 'failed', reason: 'claude:config-file' }; }
-  let liveCredential: string; try { liveCredential = await readLiveClaudeCredentials(live); } catch (error) { return isCredentialNotFound(error) ? { kind: 'refused', reason: 'live-credential-empty' } : { kind: 'refused', reason: 'live-credential-unreadable' }; }
+  let liveCredential: string; try { liveCredential = await readLiveClaudeCredentials(live); } catch (error) { rethrowPinRefusal(error); return isCredentialNotFound(error) ? { kind: 'refused', reason: 'live-credential-empty' } : { kind: 'refused', reason: 'live-credential-unreadable' }; }
   if (!liveCredential) return { kind: 'refused', reason: 'live-credential-empty' };
   let targetCredential: string; try { targetCredential = (await deps.slots.readSlot(input.to, { fresh: true })).credential; } catch (error) { return { kind: 'failed', reason: targetReadFailure(deps, input.to, error) }; }
   if (!input.republish && active !== input.to) {
@@ -258,7 +259,7 @@ export async function prepareClaudeSwitch(deps: ClaudeSwitchDeps, input: SwitchC
     else try { credential = (await deps.slots.readSlot(slot.accountId, { fresh: true })).credential; } catch { warn(deps, `Claude slot ${slot.accountId} could not be read during switch preparation`); credential = null; }
     classifiedSlots.push({ accountId: slot.accountId, email: slot.email ?? null, orgUuid: slot.orgUuid ?? null, credential });
   }
-  const prefetch = await prefetchLiveIdentity({ outgoing: classifiedSlots[0], readLive: async () => { try { return await readLiveClaudeCredentials(live); } catch { return null; } }, resolveProfile: deps.resolveProfile });
+  const prefetch = await prefetchLiveIdentity({ outgoing: classifiedSlots[0], readLive: async () => { try { return await readLiveClaudeCredentials(live); } catch (error) { rethrowPinRefusal(error); return null; } }, resolveProfile: deps.resolveProfile });
   // A self-target resolves to the locked no-op path. Freshening it here would
   // rotate the active credential and then discard the successor.
   let preFreshenTargetCredential: string | null = null;
@@ -442,7 +443,7 @@ export async function restoreLiveFromStaged(
   try { staged = await readStagedRollback(deps.live.backend, journal.stagedBlobService); } catch { return 'staged-unreadable'; }
   if (staged === null) return 'staged-unreadable';
   let live: string;
-  try { live = await readLiveClaudeCredentials(deps.live); } catch { return 'live-moved'; }
+  try { live = await readLiveClaudeCredentials(deps.live); } catch (error) { rethrowPinRefusal(error); return 'live-moved'; }
   if (live === staged) return 'not-landed';
   if (journal.credentialsWrittenHash === null || sha256(live) !== journal.credentialsWrittenHash) return 'live-moved';
   await writeLiveClaudeCredentials(staged, deps.live, heldCredentialLocks);
@@ -499,7 +500,7 @@ async function rollbackClaudeSwitch(
       const current = await readLiveClaudeCredentials(live);
       if (current === outgoingLive) state.notLanded.push(7);
       else { await writeLiveClaudeCredentials(outgoingLive, live, credentialHeld); state.reversed.push(7); }
-    } catch { // A failed re-read is restored just like a moved live value.
+    } catch { // A failed re-read is restored just like a moved live value; a pin refusal fails that write too and lands in restoreFailures.
       try { await writeLiveClaudeCredentials(outgoingLive, live, credentialHeld); state.reversed.push(7); }
       catch { state.restoreFailures.push('credentials'); }
     }
@@ -614,6 +615,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
           if (!input.republish && from === input.to) {
             let liveHead: string | null = null;
             try { liveHead = await readLiveClaudeCredentials(live); } catch (error) {
+              rethrowPinRefusal(error);
               if (!isCredentialNotFound(error)) return refusal(deps, input, attempt, from, 'live-credential-unreadable');
             }
             const slotHead = await readSelfSlot();
@@ -653,7 +655,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
             }
           }
           let outgoingLive: string;
-          try { outgoingLive = await readLiveClaudeCredentials(live); } catch (error) { return refusal(deps, transactionInput, attempt, from, isCredentialNotFound(error) ? 'live-credential-empty' : 'live-credential-unreadable'); }
+          try { outgoingLive = await readLiveClaudeCredentials(live); } catch (error) { rethrowPinRefusal(error); return refusal(deps, transactionInput, attempt, from, isCredentialNotFound(error) ? 'live-credential-empty' : 'live-credential-unreadable'); }
           if (!outgoingLive) return refusal(deps, transactionInput, attempt, from, 'live-credential-empty');
           if (republishSlotHead && (verifiedPredecessor === null || !sameAccountCredential(verifiedPredecessor, outgoingLive))) {
             return refusal(deps, transactionInput, attempt, from, 'active-changed');
@@ -826,6 +828,7 @@ async function switchClaudeAttempt(deps: ClaudeSwitchDeps, input: SwitchClaudeIn
       }
         });
       } catch (error) {
+        // With the lock lost, its journal handling wins over a pin refusal, which recurs at the next credential call.
         if (!fence.lost) throw error;
       }
       // An ok outcome committed before the loss; its cleanup names lock-lost.

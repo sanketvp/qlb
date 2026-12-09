@@ -275,6 +275,7 @@ function restoreCredentialIfUnchanged(
     else keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, priorValue);
     return true;
   } catch {
+    // A pin refusal leaves the compensation unsafe, which fails closed; the caller rethrows its original error.
     return false;
   }
 }

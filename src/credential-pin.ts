@@ -27,6 +27,31 @@ export class CredentialPinRefused extends Error {
   }
 }
 
+/**
+ * Rethrows the credential pin refusal `error` is, or was caused by. A catch that reads a failed credential call as
+ * absent, unreadable or another outcome calls this first, so a refusal keeps its code and exit 3. Only the Linux file
+ * store raises one, so the catch keeps its macOS outcomes.
+ */
+export function rethrowPinRefusal(error: unknown): void {
+  const refusal = pinRefusalOf(error);
+  if (refusal !== null) throw refusal;
+}
+
+/** 3 for a credential pin refusal, else `otherwise`: the exit status a command keeps for its other failures. */
+export function pinRefusalExitCode(error: unknown, otherwise: number): number {
+  return pinRefusalOf(error) === null ? otherwise : 3;
+}
+
+/** The credential pin refusal `error` is, or was caused by; null when it is neither. */
+export function pinRefusalOf(error: unknown): CredentialPinRefused | null {
+  const seen = new Set<unknown>();
+  for (let current = error; typeof current === 'object' && current !== null && !seen.has(current); current = (current as { cause?: unknown }).cause) {
+    if (current instanceof CredentialPinRefused) return current;
+    seen.add(current);
+  }
+  return null;
+}
+
 export type StoredPin = { kind: 'absent' } | { kind: 'unreadable'; reason: string } | { kind: 'present'; value: unknown };
 
 function reasonOf(error: unknown): string {

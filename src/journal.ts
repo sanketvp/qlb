@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { credentialFingerprint, type JsonObject } from './anthropic-oauth';
@@ -120,7 +121,7 @@ export async function resolveClaudeSwitchJournal(
         catch { return { outcome: 'refused', reason: 'staged-unreadable' }; }
         if (staged === null) return { outcome: 'refused', reason: 'staged-unreadable' };
         try { live = await readLiveClaudeCredentials(deps.live); }
-        catch { return { outcome: 'refused', reason: 'live-unreadable' }; }
+        catch (error) { rethrowPinRefusal(error); return { outcome: 'refused', reason: 'live-unreadable' }; }
         const liveFingerprint = credentialFingerprint(live);
         if (journal.credentialsWrittenHash === null) return { outcome: 'refused', reason: 'live-not-outgoing' };
         if (live !== staged && sha256(live) !== journal.credentialsWrittenHash
@@ -148,7 +149,7 @@ export async function resolveClaudeSwitchJournal(
     let live: string;
     let target: string;
     try { live = await readLiveClaudeCredentials(deps.live); }
-    catch { return { outcome: 'refused', reason: 'live-unreadable' }; }
+    catch (error) { rethrowPinRefusal(error); return { outcome: 'refused', reason: 'live-unreadable' }; }
     try { target = (await deps.slots.readSlot(journal.to, { fresh: true })).credential; }
     catch (error) {
       if (!isCredentialNotFound(error)) return { outcome: 'refused', reason: 'target-unreadable' };
@@ -197,6 +198,7 @@ export async function resolveClaudeSwitchJournal(
     return resolved;
     }));
     } catch (error) {
+      // With the lock lost, its journal handling wins over a pin refusal, which recurs at the next credential call.
       if (!fence.lost) throw error;
       deps.warn?.('another QLB process took over the Claude switch lock, so journal resolve stopped before its next write; run it again');
       if (fence.writes === 0) return { outcome: 'refused', reason: 'lock-timeout' };
@@ -279,6 +281,7 @@ export async function reconcileClaudeSwitch(deps: ClaudeSwitchDeps): Promise<voi
       });
     });
     } catch (error) {
+      // With the lock lost, its journal handling wins over a pin refusal, which recurs at the next credential call.
       if (!fence.lost) throw error;
       // The journal stays; with nothing written the caller carries on and its own switch-lock wait decides.
       deps.warn?.('another QLB process took over the Claude switch lock, so crash recovery stopped before its next write; the next qlb switch anthropic or agent tick runs it again');

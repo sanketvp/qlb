@@ -8,6 +8,7 @@ import {
   parseUsageResponse,
   type ParsedUsageResponse,
 } from '../anthropic-oauth';
+import { rethrowPinRefusal } from '../credential-pin';
 import { isWipedOauthBlob } from '../cc-classify';
 import { CLAUDE_LOGIN_EXPIRED_KEY, recordedExpiredClaudeLogins, type ExpiredClaudeLogin } from '../claude-login-expiry';
 import { consumeClaudeSlotOrStash, type ConsumeGateDeps, type StashAdoption } from '../cc-consume';
@@ -255,6 +256,7 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
     try {
       return { activeId: activeNow, live: await readLiveClaudeCredentials(liveOptions) };
     } catch (error) {
+      rethrowPinRefusal(error);
       return isCredentialNotFound(error) ? { activeId: activeNow, live: null } : null;
     }
   };
@@ -303,7 +305,8 @@ export async function pollAnthropic(deps: AnthropicPollDeps): Promise<Autoswitch
       let degraded = false;
       try {
         creds = await readLiveClaudeCredentials(liveOptions);
-      } catch {
+      } catch (error) {
+        rethrowPinRefusal(error);
         // The slot is only a degraded fallback; do not run the resync hook on it.
         degraded = true;
       }
