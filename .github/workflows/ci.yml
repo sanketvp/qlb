@@ -111,17 +111,38 @@ jobs:
       - name: Test
         shell: bash
         run: |
-          if [ -z "$EXCLUDE_TESTS" ]; then npm test; exit; fi
-          # npm test, minus the files this Pi cannot run.
+          # The suite must not need a user systemd manager: a systemctl first on PATH records any call.
+          systemd_probe="$(mktemp -d)"
+          printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\nexit 1\n' "$systemd_probe" > "$systemd_probe/systemctl"
+          chmod +x "$systemd_probe/systemctl"
+          export PATH="$systemd_probe:$PATH"
+          if [ -z "$EXCLUDE_TESTS" ]; then
+            npm test
+          else
+            # npm test, minus the files this Pi cannot run.
+            export QLB_TEST_MODE=1 QLB_HOME="$(mktemp -d)"
+            npm run build
+            node scripts/clean-registry-output.cjs dist-test/src
+            npx tsc -p tsconfig.test.json
+            files=()
+            for f in dist-test/test/*.test.js; do
+              case " $EXCLUDE_TESTS " in *" ${f##*/} "*) echo "excluded on Pi $PI_VERSION: $f" ;; *) files+=("$f") ;; esac
+            done
+            node --test "${files[@]}"
+          fi
+          if [ -e "$systemd_probe/calls" ]; then
+            echo "the suite ran systemctl:" >&2
+            cat "$systemd_probe/calls" >&2
+            exit 1
+          fi
+      - name: Credential flows must run on the file backend
+        shell: bash
+        run: |
           export QLB_TEST_MODE=1 QLB_HOME="$(mktemp -d)"
-          npm run build
-          node scripts/clean-registry-output.cjs dist-test/src
-          npx tsc -p tsconfig.test.json
-          files=()
-          for f in dist-test/test/*.test.js; do
-            case " $EXCLUDE_TESTS " in *" ${f##*/} "*) echo "excluded on Pi $PI_VERSION: $f" ;; *) files+=("$f") ;; esac
-          done
-          node --test "${files[@]}"
+          node --test --test-reporter=tap dist-test/test/flow-backend.test.js | tee flow-backend.log
+          grep -Eq '^ *# flow backend: linux-file$' flow-backend.log
+          grep -Eq '^# skipped 0$' flow-backend.log
+          grep -Eq '^# fail 0$' flow-backend.log
       - name: Keychain-client suite must run, not skip
         shell: bash
         run: |
