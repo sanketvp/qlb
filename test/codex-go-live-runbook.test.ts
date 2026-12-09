@@ -892,7 +892,7 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
           env: { QLB_TEST_MODE: '1', QLB_HOME: qlbHome }, home: '~', config: { dbPath: 'unused.db' },
         } as unknown as CommandContext;
         const exit = await runReleaseCommand(['install', '--sha', 'rel-new'], ctx, {
-          sourceDir: 'unused', shaForSource: () => 'unused', prune: () => {},
+          sourceDir: 'unused', shaForSource: () => 'unused', prune: () => {}, platform: 'darwin',
           install: async () => ({ releaseDir: 'app/rel-new' }) as Awaited<ReturnType<NonNullable<Parameters<typeof runReleaseCommand>[2]>['install']>>,
         });
         assert.equal(exit, 0, output.join('\n'));

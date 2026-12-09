@@ -61,6 +61,8 @@ export interface ReleaseCommandDeps {
   install: typeof installRelease;
   shaForSource: (sourceDir: string) => string;
   prune?: (dbPath: string, ctx: CommandContext) => void;
+  /** Which service manager the advice names: systemd on Linux, launchd otherwise. Defaults to this process's platform. */
+  platform?: NodeJS.Platform;
 }
 
 export function pruneBackupsAfterInstall(dbPath: string, ctx: CommandContext, now: number = Date.now()): void {
