@@ -256,6 +256,55 @@ describe('qlb auto install-agent on Linux (G10)', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  /**
+   * A user manager that tracks what systemd itself holds: the unit bytes of its last daemon-reload, the running main pid,
+   * and the bytes that pid was started from. `stop` can be made to leave the pid running, and any verb can be made to fail.
+   */
+  function userManager(target: string) {
+    const state = { pid: null as number | null, startedFrom: null as string | null, loaded: null as string | null, nextPid: 100 };
+    const faults = { fail: null as string | null, stopKeepsPid: false };
+    const exec: LaunchctlExec = (file, args) => {
+      assert.equal(file, '/usr/bin/systemctl');
+      const verb = args[1];
+      if (verb === faults.fail) throw exited(1);
+      if (verb === 'show') {
+        if (state.pid !== null) return showOutput(running(state.pid));
+        return showOutput(state.loaded === null ? NOT_FOUND : STOPPED);
+      }
+      if (verb === 'daemon-reload') state.loaded = existsSync(target) ? readFileSync(target, 'utf8') : null;
+      if (verb === 'stop' && !faults.stopKeepsPid) state.pid = null;
+      if (verb === 'enable' && state.pid === null) {
+        if (state.loaded === null) throw exited(5);
+        state.pid = state.nextPid;
+        state.nextPid += 1;
+        state.startedFrom = state.loaded;
+      }
+      return '';
+    };
+    return { exec, state, faults };
+  }
+
+  it('after any failed step of a changed install, a rerun leaves the running agent on the unit file\'s bytes', async () => {
+    for (const fault of ['daemon-reload', 'enable', 'stop-keeps-pid'] as const) {
+      const { root, home } = scratchHome();
+      const manager = userManager(unitPath(home));
+      const changed = { CLAUDE_CONFIG_DIR: join(home, 'claude-b') };
+      try {
+        assert.equal(await install(home, manager.exec), 0, fault);
+        assert.equal(manager.state.startedFrom, readFileSync(unitPath(home), 'utf8'), fault);
+        if (fault === 'stop-keeps-pid') manager.faults.stopKeepsPid = true;
+        else manager.faults.fail = fault;
+        assert.equal(await install(home, manager.exec, changed), 1, fault);
+        manager.faults.fail = null;
+        manager.faults.stopKeepsPid = false;
+        assert.equal(await install(home, manager.exec, changed), 0, fault);
+        assert.notEqual(manager.state.pid, null, fault);
+        assert.equal(manager.state.startedFrom, readFileSync(unitPath(home), 'utf8'), fault);
+        assert.match(manager.state.startedFrom!, / CLAUDE_CONFIG_DIR=/, fault);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
+  });
+
   it('refuses service-manager-unavailable before it writes anything when systemctl --user cannot reach the manager', async () => {
     const { root, home } = scratchHome();
     const out: Out = { stdout: [], stderr: [] };
