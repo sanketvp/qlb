@@ -199,6 +199,7 @@ function harness() {
         runAuto: async () => { throw new Error('ready must not run the agent'); },
         acquireFlock: async () => { throw new Error('ready must not take the auto lock'); },
         exec: fakeLaunchctl(service),
+        platform: 'darwin',
         now: () => wall,
         monotonicNow: () => monotonic,
         sleep: async (ms) => {

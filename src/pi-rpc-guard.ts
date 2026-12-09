@@ -11,14 +11,21 @@
  * package's `dist/rpc-entry.js` or `dist/bundle/rpc-entry.js` and the command
  * carries no code-injecting Node option.
  *
+ * macOS reads the parent with `ps` and `lsof`. Linux reads `/proc/<pid>` from
+ * port stage `m2` and reads no parent before it. There libuv's `prctl` makes
+ * `comm` the title too, so the kernel's `exe` link stands for both `ucomm`
+ * and the text executable.
+ *
  * Any uncertainty returns false. This module does not read credentials and
  * does not log.
  */
 import { execFileSync } from 'node:child_process';
-import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 
+import { linuxPortRefusal, linuxPortSite, type LinuxPortSite } from './linux-stage';
 import { locatePi } from './pi-integration';
+import { procfsIsProven } from './process-sighting';
 
 const PI_PACKAGE_NAME = '@earendil-works/pi-coding-agent';
 const PI_RPC_TITLE = 'pi-rpc';
@@ -36,16 +43,22 @@ const EXEC_MAX_BUFFER = 4 * 1024 * 1024;
 const PACKAGE_JSON_MAX_BYTES = 1024 * 1024;
 const MAX_FIELD_CHARS = 4_096;
 const MAX_COMMAND_CHARS = 64 * 1024;
+const LSOF_PATHS = ['/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof'];
+const CAT_PATHS = ['/bin/cat', '/usr/bin/cat'];
+/** Strict, and keeps a leading byte-order mark, so every decoded field is exactly the bytes the kernel holds. */
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+/** What `commandWords` splits or unquotes on (`\s` and quotes), plus control characters. */
+const UNJOINABLE = /[\s"'\p{Cc}]/u;
 
-/** Parent snapshot. `ucomm` and `textExecutable` are required for the macOS title path. */
+/** Parent snapshot. `ucomm` and `textExecutable` are required for the title path. */
 export interface PiRpcParent {
-  /** `ps -o comm=`. `pi-rpc` after the macOS title overwrite, otherwise `node`. */
+  /** `ps -o comm=` or Linux `/proc/<pid>/comm`. `pi-rpc` after the title overwrite, otherwise `node`. */
   comm: string;
-  /** `ps -o ucomm=`. Kernel binary name; `process.title` does not change it. */
+  /** `ps -o ucomm=`, or the basename of Linux `/proc/<pid>/exe`. Kernel binary name; `process.title` does not change it. */
   ucomm?: string;
-  /** `ps -o command=`. */
+  /** `ps -o command=`, or the Linux `/proc/<pid>/cmdline` argv joined with single spaces. */
   command: string;
-  /** Absolute Node text executable from `lsof -a -p <pid> -d txt -Fn`. */
+  /** Absolute Node text executable from `lsof -a -p <pid> -d txt -Fn`, or Linux `/proc/<pid>/exe`. */
   textExecutable?: string;
 }
 
@@ -285,8 +298,8 @@ function psField(pid: number, field: 'comm=' | 'ucomm=' | 'command=', timeoutMs:
   }
 }
 
-function lsofBinary(): string | null {
-  for (const candidate of ['/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof']) {
+function systemBinary(candidates: readonly string[]): string | null {
+  for (const candidate of candidates) {
     try {
       const stat = statSync(candidate);
       if (stat.isFile() && (stat.mode & 0o111) !== 0) return candidate;
@@ -298,7 +311,7 @@ function lsofBinary(): string | null {
 }
 
 function readTextExecutable(pid: number, timeoutMs: number): string | null | undefined {
-  const binary = lsofBinary();
+  const binary = systemBinary(LSOF_PATHS);
   if (!binary) return undefined;
   try {
     const output = execFileSync(binary, ['-a', '-p', String(pid), '-d', 'txt', '-Fn'], {
@@ -315,9 +328,62 @@ function readTextExecutable(pid: number, timeoutMs: number): string | null | und
   }
 }
 
-/** The parent as `ps` and `lsof` show it, or null when any lookup fails or runs past `timeoutMs`. */
-export function readPiRpcParent(pid: number, timeoutMs = EXEC_TIMEOUT_MS): PiRpcParent | null {
+/**
+ * argv from `/proc/<pid>/cmdline`, without the trailing empty fields a title's NUL padding leaves. Null unless joining
+ * it with single spaces gives a command that `commandWords` splits back into exactly this argv, which an empty field
+ * or one holding whitespace, a quote or a control character would break. Throws on bytes that are not UTF-8.
+ */
+function argvFromCmdline(raw: Buffer): string[] | null {
+  const fields = UTF8.decode(raw).split('\0');
+  while (fields.at(-1) === '') fields.pop();
+  if (fields.length === 0 || fields.some((field) => field === '' || UNJOINABLE.test(field))) return null;
+  return fields;
+}
+
+/**
+ * Read through `cat` with the deadline: the kernel takes the process's memory lock to produce `cmdline`, which can
+ * stall, and an in-process read can't be cut off. `comm` and `exe` don't take that lock.
+ */
+function readCmdline(path: string, timeoutMs: number): Buffer {
+  const cat = systemBinary(CAT_PATHS);
+  if (!cat) throw new Error('no cat');
+  return execFileSync(cat, [path], {
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
+    maxBuffer: EXEC_MAX_BUFFER,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { PATH: '/bin:/usr/bin' },
+    windowsHide: true,
+  });
+}
+
+/** The process in `procDir` (a `/proc/<pid>`), or null when a file is unreadable, undecodable or past `timeoutMs`. */
+export function readProcParent(procDir: string, timeoutMs = EXEC_TIMEOUT_MS): PiRpcParent | null {
+  try {
+    const comm = UTF8.decode(readFileSync(join(procDir, 'comm'))).replace(/\n$/, '');
+    const exe = UTF8.decode(readlinkSync(join(procDir, 'exe'), { encoding: 'buffer' }));
+    const argv = argvFromCmdline(readCmdline(join(procDir, 'cmdline'), timeoutMs));
+    if (argv === null) return null;
+    return { comm, ucomm: basename(exe), command: argv.join(' '), textExecutable: exe };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The parent as `ps` and `lsof` show it, or on Linux as `procRoot` does from port stage `m2` (null before it, and null
+ * when that procfs doesn't number pids as this process does). Null when any lookup fails or runs past `timeoutMs`.
+ */
+export function readPiRpcParent(
+  pid: number,
+  timeoutMs = EXEC_TIMEOUT_MS,
+  { site = linuxPortSite(), procRoot = '/proc' }: { site?: LinuxPortSite; procRoot?: string } = {},
+): PiRpcParent | null {
   if (!Number.isInteger(pid) || pid <= 1) return null;
+  if (site.platform === 'linux') {
+    if (linuxPortRefusal(site, 'm2') !== null || !procfsIsProven(procRoot)) return null;
+    return readProcParent(join(procRoot, String(pid)), timeoutMs);
+  }
   const comm = psField(pid, 'comm=', timeoutMs);
   const ucomm = psField(pid, 'ucomm=', timeoutMs);
   const command = psField(pid, 'command=', timeoutMs);

@@ -4,7 +4,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, mock } from 'node:test';
-import { MockKeychain, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, qlbKeychainService, type KeychainBackend } from '../src/keychain';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 import { beginCutover } from '../src/lifecycle';
 import { PiOwnerLegacyError, writePiOwnerEntry } from '../src/pi-migrate';
 import { piPlaceholder } from '../src/pi-placeholder';
@@ -76,7 +77,7 @@ function nativeWorks(poolPath: string): boolean {
   }
 }
 
-function qlbWorks(kc: MockKeychain): boolean {
+function qlbWorks(kc: KeychainBackend): boolean {
   try {
     for (const acct of FIXTURE_ACCOUNTS) {
       const raw = kc.getSync(qlbKeychainService('anthropic', acct.id), acct.name);
@@ -90,7 +91,7 @@ function qlbWorks(kc: MockKeychain): boolean {
   }
 }
 
-function assertSafety(poolPath: string, kc: MockKeychain): void {
+function assertSafety(poolPath: string, kc: KeychainBackend): void {
   const n = nativeWorks(poolPath);
   const q = qlbWorks(kc);
   assert.ok(
@@ -125,7 +126,7 @@ interface Harness {
   authPath: string;
   originalBytes: Buffer;
   store: ReturnType<typeof openStore>;
-  kc: MockKeychain;
+  kc: KeychainBackend;
   mig: Migration;
   rehearseLog: string[];
   cleanup: () => void;
@@ -152,7 +153,7 @@ function installHistory(
   }
 }
 
-function setup(): Harness {
+function setup(kc: KeychainBackend = new MockKeychain()): Harness {
   const dir = mkdtempSync(join(tmpdir(), 'qlb-migration-test-'));
   const poolPath = join(dir, 'anthropic-pool.json');
   const ownerPath = join(dir, 'qlb-owner.json');
@@ -161,7 +162,6 @@ function setup(): Harness {
   writeFileSync(poolPath, original, { encoding: 'utf8', mode: 0o600 });
   const originalBytes = readFileSync(poolPath);
   const store = openStore(join(dir, 'qlb.db'));
-  const kc = new MockKeychain();
   const rehearseLog: string[] = [];
   seedActiveSlots(
     store,
@@ -198,8 +198,9 @@ function setup(): Harness {
 }
 
 describe('migration state machine — §4.8.3 / §4.8.3a', () => {
-  it('happy path: stage → rehearse (no refresh) → commit → QLB_OWNED', async () => {
-    const h = setup();
+  it('happy path: stage → rehearse (no refresh) → commit → QLB_OWNED', async (t) => {
+    const flow = flowBackend();
+    const h = setup(flow.backend);
     try {
       const before = readFileSync(h.poolPath);
 
@@ -242,6 +243,11 @@ describe('migration state machine — §4.8.3 / §4.8.3a', () => {
       assert.equal(accounts.every((account) => account.label === undefined), true);
       assert.equal(qlbWorks(h.kc), true);
       assertSafety(h.poolPath, h.kc);
+      assertReopened(t, 'migration-commit', flow, FIXTURE_ACCOUNTS.map((account) => {
+        const service = qlbKeychainService('anthropic', account.id);
+        return { service, account: account.name, value: h.kc.getSync(service, account.name) };
+      }), FIXTURE_ACCOUNTS.flatMap((account) => [account.credentials.access, account.credentials.refresh]));
+      assert.equal(qlbWorks(flow.reopen()), true);
     } finally {
       h.cleanup();
     }

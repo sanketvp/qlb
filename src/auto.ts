@@ -2,6 +2,7 @@ import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import type { AgentPaths } from './agent-paths';
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
 import { AGENT_TICK_KEY, agentTickValue, type AgentBuild } from './auto-agent-control';
 import {
@@ -104,6 +105,8 @@ export interface AutoDependencies {
   makeCodexBinding?: () => Promise<CodexTickBinding> | CodexTickBinding;
   /** Test-only; defaults to `CODEX_EXIT_CUT_MS`. */
   codexExitAfterMs?: number;
+  /** The paths this agent checked against its unit's `--expect-*` flags; each loop tick records them. */
+  agentPaths?: AgentPaths;
 }
 
 /** Read once at start, so a later `release install` swapping `current` cannot change what this agent reports. */
@@ -382,7 +385,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
     binding.store.setConfig('auto.heartbeatAt', String(at));
     if (options.once) return;
     agentTicksWritten += 1;
-    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build));
+    binding.store.setConfig(AGENT_TICK_KEY, agentTickValue(pid, agentTicksWritten, at, build, dependencies.agentPaths));
   };
   let codex: CodexTickBinding | undefined;
   let codexInFlight: Promise<void> | undefined;

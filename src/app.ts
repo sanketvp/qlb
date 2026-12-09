@@ -1312,8 +1312,11 @@ function statusActiveLogins(dbPath: string): Record<string, string | null> {
   }
 }
 
-function statusWindow(db: ReturnType<typeof openStoreConnection>): CutoverWindow | { ok: false; code: 'no-cutover-window' } {
+function statusWindow(
+  db: ReturnType<typeof openStoreConnection>,
+): CutoverWindow | { ok: false; code: 'no-cutover-window' | 'refused: greenfield-no-cswap' } {
   const current = phaseForConnection(db);
+  if (current.greenfield) return { ok: false, code: `refused: ${GREENFIELD_NO_CSWAP}` };
   if (current.id === 0 || current.cutoverAt === null || current.windowEnd === null) return { ok: false, code: 'no-cutover-window' };
   return cutoverWindow(db, current);
 }
@@ -1933,6 +1936,16 @@ function consumeTargetInvisibleToPi(dbPath: string): string | null {
 }
 
 async function runConsume(opts: ConsumeOpts): Promise<number> {
+  const greenfieldRefused = (): number => {
+    console.error(`qlb consume ${opts.sub}: refused: ${GREENFIELD_NO_CSWAP}`);
+    return 3;
+  };
+  // A greenfield host has no C-swap, so consume mode must never be switched there.
+  // Checked read-only before the store opens, then again on the opened store before any write.
+  if (opts.sub !== 'status') {
+    const lifecycle = lifecyclePhase(opts.db ?? config.dbPath);
+    if (lifecycle.available && lifecycle.greenfield) return greenfieldRefused();
+  }
   if (opts.sub === 'enable') {
     // Checked before the store is opened, so a refused target is never created.
     const refusal = consumeTargetInvisibleToPi(opts.db ?? config.dbPath);
@@ -1944,6 +1957,7 @@ async function runConsume(opts: ConsumeOpts): Promise<number> {
   return withStore(opts.db, async (store) => {
     const dbPath = opts.db ?? config.dbPath;
     const marker = consumeMarkerPathFor(dbPath);
+    if (opts.sub !== 'status' && phase(store).greenfield) return greenfieldRefused();
     if (opts.sub === 'enable') {
       const piPool = store.getMigration(PI_POOL_STORE)?.state;
       if ((piPool && PI_POOL_OWNING_STATES.has(piPool)) || piOwnerClaimsAnthropic(defaultOwnerFileFor('anthropic'))) {
@@ -2377,6 +2391,11 @@ export function greenfieldFencedCommand(command: string, args: string[]): boolea
       return args.filter((arg) => arg !== '--json')[0] === 'drill-done';
     case 'keychain':
       return (args[0] === 'authorize' && args.slice(1).includes('cswap')) || (args[0] === 'check-launchd' && args.slice(1).includes('--live'));
+    case 'pi pool-inventory': {
+      // --against cswap is the default.
+      const against = args.indexOf('--against');
+      return against < 0 || args[against + 1] !== 'slots';
+    }
     default:
       return false;
   }

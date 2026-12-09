@@ -6,10 +6,16 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { renderAutoLaunchAgent, runAutoCommand } from '../src/commands/auto';
+import { renderAutoLaunchAgent, runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
 import { defaultConfig } from '../src/config';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
 
+/** install-agent as it runs on macOS, whatever platform runs the test. */
+const MAC: AutoCommandDeps = {
+  runAuto: async () => { throw new Error('install-agent must not run the agent'); },
+  acquireFlock: async () => { throw new Error('install-agent must not take the auto lock'); },
+  platform: 'darwin',
+};
 const plistPath = join(__dirname, '..', '..', 'scripts', 'launchagents', 'com.modus.qlb-auto.plist');
 const agentName = 'com.modus.qlb-auto.plist';
 
@@ -102,7 +108,7 @@ describe('QLB auto LaunchAgent template (AC45)', () => {
     };
     const target = join(home, 'Library', 'LaunchAgents', agentName);
     try {
-      assert.equal(await runAutoCommand(['install-agent'], ctx), 0);
+      assert.equal(await runAutoCommand(['install-agent'], ctx, MAC), 0);
       assert.equal(stdout[0], `installed ${target}`);
       const rendered = readFileSync(target, 'utf8');
       assertLaunchAgent(rendered, process.execPath, home, join(home, 'app', 'current', 'dist', 'cli.js'));
@@ -128,7 +134,7 @@ describe('QLB auto LaunchAgent template (AC45)', () => {
       writeFileSync(logPath, 'old log');
       chmodSync(logPath, 0o644);
       assert.equal(statSync(logPath).mode & 0o777, 0o644);
-      assert.equal(await runAutoCommand(['install-agent'], ctx), 0);
+      assert.equal(await runAutoCommand(['install-agent'], ctx, MAC), 0);
       assert.equal(statSync(logPath).mode & 0o777, 0o600);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -147,7 +153,7 @@ describe('QLB auto LaunchAgent template (AC45)', () => {
     };
     try {
       mkdirSync(join(home, '.qlb', 'auto.log'), { recursive: true, mode: 0o700 });
-      assert.equal(await runAutoCommand(['install-agent'], ctx), 1);
+      assert.equal(await runAutoCommand(['install-agent'], ctx, MAC), 1);
       assert.match(stderr.join('\n'), /unable to secure auto\.log/);
       assert.equal(existsSync(join(home, 'Library', 'LaunchAgents', agentName)), false);
     } finally {
@@ -171,7 +177,7 @@ describe('QLB auto LaunchAgent template (AC45)', () => {
       mkdirSync(join(home, '.qlb'), { recursive: true, mode: 0o700 });
       writeFileSync(targetPath, 'target must remain unchanged');
       symlinkSync(targetPath, logPath);
-      assert.equal(await runAutoCommand(['install-agent'], ctx), 1);
+      assert.equal(await runAutoCommand(['install-agent'], ctx, MAC), 1);
       assert.match(stderr.join('\n'), /unable to secure auto\.log: auto\.log must be a regular file/);
       assert.equal(readFileSync(targetPath, 'utf8'), 'target must remain unchanged');
     } finally {
@@ -190,7 +196,7 @@ describe('QLB auto LaunchAgent template (AC45)', () => {
       registerSecret: () => undefined, deliverSecret: () => undefined, knownSecrets: () => [],
     };
     try {
-      assert.equal(await runAutoCommand(['install-agent'], ctx), 2);
+      assert.equal(await runAutoCommand(['install-agent'], ctx, MAC), 2);
       assert.match(stderr.join('\n'), /QLB_HOME is required when QLB_TEST_MODE=1/);
       assert.equal(existsSync(home), false);
     } finally {

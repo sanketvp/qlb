@@ -1,9 +1,10 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -16,11 +17,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import type { LinuxPortSite, LinuxPortStage } from '../src/linux-stage';
 import {
   isPiRpcParent,
   nodeExecutableFromLsof,
   piRpcCallAllowed,
   readPiRpcParent,
+  readProcParent,
 } from '../src/pi-rpc-guard';
 import type { PiRpcParent } from '../src/pi-rpc-guard';
 
@@ -86,6 +89,77 @@ function allowed(parent: PiRpcParent | null, root: string | null, env: NodeJS.Pr
 
 /** How long the live-parent test lets one real ps or lsof run; past it the test skips rather than reading a killed lookup. */
 const LIVE_LOOKUP_MS = 60_000;
+/** The Linux port stage the `/proc` reader opens at. macOS ignores the stage. */
+const OPEN: LinuxPortSite = { platform: process.platform, stage: 'm2' };
+const LINUX_ONLY = { skip: process.platform !== 'linux' && 'reads the real /proc' };
+const READY = "process.stdout.write('ready\\n');\nsetInterval(() => {}, 1000);\n";
+const TITLED_READY = `process.title = 'pi-rpc';\n${READY}`;
+
+/**
+ * Production refuses when one lookup runs past its 2 s deadline, which a loaded machine can do. These tests are about
+ * what a real answer proves, so they read the live process once with longer lookups and report when even those ran out.
+ */
+function liveParent(pid: number, site: LinuxPortSite = OPEN): { parent: PiRpcParent | null; slow: boolean } {
+  const began = performance.now();
+  const parent = readPiRpcParent(pid, LIVE_LOOKUP_MS, { site });
+  return { parent, slow: parent === null && performance.now() - began >= LIVE_LOOKUP_MS };
+}
+
+/** A `/proc/<pid>` directory holding `comm`, `cmdline` and the `exe` link. */
+function procRecord(
+  record: { comm: string; cmdline: string | Buffer; exe: string },
+  dir = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-proc-')),
+): string {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'comm'), record.comm);
+  writeFileSync(join(dir, 'cmdline'), record.cmdline);
+  symlinkSync(record.exe, join(dir, 'exe'));
+  return dir;
+}
+
+/** `/proc/<pid>/cmdline` as the kernel shows an argv nobody overwrote: each field ends with a NUL. */
+function cmdline(...fields: string[]): string {
+  return fields.map((field) => `${field}\0`).join('');
+}
+
+interface ChildStart {
+  file: string;
+  args: string[];
+  argv0?: string;
+  /** `output`: wait for the child's first stdout bytes (a Node script prints once it has run its title line). */
+  ready: 'output' | 'spawn';
+}
+
+/** Runs `use` against a live child, then kills it. */
+async function withChild(start: ChildStart, use: (pid: number) => void | Promise<void>): Promise<void> {
+  const child = spawn(start.file, start.args, {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { PATH: '/usr/bin:/bin' },
+    ...(start.argv0 === undefined ? {} : { argv0: start.argv0 }),
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${start.file} was not ready within 20 s`)), 20_000).unref();
+      const done = (): void => { clearTimeout(timer); resolve(); };
+      if (start.ready === 'spawn') child.once('spawn', done);
+      else child.stdout.once('data', done);
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error(`${start.file} exited ${code} before it was ready`)));
+    });
+    await use(child.pid!);
+  } finally {
+    child.kill('SIGKILL');
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.unref();
+  }
+}
+
+function systemTool(name: string): string {
+  const path = ['/usr/bin', '/bin'].map((dir) => join(dir, name)).find((candidate) => existsSync(candidate));
+  assert.ok(path, `no ${name} in /usr/bin or /bin`);
+  return realpathSync(path);
+}
 
 describe('piRpcCallAllowed', () => {
   it('accepts a macOS pi-rpc title when ucomm, the Node text executable, Pi signals, and an RPC entry agree', () => {
@@ -357,9 +431,8 @@ describe('piRpcCallAllowed live parent', () => {
       await once(child, 'spawn');
       // Production refuses when one ps or lsof runs past its 2 s deadline, which a loaded machine can do. This test
       // is about what a real answer proves, so it reads the live process once with longer lookups.
-      const began = performance.now();
-      const parent = readPiRpcParent(child.pid!, LIVE_LOOKUP_MS);
-      if (parent === null && performance.now() - began >= LIVE_LOOKUP_MS) {
+      const { parent, slow } = liveParent(child.pid!);
+      if (slow) {
         t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
         return;
       }
@@ -371,12 +444,248 @@ describe('piRpcCallAllowed live parent', () => {
       assert.equal(allowedFor(fixture.root, { QLB_PI_TOKEN_CALL: '1' }), true);
       assert.equal(allowedFor(other.root, { QLB_PI_TOKEN_CALL: '1' }), false);
       assert.equal(allowedFor(fixture.root, {}), false);
-      assert.equal(readPiRpcParent(child.pid!, 1), null, 'a lookup past its deadline reads as no parent');
+      if (process.platform !== 'linux') {
+        assert.equal(readPiRpcParent(child.pid!, 1), null, 'a ps lookup past its deadline reads as no parent');
+      }
     } finally {
       child.kill('SIGKILL');
       child.unref();
       rmSync(fixture.tempDir, { recursive: true, force: true });
       rmSync(other.tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts a live node process that titles itself pi-rpc, only with Pi signals and an RPC entry', async (t) => {
+    const fixture = writePiPackage(['dist']);
+    const noEntry = writePiPackage([]);
+    writeFileSync(fixture.distEntry, TITLED_READY);
+    try {
+      await withChild({ file: process.execPath, args: [fixture.distEntry, '--mode', 'rpc'], ready: 'output' }, (pid) => {
+        const { parent, slow } = liveParent(pid);
+        if (slow) {
+          t.skip(`ps or lsof ran past ${LIVE_LOOKUP_MS} ms on this machine, so the live parent could not be read`);
+          return;
+        }
+        assert.equal(allowed(parent, fixture.root, PI_SIGNALS), true);
+        assert.equal(allowed(parent, fixture.root), false, 'the title without Pi signals');
+        assert.equal(allowed(parent, noEntry.root, PI_SIGNALS), false, 'a package with no RPC entry');
+      });
+    } finally {
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+      rmSync(noEntry.tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('readProcParent: a Linux /proc record', () => {
+  it('accepts a titled record whose comm and NUL-padded cmdline read pi-rpc and whose exe is a Node binary', () => {
+    const fixture = writePiPackage(['dist']);
+    const node = writeExecutable('node', ELF);
+    const padded = procRecord({ comm: 'pi-rpc\n', cmdline: `pi-rpc${'\0'.repeat(53)}`, exe: node });
+    const unpadded = procRecord({ comm: 'pi-rpc\n', cmdline: 'pi-rpc', exe: node });
+    assert.equal(allowed(readProcParent(padded), fixture.root, PI_SIGNALS), true);
+    assert.equal(allowed(readProcParent(unpadded), fixture.root, PI_SIGNALS), true, 'a title that ran past the last NUL');
+    assert.equal(allowed(readProcParent(padded), fixture.root), false, 'the title without Pi signals');
+  });
+
+  it('accepts an untitled record whose argv is Node running the RPC entry', () => {
+    const fixture = writePiPackage();
+    const node = writeExecutable('node', ELF);
+    const accepted = [
+      cmdline(node, fixture.distEntry, '--mode', 'rpc'),
+      cmdline('node', fixture.bundleEntry),
+      cmdline(node, '--max-old-space-size=64', fixture.distEntry),
+      cmdline(node, fixture.distEntry, ''),
+      `${node}\0${fixture.distEntry}`,
+    ];
+    for (const raw of accepted) {
+      const record = procRecord({ comm: 'node\n', cmdline: raw, exe: node });
+      assert.equal(allowed(readProcParent(record), fixture.root), true, JSON.stringify(raw));
+    }
+  });
+
+  it('refuses an argv field that a space-joined command would split or unquote differently', () => {
+    const fixture = writePiPackage(['dist']);
+    const node = writeExecutable('node', ELF);
+    const decoy = join(fixture.tempDir, 'decoy.js');
+    const spoofs: Array<[string, string[]]> = [
+      ['a space', [node, `--diagnostic-dir=x ${fixture.distEntry}`, decoy]],
+      ['a tab', [node, `--diagnostic-dir=x\t${fixture.distEntry}`, decoy]],
+      ['a newline', [node, `--diagnostic-dir=x\n${fixture.distEntry}`, decoy]],
+      ['a no-break space', [node, `--diagnostic-dir=x ${fixture.distEntry}`, decoy]],
+      ['double quotes', [node, '--diagnostic-dir="', decoy, '"', fixture.distEntry]],
+      ['single quotes', [node, "--diagnostic-dir='", decoy, "'", fixture.distEntry]],
+      ['a control character', [node, fixture.distEntry, '--x=\u0001']],
+      ['a C1 control character', [node, fixture.distEntry, '--x=\u0085']],
+    ];
+    for (const [label, fields] of spoofs) {
+      const record = procRecord({ comm: 'node\n', cmdline: cmdline(...fields), exe: node });
+      assert.equal(readProcParent(record), null, label);
+    }
+  });
+
+  it('refuses NUL padding that is not trailing, an empty cmdline and bytes that do not decode as they are', () => {
+    const fixture = writePiPackage(['dist']);
+    const node = writeExecutable('node', ELF);
+    const records: Array<[string, string, string | Buffer]> = [
+      ['a NUL before the title', 'pi-rpc\n', '\0pi-rpc\0'],
+      ['an empty field after the title', 'pi-rpc\n', 'pi-rpc\0\0\0--mode\0rpc\0'],
+      ['a leading NUL', 'node\n', `\0node\0${fixture.distEntry}\0`],
+      ['an empty middle field', 'node\n', `node\0\0${fixture.distEntry}\0`],
+      ['an empty cmdline', 'node\n', ''],
+      ['only NULs', 'pi-rpc\n', '\0\0\0'],
+      ['a byte-order mark', 'node\n', `﻿node\0${fixture.distEntry}\0`],
+      ['bytes that are not UTF-8', 'node\n', Buffer.concat([Buffer.from(`node\0${fixture.distEntry}\0--x=`), Buffer.from([0xff, 0x00])])],
+    ];
+    for (const [label, comm, raw] of records) {
+      assert.equal(readProcParent(procRecord({ comm, cmdline: raw, exe: node })), null, label);
+    }
+  });
+
+  it('refuses an exe that is not a Node binary whatever its name, and a record missing a file', () => {
+    const fixture = writePiPackage(['dist']);
+    const node = writeExecutable('node', ELF);
+    const exes = [writeExecutable('cat', ELF), writeExecutable('node', '#!/bin/sh\n'), `${node} (deleted)`];
+    for (const exe of exes) {
+      const titled = procRecord({ comm: 'pi-rpc\n', cmdline: 'pi-rpc\0', exe });
+      const untitled = procRecord({ comm: 'node\n', cmdline: cmdline('node', fixture.distEntry), exe });
+      assert.equal(allowed(readProcParent(titled), fixture.root, PI_SIGNALS), false, `titled, exe ${exe}`);
+      assert.equal(allowed(readProcParent(untitled), fixture.root, PI_SIGNALS), false, `untitled, exe ${exe}`);
+    }
+    const otherNode = procRecord({ comm: 'node\n', cmdline: cmdline(writeExecutable('node', ELF), fixture.distEntry), exe: node });
+    assert.equal(allowed(readProcParent(otherNode), fixture.root), false, 'argv0 names a Node binary other than exe');
+    for (const file of ['comm', 'cmdline', 'exe']) {
+      const record = procRecord({ comm: 'node\n', cmdline: cmdline(node, fixture.distEntry), exe: node });
+      rmSync(join(record, file));
+      assert.equal(readProcParent(record), null, `no ${file}`);
+    }
+  });
+
+  it('gives up on a stalled cmdline read at its deadline, 2 s by default, rather than hanging the gate', () => {
+    const record = procRecord({ comm: 'node\n', cmdline: '', exe: writeExecutable('node', ELF) });
+    rmSync(join(record, 'cmdline'));
+    execFileSync(systemTool('mkfifo'), [join(record, 'cmdline')]);
+    const gaveUpAfter = (read: () => PiRpcParent | null): number => {
+      const began = performance.now();
+      assert.equal(read(), null);
+      return performance.now() - began;
+    };
+    const shortDeadline = gaveUpAfter(() => readProcParent(record, 300));
+    assert.ok(shortDeadline >= 290 && shortDeadline < 1_500, `300 ms deadline gave up after ${Math.round(shortDeadline)} ms`);
+    const defaultDeadline = gaveUpAfter(() => readProcParent(record));
+    assert.ok(defaultDeadline >= 1_990 && defaultDeadline < 5_000, `default deadline gave up after ${Math.round(defaultDeadline)} ms`);
+  });
+});
+
+describe('readPiRpcParent at a Linux site', () => {
+  it('reads a proc root only from port stage m2, and only when its NSpid shows it numbers pids as this process does', () => {
+    const fixture = writePiPackage(['dist']);
+    const pid = 4242;
+    const root = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-procfs-'));
+    mkdirSync(join(root, 'self'));
+    procRecord({ comm: 'pi-rpc\n', cmdline: `pi-rpc${'\0'.repeat(20)}`, exe: writeExecutable('node', ELF) }, join(root, String(pid)));
+    const read = (stage: LinuxPortStage, nspid: string | null): PiRpcParent | null => {
+      writeFileSync(join(root, 'self', 'status'), `Name:\tnode\n${nspid === null ? '' : `NSpid:\t${nspid}\n`}Threads:\t7\n`);
+      return readPiRpcParent(pid, 2_000, { site: { platform: 'linux', stage }, procRoot: root });
+    };
+    const own = String(process.pid);
+    assert.equal(allowed(read('m2', own), fixture.root, PI_SIGNALS), true);
+    assert.equal(read('dark', own), null, 'dark');
+    assert.equal(read('m1', own), null, 'm1');
+    assert.equal(read('m2', `${process.pid + 7}\t${process.pid}`), null, 'a procfs of an outer pid namespace');
+    assert.equal(read('m2', String(process.pid + 1)), null, 'an NSpid of another process');
+    assert.equal(read('m2', null), null, 'no NSpid line');
+  });
+});
+
+describe('readPiRpcParent on Linux', LINUX_ONLY, () => {
+  it('reads no parent before port stage m2, and the /proc record at m2', async () => {
+    const fixture = writePiPackage();
+    writeFileSync(fixture.distEntry, TITLED_READY);
+    writeFileSync(fixture.bundleEntry, READY);
+    try {
+      for (const entry of [fixture.distEntry, fixture.bundleEntry]) {
+        await withChild({ file: process.execPath, args: [entry, '--mode', 'rpc'], ready: 'output' }, (pid) => {
+          assert.equal(readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: { platform: 'linux', stage: 'dark' } }), null, `dark, ${entry}`);
+          assert.equal(readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: { platform: 'linux', stage: 'm1' } }), null, `m1, ${entry}`);
+          const parent = readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: { platform: 'linux', stage: 'm2' } });
+          assert.equal(allowed(parent, fixture.root, PI_SIGNALS), true, `m2, ${entry}`);
+        });
+      }
+    } finally {
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses live processes that only look like Pi RPC, including Node running a decoy the argv hides', async () => {
+    const fixture = writePiPackage(['dist']);
+    const bin = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-spoof-'));
+    const decoy = join(bin, 'decoy.js');
+    writeFileSync(decoy, READY);
+    symlinkSync(systemTool('cat'), join(bin, 'pi-rpc'));
+    symlinkSync(systemTool('tail'), join(bin, 'node'));
+    const spoofs: Array<[string, ChildStart]> = [
+      ['cat run as pi-rpc', { file: join(bin, 'pi-rpc'), args: [], argv0: 'pi-rpc', ready: 'spawn' }],
+      ['tail run as node on the RPC entry', { file: join(bin, 'node'), args: ['-f', fixture.distEntry], argv0: 'node', ready: 'spawn' }],
+      ['Node running a decoy inside quotes', {
+        file: process.execPath, args: ['--diagnostic-dir="', decoy, '"', fixture.distEntry], ready: 'output',
+      }],
+      ['Node running a decoy after an option holding a space', {
+        file: process.execPath, args: [`--diagnostic-dir=x ${fixture.distEntry}`, decoy], ready: 'output',
+      }],
+    ];
+    try {
+      for (const [label, start] of spoofs) {
+        await withChild(start, (pid) => {
+          assert.equal(allowed(readPiRpcParent(pid, LIVE_LOOKUP_MS, { site: OPEN }), fixture.root, PI_SIGNALS), false, label);
+        });
+      }
+    } finally {
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  it('lets a real child of a titled Pi RPC process through the production guard only from stage m2', async () => {
+    const fixture = writePiPackage(['dist']);
+    const home = mkdtempSync(join(tmpdir(), 'qlb-pi-rpc-home-'));
+    writeFileSync(fixture.distEntry, [
+      "process.title = 'pi-rpc';",
+      "const { spawn } = require('node:child_process');",
+      'const probe = JSON.parse(process.env.PROBE);',
+      "const child = spawn(process.execPath, probe.args, { env: probe.env, stdio: ['ignore', 'pipe', 'inherit'] });",
+      'child.stdout.pipe(process.stdout);',
+      "child.on('close', (code) => process.exit(code === null ? 1 : code));",
+      '',
+    ].join('\n'));
+    const guard = join(__dirname, '..', 'src', 'pi-rpc-guard.js');
+    const verdict = async (stagePreload: string): Promise<string> => {
+      const probe = {
+        args: [
+          '--require', join(__dirname, '..', 'test-support', `${stagePreload}.js`),
+          '-e', `process.stdout.write(require(${JSON.stringify(guard)}).piRpcCallAllowed() ? 'allowed' : 'refused')`,
+        ],
+        env: {
+          PATH: '/usr/bin:/bin', HOME: home, QLB_TEST_MODE: '1', QLB_HOME: home,
+          QLB_PI_TOKEN_CALL: '1', QLB_PI_PACKAGE_ROOT: fixture.root, ...PI_SIGNALS,
+        },
+      };
+      const parent = spawn(process.execPath, [fixture.distEntry, '--mode', 'rpc'], {
+        stdio: ['ignore', 'pipe', 'inherit'],
+        env: { PATH: '/usr/bin:/bin', PROBE: JSON.stringify(probe) },
+      });
+      let out = '';
+      parent.stdout.setEncoding('utf8').on('data', (chunk: string) => { out += chunk; });
+      const [code] = await once(parent, 'close');
+      assert.equal(code, 0, out);
+      return out;
+    };
+    try {
+      assert.equal(await verdict('linux-port-open'), 'allowed');
+      assert.equal(await verdict('linux-port-m1'), 'refused');
+    } finally {
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

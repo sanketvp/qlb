@@ -14,7 +14,8 @@ import { codexLockPaths, consumeCodexSlot, withCodexSwitchLock } from '../src/co
 import { accessExpiry, codexFingerprint, codexIdentity, readCodexAuthStable, readCodexAuthStableWithStat, writeCodexAuthAtomic, type CodexAuthDocument } from '../src/codex-auth';
 import { repairCodexSlot } from '../src/codex-repair';
 import { CodexStashUnverifiable, importActiveCodexSlot } from '../src/codex-slots';
-import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 import { holderSets, provenLiveness, readCodexSwitchHistory, startTime, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
 import { isProcIdentity, ownStartTime } from '../src/process-sighting';
 import { procStartedBefore } from '../test-support/fake-proc';
@@ -251,9 +252,8 @@ function switchRows(db: DatabaseSync): Array<Record<string, unknown>> {
     FROM switch_log ORDER BY id`).all() as Array<Record<string, unknown>>).map((row) => ({ ...row }));
 }
 
-function switchHarness() {
+function switchHarness<K extends KeychainBackend = MockKeychain>(keychain: K = new MockKeychain() as KeychainBackend as K) {
   const h = fixture();
-  const keychain = new MockKeychain();
   const authPath = join(h.root, 'auth.json');
   const now = 1_700_000_000_000;
   const a = observedDocument('a', 'switch-a');
@@ -2250,14 +2250,22 @@ describe('switchCodex landed and not-landed — C6-18', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  it('a rotated B written there ⇒ ok and slot B holds the rotation', async () => {
-    const h = switchHarness();
+  it('a rotated B written there ⇒ ok and slot B holds the rotation', async (t) => {
+    const flow = flowBackend();
+    const h = switchHarness(flow.backend);
     try {
       const bPrime = observedDocument('b', 'switch-b-prime');
       const result = await h.runWith({ hooks: { afterRename: () => { writeFileSync(h.authPath, JSON.stringify(bPrime)); } } });
       assert.equal(result.outcome, 'ok');
       assert.deepEqual(h.slots.readSlot('b:account').document, bPrime);
       assert.deepEqual(JSON.parse(readFileSync(h.authPath, 'utf8')), bPrime);
+      const service = qlbKeychainService('openai-codex', 'b:account');
+      const reopenedB = JSON.parse(flow.reopen().getSync(service, QLB_KEYCHAIN_ACCOUNT)) as CodexAuthDocument;
+      assert.deepEqual(reopenedB, bPrime);
+      assert.notEqual(codexFingerprint(reopenedB), codexFingerprint(h.b));
+      assertReopened(t, 'codex-switch-rotated-b', flow, [
+        { service, account: QLB_KEYCHAIN_ACCOUNT, value: h.keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT) },
+      ], ['switch-a', 'switch-b-prime']);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 

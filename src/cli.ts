@@ -17,12 +17,22 @@ function main(): void {
     return;
   }
   // Before `app` loads: loading it runs adapters and plugins.
-  const { stripConfigArgs } = require('./config') as typeof import('./config');
+  const { config, stripConfigArgs } = require('./config') as typeof import('./config');
   const { linuxPortGate, linuxPortSite } = require('./linux-stage') as typeof import('./linux-stage');
-  const gated = linuxPortGate(stripConfigArgs(process.argv).slice(2), linuxPortSite());
+  const words = stripConfigArgs(process.argv).slice(2);
+  const gated = linuxPortGate(words, linuxPortSite());
   if (gated !== null) {
     console.error(`qlb ${gated.command}: refused: ${gated.refusal}`);
     process.exitCode = 3;
+    return;
+  }
+  // An agent whose paths moved since its unit was installed must not let a plugin open either store.
+  const { AGENT_ENV_MISMATCH_EXIT, autoEntryRefusal } = require('./agent-paths') as typeof import('./agent-paths');
+  const { qlbHomeDir } = require('./home') as typeof import('./home');
+  const mismatch = autoEntryRefusal(words, qlbHomeDir, process.env, config);
+  if (mismatch !== null) {
+    console.error(mismatch);
+    process.exitCode = AGENT_ENV_MISMATCH_EXIT;
     return;
   }
   const { main: runApp } = require('./app') as typeof import('./app');
