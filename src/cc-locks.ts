@@ -95,10 +95,11 @@ export class ClaudeLockLost extends Error {
   }
 }
 
-export function assertA1Held(handle: HeldClaudeCredentialLocks | undefined): void {
-  const held = handle && activeCredentialLocks.get(handle);
+export function assertA1Held(handle: HeldClaudeCredentialLocks): void {
+  const held = activeCredentialLocks.get(handle);
   try {
-    held?.dirs.forEach((dir) => dir.assertNotCompromised());
+    if (!held) throw new ClaudeCredentialLocksRequired();
+    held.dirs.forEach((dir) => dir.assertNotCompromised());
   } catch (error) {
     throw new ClaudeLockLost(error);
   }
@@ -108,8 +109,9 @@ export function assertClaudeCredentialLocksHeld(
   handle: HeldClaudeCredentialLocks | undefined,
   options: ClaudeLockOptions = {},
 ): asserts handle is HeldClaudeCredentialLocks {
+  if (!handle) throw new ClaudeCredentialLocksRequired();
   const expected = claudeLockPaths(options);
-  const held = handle && activeCredentialLocks.get(handle);
+  const held = activeCredentialLocks.get(handle);
   if (!held || held.paths.oauthRefreshLockDir !== expected.oauthRefreshLockDir ||
     held.paths.credentialsLockDir !== expected.credentialsLockDir) {
     throw new ClaudeCredentialLocksRequired();
@@ -580,7 +582,13 @@ export async function withProperLockfile<T>(
 
   // The open descriptor keeps this directory's inode from being recycled while
   // it is held.
-  const fd = openSync(lockDir, constants.O_RDONLY | constants.O_DIRECTORY);
+  let fd: number;
+  try {
+    fd = openSync(lockDir, constants.O_RDONLY | constants.O_DIRECTORY);
+  } catch (error) {
+    await releaseHeldLock(lockDir, acquiredOwnerToken);
+    throw error;
+  }
   const pinned = fstatSync(fd, { bigint: true });
   let touchedMtimeNs = pinned.mtimeNs;
   let compromised: ProperLockfileCompromised | undefined;

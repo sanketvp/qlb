@@ -16,7 +16,7 @@ import { reconcileClaudeSwitch, resolveClaudeSwitchJournal } from '../src/journa
 import { MockKeychain } from '../src/keychain';
 import { openStore } from '../src/store';
 import { listStashes } from '../src/unclaimed-index';
-import { claudeCodeTakesOver } from '../test-support/claude-code-takeover';
+import { claudeCodeTakesOver, scratchCredentialLocks } from '../test-support/claude-code-takeover';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { switchLockDir, takeOverSwitchLock } from '../test-support/switch-lock-takeover';
 
@@ -454,6 +454,7 @@ describe('Claude switch lock ownership (L1)', () => {
     await backend.set(paths.keychainService, 'fixture-user', served);
     const warnings: string[] = [];
     let successor: { release: () => Promise<void> } | undefined;
+    const a1 = scratchCredentialLocks();
     try {
       await resyncRotatedBackup({
         slots, store, live: { backend, paths, account: 'fixture-user', home, env }, env, verdicts: new ProbeVerdictMemo(), now: () => NOW,
@@ -461,7 +462,7 @@ describe('Claude switch lock ownership (L1)', () => {
         getProfile: async () => ({ status: 200, body: JSON.stringify({ account: { uuid: 'account-a', email: 'a@example.test' }, organization: { uuid: 'org-a' } }) }),
         warn: (line) => warnings.push(line),
         withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home }),
-        withCredentialLocks: async (fn) => { successor = await takeOverSwitchLock(home); return fn({} as never); },
+        withCredentialLocks: async (fn) => { successor = await takeOverSwitchLock(home); return a1(fn); },
       }, { accountId: 'account-a', email: 'a@example.test', orgUuid: 'org-a', creds: served, slot: await slots.readSlot('account-a', { fresh: true }) });
 
       assert.equal(successor !== undefined, true, 'the takeover ran under the switch lock');
@@ -524,7 +525,7 @@ describe('Claude switch lock ownership (L1)', () => {
         postRefresh: async () => { posts += 1; f.arm(); return { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }; },
         loginExpired: () => false,
         stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
-        withCredentialLocks: (fn) => fn(),
+        withCredentialLocks: scratchCredentialLocks(),
       }, { accountId: 'account-a', snapshot: spent });
       assert.equal(f.tookOver(), true);
       assert.equal(result.kind, 'transient');
@@ -567,7 +568,7 @@ describe('Claude switch lock ownership (L1)', () => {
         },
         loginExpired: () => false,
         stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
-        withCredentialLocks: (fn) => fn(),
+        withCredentialLocks: scratchCredentialLocks(),
       }, { accountId: 'account-a', snapshot: spent });
       assert.equal(successor !== undefined, true, 'the takeover ran during the re-read under the rescue\'s switch lock');
       assert.equal(result.kind, 'transient');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { scratchCredentialLocks } from '../test-support/claude-code-takeover';
 import { credential as claudeCredential } from '../test-support/claude-fixtures';
 
 import { anthropicTick, freshAnthropicAccounts, pollAnthropic } from '../src/auto/anthropic';
@@ -604,13 +605,15 @@ describe('auto anthropic poll (G8)', () => {
         held.push(name);
         try { return await fn({ assertHeld: () => {} } as never); } finally { held.splice(held.lastIndexOf(name), 1); }
       };
+      const a1 = scratchCredentialLocks();
       const set = f.backend.set.bind(f.backend);
       f.backend.set = async (service, account, value) => {
         if (service === 'qlb:anthropic:inactive') events.push(`write ${JSON.parse(value).claudeAiOauth.refreshToken} under ${held.join(',')}`);
         return set(service, account, value);
       };
       await f.poll((token, timeoutMs) => { events.push(`post ${token} within ${timeoutMs} under ${held.join(',')}`); return undefined; }, undefined, {
-        withConsumeLock: lock('consume'), withSwitchLock: lock('switch'), withCredentialLocks: lock('credential'),
+        withConsumeLock: lock('consume'), withSwitchLock: lock('switch'),
+        withCredentialLocks: (fn) => a1((handle) => lock('credential')(() => fn(handle))),
       });
       assert.deepEqual(events, [
         'post refresh-rt1 within 10000 under consume',
@@ -812,8 +815,9 @@ describe('auto anthropic poll (G8)', () => {
       it(`neither adopts nor posts a stash when ${name} before its locks were taken`, async () => {
         const f = await rejectedSlot(['refresh-rt2']);
         await f.stash('foreign-stash', 'rt2', 'inactive');
+        const a1 = scratchCredentialLocks();
         await f.poll(undefined, undefined, {
-          withCredentialLocks: async (fn) => { await change(f); return fn({} as never); },
+          withCredentialLocks: async (fn) => { await change(f); return a1(fn); },
         });
         assert.deepEqual(f.posted, ['refresh-rt1']);
         assert.equal(f.status(), 'consume-busy');

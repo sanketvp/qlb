@@ -1,6 +1,6 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -19,7 +19,7 @@ import {
   withProperLockfile,
 } from '../src/cc-locks';
 import { spliceOauthAccount } from '../src/cc-credentials';
-import { claudeCodeTakesOver } from '../test-support/claude-code-takeover';
+import { claudeCodeTakesOver, statReportsInode } from '../test-support/claude-code-takeover';
 import { recordTimerWaits } from '../test-support/timer-waits';
 
 const PYTHON = 'python3';
@@ -585,23 +585,18 @@ describe('Claude Code proper-lockfile locks', () => {
   it('leaves Claude Code\'s replacement on release even when stat reports the old inode', async () => {
     const home = await tempHome();
     const lock = join(home, 'reused-inode.lock');
-    const fs = require('node:fs') as { statSync: (...args: any[]) => any };
-    const originalStatSync = fs.statSync;
+    let restoreStat = () => {};
     let claudeMtime: bigint | undefined;
     try {
       await withProperLockfile(lock, { touchIntervalMs: 60_000 }, async () => {
-        const pinned = originalStatSync(lock, { bigint: true });
+        const pinned = statSync(lock, { bigint: true });
         claudeMtime = claudeCodeTakesOver(lock);
-        fs.statSync = (...args: any[]) => {
-          const seen = originalStatSync(...args);
-          if (String(args[0]) !== lock) return seen;
-          const big = typeof seen.ino === 'bigint';
-          return { ...seen, dev: big ? pinned.dev : Number(pinned.dev), ino: big ? pinned.ino : Number(pinned.ino) };
-        };
+        restoreStat = statReportsInode(lock, pinned);
       });
-      assert.equal(originalStatSync(lock, { bigint: true }).mtimeNs, claudeMtime, 'release leaves Claude Code\'s lock');
+      restoreStat();
+      assert.equal(statSync(lock, { bigint: true }).mtimeNs, claudeMtime, 'release leaves Claude Code\'s lock');
     } finally {
-      fs.statSync = originalStatSync;
+      restoreStat();
       await rm(home, { recursive: true, force: true });
     }
   });
@@ -757,27 +752,21 @@ describe('Claude Code proper-lockfile locks', () => {
   it('detects a Codex-lock takeover even when stat reports a reused inode', async () => {
     const home = await tempHome();
     const lock = codexAuthLockDir({ home });
-    const fs = require('node:fs') as { statSync: (...args: any[]) => any };
-    const originalStatSync = fs.statSync;
+    let restoreStat = () => {};
     try {
       await assert.rejects(
         withCodexAuthLock({ home }, async () => {
-          const pinned = originalStatSync(lock, { bigint: true });
+          const pinned = statSync(lock, { bigint: true });
           await rm(lock, { recursive: true });
           await mkdir(lock);
-          fs.statSync = (...args: any[]) => {
-            const seen = originalStatSync(...args);
-            if (String(args[0]) !== lock) return seen;
-            const big = typeof seen.ino === 'bigint';
-            return { ...seen, dev: big ? pinned.dev : Number(pinned.dev), ino: big ? pinned.ino : Number(pinned.ino) };
-          };
+          restoreStat = statReportsInode(lock, pinned);
           return 'callback succeeded';
         }),
         (error: unknown) => error instanceof CodexAuthLockCompromised && error.retryable,
       );
       assert.equal(existsSync(lock), true, 'the displaced holder must not release the successor lock');
     } finally {
-      fs.statSync = originalStatSync;
+      restoreStat();
       await rm(home, { recursive: true, force: true });
     }
   });

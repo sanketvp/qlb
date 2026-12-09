@@ -8,6 +8,7 @@ import { describe, it } from 'node:test';
 import { consumeClaudeSlot, consumeClaudeSlotOrStash, type ConsumeGateDeps } from '../src/cc-consume';
 import { ClaudeSlots, InMemoryClaudeSlotRepository } from '../src/cc-slots';
 import { qlbKeychainService } from '../src/keychain';
+import { scratchCredentialLocks } from '../test-support/claude-code-takeover';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { missingItem as missing, missingItemNoStderr as missingNoStderr, otherReadFailures as unrelated, MacosReadFailureKeychain } from '../test-support/security-read-keychain';
 
@@ -69,7 +70,7 @@ describe('a Claude slot whose Keychain item is missing', () => {
       ...f.deps,
       stashAdoption: async () => ({ kind: 'later' }),
       loginExpired: () => false,
-      withCredentialLocks: async (fn) => fn(),
+      withCredentialLocks: scratchCredentialLocks(),
     }, { accountId: ACCOUNT, snapshot: f.snapshot });
     assert.equal(result.kind, 'slot-removed');
     assert.equal(f.posts(), 0);
