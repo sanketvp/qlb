@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import { runExecutingCommand } from '../src/app';
-import { codexFirstSwitchCheck } from '../src/checks/codex-first-switch';
+import { codexFirstSwitchCheck, codexFirstSwitchDoctorCheck } from '../src/checks/codex-first-switch';
 import { cswapAgentCheck } from '../src/checks/cswap-agent';
 import { lifecyclePhaseCheck } from '../src/checks/lifecycle-phase';
 import { defaultConfig } from '../src/config';
@@ -305,6 +305,14 @@ describe('marker-aware doctor rows (G2a)', () => {
     assert.equal(result.code, undefined);
   });
 
+  it('the doctor row for codex:first-switch is N/A on a greenfield row with Codex switching dark or on, and a Mac row keeps its dark INFO', () => {
+    const greenfield = greenfieldHome();
+    const mac = macCutoverHome();
+    const level = (fixture: Fixture, flagEnabled: boolean) =>
+      codexFirstSwitchDoctorCheck(fixture.dbPath, lifecyclePhase(fixture.dbPath), LATER, flagEnabled).level;
+    assert.deepEqual([level(greenfield, false), level(greenfield, true), level(mac, false)], ['N/A', 'N/A', 'INFO']);
+  });
+
   it('lifecycle:phase names the greenfield row', () => {
     const { dbPath } = greenfieldHome();
     const result = lifecyclePhaseCheck(lifecyclePhase(dbPath));
@@ -327,7 +335,7 @@ describe('marker-aware doctor rows (G2a)', () => {
     try { db.prepare('UPDATE lifecycle SET note = NULL').run(); } finally { db.close(); }
     const marked = run(greenfield);
     const plain = run(unmarked);
-    const markerAware = ['lifecycle:window', 'lifecycle:drill', 'cswap:agent', 'lifecycle:phase'];
+    const markerAware = ['lifecycle:window', 'lifecycle:drill', 'cswap:agent', 'codex:first-switch', 'lifecycle:phase'];
     assert.deepEqual([...marked.keys()].sort(), [...plain.keys()].sort());
     for (const [name, check] of marked) {
       if (markerAware.includes(name)) continue;
@@ -335,10 +343,10 @@ describe('marker-aware doctor rows (G2a)', () => {
       assert.deepEqual([name, check.level, check.message], [name, other.level, other.message]);
     }
     assert.deepEqual(markerAware.map((name) => [name, marked.get(name)?.level]), [
-      ['lifecycle:window', 'N/A'], ['lifecycle:drill', 'N/A'], ['cswap:agent', 'N/A'], ['lifecycle:phase', 'PASS'],
+      ['lifecycle:window', 'N/A'], ['lifecycle:drill', 'N/A'], ['cswap:agent', 'N/A'], ['codex:first-switch', 'N/A'], ['lifecycle:phase', 'PASS'],
     ]);
     assert.deepEqual(markerAware.map((name) => [name, plain.get(name)?.level]), [
-      ['lifecycle:window', 'WARN'], ['lifecycle:drill', 'WARN'], ['cswap:agent', 'WARN'], ['lifecycle:phase', 'PASS'],
+      ['lifecycle:window', 'WARN'], ['lifecycle:drill', 'WARN'], ['cswap:agent', 'WARN'], ['codex:first-switch', 'INFO'], ['lifecycle:phase', 'PASS'],
     ]);
   });
 });

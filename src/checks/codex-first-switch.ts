@@ -94,7 +94,7 @@ export function codexFirstSwitchDoctorCheck(
   now: number,
   flagEnabled: boolean,
 ): HealthCheck {
-  if (!flagEnabled) {
+  if (!flagEnabled && !(lifecycle.available && lifecycle.greenfield)) {
     return { name: 'codex:first-switch', level: 'INFO', message: 'Codex switching is off (dark); no first-switch receipt needed yet' };
   }
   return codexFirstSwitchCheck(dbPath, lifecycle, now);
