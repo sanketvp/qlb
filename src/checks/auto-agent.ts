@@ -49,6 +49,7 @@ export function autoAgentCheck(
   lifecycle: LifecyclePhaseResult,
   now = Date.now(),
   appDir?: string,
+  _platform: NodeJS.Platform = process.platform,
 ): HealthCheck {
   if (!lifecycle.available) {
     return { name: 'auto:agent', level: 'WARN', message: 'lifecycle phase unavailable; automatic agent cannot be evaluated' };

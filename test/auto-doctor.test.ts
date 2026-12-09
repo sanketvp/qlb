@@ -200,14 +200,14 @@ describe('auto doctor (G14)', () => {
     it('auto:agent passes when the agent tick build is the installed release', () => {
       const app = appWithReleases('rel-a');
       const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
-      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir, 'darwin');
       assert.equal(result.level, 'PASS', result.message);
     });
 
     it('auto:agent fails stale-build when the heartbeat build is not the installed release', () => {
       const app = appWithReleases('rel-a', 'rel-b');
       const config = freshFixture(agentTickValue(4242, 7, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
-      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir, 'darwin');
       assert.equal(result.level, 'FAIL');
       assert.equal(result.code, 'stale-build');
       assert.match(result.message, /pid 4242/);
@@ -217,11 +217,20 @@ describe('auto doctor (G14)', () => {
       assert.doesNotMatch(result.message, /kickstart/);
     });
 
+    it('on Linux the restart advice names the systemd user unit, not launchctl (G10)', () => {
+      const app = appWithReleases('rel-a', 'rel-b');
+      const config = freshFixture(agentTickValue(4242, 7, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir, 'linux');
+      assert.equal(result.code, 'stale-build');
+      assert.match(result.message, /stop it with systemctl --user stop qlb-auto\.service, wait until systemctl --user show -p MainPID --value qlb-auto\.service prints 0, then systemctl --user start qlb-auto\.service and qlb auto ready/);
+      assert.doesNotMatch(result.message, /launchctl/);
+    });
+
     it('a dev checkout at the installed sha is not the installed release', () => {
       const app = appWithReleases('rel-a');
       const checkout = realpathSync(mkdtempSync(join(tmpdir(), 'qlb-auto-doctor-checkout-')));
       const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: join(checkout, 'dist') }));
-      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir, 'darwin');
       assert.equal(result.level, 'FAIL');
       assert.equal(result.code, 'stale-build');
     });
@@ -230,7 +239,7 @@ describe('auto doctor (G14)', () => {
       const app = appWithReleases('rel-a');
       for (const record of [agentTickValue(4242, 1, NOW), undefined, '{', JSON.stringify({ pid: 4242, seq: 1, at: NOW, build: { sha: 7 } })]) {
         const config = freshFixture(record);
-        const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+        const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir, 'darwin');
         assert.equal(result.level, 'FAIL', String(record));
         assert.equal(result.code, 'build-unknown', String(record));
         assert.match(result.message, SAFE_RESTART);
@@ -241,7 +250,7 @@ describe('auto doctor (G14)', () => {
     it('a fresh heartbeat over an old tick, as a dev checkout --once leaves after the loop died, is not a current agent', () => {
       const app = appWithReleases('rel-a');
       const config = freshFixture(agentTickValue(4242, 9, NOW - 6 * 60 * 1_000, { sha: 'rel-a', dist: app.dist('rel-a') }));
-      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir);
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, app.appDir, 'darwin');
       assert.equal(result.level, 'FAIL');
       assert.equal(result.code, 'build-unknown');
       assert.match(result.message, /older than 5 minutes/);
@@ -253,7 +262,7 @@ describe('auto doctor (G14)', () => {
       mkdirSync(broken);
       symlinkSync('rel-gone', join(broken, 'current'));
       const config = freshFixture(agentTickValue(4242, 1, NOW, { sha: 'rel-a', dist: app.dist('rel-a') }));
-      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, broken);
+      const result = autoAgentCheck(config.dbPath, CUTOVER, NOW, broken, 'darwin');
       assert.equal(result.code, 'build-unknown');
       assert.match(result.message, /qlb release install/);
       assert.doesNotMatch(result.message, SAFE_RESTART);

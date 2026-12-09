@@ -4,11 +4,15 @@ import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import type { CswapLockRelease } from './cswap-agent';
+import { claudeConfigHome } from './cc-paths';
+import { resolveCodexAuthPath, type QlbConfig } from './config';
 import { openStoreConnection, readConfig } from './store';
 
 export const AGENT_TICK_KEY = 'auto.agentTick';
 export const AUTO_HEARTBEAT_FUTURE_SKEW_MS = 60 * 1_000;
 const AUTO_AGENT_LABEL = 'com.modus.qlb-auto';
+/** The agent's `systemd --user` unit on Linux. */
+export const AUTO_AGENT_UNIT = 'qlb-auto.service';
 /** The agent's launchd service target as the owner types it in a shell. */
 export const AUTO_AGENT_SERVICE = `gui/$(id -u)/${AUTO_AGENT_LABEL}`;
 const NO_SUCH_SERVICE = 113;
@@ -23,12 +27,16 @@ export type LaunchctlExec = (
   options: { encoding: 'utf8'; stdio: ['ignore', 'pipe', 'ignore']; timeout: number },
 ) => string | void;
 
-export type ServiceProbe = { state: 'unloaded' } | { state: 'loaded'; pid: number | null } | { state: 'probe-failed' };
+/** `exitStatus` is set only for a systemd unit that failed: its main process's last exit status. */
+export type ServiceProbe =
+  | { state: 'unloaded'; exitStatus?: number }
+  | { state: 'loaded'; pid: number | null }
+  | { state: 'probe-failed' };
 
 export type AgentState =
   | { state: 'ready'; pid: number; tickAt: number }
   | { state: 'loaded-unconfirmed'; pid: number | null }
-  | { state: 'unloaded' }
+  | { state: 'unloaded'; exitStatus?: number }
   | { state: 'probe-failed'; reason?: StartRecordProblem };
 
 export interface AgentTick { pid: number; seq: number; at: number }
@@ -55,8 +63,29 @@ export function readStartRecord(readTick: () => string | null): StartRecord {
   return { kind: 'tick', tick };
 }
 
-export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild): string {
+export function agentTickValue(pid: number, seq: number, at: number, build?: AgentBuild, _paths?: AgentPaths): string {
   return JSON.stringify(build === undefined ? { pid, seq, at } : { pid, seq, at, build });
+}
+
+/** The paths an agent works on, as it resolves them for itself. */
+export interface AgentPaths { qlbHome: string; dbPath: string; configPath: string; claudeConfigDir: string; codexAuthPath: string }
+
+/** The flags the installed unit passes so the agent can compare its own resolution with the install's. */
+export const AGENT_PATH_FLAGS: Readonly<Record<keyof AgentPaths, string>> = {
+  qlbHome: '--expect-qlb-home', dbPath: '--expect-db', configPath: '--expect-config',
+  claudeConfigDir: '--expect-claude-config', codexAuthPath: '--expect-codex-auth',
+};
+
+export function resolveAgentPaths(
+  _home: string, _env: NodeJS.ProcessEnv, _config: Pick<QlbConfig, 'dbPath' | 'configPath' | 'codexAuthJsonPath'>,
+): AgentPaths {
+  void claudeConfigHome; void resolveCodexAuthPath;
+  throw new Error('G10: not implemented');
+}
+
+/** The fields whose resolved path differs from the expected one, in `AGENT_PATH_FLAGS` order. */
+export function agentPathsMismatch(_expected: AgentPaths, _resolved: AgentPaths): Array<keyof AgentPaths> {
+  return [];
 }
 
 const isSafeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value);
@@ -261,8 +290,10 @@ export function bootstrapAutoAgent(exec: LaunchctlExec, plistPath: string): void
   try { runLaunchctl(exec, ['bootstrap', `gui/${launchctlUid()}`, plistPath]); } catch {}
 }
 
-export function agentObserver(exec: LaunchctlExec, dbPath: string, clock: AgentClock): ObserveDeps & AgentClock {
-  return { probe: () => probeAutoService(exec, process.getuid?.()), readTick: () => readAgentTick(dbPath), ...clock };
+export function agentObserver(
+  exec: LaunchctlExec, dbPath: string, clock: AgentClock, probe: () => ServiceProbe = () => probeAutoService(exec, process.getuid?.()),
+): ObserveDeps & AgentClock {
+  return { probe, readTick: () => readAgentTick(dbPath), ...clock };
 }
 
 export async function bootstrapAndObserve(exec: LaunchctlExec, plistPath: string, dbPath: string, clock: AgentClock): Promise<AgentState> {

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildUsageRequest, type HttpRequestDescription } from './anthropic-oauth';
-import { AGENT_TICK_KEY, agentTickValue, type AgentBuild } from './auto-agent-control';
+import { AGENT_TICK_KEY, agentTickValue, type AgentBuild, type AgentPaths } from './auto-agent-control';
 import {
   anthropicBreakerRowsDrill, anthropicTick, pollAnthropic,
   type AnthropicPollDeps, type AnthropicTickDeps, type AnthropicTickResult, type BreakerRowsDrillResult,
@@ -104,6 +104,8 @@ export interface AutoDependencies {
   makeCodexBinding?: () => Promise<CodexTickBinding> | CodexTickBinding;
   /** Test-only; defaults to `CODEX_EXIT_CUT_MS`. */
   codexExitAfterMs?: number;
+  /** The paths this agent checked against its unit's `--expect-*` flags; each loop tick records them. */
+  agentPaths?: AgentPaths;
 }
 
 /** Read once at start, so a later `release install` swapping `current` cannot change what this agent reports. */

@@ -28,6 +28,8 @@ export interface AutoCommandDeps extends AgentControlDeps {
   openStore?: typeof openStore;
   acquireFlock: AcquireFlock;
   withSwitchLock?: typeof withClaudeSwitchLock;
+  /** Which service manager runs the agent: systemd on Linux, launchd otherwise. Defaults to this process's platform. */
+  platform?: NodeJS.Platform;
 }
 
 const AUTO_LOCK_WAIT_MS = 60_000;

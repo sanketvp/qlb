@@ -931,13 +931,13 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
         store.setConfig('auto.heartbeatAt', String(HOME_NOW));
         store.setConfig('auto.agentTick', agentTickValue(4242, 3, HOME_NOW, { sha: 'rel-old', dist: realpathSync(join(appDir, 'rel-old', 'dist')) }));
       } finally { store.close(); }
-      const stale = autoAgentCheck(dbPath, { available: true, phase: 'cutover' }, HOME_NOW, appDir);
+      const stale = autoAgentCheck(dbPath, { available: true, phase: 'cutover' }, HOME_NOW, appDir, 'darwin');
       assert.equal(stale.code, 'stale-build');
       assert.doesNotMatch(stale.message, /kickstart|SIGKILL|kill -9/);
       assert.match(stale.message, /launchctl kill SIGTERM /);
       assert.match(stale.message, /"Install a build", docs\/CODEX-GO-LIVE-RUNBOOK\.md/);
       for (const phase of LIFECYCLE_STATES.filter((state) => !agentPhases.includes(state))) {
-        assert.equal(autoAgentCheck(dbPath, { available: true, phase }, HOME_NOW, appDir).level, 'N/A', `auto:agent shows no restart advice in ${phase}`);
+        assert.equal(autoAgentCheck(dbPath, { available: true, phase }, HOME_NOW, appDir, 'darwin').level, 'N/A', `auto:agent shows no restart advice in ${phase}`);
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
@@ -1015,11 +1015,11 @@ describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => 
         store.setConfig('auto.agentTick', agentTickValue(4242, 3, HOME_NOW, { sha: 'rel-old', dist: realpathSync(join(appDir, 'rel-old', 'dist')) }));
       } finally { store.close(); }
       const cutover = { available: true, phase: 'cutover' } as const;
-      const missing = autoAgentCheck(dbPath, cutover, HOME_NOW, appDir);
+      const missing = autoAgentCheck(dbPath, cutover, HOME_NOW, appDir, 'darwin');
       assert.equal(missing.code, 'build-unknown');
       assert.ok(missing.message.includes(noDist[1]!), missing.message);
       mkdirSync(join(appDir, 'rel-new', 'dist'));
-      const stale = autoAgentCheck(dbPath, cutover, HOME_NOW, appDir);
+      const stale = autoAgentCheck(dbPath, cutover, HOME_NOW, appDir, 'darwin');
       assert.equal(stale.code, 'stale-build');
       assert.match(`[${stale.level}] ${stale.name}: ${stale.message}`, documented(quoted[1]!));
     } finally { rmSync(root, { recursive: true, force: true }); }
