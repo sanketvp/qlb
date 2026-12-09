@@ -1,4 +1,5 @@
 import { dirname, join } from 'node:path';
+import { rethrowPinRefusal } from '../credential-pin';
 
 import { claudePaths } from '../cc-paths';
 import { withClaudeConfigPathLock, withClaudeCredentialLocks } from '../cc-locks';
@@ -148,6 +149,7 @@ async function execute(args: string[], ctx: CommandContext): Promise<number> {
     print(ctx, { ...result.plan, runId: result.runId, phase: result.phase }, opts.json);
     return 0;
   } catch (error) {
+    rethrowPinRefusal(error);
     // Credential values are never reflected in the importer's errors. Do not
     // render arbitrary backend errors, which may contain sensitive bytes.
     if (error instanceof CswapImportRefusalError) {

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { DatabaseSync } from 'node:sqlite';
 import { link, open, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -203,7 +204,9 @@ export class CodexSlots {
         }
         this.options.keychain.setSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT, text);
         return { stashId, location: 'keychain', sync: 'synced' };
-      } catch {}
+      } catch {
+        // The body is an issued successor's only copy, so a failed write, a pin refusal included, falls back to the file.
+      }
     }
     return { stashId, location: 'file', sync: await this.writeFileBody(entry, text) };
   }
@@ -341,6 +344,7 @@ export class CodexSlots {
     try {
       this.options.keychain.deleteSync(this.unclaimedService(stashId), QLB_KEYCHAIN_ACCOUNT);
     } catch (error) {
+      rethrowPinRefusal(error);
       if (!isCredentialNotFound(error)) throw new Error('unable to remove unclaimed credential');
     }
     await rm(this.unclaimedFile(stashId), { force: true });
@@ -539,6 +543,7 @@ export class CodexSlots {
     try {
       this.options.keychain.setSync(this.unclaimedService(entry.stashId), QLB_KEYCHAIN_ACCOUNT, text);
     } catch {
+      // The body is an issued successor's only copy, so a failed write, a pin refusal included, falls back to the file.
       if (await this.writeFileBody(entry, text) === 'unsynced') throw new Error('unable to persist unclaimed credential');
     }
   }

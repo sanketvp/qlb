@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { rethrowPinRefusal } from '../credential-pin';
 import { credentialFingerprint, sendClaudeRequest, type HttpRequestDescription } from '../anthropic-oauth';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -316,7 +317,7 @@ function defaultReadBack(backupDir: string, keychain: ExecuteHandBackDependencie
         if (credentialFingerprint(value)) return value;
       } catch { /* corrupt .enc falls through to Keychain */ }
     }
-    try { return await keychain.get('claude-swap', slot.item); } catch { return null; }
+    try { return await keychain.get('claude-swap', slot.item); } catch (error) { rethrowPinRefusal(error); return null; }
   };
 }
 
@@ -573,6 +574,7 @@ export async function runUndoCswapCommand(
     reportComplete(ctx, options, result.plan, result.skipped, finished.state, finished.lifecycleId);
     return 0;
   } catch (error) {
+    rethrowPinRefusal(error);
     if (error instanceof CswapUndoRefusalError) return refusal(ctx, options, error, backupDir);
     if (error instanceof CswapUndoDrainError) {
       ctx.stderr(`qlb undo cswap: refused: drain timeout (${drainMessage(error)})`);

@@ -139,10 +139,11 @@ theorem gf2_witness :
 theorem gf3_admission (r : Row) (op : Op) (h : r.note ≠ .greenfield) : admission r op = admissionPlain r op := by
   simp [admission, h]
 
-/-- GF3: `transition` on a row without the marker is the rule it has always been. -/
-theorem gf3_transition (row : Option OpenRow) (to : LState) (note : NoteArg) (h : (readRow row).note ≠ .greenfield) :
-    transition row to note = transitionPlain row to note := by
-  simp [transition, h]
+/-- GF3: `transition` on a row without the marker, passed any note but the reserved greenfield one, is the rule it
+has always been. -/
+theorem gf3_transition (row : Option OpenRow) (to : LState) (note : NoteArg) (h : (readRow row).note ≠ .greenfield)
+    (hn : note ≠ .set .greenfield) : transition row to note = transitionPlain row to note := by
+  simp [transition, h, hn]
 
 def macCutover : OpenRow := ⟨.cutover, .none, none, false, false, false⟩
 
@@ -397,12 +398,17 @@ theorem write_none_after (wr : Writer) : (write wr none).after = none := by
   cases wr <;> simp [write, transition, transitionPlain, readRow, edgeRefusal, edges, unchanged, guarded] <;>
     split <;> simp
 
-/-- Only a caller-supplied greenfield note marks a row: every other write leaves an unmarked open row unmarked. -/
-theorem write_keeps_unmarked (wr : Writer) (hw : wr.callerNote = true) (r : OpenRow) (hr : r.note ≠ .greenfield)
+/-- No write marks a row: `transition` refuses a caller's greenfield note, so every write leaves an unmarked open
+row unmarked. -/
+theorem write_keeps_unmarked (wr : Writer) (r : OpenRow) (hr : r.note ≠ .greenfield)
     (r' : OpenRow) (h : (write wr (some r)).after = some (.live r')) : r'.note ≠ .greenfield := by
   cases wr with
   | transition to note =>
-    simp only [write, transition, readRow, OpenRow.row, hr, ite_false, transitionPlain] at h
+    simp only [write, transition, readRow, OpenRow.row, hr, ite_false] at h
+    by_cases hn : note = .set .greenfield
+    · simp only [hn, ite_true, unchanged, Option.map_some, Option.some.injEq, Stored.live.injEq] at h
+      subst h; exact hr
+    simp only [hn, ite_false, transitionPlain] at h
     split at h
     · simp only [unchanged, Option.map_some, Option.some.injEq, Stored.live.injEq] at h
       subst h; exact hr
@@ -413,7 +419,7 @@ theorem write_keeps_unmarked (wr : Writer) (hw : wr.callerNote = true) (r : Open
       subst h
       cases note with
       | keep => simpa [transitionWrite, NoteArg.apply] using hr
-      | set n => cases n <;> simp_all [Writer.callerNote, transitionWrite, NoteArg.apply]
+      | set n => cases n <;> simp_all [transitionWrite, NoteArg.apply]
   | beginRetirementFence =>
     simp only [write, readRow, OpenRow.row, guarded, unchanged] at h
     by_cases h1 : r.note = .retirementInProgress <;> by_cases h2 : r.state = .cutover <;>
@@ -435,9 +441,9 @@ theorem write_keeps_unmarked (wr : Writer) (hw : wr.callerNote = true) (r : Open
     obtain ⟨state, note, preFence, u, rb, rt⟩ := r
     cases state <;> cases note <;> simp_all <;> subst_vars <;> simp_all
 
-/-- GF5, the writers: a `transition` or note writer called with a note its callers pass keeps the pin and the
-greenfield row together, and leaves the pin alone. -/
-theorem gf5_write_coupled (wr : Writer) (hw : wr.callerNote = true) (s : Store) (h : Coupled (.rows s)) :
+/-- GF5, the writers: every `transition` and note writer, with any note, keeps the pin and the greenfield row
+together, and leaves the pin alone. -/
+theorem gf5_write_coupled (wr : Writer) (s : Store) (h : Coupled (.rows s)) :
     Coupled (.rows (applyWrite wr s)) := by
   obtain ⟨o, n, p, e⟩ := s
   cases o with
@@ -450,12 +456,12 @@ theorem gf5_write_coupled (wr : Writer) (hw : wr.callerNote = true) (s : Store) 
       simp only [applyWrite]
       split
       · rename_i r' h'
-        simp [Coupled, StoreView.pinOf, StoreView.greenfield, write_keeps_unmarked wr hw r hr r' h']
+        simp [Coupled, StoreView.pinOf, StoreView.greenfield, write_keeps_unmarked wr r hr r' h']
       · simp [Coupled, StoreView.pinOf, StoreView.greenfield]
       · simp [Coupled, StoreView.pinOf, StoreView.greenfield, hr]
 
-/-- GF1 across writers: no `transition` or note writer called with its callers' notes creates a greenfield row. -/
-theorem gf1_writers_never_mark (wr : Writer) (hw : wr.callerNote = true) (s : Store)
+/-- GF1 across writers: no `transition` or note writer creates a greenfield row, whatever note it is passed. -/
+theorem gf1_writers_never_mark (wr : Writer) (s : Store)
     (h : (StoreView.rows s).greenfield = false) : (StoreView.rows (applyWrite wr s)).greenfield = false := by
   obtain ⟨o, n, p, e⟩ := s
   cases o with
@@ -465,7 +471,7 @@ theorem gf1_writers_never_mark (wr : Writer) (hw : wr.callerNote = true) (s : St
     simp only [applyWrite]
     split
     · rename_i r' h'
-      simp [StoreView.greenfield, write_keeps_unmarked wr hw r hr r' h']
+      simp [StoreView.greenfield, write_keeps_unmarked wr r hr r' h']
     · simp [StoreView.greenfield]
     · simpa [StoreView.greenfield] using hr
 
@@ -492,10 +498,12 @@ theorem gf1_witness :
     (run { baseline with crash := some .rowInserted } emptyHome).world.store.triple = (false, none, false) := by
   decide
 
-/-- GF5 needs the callers' notes: a transition that wrote the greenfield note would leave a row without a pin, and
-an init never adds a pin to a row left without one. -/
+/-- GF5 rests on `transition` refusing the greenfield note: the write that would mark a row without a pin is
+refused and leaves the store as it was, and an init never adds a pin to a row left without one. -/
 theorem gf5_witness :
-    Coupled (.rows macStore) ∧ ¬ Coupled (.rows (applyWrite (.transition .retired (.set .greenfield)) macStore)) ∧
+    Coupled (.rows macStore) ∧
+    (write (.transition .retired (.set .greenfield)) (some macCutover)).refusal = some .greenfieldNoteReserved ∧
+    applyWrite (.transition .retired (.set .greenfield)) macStore = macStore ∧
     ¬ Coupled (.rows ⟨some greenfieldRow, 0, none, false⟩) ∧
     (run baseline { emptyHome with store := .rows ⟨some greenfieldRow, 0, none, false⟩ }).outcome = .refused .storeNotEmpty := by
   decide

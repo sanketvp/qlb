@@ -14,7 +14,7 @@ import { cswapAgentCheck } from '../src/checks/cswap-agent';
 import { lifecyclePhaseCheck } from '../src/checks/lifecycle-phase';
 import { defaultConfig } from '../src/config';
 import {
-  PHASE_RULES, assertAdmitted, lifecycleCheck, phase, transition, type LifecycleOperation,
+  PHASE_RULES, assertAdmitted, beginCutover, lifecycleCheck, phase, transition, type LifecycleOperation,
 } from '../src/lifecycle';
 import { lifecyclePhase } from '../src/lifecycle-read';
 import { discoverCommands, resolveCommand, type CommandContext } from '../src/registry';
@@ -263,6 +263,21 @@ describe('greenfield lifecycle marker (G2a)', () => {
       }
     } finally { store.close(); }
     assert.deepEqual(rawRow(fixture.dbPath), before);
+  });
+
+  it('transition() refuses the greenfield note, which only init-greenfield writes, and leaves the row unchanged', () => {
+    const fixture = freshHome();
+    const store = openStore(fixture.dbPath);
+    try {
+      beginCutover(store, BEGAN_AT);
+      const before = rawRow(fixture.dbPath);
+      for (const to of ['cutover', 'undoing', 'aborted'] as const) {
+        const result = transition(store, to, LATER, 'greenfield');
+        assert.deepEqual([to, result.ok, result.code], [to, false, 'greenfield-note-reserved']);
+        assert.deepEqual(rawRow(fixture.dbPath), before);
+      }
+      assert.equal(transition(store, 'cutover', LATER, 'not-greenfield').ok, true, 'any other note is still written');
+    } finally { store.close(); }
   });
 
   it('every lifecycle UPDATE in src carries the greenfield write guard', () => {

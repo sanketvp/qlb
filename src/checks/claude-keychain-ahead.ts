@@ -1,4 +1,5 @@
 import { claudeKeychainAhead, type ClaudeSpendOf, type ConfigRow } from '../cc-slots';
+import { rethrowPinRefusal } from '../credential-pin';
 import { isCredentialNotFound } from '../credential-backends';
 import { QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../keychain';
 import { redactError } from '../redact';
@@ -41,6 +42,7 @@ export function claudeKeychainAheadCheck(dbPath: string, keychain: Pick<Keychain
         try {
           item = keychain.getSync(qlbKeychainService('anthropic', slot.accountId), QLB_KEYCHAIN_ACCOUNT);
         } catch (error) {
+          rethrowPinRefusal(error);
           if (!isCredentialNotFound(error)) unreadable.push(slot.accountId);
           continue;
         }

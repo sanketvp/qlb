@@ -15,6 +15,7 @@ import { linuxDepsCheck } from '../src/checks/linux-deps';
 import { linuxServiceCheck } from '../src/checks/linux-service';
 import { resolveConfig, type QlbConfig } from '../src/config';
 import { LINUX_CRED_KEY_FILENAME } from '../src/credential-backends';
+import { CredentialPinRefused } from '../src/credential-pin';
 import { doctorQlb } from '../src/diagnostics';
 import { initGreenfield } from '../src/greenfield';
 import { lifecyclePhase, type LifecyclePhaseResult } from '../src/lifecycle-read';
@@ -393,6 +394,25 @@ describe('doctor wiring', () => {
     assert.equal(rows.get('linux:agent-env')?.level, 'N/A');
     assert.equal(rows.get('linux:deps')?.level, 'PASS');
     assert.equal(rows.get('doctor:registry')?.level, 'PASS', String(rows.get('doctor:registry')?.message));
+  });
+
+  it('on an unpinned host, a pin refusal stops the rows but the report keeps the linux:credential-pin row', async () => {
+    const s = site();
+    installBinaries(s);
+    const refused = new CredentialPinRefused('credential-backend-unpinned', 'fixture: no pin in this store');
+    // The OpenRouter read in the providers section reaches the pinned store before any row reports it.
+    const command = (file: string, args: string[]): string => {
+      if (args[0] === 'find-generic-password') throw refused;
+      return '';
+    };
+    const report = await doctorQlb(s.config, { command, hostCommand: () => '', hostPlatform: 'linux', linuxHost: host(s) });
+    assert.equal(report.pinRefusal, 'credential-backend-unpinned');
+    assert.equal(report.overall, 'FAIL');
+    assert.deepEqual(report.checks.map((row) => [row.name, row.level]), [['linux:credential-pin', 'WARN'], ['doctor:credential-rows', 'FAIL']]);
+    assert.match(report.checks[0]!.message, /qlb lifecycle init-greenfield/);
+    assert.match(report.checks[1]!.message, /^credential-backend-unpinned: fixture: no pin in this store; the remaining rows were not evaluated$/);
+
+    await assert.rejects(doctorQlb(s.config, { command, hostCommand: () => '', hostPlatform: 'darwin', linuxHost: host(s) }), (error) => error === refused);
   });
 
   it('runs no Linux probe on macOS: each row is the registry placeholder', async () => {

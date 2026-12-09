@@ -2,6 +2,7 @@
 // Credential bytes live only in the Keychain and the 0600 baseline file.
 
 import { createHash, randomUUID } from 'node:crypto';
+import { rethrowPinRefusal } from './credential-pin';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -447,7 +448,7 @@ function baselineValue(provider: PiMigrateProvider, auth: JsonObject, deps: PiMi
   }
 }
 function keychainPayload(provider: PiMigrateProvider, baseline: unknown): string { if (provider === 'openrouter') { const value = asObject(baseline, 'openrouter credential is invalid'); if (typeof value.access !== 'string' || !value.access) throw new Error('openrouter credential is invalid'); return JSON.stringify({ type: 'api-key', access: value.access }); } return JSON.stringify(parseOAuth(baseline, provider)); }
-function managedValue(provider: PiMigrateProvider, deps: PiMigrateDeps): unknown | undefined { try { return JSON.parse(deps.keychain.getSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT)); } catch { return undefined; } }
+function managedValue(provider: PiMigrateProvider, deps: PiMigrateDeps): unknown | undefined { try { return JSON.parse(deps.keychain.getSync(managedService(provider), QLB_KEYCHAIN_ACCOUNT)); } catch (error) { rethrowPinRefusal(error); return undefined; } }
 /** Only an explicit not-found or an invalid stored value counts as unusable; any other read error fails closed. */
 function usableManaged(provider: PiMigrateProvider, deps: PiMigrateDeps): boolean {
   let raw: string;
@@ -846,6 +847,7 @@ function rollbackAnthropic(paths: PiMigratePaths, link: string, deps: PiMigrateD
       } else {
         let raw: string | undefined;
         try { raw = deps.keychain.getSync(qlbKeychainService('anthropic', consumer), QLB_KEYCHAIN_ACCOUNT); } catch (error) {
+          rethrowPinRefusal(error);
           if (isCredentialNotFound(error)) throw refusal('claude-slot-unreadable');
           throw refusal('claude-slot-unreadable');
         }

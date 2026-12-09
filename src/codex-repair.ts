@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { rethrowPinRefusal } from './credential-pin';
 
 import { codexFingerprint, codexIdentity, parseCodexAuth, type CodexAuthStableResult } from './codex-auth';
 import { codexSpendHeld } from './codex-consume';
@@ -38,6 +39,7 @@ export function readCodexSlotItem(keychain: SlotKeychain, slotId: string): Codex
   try {
     return { kind: 'value', text: keychain.getSync(qlbKeychainService(PROVIDER, slotId), QLB_KEYCHAIN_ACCOUNT) };
   } catch (error) {
+    rethrowPinRefusal(error);
     return isCredentialNotFound(error) ? { kind: 'not-found' } : { kind: 'error' };
   }
 }

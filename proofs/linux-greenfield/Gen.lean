@@ -125,6 +125,7 @@ private def tokenName : Token → String
 
 private def writeRefusalName : WriteRefusal → String
   | .greenfieldNoTransition => "greenfield-no-transition"
+  | .greenfieldNoteReserved => "greenfield-note-reserved"
   | .transition src dst => "transition=" ++ stateName src ++ "->" ++ stateName dst
   | .retirementFenceStateLost => "retirement-fence-state-lost" | .cutoverBeginStateLost => "cutover-begin-state-lost"
   | .phase s => "phase=" ++ stateName s | .retirementInProgress => "retirement-in-progress"

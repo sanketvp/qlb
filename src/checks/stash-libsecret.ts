@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { rethrowPinRefusal } from '../credential-pin';
 import { join } from 'node:path';
 
 import { isCredentialNotFound } from '../credential-backends';
@@ -50,6 +51,7 @@ export async function libsecretStashChecks(keychain: KeychainBackend, root: stri
         const body = keychain.getSync(qlbKeychainService(provider, `unclaimed:${entry.stashId}`), QLB_KEYCHAIN_ACCOUNT);
         if (parseStash(body)) continue;
       } catch (error) {
+        rethrowPinRefusal(error);
         const fallback = await fallbackBodyStatus(root, provider, entry.stashId);
         if (fallback === 'readable' || (fallback === 'absent' && isCredentialNotFound(error))) continue;
       }
