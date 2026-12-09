@@ -6,7 +6,7 @@ Every `qlb` command below changes or reads the owner's live store (`~/.qlb/qlb.d
 
 ## What this build does
 
-This build switches Codex accounts by hand only. Automatic switching stays off, and no stage can start (decision D33 none).
+This build switches Codex accounts by hand only. Manual switching is on: `CODEX_SWITCH_COMMAND_ENABLED` in `src/codex-flag.ts` is `true`. Automatic switching stays off, and no stage can start (decision D33 none).
 
 Automatic switching needs the L13 receipt. The receipt proves that a Codex session that held account A refuses to refresh A's token after a switch to B. QLB may write it only from a record that Codex itself writes and that names that session's refusal. Codex CLI 0.174.0 writes no such record. `src/codex-session-refusal.ts` pins that finding for 0.174.0, and reads any other version as unpinned, so no receipt can pass. `qlb codex verify-l13 --watch` and `--complete` are not built. A later Codex CLI version that records the refusal reopens this work as a new plan row.
 
@@ -20,8 +20,9 @@ What that means for you:
 
 ## How the stages work
 
-- **Dark** is the shipped state: `CODEX_SWITCH_COMMAND_ENABLED` in `src/codex-flag.ts` is `false`, and every Codex switch, manual or automatic, is refused.
-- **Stage 1** is manual switches only. It starts with a PR that flips the flag to `true`, the owner's install of that build, and a `qlb codex stage start --stage 1`.
+- **Dark** is a build with `CODEX_SWITCH_COMMAND_ENABLED` in `src/codex-flag.ts` set to `false`: every Codex switch, manual or automatic, is refused. "Back to dark after a stop" returns to it.
+- **Manual switching** is the shipped state: the flag is `true`, `qlb switch openai-codex` switches by hand, and no stage is started.
+- **Stage 1** is manual switches only, judged as a stage run. It starts with a flag-on build installed and a `qlb codex stage start --stage 1`.
 - **Stage 2** adds automatic switches by `qlb-auto`. It starts once the report shows Stage 1 as `PASS`.
 
 The stage markers are admitted only in the `cutover` lifecycle phase. No stage can start in this build. Both stages need the `l13-receipt` and `codex-first-switch-pass` preconditions, and both of those need the L13 receipt, which no build writes (`l13-receipt-writer` is not built). Stage 2 also needs `decide-and-switch-tick`, which is not built. The Codex tick in `qlb auto` (`src/auto/openai-codex.ts`) never decides or switches. `qlb codex stage report` lists each precondition as `PASS` or `FAIL`.
@@ -53,7 +54,7 @@ Run the steps from a clean checkout of `main`. The first line of `qlb codex stag
 6. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`. Note the sha. It then lists the short form of these steps for the lifecycle phase it reads, or for both cases when it cannot read the phase. Step 7 starts the agent on the new build.
 7. Wait until `launchctl print` fails, because `bootout` can return before the job is gone. Then load the job with `launchctl bootstrap`. The plist runs `~/.qlb/app/current`, so it needs no change.
 8. Run `qlb auto ready` again. Check that it prints a pid other than the one from step 2.
-9. Run `qlb codex stage report`. Check that its first line names the sha from step 6 and the flag this build sets, for example `codex stage report (build <sha>, flag off, phase cutting-over)`.
+9. Run `qlb codex stage report`. Check that its first line names the sha from step 6 and the flag this build sets, for example `codex stage report (build <sha>, flag on, phase cutting-over)`.
 10. Run `qlb doctor` and check for `auto:agent` PASS. In `cutting-over`, doctor shows `[N/A] auto:agent: not applicable in phase=cutting-over` instead. Then read `codex:refresh-hold`. For each account it names, follow "A spend-held account".
 
 ```bash

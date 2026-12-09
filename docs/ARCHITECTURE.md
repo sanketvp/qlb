@@ -231,7 +231,7 @@ Pi RPC is a separate verifier. Pi v1.5.2 sets `process.title` to `pi-rpc` in `di
 
 ## Codex go-live stages and the stop latch
 
-Codex multi-account switching ships dark: `CODEX_SWITCH_COMMAND_ENABLED` (`src/codex-flag.ts`) is `false`, and the switch engine (`src/codex-switch.ts`) refuses every switch. It goes live in two stages, manual switches then automatic ones, each opened by an owner marker (`qlb codex stage start`) and judged from rows qlb already keeps: `switch_log`, `relogin_events` and the per-switch watch verdict.
+Codex multi-account switching ships with manual switching on: `CODEX_SWITCH_COMMAND_ENABLED` (`src/codex-flag.ts`) is `true`. A dark build sets it `false`, and then the switch engine (`src/codex-switch.ts`) refuses every switch. It goes live in two stages, manual switches then automatic ones, each opened by an owner marker (`qlb codex stage start`) and judged from rows qlb already keeps: `switch_log`, `relogin_events` and the per-switch watch verdict.
 
 The rules live in one pure module, `src/codex-stage.ts`: which rows are stops, what the latch admits, and whether a stage passed. The stop sweep (`src/codex-stop.ts`) runs those rules over the evidence and records each new stop once as a `latch-set` row. A recorded stop latches qlb: every new Codex switch and every refresh qlb starts of an owned Codex token is refused with `codex-stop-latched`, while the owner's recovery commands stay admitted. A latch log that cannot be read counts as set. Only the owner clears it, through the newest stop they reviewed (`qlb codex latch clear --through`). `qlb codex stage report` reads the same rules read-only. The Lean model in `proofs/codex-stop-latch/` states the latch properties, and its replayed cases run against `src/codex-stage.ts`.
 
