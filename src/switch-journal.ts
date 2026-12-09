@@ -1,8 +1,23 @@
 import { chmodSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { type AutoswitchSwitchDecision } from './autoswitch';
 import { withProperLockfile } from './cc-locks';
 import { atomicWriteText, errno, fsyncDirSync, mkdirDurable, type ParentSync } from './fsutil';
 import { qlbHomeDir } from './home';
+
+const MAX_SWITCH_ATTEMPT_ID_LENGTH = 4 * 1024;
+export type SwitchDecisionTrigger = AutoswitchSwitchDecision['leftTrigger'];
+const DECISION_TRIGGERS: Record<SwitchDecisionTrigger, true> = {
+  proactive: true, 'at-limit': true, failover: true, 'consume-first': true, parked: true,
+};
+export const SWITCH_DECISION_TRIGGERS = Object.keys(DECISION_TRIGGERS) as SwitchDecisionTrigger[];
+
+export function isSwitchAttemptId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_SWITCH_ATTEMPT_ID_LENGTH;
+}
+export function isSwitchDecisionTrigger(value: unknown): value is SwitchDecisionTrigger {
+  return typeof value === 'string' && Object.hasOwn(DECISION_TRIGGERS, value);
+}
 
 const ownerHandle = Symbol('switch-journal-owner');
 

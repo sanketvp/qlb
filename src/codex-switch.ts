@@ -23,6 +23,7 @@ import {
 } from './codex-sessions';
 import { ownStartTime, provenLiveness, type ProcessLiveness } from './process-sighting';
 import { CODEX_SWITCH_JOURNAL_STALENESS_MS, type CodexSwitchJournal, type CodexSwitchJournalOptions, type HeldCodexSwitchJournalOwner, codexSwitchJournalOwnerLockPath, deleteCodexSwitchJournalIf, executingCodexAttempts, finishCodexSwitchAttempt, isCodexProcess, markCodexSwitchJournalAdoptingTarget, markCodexSwitchJournalUnresolved, readCodexSwitchJournal, releaseCodexSwitchJournal, releaseCodexSwitchJournalHeld, withCodexSwitchJournalOwner, writeCodexSwitchJournal } from './codex-switch-journal';
+import { type SwitchDecisionTrigger } from './switch-journal';
 import type { CswapProcess } from './cswap-processes';
 import { CodexStashUnverifiable, type CodexSlots } from './codex-slots';
 import { isCredentialNotFound } from './credential-backends';
@@ -159,20 +160,24 @@ export async function preflightCodexLive(deps: Pick<CodexSwitchDeps, 'readLive'>
   return { kind: 'go' };
 }
 
-/** Write the sole phase-U refusal row, preserving its attempt provenance. */
+/** Stored in place of a refused target that names no Codex slot, so typed text never reaches `switch_log`. */
+export const UNKNOWN_SWITCH_TARGET = '<unknown-target>';
+
+/** Write a refusal row, preserving its attempt provenance; an unknown target is stored as the placeholder and its length. */
 export function recordCodexSwitchRefusal(
   deps: Pick<CodexSwitchDeps, 'store' | 'now' | 'attempt'>,
-  input: { from: string | null; target: string; trigger: string; reason: CodexSwitchPreconditionReason },
+  input: { from: string | null; target: string; trigger: string; reason: string },
 ): number {
+  const known = deps.store.getCodexSlot(input.target) !== null;
   return deps.store.recordSwitch({
     ts: deps.now(),
     provider: PROVIDER,
     fromAccount: input.from,
-    toAccount: input.target,
+    toAccount: known ? input.target : UNKNOWN_SWITCH_TARGET,
     trigger: input.trigger,
     outcome: 'refused',
     detail: input.reason,
-    stepsJson: JSON.stringify({ attempt: deps.attempt, via: 'switch' }),
+    stepsJson: JSON.stringify({ attempt: deps.attempt, via: 'switch', ...(known ? {} : { targetLength: input.target.length }) }),
     publishedAt: null,
   });
 }
@@ -1013,7 +1018,7 @@ export type CodexSwitchLatch =
 export interface SwitchCodexInput {
   target: string; trigger: string;
   /** Store uses leftRecoveryAt; the durable journal deliberately says leftRecoveryAtMs. */
-  decision?: { leftHeadroom?: number | null; leftRecoveryAt?: number | null; leftTrigger?: string | null };
+  decision?: { leftHeadroom?: number | null; leftRecoveryAt?: number | null; leftTrigger?: SwitchDecisionTrigger | null };
 }
 function withRecordedFrom(
   result: Omit<CodexSwitchResult, 'from'>,
@@ -1125,9 +1130,7 @@ function journalDecision(decision: SwitchCodexInput['decision']): CodexSwitchJou
 }
 function switchRefusal(deps: CodexSwitchDeps, input: SwitchCodexInput, reason: string): CodexSwitchResult {
   const from = deps.store.getCodexActiveLogin();
-  deps.store.recordSwitch({ ts: deps.now(), provider: PROVIDER, fromAccount: from,
-    toAccount: input.target, trigger: input.trigger, outcome: 'refused', detail: reason,
-    stepsJson: JSON.stringify({ attempt: deps.attempt, via: 'switch' }), publishedAt: null });
+  recordCodexSwitchRefusal(deps, { from, target: input.target, trigger: input.trigger, reason });
   return switchResult(from, reason);
 }
 /**
