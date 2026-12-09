@@ -481,7 +481,7 @@ function rig(at = T): Rig {
       newAttemptId: () => ids.shift() ?? randomBytes(16).toString('hex'),
       journalDir,
       listProcesses: async () => panes,
-      sightProcess: (pid) => sightProcess(pid, { runPs, probePid }),
+      sightProcess: (pid) => sightProcess(pid, { source: 'ps', runPs, probePid }),
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
       codexBinary: CODEX_BIN,
       withLock: (dbPath, fn) => withCodexSwitchLocks({ dbPath, authLockOptions: { env: variables } }, fn),
@@ -1330,13 +1330,15 @@ class StuckPane extends EventEmitter {
   }
 }
 
+const sightPs = (pid: number) => sightProcess(pid, { source: 'ps' });
+
 /** A rig with no Codex process and no launch row, so `--launch` is admitted. */
 async function withLaunchRig(body: (r: Rig, fake: FakeCodex, deps: Partial<VerifyL13Deps>) => Promise<void>, at = T): Promise<void> {
   await withRig(async (r) => {
     r.panes.length = 0;
     r.setLaunch(null);
     const fake = fakeCodex(r.root);
-    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), sightProcess: (pid) => sightProcess(pid) });
+    await body(r, fake, { codexBinary: installedCodexBinary(fake.pathDir), sightProcess: sightPs });
   }, at);
 }
 
@@ -1354,12 +1356,12 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
       const marker = await waitFor(() => markerOf(r), 'the fake Codex marker in the watched home');
       assert.deepEqual(marker.argv, ['--no-daemon']);
       assert.equal(launched.pid, marker.pid);
-      assert.deepEqual(await sightProcess(marker.pid), { state: 'running', lstart: launched.lstart });
+      assert.deepEqual(await sightPs(marker.pid), { state: 'running', lstart: launched.lstart });
       assert.equal(launched.exe, realpathSync(fake.binary));
       assert.equal(launched.codexHome, r.codexHome);
       assert.equal(launched.homeId, codexHomeIdentity(r.codexHome));
       assert.equal(launched.parentPid, process.pid, 'the row names the qlb that launched pane 1');
-      assert.deepEqual(await sightProcess(process.pid), { state: 'running', lstart: launched.parentLstart });
+      assert.deepEqual(await sightPs(process.pid), { state: 'running', lstart: launched.parentLstart });
       assert.equal(launched.endedAt, null);
       assert.ok(r.out.some((line) => line.startsWith('launching pane 1:')), r.out.join('\n'));
 
@@ -1559,7 +1561,7 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
         setImmediate(() => pane.emit('spawn'));
         return pane as unknown as ChildProcess;
       },
-      sightProcess: async (pid) => (pid === pane.pid ? { state: 'unknown' } : sightProcess(pid)),
+      sightProcess: async (pid) => (pid === pane.pid ? { state: 'unknown' } : sightPs(pid)),
     });
     assert.equal(exit, 3);
     assert.match(stderrOf(r), new RegExp(`--launch refused: launch-failed \\(pid ${pane.pid} did not exit within 200 ms of SIGKILL\\)`));
@@ -1578,7 +1580,7 @@ describe('CX7b qlb codex verify-l13 --launch', () => {
       ...deps,
       spawnPane: (binary, args, env) => (child = spawn(binary, [...args], { env, stdio: 'ignore' })),
       sightProcess: async (pid) => {
-        if (pid === process.pid) return sightProcess(pid);
+        if (pid === process.pid) return sightPs(pid);
         if (child!.exitCode === null && child!.signalCode === null) await once(child!, 'exit');
         return { state: 'running', lstart: lstartOf(T) };
       },

@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 
 import { ClaudeCodeLockTimeout, codexAuthLockDir, withCodexAuthLock } from '../src/cc-locks';
 import { codexLockPaths, withCodexSlotLocks, withCodexSwitchLock } from '../src/codex-consume';
-import { sightProcess } from '../src/process-sighting';
+import { isProcIdentity, sightProcess, type IdentitySource } from '../src/process-sighting';
+import { procStartedBefore } from '../test-support/fake-proc';
 
 const A = 'a:account';
 const LONG_AGO = 'Mon Jan 1 00:00:00 2001';
@@ -23,10 +24,15 @@ async function exitedPid(): Promise<number> {
   return child.pid;
 }
 
-async function ownLstart(): Promise<string> {
-  const sighting = await sightProcess(process.pid);
+async function ownLstart(source?: IdentitySource): Promise<string> {
+  const sighting = await sightProcess(process.pid, source === undefined ? {} : { source });
   assert.equal(sighting.state, 'running');
   return sighting.lstart;
+}
+
+async function startedBeforeThisProcess(): Promise<string> {
+  const own = await ownLstart();
+  return isProcIdentity(own) ? procStartedBefore(own) : LONG_AGO;
 }
 
 /** A lock directory left as a holder `pid` started at `lstart` leaves it when it is killed: its owner token, fresh mtime. */
@@ -59,7 +65,7 @@ describe('a Codex refresh lock whose holder is gone is taken at once (Kimi P1 on
   });
 
   it('takes a lock whose pid now belongs to a process that started later', async () => {
-    strand(paths.switch, process.pid, LONG_AGO);
+    strand(paths.switch, process.pid, await startedBeforeThisProcess());
     assert.equal(await withCodexSwitchLock(dbPath, () => 'ran', { timeoutMs: 5_000 }), 'ran');
   });
 
@@ -120,7 +126,7 @@ describe('a Codex refresh lock whose holder is gone is taken at once (Kimi P1 on
       mkdirSync(bin, { recursive: true });
       writeFileSync(join(bin, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
       const child = spawn(process.execPath, [join(__dirname, '..', 'test-support', 'codex-lock-contender.js'), root, String(timeoutMs)], {
-        env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, PATH: bin }, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, PATH: bin, QLB_TEST_PROCESS_IDENTITY: 'ps' }, stdio: ['ignore', 'pipe', 'pipe'],
       });
       let stdout = '';
       let stderr = '';
@@ -136,7 +142,7 @@ describe('a Codex refresh lock whose holder is gone is taken at once (Kimi P1 on
 
     for (const [name, script] of [['refused (status 1, on stderr)', REFUSED], ['status 1 alone', 'exit 1']] as const) {
       it(`keeps a running holder's lock when its ps lookup fails with ${name}`, async () => {
-        strand(paths.auth, process.pid, await ownLstart());
+        strand(paths.auth, process.pid, await ownLstart('ps'));
         const [token] = readdirSync(paths.auth);
         assert.equal(await contend(script, 1_500), 'waited');
         assert.deepEqual(readdirSync(paths.auth), [token]);

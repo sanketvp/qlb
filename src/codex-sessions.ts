@@ -5,7 +5,9 @@ import { type CodexIdentity } from './codex-auth';
 import type { L13SessionBinding } from './codex-l13';
 import { installedCodexVersion } from './codex-session-refusal';
 import { readCodexSwitchJournal } from './codex-switch-journal';
-import { PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsRunner, type PsRunnerOptions } from './process-sighting';
+import {
+  isProcIdentity, PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsRunner, type PsRunnerOptions,
+} from './process-sighting';
 
 export {
   PS_DEADLINE_MS, provenLiveness, runPsDefault, sightProcess, startTime, type ProcessSighting, type PsOptions, type PsRunner,
@@ -284,10 +286,10 @@ export async function list(options: CodexSessionsOptions = {}): Promise<CodexPro
 /** Whether a process recorded by its pid and start time still runs. */
 export type Liveness = 'alive' | 'exited' | 'unknown';
 
-/** The process recorded with start time `lstart`, as one sighting of its pid shows it: a pid now running with another start time is another process. */
 export function livenessOf(sighting: ProcessSighting, lstart: string): Liveness {
-  if (sighting.state !== 'running') return sighting.state;
-  return sighting.lstart === lstart ? 'alive' : 'exited';
+  if (sighting.state !== 'running') return isProcIdentity(lstart) ? 'unknown' : sighting.state;
+  if (sighting.lstart === lstart) return 'alive';
+  return isProcIdentity(sighting.lstart) || isProcIdentity(lstart) ? 'unknown' : 'exited';
 }
 
 function notPublished(row: CodexSwitchLogRow): boolean {

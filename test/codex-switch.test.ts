@@ -16,7 +16,8 @@ import { repairCodexSlot } from '../src/codex-repair';
 import { CodexStashUnverifiable, importActiveCodexSlot } from '../src/codex-slots';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { holderSets, provenLiveness, readCodexSwitchHistory, startTime, type CodexProcess, type CodexRecoveryFence } from '../src/codex-sessions';
-import { ownStartTime } from '../src/process-sighting';
+import { isProcIdentity, ownStartTime } from '../src/process-sighting';
+import { procStartedBefore } from '../test-support/fake-proc';
 import { consumeUnderCodexLocks, runCodexRefreshCommand } from '../src/commands/codex-refresh';
 import { runCodexImportActiveCommand } from '../src/commands/codex-import-active';
 import { createSwitchOpenAiCodexCommand } from '../src/commands/switch-openai-codex';
@@ -50,7 +51,7 @@ function fixture() {
 }
 
 const psReportsLstart = (lstart: string) => (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) =>
-  provenLiveness(recorded, { runPs: async () => `${lstart}\n`, probePid: () => 'present' });
+  provenLiveness(recorded, { source: 'ps', runPs: async () => `${lstart}\n`, probePid: () => 'present' });
 
 function lstartShiftedBy(lstart: string, ms: number): string {
   const [, weekday, day, month, year, time] = /^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\S+) GMT$/.exec(new Date(startTime(lstart)! + ms).toUTCString())!;
@@ -4985,17 +4986,17 @@ describe('Codex old-account sessions — C6-23', () => {
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 
-  it('the production seam compares this process\'s real ps lstart', async () => {
+  it('the production seam compares this process\'s real start identity: ps on macOS, /proc on Linux', async () => {
     const h = fixture();
     try {
       h.store.recordSwitch({ ts: Date.now() + 86_400_000, provider: 'openai-codex', fromAccount: old, toAccount: current,
         trigger: 'manual', outcome: 'reverted-by-codex', publishedAt: Date.now() + 86_400_000 });
       const lstart = await ownStartTime();
-      assert.ok(startTime(lstart) !== null, `unparseable ps lstart: ${lstart}`);
+      assert.equal(await provenLiveness({ pid: process.pid, lstart }), 'alive', lstart);
       const listed = (at: string) => listCodexOldAccountSessions(h.deps({ dbPath: h.store.dbPath, journalDir: join(h.root, 'journal'),
         list: async () => [{ pid: process.pid, lstart: at, host: 'node' }] }), { from: old });
       assert.deepEqual((await listed(lstart)).map(({ pid }) => pid), [process.pid]);
-      assert.deepEqual(await listed(lstartShiftedBy(lstart, -1_000)), []);
+      assert.deepEqual(await listed(isProcIdentity(lstart) ? procStartedBefore(lstart) : lstartShiftedBy(lstart, -1_000)), []);
     } finally { h.store.close(); rmSync(h.root, { recursive: true, force: true }); }
   });
 

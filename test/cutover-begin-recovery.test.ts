@@ -28,6 +28,8 @@ const OTHER_START = 'Sat Oct 25 12:00:00 2025';
 const FIRST_BOOT = '6B1F2A3C-0D4E-4F50-8A61-7B8C9D0E1F20';
 const SECOND_BOOT = '0C9D8E7F-6A5B-4C3D-9E2F-1A0B2C3D4E5F';
 
+process.env.QLB_TEST_PROCESS_IDENTITY = 'ps';
+
 describe('interrupted cutover begin (SAN-237)', () => {
   let root: string;
   let dbPath: string;
@@ -54,7 +56,7 @@ describe('interrupted cutover begin (SAN-237)', () => {
   }
 
   function childEnvironment(path = process.env.PATH): NodeJS.ProcessEnv {
-    return { PATH: path, QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root };
+    return { PATH: path, QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, QLB_TEST_PROCESS_IDENTITY: 'ps' };
   }
 
   function runChild(args: string[], behaviors: Behaviors, path?: string, boot?: string | null): { code: number | null; signal: string | null; output: string; steps: string[] } {

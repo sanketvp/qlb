@@ -28,7 +28,7 @@ async function exitedPid(): Promise<number> {
 }
 
 async function ownLstart(): Promise<string> {
-  const sighting = await sightProcess(process.pid);
+  const sighting = await sightProcess(process.pid, { source: 'ps' });
   assert.equal(sighting.state, 'running');
   return sighting.lstart;
 }
@@ -41,7 +41,7 @@ async function underFakePs(script: string, child: string, args: string[] = []): 
     mkdirSync(bin);
     writeFileSync(join(bin, 'ps'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
     const running = spawn(process.execPath, [join(__dirname, '..', 'test-support', child), root, ...args], {
-      env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, PATH: bin }, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { QLB_TEST_MODE: '1', QLB_HOME: root, HOME: root, PATH: bin, QLB_TEST_PROCESS_IDENTITY: 'ps' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
