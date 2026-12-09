@@ -11,6 +11,7 @@ import { ClaudeSwitchLockLost } from '../src/cc-locks';
 import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, type ClaudeSlotBackend } from '../src/cc-slots';
 import { claudeUnclaimedCheck } from '../src/checks/claude-unclaimed';
 import { runClaudeDiscardUnclaimedCommand } from '../src/commands/claude-discard-unclaimed';
+import { CredentialPinRefused } from '../src/credential-pin';
 import { MockKeychain } from '../src/keychain';
 import { beginCutover } from '../src/lifecycle';
 import { openStore } from '../src/store';
@@ -32,7 +33,11 @@ class FlakyBackend implements ClaudeSlotBackend {
   readonly inner = new MockKeychain();
   failUnclaimedWrites = false;
   failUnclaimedDeletes = false;
-  get(service: string, account: string): Promise<string> { return this.inner.get(service, account); }
+  refuseUnclaimedReads = false;
+  async get(service: string, account: string): Promise<string> {
+    if (this.refuseUnclaimedReads && service.includes(':unclaimed:')) throw new CredentialPinRefused('credential-backend-unpinned', 'fixture');
+    return this.inner.get(service, account);
+  }
   async set(service: string, account: string, value: string): Promise<void> {
     if (this.failUnclaimedWrites && service.includes(':unclaimed:')) throw new Error('fixture keychain write failed');
     return this.inner.set(service, account, value);
@@ -493,4 +498,13 @@ describe('qlb claude discard-unclaimed command (H7)', () => {
     }), 1);
     assert.match(output.join('\n'), /^ERR:qlb claude discard-unclaimed: .*switch lock.* Run the same command again to finish the discard\.$/);
   });
+});
+
+describe('discard-unclaimed under a credential pin refusal', () => {
+  it('surfaces the refusal from the stash read instead of reading the body as unreadable', () => withFixture('memory', async (fx) => {
+    await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');
+    fx.backend.refuseUnclaimedReads = true;
+    await assertKept(fx, /credential-backend-unpinned: fixture$/);
+    await assert.rejects(fx.slots.discardUnclaimed(STASH, 'account-a'), CredentialPinRefused);
+  }));
 });

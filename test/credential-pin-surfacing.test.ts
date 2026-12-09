@@ -140,28 +140,46 @@ function snapshot(dir: string): Record<string, string> {
 
 const CREDENTIAL_CALL = /(\b(getSync|setSync|deleteSync|readNativeOpenRouterKey|readLiveClaudeCredentials)\s*\(|(eychain|ackend)\s*\.\s*(get|set|delete)\s*\()/;
 
-/** `source` with comments, strings and template literals blanked, so braces inside them never count. Lines are kept. */
+// TypeScript 7 exposes only its token scanner (see test/consume-closure.test.ts).
+const tsAst = require('typescript/unstable/ast') as {
+  createScanner: (skipTrivia: boolean, languageVariant: number, text: string) => {
+    scan(): number;
+    getTokenStart(): number;
+    getTokenEnd(): number;
+    reScanTemplateToken(isTaggedTemplate: boolean): number;
+    reScanSlashToken(): number;
+  };
+  SyntaxKind: Record<string, number>;
+};
+const KIND = tsAst.SyntaxKind;
+const EXPRESSION_END = new Set([
+  'Identifier', 'NumericLiteral', 'StringLiteral', 'NoSubstitutionTemplateLiteral', 'TemplateTail', 'RegularExpressionLiteral',
+  'CloseParenToken', 'CloseBracketToken', 'CloseBraceToken', 'ThisKeyword', 'SuperKeyword', 'TrueKeyword', 'FalseKeyword', 'NullKeyword',
+].map((name) => KIND[name]!));
+const LITERAL = new Set(['StringLiteral', 'NoSubstitutionTemplateLiteral', 'RegularExpressionLiteral'].map((name) => KIND[name]!));
+
+/**
+ * `source` with comments, strings, template text and regular expressions blanked by the TypeScript scanner, so a
+ * brace or quote inside them never counts. A template's `${…}` code is kept. Lines are kept.
+ */
 function blankNonCode(source: string): string {
-  const out = source.split('');
-  const fill = (from: number, to: number): void => { for (let k = from; k < to; k += 1) if (out[k] !== '\n') out[k] = ' '; };
-  let i = 0;
-  while (i < source.length) {
-    const c = source[i];
-    const next = source[i + 1];
-    if (c === '/' && next === '/') {
-      const end = source.indexOf('\n', i) === -1 ? source.length : source.indexOf('\n', i);
-      fill(i, end); i = end; continue;
+  const scanner = tsAst.createScanner(true, 0, source);
+  const out = source.replace(/[^\n]/g, ' ').split('');
+  const open: Array<'brace' | 'template'> = [];
+  let previous = KIND.Unknown;
+  for (let token = scanner.scan(); token !== KIND.EndOfFile; previous = token, token = scanner.scan()) {
+    if ((token === KIND.SlashToken || token === KIND.SlashEqualsToken) && !EXPRESSION_END.has(previous)) token = scanner.reScanSlashToken();
+    if (token === KIND.CloseBraceToken && open.at(-1) === 'template') {
+      open.pop();
+      token = scanner.reScanTemplateToken(false);
+      if (token === KIND.TemplateMiddle) open.push('template');
+      continue;
     }
-    if (c === '/' && next === '*') {
-      const end = source.indexOf('*/', i + 2) === -1 ? source.length : source.indexOf('*/', i + 2) + 2;
-      fill(i, end); i = end; continue;
-    }
-    if (c === '"' || c === "'" || c === '`') {
-      let j = i + 1;
-      while (j < source.length && source[j] !== c) j += source[j] === '\\' ? 2 : 1;
-      fill(i + 1, j); i = j + 1; continue;
-    }
-    i += 1;
+    if (token === KIND.TemplateHead) { open.push('template'); continue; }
+    if (LITERAL.has(token)) continue;
+    if (token === KIND.OpenBraceToken) open.push('brace');
+    else if (token === KIND.CloseBraceToken) open.pop();
+    for (let k = scanner.getTokenStart(); k < scanner.getTokenEnd(); k += 1) out[k] = source[k]!;
   }
   return out.join('');
 }
@@ -211,6 +229,9 @@ describe('the credential catch scan', () => {
     assert.deepEqual(unsurfacedCatches('try { k.getSync(s, a); } catch (e) { cleanup(); throw e; }'), []);
     assert.deepEqual(unsurfacedCatches('try { k.getSync(s, a); } catch {\n // A pin refusal recurs at the next call.\n}'), []);
     assert.deepEqual(unsurfacedCatches('try { parse("{"); } catch { return null; }'), []);
+    // A quote in a regular expression or a brace in template text must not hide the code after it.
+    assert.deepEqual(unsurfacedCatches('const QUOTE = /["\\\\]/;\nfunction f() {\n  try { k.getSync(s, a); } catch { return null; }\n}'), [3]);
+    assert.deepEqual(unsurfacedCatches('const t = `}{"${x ? `{` : y}`;\ntry { backend.set(s, a, v); } catch {\n  return { location: "file" };\n}'), [2]);
   });
 
   it('finds no credential catch in src/ that reads a pin refusal as anything else', () => {

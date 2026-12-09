@@ -369,7 +369,8 @@ inductive Writer where
   deriving Repr, DecidableEq
 
 inductive WriteRefusal where
-  | greenfieldNoTransition | transition (src dst : LState) | retirementFenceStateLost | cutoverBeginStateLost
+  | greenfieldNoTransition | greenfieldNoteReserved | transition (src dst : LState) | retirementFenceStateLost
+  | cutoverBeginStateLost
   | phase (s : LState) | retirementInProgress | cswapRestorePending
   deriving Repr, DecidableEq
 
@@ -414,8 +415,11 @@ def transitionPlain (row : Option OpenRow) (to : LState) (note : NoteArg) : Writ
   | none, none => unchanged row (.transition .preCutover to)
   | none, some r => written (transitionWrite r to note)
 
+/-- `transition`: a greenfield row refuses first, then a caller's greenfield note, then the edge rule. -/
 def transition (row : Option OpenRow) (to : LState) (note : NoteArg) : WriteResult :=
-  if (readRow row).note = .greenfield then unchanged row .greenfieldNoTransition else transitionPlain row to note
+  if (readRow row).note = .greenfield then unchanged row .greenfieldNoTransition
+  else if note = .set .greenfield then unchanged row .greenfieldNoteReserved
+  else transitionPlain row to note
 
 /-- Every guarded UPDATE also requires `note IS NULL OR note <> 'greenfield'`. -/
 def guarded (row : Option OpenRow) (lost : WriteRefusal) (ok : OpenRow → Bool) (write : OpenRow → Stored) : WriteResult :=
@@ -449,11 +453,6 @@ def write (w : Writer) (row : Option OpenRow) : WriteResult :=
     else if cur.note = .retirementInProgress then unchanged row .retirementInProgress
     else if cur.note = .cswapRestorePending then unchanged row .cswapRestorePending
     else guarded row (.phase cur.state) (fun _ => true) (fun r => .closed r .other)
-
-/-- The writers' callers never write the greenfield note. -/
-def Writer.callerNote : Writer → Bool
-  | .transition _ (.set .greenfield) => false
-  | _ => true
 
 /-! ## The store, and `initGreenfield` against it -/
 

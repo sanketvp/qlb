@@ -2517,7 +2517,7 @@ export async function main(): Promise<void> {
     const report = await doctorQlb(config, { live: opts.live, appendHealthLog: true });
     if (report.healthLogError) console.error(`qlb doctor: warning: health log was not appended: ${report.healthLogError}`);
     printDoctor(report, opts.json);
-    process.exit(report.overall === 'FAIL' ? 1 : 0);
+    process.exit(report.pinRefusal !== undefined ? 3 : report.overall === 'FAIL' ? 1 : 0);
   }
   if (opts.cmd === 'refresh') {
     try {
