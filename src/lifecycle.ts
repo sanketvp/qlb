@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
+import { GREENFIELD_NOTE } from './lifecycle-read';
 import { raiseRowFloorInConnection } from './row-floor';
 import type { Store } from './store';
 import type { CodexProcess } from './codex-sessions';
@@ -37,6 +38,11 @@ export const FINISH_CSWAP_RESTORE_FIRST = 'finish the C-swap restore first: run 
 export const RETIREMENT_IN_PROGRESS = 'retirement-in-progress';
 /** Operator guidance when lifecycle close meets the retirement fence (user decision X4a-r). */
 export const FINISH_RETIREMENT_FIRST = 'finish the retirement first: run qlb retire cswap again';
+/** A greenfield host has no claude-swap to import, hand back or retire, and no trial window (C-F). */
+export const GREENFIELD_NO_CSWAP = 'greenfield-no-cswap';
+export const GREENFIELD_NO_TRANSITION = 'greenfield-no-transition';
+/** Every lifecycle UPDATE carries this, so no write changes a greenfield row's state or removes its marker. */
+export const NOT_GREENFIELD = `(note IS NULL OR note <> '${GREENFIELD_NOTE}')`;
 
 export interface LifecycleRow {
   id: number;
@@ -54,6 +60,8 @@ export interface LifecycleRow {
   drillDoneAt: number | null;
   note: string | null;
   preFenceState: LifecycleState | null;
+  /** Set only on a greenfield host's row (`note = 'greenfield'`). */
+  greenfield?: true;
 }
 
 export interface LifecycleResult {
@@ -124,6 +132,7 @@ function rowFromSql(row: Record<string, unknown>): LifecycleRow {
     closedAt: numberOrNull(row.closed_at), releaseSha: stringOrNull(row.release_sha),
     drillBeganAt: numberOrNull(row.drill_began_at), drillDoneAt: numberOrNull(row.drill_done_at), note: stringOrNull(row.note),
     preFenceState: stringOrNull(row.pre_fence_state) as LifecycleState | null,
+    ...(row.note === GREENFIELD_NOTE ? { greenfield: true as const } : {}),
   };
 }
 
@@ -149,21 +158,36 @@ export function phase(store: Pick<Store, 'dbPath'>): LifecycleRow {
   return withDb(store, phaseForConnection);
 }
 
-/** Full lifecycle admission precedes locks and journal reconciliation (S43/S59).
+/** The claude-swap and trial-window families (C-F). Each refuses in every form on a greenfield row. */
+const GREENFIELD_FENCED_FAMILIES: readonly LifecycleOperation[] = [
+  'import-cswap', 'undo-cswap', 'retire-cswap', 'report-cutover',
+  'cutover-begin', 'cutover-commit', 'cutover-abort', 'cutover-remeasure',
+  'auto:drill-begin', 'auto:drill-abort', 'lifecycle-drill-done',
+  'keychain-authorize-cswap', 'keychain-check-launchd-live',
+];
+
+export function greenfieldFenced(operation: LifecycleOperation): boolean {
+  return GREENFIELD_FENCED_FAMILIES.some((family) => operation === family || operation.startsWith(`${family}:`));
+}
+
+/** What admission reads from the open lifecycle row. */
+export type AdmissionInput = Pick<LifecycleRow, 'state' | 'note' | 'greenfield'>;
+
+/**
+ * Full lifecycle admission precedes locks and journal reconciliation (S43/S59): the refusal code, or null to admit.
  * pi rollback keeps its historical phase availability, so it checks only the
- * retirement fence before and again inside its retirement lock. */
-function assertAdmittedForPhase(current: LifecycleRow, operation: LifecycleOperation): LifecycleResult {
-  if (current.state !== 'undoing' && operation.endsWith(':dry-run')) return { ok: true, row: current };
+ * retirement fence before and again inside its retirement lock.
+ */
+export function admissionRefusal(current: AdmissionInput, operation: LifecycleOperation): string | null {
+  // Ahead of the dry-run return: a greenfield host has nothing to preview either.
+  if (current.greenfield && greenfieldFenced(operation)) return GREENFIELD_NO_CSWAP;
+  if (current.state !== 'undoing' && operation.endsWith(':dry-run')) return null;
   // cutoverBegin's compensation uses its durable primitives directly. Every
   // separately admitted mutation must wait until the marker is cleared. `qlb cutover
   // begin` and `abort` clear it for a begin whose process died.
-  if (current.note === CUTOVER_BEGIN_IN_PROGRESS && operation !== 'doctor' && operation !== 'status') {
-    return { ok: false, code: CUTOVER_BEGIN_IN_PROGRESS, row: current };
-  }
+  if (current.note === CUTOVER_BEGIN_IN_PROGRESS && operation !== 'doctor' && operation !== 'status') return CUTOVER_BEGIN_IN_PROGRESS;
   // The terminal hand-back row is not closeable until C-swap is restored.
-  if (current.note === CSWAP_RESTORE_PENDING && operation === 'lifecycle-close') {
-    return { ok: false, code: CSWAP_RESTORE_PENDING, row: current };
-  }
+  if (current.note === CSWAP_RESTORE_PENDING && operation === 'lifecycle-close') return CSWAP_RESTORE_PENDING;
   // Retirement fences only actions which could reverse or restart a partial
   // retirement; normal service and its reporting remain available.
   if (current.note === RETIREMENT_IN_PROGRESS && (
@@ -172,10 +196,15 @@ function assertAdmittedForPhase(current: LifecycleRow, operation: LifecycleOpera
     || operation === 'auto:drill-begin' || operation === 'auto:drill-abort' || operation === 'lifecycle-drill-done'
     || operation === 'cutover-remeasure'
   )) {
-    return { ok: false, code: RETIREMENT_IN_PROGRESS, row: current };
+    return RETIREMENT_IN_PROGRESS;
   }
-  if (PHASE_RULES[current.state].has(operation)) return { ok: true, row: current };
-  return { ok: false, code: current.state === 'undoing' ? 'undo-in-progress' : `phase=${current.state}`, row: current };
+  if (PHASE_RULES[current.state].has(operation)) return null;
+  return current.state === 'undoing' ? 'undo-in-progress' : `phase=${current.state}`;
+}
+
+function assertAdmittedForPhase(current: LifecycleRow, operation: LifecycleOperation): LifecycleResult {
+  const code = admissionRefusal(current, operation);
+  return code === null ? { ok: true, row: current } : { ok: false, code, row: current };
 }
 
 /** Checks lifecycle admission with the caller's transaction-owning connection. */
@@ -196,6 +225,7 @@ const TRANSITIONS: Partial<Record<LifecycleState, LifecycleState[]>> = {
 /** Durable state transition primitive for K12/X4a; each edge is §4.15-only. */
 export function transition(store: Store, to: LifecycleState, now: number = Date.now(), note?: string | null): LifecycleResult {
   const current = phase(store);
+  if (current.greenfield) return { ok: false, code: GREENFIELD_NO_TRANSITION, row: current };
   if (!TRANSITIONS[current.state]?.includes(to)) {
     return { ok: false, code: `transition=${current.state}->${to}`, row: current };
   }
@@ -223,7 +253,7 @@ export function transition(store: Store, to: LifecycleState, now: number = Date.
   }
   values.push(current.id, current.state);
   const changed = withDb(store, (db) => db.prepare(
-    `UPDATE lifecycle SET ${fields.join(', ')} WHERE id = ? AND state = ?`,
+    `UPDATE lifecycle SET ${fields.join(', ')} WHERE id = ? AND state = ? AND ${NOT_GREENFIELD}`,
   ).run(...values).changes);
   if (changed !== 1) return { ok: false, code: `transition=${current.state}->${to}`, row: phase(store) };
   return { ok: true, row: phase(store) };
@@ -255,7 +285,7 @@ export function beginRetirementFence(store: Store): LifecycleResult {
     return { ok: false, code: 'retirement-fence-state-lost', row: current };
   }
   const changed = withDb(store, (db) => db.prepare(
-    "UPDATE lifecycle SET note = ? WHERE id = ? AND state = 'cutover' AND note IS NULL",
+    `UPDATE lifecycle SET note = ? WHERE id = ? AND state = 'cutover' AND note IS NULL AND ${NOT_GREENFIELD}`,
   ).run(RETIREMENT_IN_PROGRESS, current.id).changes);
   return changed === 1
     ? { ok: true, row: phase(store) }
@@ -269,7 +299,7 @@ export function clearRetirementFence(store: Store): LifecycleResult {
     return { ok: false, code: 'retirement-fence-state-lost', row: current };
   }
   const changed = withDb(store, (db) => db.prepare(
-    "UPDATE lifecycle SET note = NULL WHERE id = ? AND state = 'retired' AND note = ?",
+    `UPDATE lifecycle SET note = NULL WHERE id = ? AND state = 'retired' AND note = ? AND ${NOT_GREENFIELD}`,
   ).run(current.id, RETIREMENT_IN_PROGRESS).changes);
   return changed === 1
     ? { ok: true, row: phase(store) }
@@ -481,7 +511,7 @@ function endCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, upd
 
 export function completeCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner): LifecycleResult {
   const completed = endCutoverBegin(store, id, owner, (db) => db.prepare(
-    "UPDATE lifecycle SET note = NULL WHERE id = ? AND state = 'cutting-over' AND note = ?",
+    `UPDATE lifecycle SET note = NULL WHERE id = ? AND state = 'cutting-over' AND note = ? AND ${NOT_GREENFIELD}`,
   ).run(id, CUTOVER_BEGIN_IN_PROGRESS).changes);
   if (!completed) return { ok: false, code: 'cutover-begin-state-lost', row: phase(store) };
   return { ok: true, row: phase(store) };
@@ -489,7 +519,7 @@ export function completeCutoverBegin(store: Store, id: number, owner: CutoverBeg
 
 export function abortCutoverBegin(store: Store, id: number, owner: CutoverBeginOwner, failureCode: string, now: number = Date.now()): LifecycleResult {
   const aborted = endCutoverBegin(store, id, owner, (db) => db.prepare(
-    "UPDATE lifecycle SET state = 'aborted', rollback_at = ?, pre_fence_state = 'cutting-over', note = ? WHERE id = ? AND state = 'cutting-over' AND note = ?",
+    `UPDATE lifecycle SET state = 'aborted', rollback_at = ?, pre_fence_state = 'cutting-over', note = ? WHERE id = ? AND state = 'cutting-over' AND note = ? AND ${NOT_GREENFIELD}`,
   ).run(now, `cutover begin failed: ${failureCode}`, id, CUTOVER_BEGIN_IN_PROGRESS).changes);
   if (!aborted) return { ok: false, code: 'transition=cutting-over->aborted', row: phase(store) };
   return { ok: true, row: phase(store) };
@@ -549,7 +579,7 @@ export function commitCutover(
     }
     const now = opts.now ?? Date.now();
     const changed = db.prepare(`UPDATE lifecycle SET state = 'cutover', cutover_at = ?, window_end = ?, release_sha = ?
-      WHERE id = ? AND state = 'cutting-over'`)
+      WHERE id = ? AND state = 'cutting-over' AND ${NOT_GREENFIELD}`)
       .run(now, now + WINDOW_MS, opts.releaseSha ?? null, admission.row!.id).changes;
     if (changed !== 1) return { ok: false, code: 'transition=cutting-over->cutover' };
     if (opts.piDeferred) {
@@ -566,7 +596,7 @@ export function extendWindowInConnection(db: DatabaseSync, measured: LifecycleRo
   const window = cutoverWindow(db, measured);
   if (!window.ok) return { ok: false, code: window.code, row: measured };
   const changed = db.prepare(`UPDATE lifecycle SET window_end = ?, extended_at = ?
-    WHERE id = ? AND state = 'cutover' AND extended_at IS NULL AND window_end = ?`)
+    WHERE id = ? AND state = 'cutover' AND extended_at IS NULL AND window_end = ? AND ${NOT_GREENFIELD}`)
     .run(window.start + EXTENDED_WINDOW_MS, now, measured.id, measured.windowEnd).changes;
   if (changed !== 1) return { ok: false, code: 'window-changed', row: phaseForConnection(db) };
   return { ok: true, row: phaseForConnection(db) };
@@ -733,7 +763,7 @@ export function remeasureWindow(store: Store, input: RemeasureInput): RemeasureR
       lastRowIds: lastRowIdsInConnection(db),
     };
     setConfigValue(db, REMEASURES_KEY, JSON.stringify([...history, replaced]));
-    db.prepare('UPDATE lifecycle SET window_end = ?, extended_at = NULL, drill_began_at = NULL, drill_done_at = NULL WHERE id = ?')
+    db.prepare(`UPDATE lifecycle SET window_end = ?, extended_at = NULL, drill_began_at = NULL, drill_done_at = NULL WHERE id = ? AND ${NOT_GREENFIELD}`)
       .run(now + WINDOW_MS, row.id);
     for (const key of RECEIPT_KEYS) setConfigValue(db, key, '');
     raiseRowFloorInConnection(db, now);
@@ -879,7 +909,7 @@ export function markDrillBegan(store: Store, now: number = Date.now()): Lifecycl
     if (!window.ok) return { ok: false, code: window.code, row: current };
     if (drillActive(current)) return { ok: false, code: 'drill-already-begun', row: current };
     if (current.drillDoneAt != null) return { ok: false, code: 'drill-already-done', row: current };
-    const changed = db.prepare('UPDATE lifecycle SET drill_began_at = ? WHERE id = ? AND state = ?')
+    const changed = db.prepare(`UPDATE lifecycle SET drill_began_at = ? WHERE id = ? AND state = ? AND ${NOT_GREENFIELD}`)
       .run(now, current.id, current.state).changes;
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
     captureBreakerState(db);
@@ -990,7 +1020,7 @@ export function markDrillDone(store: Store, now: number = Date.now()): Lifecycle
     if (now > window.end) return { ok: false, code: 'window-ended', row: current };
     const drill = drillRowsPresent(db, current, window, now);
     if (!drill.ok) return { ok: false, code: 'drill-rows-missing', missing: drill.missing, row: current };
-    const changed = db.prepare('UPDATE lifecycle SET drill_done_at = ? WHERE id = ? AND state = ?').run(now, current.id, current.state).changes;
+    const changed = db.prepare(`UPDATE lifecycle SET drill_done_at = ? WHERE id = ? AND state = ? AND ${NOT_GREENFIELD}`).run(now, current.id, current.state).changes;
     if (changed !== 1) return { ok: false, code: 'drill-state-lost', row: phaseForConnection(db) };
     endDrillAttempt(db, current, window.generation, 'done', null, drill.missing, now);
     return { ok: true, row: phaseForConnection(db) };
@@ -1004,7 +1034,7 @@ export function abortDrill(store: Store, note: string, now: number = Date.now())
     if (!admission.ok) return { ...admission, aborted: false };
     const current = admission.row!;
     if (!drillActive(current)) return { ok: true, aborted: false, row: current };
-    db.prepare('UPDATE lifecycle SET drill_began_at = NULL WHERE id = ?').run(current.id);
+    db.prepare(`UPDATE lifecycle SET drill_began_at = NULL WHERE id = ? AND ${NOT_GREENFIELD}`).run(current.id);
     const window = cutoverWindow(db, current);
     const { missing } = window.ok ? drillRowsPresent(db, current, window, now) : { missing: [...DRILL_FACTS] };
     endDrillAttempt(db, current, window.ok ? window.generation : null, 'aborted', note, missing, now);
@@ -1022,7 +1052,7 @@ export function closeLifecycle(store: Store, id: number, note: string, now: numb
     return { ok: false, code: current.note, row: current };
   }
   const changed = withDb(store, (db) => db.prepare(
-    "UPDATE lifecycle SET state = 'closed', closed_at = ?, note = ? WHERE id = ? AND state IN ('rolled-back', 'aborted', 'retired') AND (note IS NULL OR note NOT IN (?, ?))",
+    `UPDATE lifecycle SET state = 'closed', closed_at = ?, note = ? WHERE id = ? AND state IN ('rolled-back', 'aborted', 'retired') AND (note IS NULL OR note NOT IN (?, ?)) AND ${NOT_GREENFIELD}`,
   ).run(now, note, id, RETIREMENT_IN_PROGRESS, CSWAP_RESTORE_PENDING).changes);
   if (changed === 1) return { ok: true, row: phase(store) };
   const after = phase(store);
@@ -1030,9 +1060,10 @@ export function closeLifecycle(store: Store, id: number, note: string, now: numb
     ? after.note : `phase=${after.state}`, row: after };
 }
 
-export function lifecycleCheck(store: Pick<Store, 'dbPath'>, kind: 'window' | 'drill', now: number = Date.now()): { level: 'PASS' | 'WARN'; message: string } {
+export function lifecycleCheck(store: Pick<Store, 'dbPath'>, kind: 'window' | 'drill', now: number = Date.now()): { level: 'PASS' | 'WARN' | 'N/A'; message: string } {
   return withDb(store, (db) => {
     const current = phaseForConnection(db);
+    if (current.greenfield) return { level: 'N/A', message: 'not applicable on a greenfield host: no claude-swap trial window' };
     if (current.state !== 'cutover') return { level: 'PASS', message: `not applicable in ${current.state}` };
     const window = cutoverWindow(db, current);
     if (!window.ok) return { level: 'WARN', message: `cutover window is unknown: ${window.code}` };

@@ -43,6 +43,10 @@ export function codexFirstSwitchCheck(
           message: 'retire refuses codex-l13-missing',
         };
       case 'cutover':
+        // Linux Codex is closed until M2, so a greenfield host has no Codex switch to time.
+        if (lifecycle.greenfield) {
+          return { name: 'codex:first-switch', level: 'N/A', message: 'not applicable on a greenfield host until Linux Codex (M2)' };
+        }
         break;
       default:
         return { name: 'codex:first-switch', level: 'N/A', message: `not applicable in phase=${printableUnknownLifecyclePhase(lifecycle.phase)}` };

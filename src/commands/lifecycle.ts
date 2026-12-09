@@ -137,7 +137,7 @@ async function execute(args: string[], ctx: CommandContext, deps: LifecycleComma
     }
     if (subcommand === 'status' && rest.length === 0) {
       const status = lifecycleStatus(store);
-      emit(ctx, parsed.json, status, `lifecycle: ${status.state}`);
+      emit(ctx, parsed.json, status, `lifecycle: ${status.state}${status.greenfield ? ' (greenfield)' : ''}`);
       return 0;
     }
   } finally { store.close(); }

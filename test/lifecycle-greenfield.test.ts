@@ -62,7 +62,9 @@ function rawRow(dbPath: string): Record<string, unknown> {
   } finally { db.close(); }
 }
 
-/** Every file under the home, by content: a refusal must leave each one, and the set, unchanged. */
+const EMPTY_SHA256 = createHash('sha256').digest('hex');
+
+/** Every file under the home, by content. */
 function snapshot(root: string): Map<string, string> {
   const files = new Map<string, string>();
   const walk = (dir: string): void => {
@@ -74,6 +76,18 @@ function snapshot(root: string): Map<string, string> {
   };
   walk(root);
   return files;
+}
+
+/**
+ * A refusal leaves every file's bytes as they were and adds none, except the WAL index and an empty WAL file
+ * that SQLite keeps beside `qlb.db` for any read-only reader of a WAL store.
+ */
+function assertNothingWritten(before: Map<string, string>, after: Map<string, string>): void {
+  const added = [...after.keys()].filter((path) => !before.has(path));
+  assert.deepEqual(added.filter((path) => path !== join('.qlb', 'qlb.db-shm') && path !== join('.qlb', 'qlb.db-wal')), []);
+  const wal = after.get(join('.qlb', 'qlb.db-wal'));
+  assert.ok(wal === undefined || wal === EMPTY_SHA256, 'the WAL holds no frame');
+  assert.deepEqual(new Map([...after].filter(([path]) => before.has(path))), before);
 }
 
 function context(fixture: Fixture, env: NodeJS.ProcessEnv, stderr: string[]): CommandContext {
@@ -121,7 +135,6 @@ const FENCED_FORMS: Array<{ argv: string[]; env?: NodeJS.ProcessEnv; mac: 'runs'
 function everyOperation(): LifecycleOperation[] {
   const named = new Set<LifecycleOperation>(Object.values(PHASE_RULES).flatMap((rules) => [...rules]));
   for (const operation of [...named]) if (!operation.endsWith(':dry-run')) named.add(`${operation}:dry-run`);
-  for (const extra of ['import-cswap', 'undo-cswap:resume', 'retire-cswap:resume', 'cutover-begin:dry-run'] as const) named.add(extra);
   return [...named].sort();
 }
 
@@ -225,7 +238,7 @@ describe('greenfield lifecycle marker (G2a)', () => {
       const code = await runExecutingCommand(match, context(fixture, form.env ?? {}, stderr));
       assert.equal(code, 3, stderr.join('\n'));
       assert.match(stderr.join('\n'), new RegExp(`refused: ${GREENFIELD_NO_CSWAP}`));
-      assert.deepEqual(snapshot(fixture.home), before);
+      assertNothingWritten(before, snapshot(fixture.home));
     });
 
     it(`qlb ${label} on a Mac cutover row is not touched by the greenfield fence`, async () => {
