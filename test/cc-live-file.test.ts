@@ -89,8 +89,10 @@ function mode(path: string): number {
   return statSync(path).mode & 0o777;
 }
 
+/** V8's SyntaxError quotes about ten characters of source, so a fragment counts as a leak too. */
 function assertNoTokens(text: string): void {
   for (const token of TOKENS) assert.equal(text.includes(token), false, `token text leaked: ${text}`);
+  assert.equal(text.includes('sk-ant-'), false, `token fragment leaked: ${text}`);
 }
 
 function refused(code: LiveClaudeFileRefusal) {
@@ -151,6 +153,7 @@ describe('readLiveClaudeFile', () => {
     const f = plainHome();
     for (const text of [
       `{"claudeAiOauth":{"accessToken":"${OLD_ACCESS}","refreshToken":"${OLD_REFRESH}"`,
+      `{"claudeAiOauth":{"accessToken":${OLD_ACCESS}}}`,
       `["${OLD_ACCESS}"]`,
       `"${OLD_ACCESS}"`,
       'null',
@@ -233,7 +236,7 @@ describe('writeLiveClaudeFile', () => {
 
   it('refuses to clobber an unreadable existing file and leaves it unchanged', () => {
     const f = symlinkedHome();
-    for (const text of [`{"claudeAiOauth":{"accessToken":"${OLD_ACCESS}"`, `["${OLD_REFRESH}"]`, 'null', '']) {
+    for (const text of [`{"claudeAiOauth":{"accessToken":"${OLD_ACCESS}"`, `{"claudeAiOauth":{"accessToken":${OLD_ACCESS}}}`, `["${OLD_REFRESH}"]`, 'null', '']) {
       writeFileSync(f.file, text);
       let hookRuns = 0;
       assert.throws(() => publish(f, NEW_CREDENTIALS, () => { hookRuns += 1; }), refused('live-credentials-unreadable'));
@@ -282,6 +285,7 @@ describe('writeLiveClaudeFile', () => {
     writeFileSync(f.file, OLD_TEXT);
     for (const credentials of [
       'sk-ant-api03-live-file-canary-key',
+      `{"claudeAiOauth":{"accessToken":${NEW_ACCESS}}}`,
       `{"claudeAiOauth":"${NEW_ACCESS}"}`,
       `{"claudeAiOauth":{"accessToken":"${NEW_ACCESS}"`,
       `["${NEW_REFRESH}"]`,
@@ -347,7 +351,6 @@ describe('writeLiveClaudeFile', () => {
       rename(from, to);
     });
     publish(f);
-    t.mock.restoreAll();
     assert.deepEqual(events, [`file-fsync:${statSync(f.file).ino}`, 'rename:.credentials.json', `dir-fsync:${statSync(f.realDir).ino}`]);
   });
 
