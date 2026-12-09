@@ -3,7 +3,7 @@
  * boot time it derives from the clock on every call, so a clock step there moves a running process's start.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -115,7 +115,7 @@ export type ProcScope = Omit<ProcIdentity, 'ticks'>;
 const BOOT_ID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const PROC_IDENTITY = new RegExp(`^${PROC_PREFIX}(${BOOT_ID}):(\\d+):(\\d+):(\\d+)$`);
 
-function parseProcIdentity(start: string): ProcIdentity | null {
+export function parseProcIdentity(start: string): ProcIdentity | null {
   const match = PROC_IDENTITY.exec(start);
   return match === null ? null : { bootId: match[1], pidNs: match[2], timeNs: match[3], ticks: BigInt(match[4]) };
 }
@@ -171,7 +171,7 @@ function namespaceInode(root: string, kind: 'pid' | 'time'): string | null {
   return link === null ? null : new RegExp(`^${kind}:\\[(\\d+)\\]$`).exec(link)?.[1] ?? null;
 }
 
-function readProcScope(root: string): ProcScope | null {
+export function readProcScope(root: string): ProcScope | null {
   const bootId = readOrNull(() => readFileSync(join(root, 'sys', 'kernel', 'random', 'boot_id'), 'utf8').trim());
   const pidNs = namespaceInode(root, 'pid');
   const timeNs = namespaceInode(root, 'time');
@@ -213,6 +213,25 @@ function parseProcStat(text: string): ProcStat | null {
   const state = fields[0] ?? '';
   const ticks = fields[STAT_STARTTIME - STAT_STATE] ?? '';
   return /^[A-Za-z]$/.test(state) && /^\d+$/.test(ticks) ? { comm: text.slice(open + 1, close), state, ticks: BigInt(ticks) } : null;
+}
+
+/** A child forked now prints its own `/proc/self/stat`, so its start is this moment in the ticks every listed start uses. */
+function freshChildStat(): string {
+  return execFileSync(process.execPath, ['-e', 'process.stdout.write(require("node:fs").readFileSync("/proc/self/stat", "utf8"))'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: PS_DEADLINE_MS, killSignal: 'SIGKILL', env: {},
+  });
+}
+
+/**
+ * This moment as a `/proc` start in this reader's boot and namespaces, comparable with each `listProcProcesses` identity
+ * and never with a wall clock. Null when `/proc` or the child does not show it.
+ */
+export function procNow(root = '/proc', childStat: () => string = freshChildStat): string | null {
+  const scope = readProcScope(root);
+  if (scope === null) return null;
+  const stat = readOrNull(childStat);
+  const parsed = stat === null ? null : parseProcStat(stat);
+  return parsed === null ? null : formatProcIdentity({ ...scope, ticks: parsed.ticks });
 }
 
 export interface ProcListing {

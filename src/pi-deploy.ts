@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { qlbHomeDir } from './home';
 import { currentReleaseSha, releaseDigest } from './release';
 import { withPiAuthLock } from './pi-migrate';
+import { identitySource, procNow } from './process-sighting';
 import { openStore } from './store';
 
 export interface PiDeployPlan {
@@ -23,6 +24,12 @@ export interface PiDeployOptions {
   rename?: typeof renameSync;
   /** Injectable filesystem device lookup for cross-volume layout tests. */
   deviceOf?: (path: string) => number;
+  /**
+   * The deploy moment as a `/proc` start, recorded in `pi.deployedBoot` (empty when it returns null), so the Linux
+   * stale-session check never compares wall clocks. Null records nothing; the default reads `/proc` where QLB reads
+   * process starts from it (Linux) and is null elsewhere.
+   */
+  bootPoint?: (() => string | null) | null;
 }
 
 export interface PiDeployResult extends PiDeployPlan {
@@ -208,6 +215,10 @@ export function deployPiExtension(options: PiDeployOptions): PiDeployResult {
   }
 }
 
+function defaultBootPoint(): (() => string | null) | null {
+  return identitySource() === 'proc' ? () => procNow() : null;
+}
+
 function publishAndRecord(options: PiDeployOptions, plan: PiDeployPlan): PiDeployResult {
   const releaseRoot = dirname(dirname(plan.source));
   const sharedSrcDir = piSharedSrcDirFor(plan.target);
@@ -225,7 +236,10 @@ function publishAndRecord(options: PiDeployOptions, plan: PiDeployPlan): PiDeplo
       () => store.setConfig('pi.deployPending', plan.hash),
     );
     const deployedAt = Math.floor((options.now ?? Date.now)() / 1000);
+    const bootPoint = options.bootPoint === undefined ? defaultBootPoint() : options.bootPoint;
+    const deployedBoot = bootPoint === null ? null : bootPoint() ?? '';
     store.runImmediate(() => {
+      if (deployedBoot !== null) store.setConfig('pi.deployedBoot', deployedBoot);
       store.setConfig('pi.deployedAt', String(deployedAt));
       store.setConfig('pi.extensionHash', plan.hash);
       store.setConfig('pi.deployPending', '');

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { QlbConfig } from '../config';
@@ -11,11 +11,13 @@ export default check('codex:credential-store');
 const NAME = 'codex:credential-store';
 const KEY = 'cli_auth_credentials_store';
 const ASSIGNMENT = new RegExp(`^\\s*${KEY}\\s*=\\s*(.*)$`);
+/** A `codex --profile <name>` overlay (`resolve_profile_v2_config_path`, codex-rs/core/src/config/mod.rs, rust-v0.174.0). */
+const PROFILE_OVERLAY = /^.+\.config\.toml$/;
 
-type Setting = { kind: 'absent' } | { kind: 'value'; value: string } | { kind: 'unparseable' };
+type Setting = { kind: 'absent' } | { kind: 'value'; value: string } | { kind: 'unparseable' } | { kind: 'unreadable'; reason: string };
 
 /**
- * The top-level `cli_auth_credentials_store` in Codex's `config.toml`. Any spelling this reader does not consume as one
+ * The top-level `cli_auth_credentials_store` in one TOML file. Any spelling this reader does not consume as one
  * top-level quoted string (a bare value, a quoted key, a repeat, a table entry) is unparseable, never absent.
  */
 function readSetting(text: string): Setting {
@@ -32,37 +34,89 @@ function readSetting(text: string): Setting {
   return values.length === 0 ? { kind: 'absent' } : { kind: 'value', value: values[0] };
 }
 
+function readFileSetting(path: string): Setting {
+  try {
+    return readSetting(readFileSync(path, 'utf8'));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable', reason: code ?? String(error) };
+  }
+}
+
 /**
- * Whether Codex keeps its login in `auth.json`, the only file QLB reads and publishes. A Codex set to `keyring` keeps it
- * in the OS keyring instead. QLB's own Codex slots sit in the pinned file store that `linux:credential-pin` checks.
+ * Every file Codex 0.174.0 takes the store from on Linux that is not scoped to a working directory
+ * (`load_config_layers_state`, codex-rs/config/src/loader/mod.rs): the requirements it enforces
+ * (`/etc/codex/requirements.toml`, and the legacy `/etc/codex/managed_config.toml` read as requirements), the system
+ * config, the user config and each `--profile` overlay beside it. An unreadable `CODEX_HOME` is one unreadable entry.
+ */
+function storeSettings(host: LinuxDoctorHost): Array<{ path: string; setting: Setting }> {
+  const etc = join(host.root, 'etc', 'codex');
+  const home = host.env.CODEX_HOME || join(host.home, '.codex');
+  const paths = [join(etc, 'requirements.toml'), join(etc, 'managed_config.toml'), join(etc, 'config.toml'), join(home, 'config.toml')];
+  const settings = paths.map((path) => ({ path, setting: readFileSetting(path) }));
+  let entries: string[];
+  try {
+    entries = readdirSync(home);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') settings.push({ path: home, setting: { kind: 'unreadable', reason: code ?? String(error) } });
+    entries = [];
+  }
+  for (const entry of entries.filter((name) => PROFILE_OVERLAY.test(name)).sort()) {
+    const path = join(home, entry);
+    settings.push({ path, setting: readFileSetting(path) });
+  }
+  return settings;
+}
+
+type Finding = { code: string; message: string };
+
+function finding(path: string, setting: Setting): Finding | null {
+  switch (setting.kind) {
+    case 'absent':
+      return null;
+    case 'unreadable':
+      return { code: 'config-unreadable', message: `cannot read ${path} (${setting.reason})` };
+    case 'unparseable':
+      return { code: 'config-unparseable', message: `${path} sets ${KEY} in a form this check does not read` };
+  }
+  switch (setting.value) {
+    case 'file':
+      return null;
+    case 'auto':
+      return { code: 'codex-store-auto', message: `${path} sets ${KEY} to "auto", so Codex keeps its login in the OS keyring whenever one is reachable` };
+    default:
+      return { code: 'codex-store-unknown', message: `${path} sets ${KEY} to "${setting.value}", which this check does not know` };
+  }
+}
+
+/**
+ * Whether Codex keeps its login in `auth.json`, the only file QLB reads and publishes. A Codex set to `keyring` in any
+ * file it reads keeps it in the OS keyring instead. QLB's own Codex slots sit in the pinned file store that
+ * `linux:credential-pin` checks.
  */
 export function codexCredentialStoreCheck(config: Pick<QlbConfig, 'codexAuthJsonPath'>, host: LinuxDoctorHost): HealthCheck {
   const refusal = linuxM2Refusal(host);
   if (refusal !== null) {
     return { name: NAME, level: 'N/A', code: refusal, message: 'Codex on Linux opens at stage m2; QLB runs no Codex credential operation here before then' };
   }
-  const path = join(host.env.CODEX_HOME || join(host.home, '.codex'), 'config.toml');
-  let setting: Setting;
-  try {
-    setting = readSetting(readFileSync(path, 'utf8'));
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT') return { name: NAME, level: 'WARN', code: 'config-unreadable', message: `cannot read ${path} (${code ?? String(error)})` };
-    setting = { kind: 'absent' };
+  const settings = storeSettings(host);
+  const fix = (paths: string[]): string => `set ${KEY} = "file" in ${paths.join(' and ')}, then log in to Codex again`;
+  const keyring = settings.filter(({ setting }) => setting.kind === 'value' && setting.value === 'keyring').map(({ path }) => path);
+  if (keyring.length > 0) {
+    return { name: NAME, level: 'FAIL', code: 'codex-keyring', message: `Codex keeps its login in the OS keyring (${keyring.join(', ')}), so it never reads the auth.json QLB publishes; ${fix(keyring)}` };
   }
-  const fix = `set ${KEY} = "file" in ${path}, then log in to Codex again`;
-  if (setting.kind === 'unparseable') {
-    return { name: NAME, level: 'WARN', code: 'config-unparseable', message: `cannot tell where Codex keeps its login: ${path} sets ${KEY} in a form this check does not read; ${fix}` };
+  const warnings = settings.flatMap(({ path, setting }) => {
+    const found = finding(path, setting);
+    return found === null ? [] : [{ path, ...found }];
+  });
+  if (warnings.length > 0) {
+    return {
+      name: NAME, level: 'WARN', code: warnings[0].code,
+      message: `cannot tell that Codex keeps its login in auth.json: ${warnings.map(({ message }) => message).join('; ')}; ${fix(warnings.map(({ path }) => path))}`,
+    };
   }
-  const value = setting.kind === 'absent' ? 'file' : setting.value;
-  if (value === 'file') {
-    return { name: NAME, level: 'PASS', message: `Codex keeps its login in auth.json (${KEY} is ${setting.kind === 'absent' ? 'unset; file is the default' : '"file"'})` };
-  }
-  if (value === 'keyring') {
-    return { name: NAME, level: 'FAIL', code: 'codex-keyring', message: `Codex keeps its login in the OS keyring, so it never reads the auth.json QLB publishes; ${fix}` };
-  }
-  if (value === 'auto') {
-    return { name: NAME, level: 'WARN', code: 'codex-store-auto', message: `Codex keeps its login in the OS keyring whenever one is reachable, and then never reads the auth.json QLB publishes; ${fix}` };
-  }
-  return { name: NAME, level: 'WARN', code: 'codex-store-unknown', message: `Codex ${KEY} is "${value}", which this check does not know; ${fix}` };
+  const set = settings.filter(({ setting }) => setting.kind === 'value').map(({ path }) => path);
+  const where = set.length === 0 ? 'unset in every file Codex reads; file is the default' : `"file" in ${set.join(', ')} and unset elsewhere`;
+  return { name: NAME, level: 'PASS', message: `Codex keeps its login in auth.json (${KEY} is ${where})` };
 }
