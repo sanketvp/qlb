@@ -239,4 +239,49 @@ describe('linuxParent on the real /proc', LINUX_ONLY, () => {
       rmSync(bin, { recursive: true, force: true });
     }
   });
+
+  it('refuses, through the production parent check, a shell started as node on a Pi dist script', () => {
+    const pi = piPackage();
+    const home = tempDir('qlb-token-linux-shell-');
+    symlinkSync(systemTool('sh'), join(home, 'node'));
+    // The shell runs the Pi dist script as a shell script and stays the gate check's parent: the trailing exit keeps
+    // it from exec-ing the last command.
+    const shellHost = join(pi.root, 'dist', 'shell-host.js');
+    writeFileSync(shellHost, '"$GATE_NODE" --require "$STAGE" -e "$CHECK"\nstatus=$?\nexit $status\n');
+    // The control: real Node on a Pi dist script, running the same check as its child.
+    writeFileSync(pi.script, [
+      "const { spawnSync } = require('node:child_process');",
+      'const env = process.env;',
+      "const run = spawnSync(env.GATE_NODE, ['--require', env.STAGE, '-e', env.CHECK], { stdio: ['ignore', 'pipe', 'inherit'] });",
+      'process.stdout.write(run.stdout);',
+      'process.exit(run.status === null ? 1 : run.status);',
+      '',
+    ].join('\n'));
+    const guard = join(__dirname, '..', 'src', 'token-guard.js');
+    const verdict = (parent: string, script: string, stage: string): string => {
+      const run = spawnSync(parent, [script], {
+        encoding: 'utf8',
+        argv0: 'node',
+        timeout: 30_000,
+        killSignal: 'SIGKILL',
+        env: {
+          PATH: '/usr/bin:/bin', HOME: home, QLB_TEST_MODE: '1', QLB_HOME: home,
+          QLB_PI_TOKEN_CALL: '1', QLB_PI_PACKAGE_ROOT: pi.root,
+          GATE_NODE: process.execPath,
+          STAGE: join(__dirname, '..', 'test-support', `${stage}.js`),
+          CHECK: `process.stdout.write(require(${JSON.stringify(guard)}).tokenCallAllowed() ? 'allowed' : 'refused')`,
+        },
+      });
+      assert.equal(run.status, 0, `${run.signal ?? ''} ${run.stderr}`);
+      return run.stdout;
+    };
+    try {
+      assert.equal(verdict(process.execPath, pi.script, 'linux-port-open'), 'allowed', 'real Node at m2');
+      assert.equal(verdict(process.execPath, pi.script, 'linux-port-m1'), 'refused', 'real Node at m1');
+      assert.equal(verdict(join(home, 'node'), realpathSync(shellHost), 'linux-port-open'), 'refused', 'a shell named node');
+    } finally {
+      rmSync(pi.tempDir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
