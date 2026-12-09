@@ -325,7 +325,7 @@ describe('auto once failover (G11)', () => {
     assert.equal(output.ticks, 1);
     assert.deepEqual(output.decisions, []);
     assert.deepEqual(binding.writes, [['auto.heartbeatAt', '100']]);
-    assert.deepEqual(lines, ['auto: stay(cswap-alive)']);
+    assert.deepEqual(lines, ['auto: stay(cswap-alive)', 'auto: codex(maintenance,cswap-alive)']);
   });
 
   it('a thrown tick logs and continues', async () => {
@@ -351,7 +351,7 @@ describe('auto once failover (G11)', () => {
     assert.equal(ticks, 2);
     assert.equal(output.ticks, 1);
     assert.deepEqual(output.decisions, [decision]);
-    assert.deepEqual(lines, ['auto: tick error: first tick failed', 'auto: stay(unknown)']);
+    assert.deepEqual(lines, ['auto: tick error: first tick failed', 'auto: stay(unknown)', 'auto: codex(maintenance,no-stage-start)']);
   });
 
   it('SIGTERM during a tick finishes it', async () => {
@@ -447,7 +447,7 @@ describe('auto once failover (G11)', () => {
       listCswapProcesses: () => [], log: (line) => refusedLines.push(line),
     });
     assert.deepEqual(refusedResult.executed, []);
-    assert.deepEqual(refusedLines, ['auto: switch(next,at-limit,refused,switch-journal-present)']);
+    assert.deepEqual(refusedLines, ['auto: switch(next,at-limit,refused,switch-journal-present)', 'auto: codex(maintenance,no-stage-start)']);
 
     const ok: AnthropicTickResult = { decision: { kind: 'switch', targetId: 'next', reason: 'at-limit', unhealthyTicks: 1, leftHeadroom: 0, leftRecoveryAtMs: null, leftTrigger: 'at-limit' },
       switchResult: { outcome: 'ok', from: 'active', to: 'next', attempt: 'fixture', exitCode: 0 } };

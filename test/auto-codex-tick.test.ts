@@ -225,8 +225,8 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     assert.deepEqual(AUTO_BINDINGS, ['anthropic', 'openai-codex']);
   });
 
-  it('the shipped flag is off', () => {
-    assert.equal(CODEX_SWITCH_COMMAND_ENABLED, false);
+  it('the shipped flag is on (CX17)', () => {
+    assert.equal(CODEX_SWITCH_COMMAND_ENABLED, true);
   });
 
   it('with the flag off the codex tick makes 0 POSTs, 0 auth.json writes and 0 DB writes', async () => {
@@ -235,25 +235,23 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       h.stageStart(1);
       const auth = readFileSync(h.authPath);
       const before = codexState(h.config.dbPath);
-      for (const flag of [undefined, false]) {
-        const events: string[] = [];
-        const lines: string[] = [];
-        const { binding, writes } = fakeLive(events);
-        let built = 0;
-        await whileCodexLocked(h, () => countingFetch(async (usage) => {
-          await runAuto({ once: true }, {
-            ...base(events, lines),
-            makeLiveBinding: () => binding,
-            ...(flag === undefined ? {} : { codexFlagEnabled: flag }),
-            makeCodexBinding: () => { built += 1; return harnessBinding(h); },
-          });
-          assert.deepEqual(usage, []);
-        }));
-        assert.equal(built, 0);
-        // Today's run, byte for byte: one Anthropic tick, one heartbeat, one log line.
-        assert.deepEqual(writes, [['auto.heartbeatAt', '100']]);
-        assert.deepEqual(lines, ['auto: stay(unknown)']);
-      }
+      const events: string[] = [];
+      const lines: string[] = [];
+      const { binding, writes } = fakeLive(events);
+      let built = 0;
+      await whileCodexLocked(h, () => countingFetch(async (usage) => {
+        await runAuto({ once: true }, {
+          ...base(events, lines),
+          makeLiveBinding: () => binding,
+          codexFlagEnabled: false,
+          makeCodexBinding: () => { built += 1; return harnessBinding(h); },
+        });
+        assert.deepEqual(usage, []);
+      }));
+      assert.equal(built, 0);
+      // A dark build's run, byte for byte: one Anthropic tick, one heartbeat, one log line.
+      assert.deepEqual(writes, [['auto.heartbeatAt', '100']]);
+      assert.deepEqual(lines, ['auto: stay(unknown)']);
       assert.deepEqual(h.posts, []);
       assert.deepEqual(readFileSync(h.authPath), auth);
       assert.equal(codexState(h.config.dbPath), before);
@@ -276,21 +274,18 @@ describe('the Codex tick in qlb auto (CX12)', () => {
     } finally { h.close(); }
   });
 
-  it('qlb auto --once with the shipped flag changes no Codex row or key and takes no Codex lock', async () => {
+  it('qlb auto --once with the shipped flag runs only the maintenance tick: it logs no-stage-start and changes no Codex row or key', async () => {
+    // A's access token is long expired by the real clock, so a full tick would refresh it.
     const h = codexHome({ activeExpiresAt: NOW + 60_000 });
     try {
-      h.stageStart(1);
-      h.store.setConfig('codex.l40Verified', '1');
       const auth = readFileSync(h.authPath);
       const before = codexState(h.config.dbPath);
-      const result = await whileCodexLocked(h, () => {
-        const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(__dirname, '..', 'src', 'cli.js'), 'auto', '--once', '--json'], {
-          env: { QLB_TEST_MODE: '1', QLB_HOME: h.root, HOME: h.root }, stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        return startCollecting(child).result();
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(__dirname, '..', 'src', 'cli.js'), 'auto', '--once', '--json'], {
+        env: { QLB_TEST_MODE: '1', QLB_HOME: h.root, HOME: h.root }, stdio: ['ignore', 'pipe', 'pipe'],
       });
+      const result = await startCollecting(child).result();
       assert.equal(result.code, 0, result.stderr);
-      assert.doesNotMatch(result.stderr, /codex/i);
+      assert.deepEqual(result.stderr.split('\n').filter((line) => /codex/i.test(line)), ['auto: codex(maintenance,no-stage-start)']);
       assert.deepEqual(readFileSync(h.authPath), auth);
       assert.equal(codexState(h.config.dbPath), before);
     } finally { h.close(); }

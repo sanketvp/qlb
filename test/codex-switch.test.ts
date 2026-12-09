@@ -5180,7 +5180,7 @@ describe('scenario 6 end to end and command contract — C6-26', () => {
     } finally { close(h); }
   });
 
-  it('registered command wiring refuses before store opening or dependency construction', async () => {
+  it('a dark build\'s registered command wiring refuses before store opening or dependency construction', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-c6-26-disabled-wiring-'));
     const home = join(root, 'home');
     const qlbHome = join(root, 'qlb');
@@ -5189,6 +5189,7 @@ describe('scenario 6 end to end and command contract — C6-26', () => {
     let built = 0;
     const command = discoverCommands(undefined, undefined, (id) => id.endsWith('switch-openai-codex.js')
       ? { default: createSwitchOpenAiCodexCommand({
+        enabled: false,
         openStore: () => { opened += 1; throw new Error('disabled command must not open a store'); },
         makeSwitchDeps: () => { built += 1; throw new Error('disabled command must not build dependencies'); },
       }) }
@@ -5213,7 +5214,7 @@ describe('scenario 6 end to end and command contract — C6-26', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('the registered production command default refuses with a byte-for-byte unchanged state', async () => {
+  it('the registered production command is on: before cutover it refuses phase-pre-cutover with a byte-for-byte unchanged state', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-c6-26-disabled-'));
     const home = join(root, 'home');
     const qlbHome = join(root, 'qlb');
@@ -5245,8 +5246,8 @@ describe('scenario 6 end to end and command contract — C6-26', () => {
       };
 
       assert.equal(await command.execute(['b:account'], context), 3);
-      assert.deepEqual(stdout, []);
-      assert.deepEqual(stderr, ['qlb switch openai-codex is not enabled yet: it turns on together with QLB\'s background checks (C8).']);
+      assert.deepEqual(stdout, ['Codex switch - → b:account: refused: phase-pre-cutover']);
+      assert.deepEqual(stderr, []);
       const after = {
         store: snapshotDatabase(db), config: db.prepare('SELECT key, value FROM config ORDER BY key').all(),
         journal: snapshotFiles(journalDir), watch: db.prepare('SELECT * FROM codex_watch ORDER BY switch_id').all(),

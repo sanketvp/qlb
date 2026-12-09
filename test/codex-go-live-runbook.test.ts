@@ -258,10 +258,11 @@ describe('Codex go-live runbook (U15)', () => {
       assert.equal(stageEvents(home, 'latch-clear'), 1);
       assert.equal(latchState(home), 'clear');
 
-      // A dark build cannot start a stage: the restart needs the flag flip merged again.
+      // The shipped flag-on build still cannot start a stage: no build writes the L13 receipt.
       const start = qlb(home, ['codex', 'stage', 'start', '--stage', '1']);
       assert.equal(start.status, 3);
-      assert.match(start.stderr + start.stdout, /flag-off/);
+      assert.match(start.stderr, /^codex stage start refused: precondition-failing: codex-first-switch-pass, l13-receipt$/m);
+      assert.equal(stageEvents(home, 'stage-start'), 1);
     } finally {
       rmSync(home.root, { recursive: true, force: true });
     }
@@ -302,7 +303,9 @@ describe('Codex go-live runbook (U15)', () => {
       assert.equal(latchState(home), 'clear');
 
       // The stages cannot restart in retired: the markers are admitted only in cutover.
-      // (A dark build's start stops at flag-off before its phase check, so close shows the refusal.)
+      const start = qlb(home, ['codex', 'stage', 'start', '--stage', '1']);
+      assert.equal(start.status, 3);
+      assert.match(start.stderr + start.stdout, /phase=retired/);
       const close = qlb(home, ['codex', 'stage', 'close']);
       assert.equal(close.status, 3);
       assert.match(close.stderr + close.stdout, /phase=retired/);
@@ -582,7 +585,23 @@ async function runLine(m: Manual, line: string, slot: string, relogin?: CodexAut
   }
 }
 
-/** Runs a documented `qlb` line with the shipped dark build, `node dist/cli.js`, against `h`. */
+/** Runs a documented `qlb` line in-process as a dark build (the flag reverted), with `<slot-id>` as `slot`. */
+async function runDark(m: Manual, line: string, slot: string): Promise<Answer> {
+  const argv = line.split(/\s+/).map((word) => (word === '<slot-id>' ? slot : word));
+  const lines: string[] = [];
+  const ctx = homeContext(m.h, lines);
+  const args = argv.slice(3);
+  switch (argv.slice(1, 3).join(' ')) {
+    case 'switch openai-codex':
+      return { lines, exit: await createSwitchOpenAiCodexCommand({ enabled: false }).execute!(args, ctx) };
+    case 'codex stage':
+      return { lines, exit: await createCodexStageCommand({ flagEnabled: false }).execute!(args, ctx) };
+    default:
+      return assert.fail(`no dark runner for ${line}`);
+  }
+}
+
+/** Runs a documented `qlb` line with the shipped build, `node dist/cli.js`, against `h`. */
 function shipped(h: CodexHome, line: string, slot: string): Answer {
   const args = line.split(/\s+/).slice(1).map((word) => (word === '<slot-id>' ? slot : word));
   const run = qlb({ env: cliEnv(h.root, h.config.dbPath, join(h.root, '.codex')) }, args);
@@ -655,7 +674,7 @@ const SCENARIOS: Record<string, (line: string) => Promise<Answer>> = {
     await holdA(m.h, false);
     return runLine(m, line, A);
   }),
-  'qlb switch openai-codex <slot-id> | A dark build is installed': (line) => shippedIn(line, B),
+  'qlb switch openai-codex <slot-id> | A dark build is installed': (line) => inManualHome((m) => runDark(m, line, B)),
   'qlb codex refresh <slot-id> --force | The slot is the live login': (line) => inManualHome((m) => runLine(m, line, A)),
   'qlb codex refresh <slot-id> --force | The stop latch is set and no successor is stashed': (line) => inManualHome((m) => {
     latch(m.h);
@@ -692,8 +711,8 @@ const SCENARIOS: Record<string, (line: string) => Promise<Answer>> = {
   }),
   'qlb codex verify-l13 --watch | Any build without D33 evidence': (line) => shippedIn(line, B),
   'qlb codex verify-l13 --complete | Any build without D33 evidence': (line) => shippedIn(line, B),
-  'qlb codex stage start --stage 1 | A flag-on build with no L13 receipt': (line) => inManualHome((m) => runLine(m, line, B)),
-  'qlb codex stage start --stage 1 | A dark build is installed': (line) => shippedIn(line, B),
+  'qlb codex stage start --stage 1 | A flag-on build with no L13 receipt': (line) => shippedIn(line, B),
+  'qlb codex stage start --stage 1 | A dark build is installed': (line) => inManualHome((m) => runDark(m, line, B)),
 };
 
 describe('Codex go-live runbook, manual switching only (CX18, D33 none)', () => {
