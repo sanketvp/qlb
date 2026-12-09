@@ -1,105 +1,76 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { describe, it, mock } from 'node:test';
+import { join, relative } from 'node:path';
+import { describe, it } from 'node:test';
 
-import { parseArgs, prepareCommandArgv, runExecutingCommand, runMigrate } from '../src/app';
-import { runAutoCommand, type AutoCommandDeps } from '../src/commands/auto';
-import { config, resolveConfig } from '../src/config';
-import { LINUX_PORT_STAGE, linuxPortRefusal, processLinuxPortSite, type LinuxPortSite, type LinuxPortStage } from '../src/linux-stage';
-import type { CommandContext } from '../src/registry';
+import { stripConfigArgs } from '../src/config';
+import { LINUX_PORT_STAGE, LINUX_PORT_TEST_STAGE, linuxPortGate, linuxPortRefusal, linuxPortSite, type LinuxPortStage } from '../src/linux-stage';
 
-mkdirSync(dirname(config.piAuthJsonPath), { recursive: true, mode: 0o700 });
+const REPO = join(__dirname, '..', '..');
+/** The release build and the test build of the CLI; neither loads the test runtime guard. */
+const CLIS = { dist: join(REPO, 'dist', 'cli.js'), test: join(__dirname, '..', 'src', 'cli.js') };
+const preload = (name: string): string => join(__dirname, '..', 'test-support', `${name}.js`);
 
-const LINUX_DARK: LinuxPortSite = { platform: 'linux', stage: 'dark' };
-const LINUX_M1: LinuxPortSite = { platform: 'linux', stage: 'm1' };
-const LINUX_M2: LinuxPortSite = { platform: 'linux', stage: 'm2' };
-const DARWIN_DARK: LinuxPortSite = { platform: 'darwin', stage: 'dark' };
+const PLUGIN = [
+  "require('node:fs').writeFileSync(require('node:path').join(__dirname, '..', 'plugin-ran'), 'ran');",
+  "module.exports = { id: 'marker', displayName: 'Marker', async fetchSnapshots() { return []; } };",
+].join('\n');
 
-/** Every `qlb auto` form, valid or not; the stage guard runs before any of them is parsed. */
-const AUTO_FORMS: string[][] = [
-  [], ['--once'], ['--dry-run'], ['--once', '--dry-run', '--json'],
-  ['--once', '--inject', 'usage-5xx', 'anthropic'], ['--once', '--inject', 'breaker-rows', 'anthropic'],
-  ['install-agent'], ['resume', 'anthropic', '--json'], ['scope', 'anthropic', '--json'], ['scope', 'anthropic', 'all'],
-  ['drill-begin'], ['drill-begin', '--check', '--json'], ['drill-abort', '--note', 'why'], ['ready', '--json'], ['bogus'],
+/** Every gated command form, valid or not; on a dark Linux build none of them may load QLB. */
+const DARK_FORMS: string[][] = [
+  ['auto'], ['auto', '--once'], ['auto', '--dry-run'], ['auto', '--once', '--inject', 'usage-5xx', 'anthropic'],
+  ['auto', 'install-agent'], ['auto', 'ready', '--json'], ['auto', 'scope', 'anthropic', '--json'],
+  ['auto', 'resume', 'anthropic', '--json'], ['auto', 'drill-begin'], ['auto', 'drill-begin', '--check', '--json'],
+  ['auto', 'drill-abort', '--note', 'why'], ['--plugins-dir', 'ignored', 'auto', '--once'],
+  ...['anthropic', 'xai', 'kimi-coding', 'openai-codex', 'openrouter'].map((provider) => ['migrate', 'status', '--provider', provider]),
+  ['migrate', 'stage', '--provider', 'xai'], ['migrate', 'receipt', '--provider', 'anthropic', '--phase', 'stage'],
+  ['pi', 'migrate', 'xai'], ['pi', 'rollback', 'xai'], ['pi', 'repair', 'xai'], ['lifecycle', 'init-greenfield'],
 ];
 
-const RECEIPT = '{"ticks":1,"decisions":[],"executed":[]}';
-const MIGRATE_PROVIDERS = ['anthropic', 'xai', 'kimi-coding', 'openai-codex', 'openrouter'];
-const MIGRATE_SUBS = ['stage', 'rehearse', 'commit', 'rollback', 'resume', 'status'];
+interface Run { code: number | null; stdout: string; stderr: string; tree: string[] }
 
-/** Every path under `root`, with backup timestamps masked so two runs compare equal. */
-function tree(root: string): string[] {
-  return readdirSync(root, { recursive: true, withFileTypes: true })
-    .map((entry) => join(entry.parentPath, entry.name).slice(root.length).replace(/db-\d+-\d+/, 'db-<t>'))
+function scratch(): string {
+  const home = mkdtempSync(join(tmpdir(), 'qlb-linux-stage-'));
+  mkdirSync(join(home, 'plugins'));
+  writeFileSync(join(home, 'plugins', 'marker.js'), PLUGIN);
+  return home;
+}
+
+/** Every path under `home`, with backup timestamps masked so two runs compare equal. */
+function tree(home: string): string[] {
+  return readdirSync(home, { recursive: true, withFileTypes: true })
+    .map((entry) => relative(home, join(entry.parentPath, entry.name)).replace(/db-\d+-\d+/, 'db-<t>'))
     .sort();
 }
 
-function scratch(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
-
-function forbidden(what: string): () => never {
-  return () => { throw new Error(`${what} ran before the stage guard`); };
-}
-
-/** Deps that fail any `auto` path the guard should have stopped first. */
-const UNREACHABLE: AutoCommandDeps = {
-  runAuto: forbidden('runAuto'), acquireFlock: forbidden('acquireFlock'), openStore: forbidden('openStore'),
-  withSwitchLock: forbidden('withSwitchLock'), exec: forbidden('launchctl'), sleep: forbidden('sleep'),
-};
-
-/** Deps for a run the guard admits: a fake tick, a free lock, no launchctl, and a clock that sleeping advances. */
-function admitted(): AutoCommandDeps {
-  let clock = 1_000_000;
-  return {
-    runAuto: async () => ({ ticks: 1, decisions: [], executed: [] }),
-    acquireFlock: async () => () => {},
-    exec: () => { throw Object.assign(new Error('launchctl unavailable in tests'), { status: 1 }); },
-    now: () => clock, monotonicNow: () => clock, sleep: async (ms) => { clock += ms; },
+/** Runs the built CLI with test mode and a temporary home in its environment, and only the named preloads. */
+function cli(home: string, args: string[], preloads: string[], cliPath = CLIS.dist): Run {
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home,
+    QLB_PLUGINS_DIR: join(home, 'plugins'), QLB_FAULT_INJECTION: '1',
   };
+  const argv = ['--disable-warning=ExperimentalWarning', ...preloads.flatMap((name) => ['--require', preload(name)]), cliPath, ...args];
+  const result = spawnSync(process.execPath, argv, { encoding: 'utf8', env, cwd: home, timeout: 60_000 });
+  const scrub = (text: string): string => text.replaceAll(home, '<home>');
+  return { code: result.status, stdout: scrub(result.stdout), stderr: scrub(result.stderr), tree: tree(home) };
 }
 
-interface Outcome { code: number; stdout: string[]; stderr: string[]; tree: string[] }
-
-async function runAuto(home: string, args: string[], site: LinuxPortSite, deps: AutoCommandDeps): Promise<Outcome> {
-  const env: NodeJS.ProcessEnv = { ...process.env, QLB_TEST_MODE: '1', QLB_HOME: home, HOME: home, QLB_FAULT_INJECTION: '1' };
-  const stdout: string[] = [];
-  const stderr: string[] = [];
-  const ctx: CommandContext = {
-    stdout: (line) => stdout.push(line.replaceAll(home, '<home>')), stderr: (line) => stderr.push(line.replaceAll(home, '<home>')), env,
-    config: resolveConfig({ env, home, argv: [], warn: () => {} }), loadConfig: () => { throw new Error('not used'); }, home,
-    registerSecret: () => undefined, deliverSecret: () => undefined, knownSecrets: () => [],
-    linuxPortSite: site,
-  };
-  const code = await runExecutingCommand({ command: { name: 'auto', execute: (a, c) => runAutoCommand(a, c, deps) }, args }, ctx);
-  return { code, stdout, stderr, tree: tree(home) };
-}
-
-function migrateArgv(dir: string, sub: string, provider: string): string[] {
-  return ['migrate', sub, '--provider', provider, '--json', '--db', join(dir, 'qlb.db'),
-    '--pool-file', join(dir, 'pool.json'), '--owner-file', join(dir, 'owner.json'), '--auth-json', join(dir, 'auth.json')];
-}
-
-async function runMigrateCli(argv: string[], site: LinuxPortSite): Promise<{ code: number | string; out: string[]; err: string[] }> {
-  const out: string[] = [];
-  const err: string[] = [];
-  const log = mock.method(console, 'log', (...parts: unknown[]) => { out.push(parts.join(' ')); });
-  const error = mock.method(console, 'error', (...parts: unknown[]) => { err.push(parts.join(' ')); });
-  const saved = process.argv;
-  process.argv = ['node', 'qlb', ...argv];
+function inHome<T>(run: (home: string) => T): T {
+  const home = scratch();
   try {
-    const opts = parseArgs(prepareCommandArgv(['node', 'qlb', ...argv])) as Parameters<typeof runMigrate>[0];
-    const code = await runMigrate(opts, site).catch((thrown: unknown) => `threw ${(thrown as Error).message}`);
-    return { code, out, err };
+    return run(home);
   } finally {
-    process.argv = saved;
-    log.mock.restore();
-    error.mock.restore();
+    rmSync(home, { recursive: true, force: true });
   }
 }
+
+const command = (args: string[]): string => {
+  const words = stripConfigArgs(['node', 'qlb', ...args]).slice(2);
+  return words[0] === 'auto' || words[0] === 'migrate' ? words[0] : words.slice(0, 2).join(' ');
+};
 
 describe('LINUX_PORT_STAGE', () => {
   it('ships dark', () => {
@@ -122,128 +93,85 @@ describe('LINUX_PORT_STAGE', () => {
     }
   });
 
-  it('production reads only the constant; a test process with its own home runs at the last stage', () => {
-    const home = scratch('qlb-linux-site-');
+  it('gates auto and lifecycle init-greenfield at m1, migrate and pi migrate|rollback|repair at m2, and nothing else', () => {
+    const gate = (words: string[], stage: LinuxPortStage) => linuxPortGate(words, { platform: 'linux', stage });
+    for (const [words, name, opensAt] of [
+      [['auto', '--once'], 'auto', 'm1'], [['auto', 'install-agent'], 'auto', 'm1'], [['lifecycle', 'init-greenfield'], 'lifecycle init-greenfield', 'm1'],
+      [['migrate', 'receipt'], 'migrate', 'm2'], [['pi', 'migrate', 'xai'], 'pi migrate', 'm2'],
+      [['pi', 'rollback', 'xai'], 'pi rollback', 'm2'], [['pi', 'repair', 'xai'], 'pi repair', 'm2'],
+    ] as const) {
+      assert.deepEqual(gate([...words], 'dark'), { command: name, refusal: 'linux-port-dark' }, words.join(' '));
+      assert.deepEqual(gate([...words], 'm1'), opensAt === 'm1' ? null : { command: name, refusal: 'linux-m2-pending' }, words.join(' '));
+      assert.equal(gate([...words], 'm2'), null, words.join(' '));
+      assert.equal(linuxPortGate([...words], { platform: 'darwin', stage: 'dark' }), null, words.join(' '));
+    }
+    for (const words of [[], ['export', '--cache-only', '--json'], ['why'], ['doctor'], ['status', '--switches'], ['pi', 'deploy'],
+      ['pi', 'pool-inventory', '--record'], ['lifecycle', 'status'], ['autox'], ['--once', 'auto'], ['switch', 'anthropic']]) {
+      assert.equal(gate(words, 'dark'), null, words.join(' '));
+    }
+  });
+
+  it('reads the shipped stage whatever the environment; only a test preload in the process opens it', () => {
+    assert.equal(process.env.QLB_TEST_MODE, '1');
+    assert.ok(process.env.QLB_HOME);
+    assert.deepEqual(linuxPortSite(), { platform: process.platform, stage: LINUX_PORT_STAGE });
+    const global = globalThis as Record<symbol, unknown>;
     try {
-      for (const env of [{}, { QLB_HOME: home }, { QLB_TEST_MODE: '1' }, { QLB_TEST_MODE: '1', QLB_HOME: '' }, { QLB_TEST_MODE: 'true', QLB_HOME: home }]) {
-        assert.deepEqual(processLinuxPortSite(env), { platform: process.platform, stage: LINUX_PORT_STAGE }, JSON.stringify(env));
-      }
-      assert.deepEqual(processLinuxPortSite({ QLB_TEST_MODE: '1', QLB_HOME: home }), { platform: process.platform, stage: 'm2' });
+      global[LINUX_PORT_TEST_STAGE] = 'm1';
+      assert.deepEqual(linuxPortSite(), { platform: process.platform, stage: 'm1' });
+      global[LINUX_PORT_TEST_STAGE] = 'open';
+      assert.deepEqual(linuxPortSite(), { platform: process.platform, stage: LINUX_PORT_STAGE });
     } finally {
-      rmSync(home, { recursive: true, force: true });
+      delete global[LINUX_PORT_TEST_STAGE];
     }
+  });
+
+  it('nothing in src/ but the stage module names the test stage', () => {
+    const src = join(REPO, 'src');
+    const named = readdirSync(src, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+      .map((entry) => join(entry.parentPath, entry.name))
+      .filter((path) => /LINUX_PORT_TEST_STAGE|qlb\.linuxPortStage\.test/.test(readFileSync(path, 'utf8')))
+      .map((path) => relative(REPO, path));
+    assert.deepEqual(named, [join('src', 'linux-stage.ts')]);
   });
 });
 
-describe('qlb auto on a dark Linux build', () => {
-  it('refuses every form with linux-port-dark, exit 3, before any store, lock or launchctl', async () => {
-    for (const args of AUTO_FORMS) {
-      const home = scratch('qlb-linux-dark-auto-');
-      try {
-        const result = await runAuto(home, args, LINUX_DARK, UNREACHABLE);
-        assert.deepEqual(result, { code: 3, stdout: [], stderr: ['qlb auto: refused: linux-port-dark'], tree: [] }, args.join(' '));
-        assert.equal(existsSync(join(home, '.qlb', 'qlb.db')), false);
-        assert.equal(existsSync(join(home, '.qlb', 'backups')), false);
-      } finally {
-        rmSync(home, { recursive: true, force: true });
+describe('the built CLI on a dark Linux build', () => {
+  it('refuses every gated form before it loads a plugin, opens a store or writes a file, with test mode and a temporary home set', () => {
+    for (const [build, cliPath] of Object.entries(CLIS)) {
+      for (const args of DARK_FORMS) {
+        inHome((home) => {
+          assert.deepEqual(cli(home, args, ['linux-platform'], cliPath), {
+            code: 3, stdout: '', stderr: `qlb ${command(args)}: refused: linux-port-dark\n`, tree: ['plugins', join('plugins', 'marker.js')],
+          }, `${build}: ${args.join(' ')}`);
+        });
       }
     }
   });
 
-  it('is admitted from m1 on', async () => {
-    for (const site of [LINUX_M1, LINUX_M2]) {
-      const home = scratch('qlb-linux-open-auto-');
-      try {
-        assert.deepEqual(await runAuto(home, ['--dry-run', '--json'], site, admitted()),
-          { code: 0, stdout: [RECEIPT], stderr: [], tree: [] }, site.stage);
-      } finally {
-        rmSync(home, { recursive: true, force: true });
+  it('m1 admits auto and refuses migrate and pi migrate with linux-m2-pending', () => {
+    inHome((home) => {
+      const auto = cli(home, ['auto', '--dry-run'], ['linux-platform', 'linux-port-m1']);
+      assert.deepEqual([auto.code, auto.stderr], [3, 'qlb auto: refused: no-store\n']);
+      for (const args of [['migrate', 'status', '--provider', 'xai'], ['pi', 'migrate', 'xai']]) {
+        assert.deepEqual(cli(home, args, ['linux-platform', 'linux-port-m1']), {
+          code: 3, stdout: '', stderr: `qlb ${command(args)}: refused: linux-m2-pending\n`, tree: auto.tree,
+        }, args.join(' '));
       }
-    }
+    });
   });
 });
 
-describe('qlb auto on macOS', () => {
-  it('every form behaves as it does with the guard open, whatever the stage', async () => {
-    for (const args of AUTO_FORMS.filter((form) => form[0] !== 'drill-begin' || form.includes('--check'))) {
-      const darwinHome = scratch('qlb-darwin-auto-');
-      const openHome = scratch('qlb-darwin-auto-');
-      try {
-        const darwin = await runAuto(darwinHome, args, DARWIN_DARK, admitted());
-        const open = await runAuto(openHome, args, LINUX_M2, admitted());
-        assert.deepEqual(darwin, open, args.join(' '));
-        assert.doesNotMatch(darwin.stderr.join('\n'), /linux-/, args.join(' '));
-      } finally {
-        rmSync(darwinHome, { recursive: true, force: true });
-        rmSync(openHome, { recursive: true, force: true });
-      }
-    }
-  });
-
-  it('the guard opens no store: a dry run reaches its tick and creates nothing', async () => {
-    const home = scratch('qlb-darwin-auto-');
-    try {
-      assert.deepEqual(await runAuto(home, ['--dry-run', '--json'], DARWIN_DARK, admitted()),
-        { code: 0, stdout: [RECEIPT], stderr: [], tree: [] });
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('qlb migrate on Linux', () => {
-  it('refuses every provider and subcommand with linux-port-dark while dark, before path admission or a store', async () => {
-    for (const provider of MIGRATE_PROVIDERS) {
-      for (const sub of MIGRATE_SUBS) {
-        const dir = scratch('qlb-linux-dark-migrate-');
-        const home = process.env.QLB_HOME!;
-        const before = tree(home);
-        try {
-          const result = await runMigrateCli(migrateArgv(dir, sub, provider), LINUX_DARK);
-          assert.deepEqual(result, { code: 3, out: [], err: [`qlb migrate ${sub}: refused: linux-port-dark`] }, `${sub} ${provider}`);
-          assert.deepEqual(tree(dir), []);
-          assert.deepEqual(tree(home), before);
-          assert.equal(existsSync(config.dbPath), false);
-        } finally {
-          rmSync(dir, { recursive: true, force: true });
-        }
-      }
-    }
-  });
-
-  it('refuses linux-m2-pending at m1', async () => {
-    for (const provider of MIGRATE_PROVIDERS) {
-      const dir = scratch('qlb-linux-m1-migrate-');
-      try {
-        const result = await runMigrateCli(migrateArgv(dir, 'stage', provider), LINUX_M1);
-        assert.deepEqual(result, { code: 3, out: [], err: ['qlb migrate stage: refused: linux-m2-pending'] }, provider);
-        assert.deepEqual(tree(dir), []);
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    }
-  });
-});
-
-describe('qlb migrate on macOS', () => {
-  it('every provider behaves as it does with the guard open, whatever the stage', async () => {
-    for (const provider of MIGRATE_PROVIDERS) {
-      const darwinDir = scratch('qlb-darwin-migrate-');
-      const openDir = scratch('qlb-darwin-migrate-');
-      try {
-        const darwin = await runMigrateCli(migrateArgv(darwinDir, 'status', provider), DARWIN_DARK);
-        const open = await runMigrateCli(migrateArgv(openDir, 'status', provider), LINUX_M2);
-        const scrub = (lines: string[], dir: string) => lines.map((line) => line.replaceAll(dir, '<dir>'));
-        assert.deepEqual(
-          { code: darwin.code, out: scrub(darwin.out, darwinDir), err: scrub(darwin.err, darwinDir), tree: tree(darwinDir) },
-          { code: open.code, out: scrub(open.out, openDir), err: scrub(open.err, openDir), tree: tree(openDir) },
-          provider,
-        );
-        assert.doesNotMatch(darwin.err.join('\n'), /linux-/, provider);
-      } finally {
-        rmSync(darwinDir, { recursive: true, force: true });
-        rmSync(openDir, { recursive: true, force: true });
-      }
+describe('the built CLI on macOS', () => {
+  it('a gated form behaves as it does with the stage open, plugins included', () => {
+    for (const args of [['auto', '--dry-run'], ['auto', 'drill-begin'], ['auto', 'drill-begin', '--check', '--json'],
+      ['migrate', 'receipt', '--provider', 'anthropic', '--phase', 'stage'], ['migrate', 'status', '--provider', 'xai'], ['pi', 'rollback', 'xai']]) {
+      const shipped = inHome((home) => cli(home, args, ['darwin-platform']));
+      const open = inHome((home) => cli(home, args, ['darwin-platform', 'linux-port-open']));
+      assert.deepEqual(shipped, open, args.join(' '));
+      assert.doesNotMatch(shipped.stderr, /linux-/, args.join(' '));
+      assert.ok(shipped.tree.includes('plugin-ran'), `${args.join(' ')} loads plugins as before`);
     }
   });
 });
