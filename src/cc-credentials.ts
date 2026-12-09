@@ -8,6 +8,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  assertA1Held,
   assertClaudeConfigLockHeld,
   assertClaudeCredentialLocksHeld,
   type HeldClaudeConfigLock,
@@ -201,6 +202,7 @@ export async function writeLiveClaudeCredentials(
   const paths = resolvedPaths(options);
   assertClaudeCredentialLocksHeld(heldLocks, { configDir: paths.configHome, env: {} });
   await options.backend.set(paths.keychainService, resolvedAccount(options), credentials);
+  assertA1Held(heldLocks);
   try {
     return {
       credentialsFileRefreshed: rewriteCredentialsFileIfPresent(paths.credentialsPath, credentials, options),
