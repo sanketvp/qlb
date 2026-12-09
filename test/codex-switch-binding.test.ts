@@ -6,7 +6,7 @@ import { join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { sendCodexRefresh } from '../src/codex-consume';
-import { list as listCodexSessions, provenLiveness, startTime } from '../src/codex-sessions';
+import { list as listCodexSessions, provenLiveness } from '../src/codex-sessions';
 import { readBuildStamp } from '../src/codex-stop';
 import { CODEX_SWITCH_COMMAND_ENABLED, type CodexSwitchDeps, type CodexSwitchResult } from '../src/codex-switch';
 import { codexSwitchBinding, producedByCodexSwitchBinding } from '../src/codex-switch-binding';
@@ -44,9 +44,9 @@ describe('the production Codex switch binding (CX4)', () => {
     await withStore(async (t, store) => {
       const deps = await codexSwitchBinding(t.ctx).switchDeps(store);
       assert.equal(deps.journalOwner, undefined);
-      // The real `ps` start time of this process, in the form the journal's same-process check compares.
+      // This process's real start identity, in the form the journal's same-process check compares.
       const lstart = await deps.ownStartTime?.() ?? '';
-      assert.notEqual(startTime(lstart), null, lstart);
+      assert.equal(await provenLiveness({ pid: process.pid, lstart }), 'alive', lstart);
     });
   });
 
@@ -139,7 +139,7 @@ describe('the production Codex switch binding (CX4)', () => {
         assert.equal(producedByCodexSwitchBinding(deps), true);
         assert.equal(deps.flagEnabled, true);
         assert.equal(deps.journalOwner, undefined);
-        assert.notEqual(startTime(await deps.ownStartTime?.() ?? ''), null);
+        assert.equal(await provenLiveness({ pid: process.pid, lstart: await deps.ownStartTime?.() ?? '' }), 'alive');
       }
       assert.notEqual(seen[0]!.attempt, seen[1]!.attempt);
     });

@@ -550,17 +550,17 @@ describe('Codex session process list and holder eras', () => {
     const later = 'Sat Oct 25 12:00:30 2025';
     const prints = (answer: string) => async () => answer;
     const exits = (code: number | string) => async () => { throw Object.assign(new Error('ps failed'), { code }); };
-    const held = (runPs: () => Promise<string>, lstart = started) => provenLiveness({ pid: process.pid, lstart }, { runPs });
+    const held = (runPs: () => Promise<string>, lstart = started) => provenLiveness({ pid: process.pid, lstart }, { source: 'ps', runPs });
 
     it('is alive when the pid is held by a process with the same start time', async () => {
       assert.equal(await held(prints(`${started}    \n`)), 'alive');
       assert.equal(await held(prints('Sun Nov  2 08:00:00 2025\n'), 'Sun Nov 02 08:00:00 2025'), 'alive');
-      assert.equal(await provenLiveness({ pid: 1, lstart: started }, { runPs: prints(started) }), 'alive');
+      assert.equal(await provenLiveness({ pid: 1, lstart: started }, { source: 'ps', runPs: prints(started) }), 'alive');
     });
 
     it('is dead when no process holds the pid, or when its holder started later', async () => {
       const gone = spawnSync(process.execPath, ['--version']);
-      assert.equal(await provenLiveness({ pid: gone.pid, lstart: started }, { runPs: exits(2) }), 'dead');
+      assert.equal(await provenLiveness({ pid: gone.pid, lstart: started }, { source: 'ps', runPs: exits(2) }), 'dead');
       assert.equal(await held(prints(later)), 'dead');
     });
 
@@ -595,7 +595,7 @@ describe('Codex session process list and holder eras', () => {
     }
 
     it('is unknown when the pid cannot be signalled for another reason than its absence', async () => {
-      assert.equal(await provenLiveness({ pid: 2 ** 31, lstart: started }, { runPs: prints(later) }), 'unknown');
+      assert.equal(await provenLiveness({ pid: 2 ** 31, lstart: started }, { source: 'ps', runPs: prints(later) }), 'unknown');
     });
   });
 
@@ -1104,36 +1104,36 @@ describe('sightProcess', () => {
 
   it('reads the state and start time of one pid in one ps call', async () => {
     const calls: string[][] = [];
-    assert.deepEqual(await sightProcess(4242, { runPs: fakePs('Ss   Wed Mar  5 11:50:00 2031    \n', calls) }), { state: 'running', lstart: 'Wed Mar 5 11:50:00 2031' });
+    assert.deepEqual(await sightProcess(4242, { source: 'ps', runPs: fakePs('Ss   Wed Mar  5 11:50:00 2031    \n', calls) }), { state: 'running', lstart: 'Wed Mar 5 11:50:00 2031' });
     assert.deepEqual(calls, [['ps', '-p', '4242', '-o', 'stat=,lstart=']]);
     for (const stat of ['R', 'S+', 'I', 'T', 'U', 'D', 'Ss<']) {
-      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'running', lstart: 'Wed Mar 5 11:50:00 2031' }, stat);
+      assert.deepEqual(await sightProcess(4242, { source: 'ps', runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'running', lstart: 'Wed Mar 5 11:50:00 2031' }, stat);
     }
   });
 
   it('reads a zombie, which ps still shows with its start time, as exited', async () => {
     for (const stat of ['Z', 'Z+', 'Zs']) {
-      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'exited' }, stat);
+      assert.deepEqual(await sightProcess(4242, { source: 'ps', runPs: fakePs(`${stat}    Wed Mar  5 11:50:00 2031\n`) }), { state: 'exited' }, stat);
     }
   });
 
   it('reads ps exiting 1 as exited only when signal 0 finds no such pid: ps also exits 1 when it is refused (Kimi P1 on #616)', async () => {
     const refused = Object.assign(new Error('ps: permission denied'), { code: 1 });
     const gone = spawnSync(process.execPath, ['--version']).pid;
-    assert.deepEqual(await sightProcess(gone, { runPs: fakePs(refused) }), { state: 'exited' }, 'a reaped child');
-    assert.deepEqual(await sightProcess(process.pid, { runPs: fakePs(refused) }), { state: 'unknown' }, 'this running process');
-    assert.deepEqual(await sightProcess(2 ** 31, { runPs: fakePs(refused) }), { state: 'unknown' }, 'a pid signal 0 cannot check');
+    assert.deepEqual(await sightProcess(gone, { source: 'ps', runPs: fakePs(refused) }), { state: 'exited' }, 'a reaped child');
+    assert.deepEqual(await sightProcess(process.pid, { source: 'ps', runPs: fakePs(refused) }), { state: 'unknown' }, 'this running process');
+    assert.deepEqual(await sightProcess(2 ** 31, { source: 'ps', runPs: fakePs(refused) }), { state: 'unknown' }, 'a pid signal 0 cannot check');
   });
 
   it('reads a failed lookup or output it cannot parse as unknown', async () => {
     for (const error of [failed('EAGAIN'), failed(2), failed(undefined)]) {
-      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(error) }), { state: 'unknown' }, String((error as { code?: unknown }).code));
+      assert.deepEqual(await sightProcess(4242, { source: 'ps', runPs: fakePs(error) }), { state: 'unknown' }, String((error as { code?: unknown }).code));
     }
     for (const output of ['', '\n', 'Ss\n', 'Wed Mar  5 11:50:00 2031\n', 'Q    Wed Mar  5 11:50:00 2031\n', '?    Wed Mar  5 11:50:00 2031\n',
       // macOS shows a process that is still exiting, not yet a zombie, as `?E`.
       '?E   Wed Mar  5 11:50:00 2031\n',
       'Ss   tomorrow\n', 'Ss   Wed Mar  5 11:50:00 2031\nSs   Wed Mar  5 11:50:00 2031\n', 'Ss   Thu Feb 30 11:50:00 2031\n']) {
-      assert.deepEqual(await sightProcess(4242, { runPs: fakePs(output) }), { state: 'unknown' }, JSON.stringify(output));
+      assert.deepEqual(await sightProcess(4242, { source: 'ps', runPs: fakePs(output) }), { state: 'unknown' }, JSON.stringify(output));
     }
   });
 

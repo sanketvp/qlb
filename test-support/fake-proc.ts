@@ -56,3 +56,10 @@ export function provenReader(processes: Record<number, FakeProcess | string> = {
 export function procIdentity(ticks: bigint, scope: { bootId?: string; pidNs?: string; timeNs?: string } = {}): string {
   return `proc:${scope.bootId ?? BOOT}:${scope.pidNs ?? PID_NS}:${scope.timeNs ?? TIME_NS}:${ticks}`;
 }
+
+/** `own`, a `proc:` identity, as a process that held the same pid one tick earlier would have recorded it. */
+export function procStartedBefore(own: string): string {
+  const [prefix, ticks] = [own.slice(0, own.lastIndexOf(':') + 1), own.slice(own.lastIndexOf(':') + 1)];
+  if (!own.startsWith('proc:') || !/^\d+$/.test(ticks) || BigInt(ticks) === 0n) throw new Error(`not a proc identity: ${own}`);
+  return `${prefix}${BigInt(ticks) - 1n}`;
+}

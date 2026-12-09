@@ -275,7 +275,7 @@ test('reads a FIFO nobody writes', () => { execFileSync('mkfifo', [FIFO]); readF
     const sibling = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     try {
       const pid = sibling.pid!;
-      const seen = await sightProcess(pid);
+      const seen = await sightProcess(pid, { source: 'ps' });
       assert.equal(seen.state, 'running');
       const { lstart } = seen as { lstart: string };
       const listedAsChild = (start: string): Sighted[] => descendantsIn(parsePs(`${pid} ${process.pid} ${start}\n`), process.pid);

@@ -100,7 +100,7 @@ export async function strays(pid: number, runPs = runPsDefault): Promise<Sighted
 }
 
 /** The targets `ps` still shows with their recorded start time, so a pid reused since the table is never signalled. */
-export async function stillRunning(targets: Sighted[], sight = sightProcess): Promise<Sighted[]> {
+export async function stillRunning(targets: Sighted[], sight = (pid: number) => sightProcess(pid, { source: 'ps' })): Promise<Sighted[]> {
   const running: Sighted[] = [];
   for (const target of targets) {
     const now = await sight(target.pid);

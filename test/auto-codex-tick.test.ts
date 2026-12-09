@@ -669,7 +669,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       await assert.rejects(runPsDefault(ps, [], { env: { LC_ALL: 'C', TZ: 'UTC' } }, 200));
       assert.ok(Date.now() - started < 3_000, `took ${Date.now() - started} ms`);
       const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 200);
-      assert.deepEqual(await sightProcess(process.pid, { runPs: hung }), { state: 'unknown' });
+      assert.deepEqual(await sightProcess(process.pid, { source: 'ps', runPs: hung }), { state: 'unknown' });
       await assert.rejects(listCodexSessions({ runPs: hung }));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
