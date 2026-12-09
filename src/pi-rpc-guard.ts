@@ -18,6 +18,7 @@ import { execFileSync } from 'node:child_process';
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 
+import { linuxPortSite, type LinuxPortSite } from './linux-stage';
 import { locatePi } from './pi-integration';
 
 const PI_PACKAGE_NAME = '@earendil-works/pi-coding-agent';
@@ -315,8 +316,12 @@ function readTextExecutable(pid: number, timeoutMs: number): string | null | und
   }
 }
 
+export function readProcParent(_procDir: string, _timeoutMs = EXEC_TIMEOUT_MS): PiRpcParent | null {
+  return null;
+}
+
 /** The parent as `ps` and `lsof` show it, or null when any lookup fails or runs past `timeoutMs`. */
-export function readPiRpcParent(pid: number, timeoutMs = EXEC_TIMEOUT_MS): PiRpcParent | null {
+export function readPiRpcParent(pid: number, timeoutMs = EXEC_TIMEOUT_MS, _site: LinuxPortSite = linuxPortSite()): PiRpcParent | null {
   if (!Number.isInteger(pid) || pid <= 1) return null;
   const comm = psField(pid, 'comm=', timeoutMs);
   const ucomm = psField(pid, 'ucomm=', timeoutMs);
