@@ -31,6 +31,7 @@ import { bindDetectAndResync } from '../src/native-resync';
 import type { Grant } from '../src/types';
 import { sharedSingleGrantCoords } from '../src/single-grant-ownership';
 import { refreshLeaseName, Store } from '../src/store';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 
 const NOW = 1_730_000_000_000;
 
@@ -55,9 +56,10 @@ const NO_JOURNAL: SingleConsumeStore = {
 };
 
 describe('single-account consume gate', () => {
-  it('serializes two concurrent refreshes into one POST and returns the persisted winner', async () => {
+  it('serializes two concurrent refreshes into one POST and returns the persisted winner', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
-    const keychain = new MockKeychain();
+    const flow = flowBackend();
+    const keychain = flow.backend;
     const service = qlbKeychainService('kimi-coding', 'default');
     keychain.setSync(service, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('access-before', 'refresh-before')));
     const lock = createInMemorySingleConsumeLock();
@@ -78,6 +80,9 @@ describe('single-account consume gate', () => {
       assert.equal(posts, 1);
       assert.equal(first.credential.access, 'access-after');
       assert.equal(second.credential.access, 'access-after');
+      const persisted = keychain.getSync(service, QLB_KEYCHAIN_ACCOUNT);
+      assert.match(persisted, /refresh-after/);
+      assertReopened(t, 'single-consume-refresh', flow, [{ service, account: QLB_KEYCHAIN_ACCOUNT, value: persisted }], ['access-after', 'refresh-after']);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
@@ -945,10 +950,11 @@ describe('single-account consume gate', () => {
     }
   });
 
-  it('passes the consumed lineage to a callback after adopting a stashed successor', async () => {
+  it('passes the consumed lineage to a callback after adopting a stashed successor', async (t) => {
     const home = await mkdtemp(join(tmpdir(), 'qlb-single-consume-'));
     const primary = qlbKeychainService('xai', 'default');
-    const keychain = new MockKeychain();
+    const flow = flowBackend();
+    const keychain = flow.backend;
     keychain.setSync(primary, QLB_KEYCHAIN_ACCOUNT, JSON.stringify(oauthCredential('before', 'refresh-before')));
     let failPrimary = true;
     const originalSet = keychain.setSync.bind(keychain);
@@ -970,6 +976,9 @@ describe('single-account consume gate', () => {
       });
       assert.equal(adopted.credential.access, 'issued');
       assert.deepEqual(edges, [{ fromFp: lineageFp('refresh-before'), toFp: lineageFp('refresh-issued') }]);
+      const persisted = keychain.getSync(primary, QLB_KEYCHAIN_ACCOUNT);
+      assert.match(persisted, /refresh-issued/);
+      assertReopened(t, 'single-consume-stash-adopt', flow, [{ service: primary, account: QLB_KEYCHAIN_ACCOUNT, value: persisted }], ['refresh-before', 'refresh-issued']);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

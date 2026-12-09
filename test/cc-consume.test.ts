@@ -14,9 +14,10 @@ import { ClaudeSlots, InMemoryClaudeSlotRepository, SqliteClaudeSlotRepository, 
 import { claudeRefreshHoldCheck } from '../src/checks/claude-refresh-hold';
 import { beginCutover } from '../src/lifecycle';
 import { openStore, openStoreConnection } from '../src/store';
-import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
+import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService, type KeychainBackend } from '../src/keychain';
 import { recordStash } from '../src/unclaimed-index';
 import { scratchCredentialLocks } from '../test-support/claude-code-takeover';
+import { assertReopened, flowBackend } from '../test-support/flow-backend';
 import { credential as buildCredential } from '../test-support/claude-fixtures';
 import { redirectingTokenServer } from '../test-support/redirecting-token-server';
 
@@ -24,8 +25,7 @@ const NOW = 1_000_000;
 
 const credential = (tag: string, expiresAt = NOW - 1): string => buildCredential(tag, { expiresAt });
 
-function fixture(): { slots: ClaudeSlots; backend: MockKeychain; deps: ConsumeGateDeps; posts: () => number } {
-  const backend = new MockKeychain();
+function fixture(backend: KeychainBackend = new MockKeychain()): { slots: ClaudeSlots; backend: KeychainBackend; deps: ConsumeGateDeps; posts: () => number } {
   const slots = new ClaudeSlots({
     backend,
     repository: new InMemoryClaudeSlotRepository(),
@@ -69,14 +69,20 @@ describe('Claude consume gate (K3 / AC6)', () => {
     assert.equal(posts(), 1);
   });
 
-  it('N8 POSTs an unchanged access-token 401 retry', async () => {
-    const { slots, deps, posts } = fixture();
+  it('N8 POSTs an unchanged access-token 401 retry', async (t) => {
+    const flow = flowBackend();
+    const { slots, deps, posts } = fixture(flow.backend);
     await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
     const snapshot = (await slots.readSlot('account-a')).credential;
 
     const result = await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot });
     assert.equal(result.kind, 'refreshed');
     assert.equal(posts(), 1);
+    const refreshed = (await slots.readSlot('account-a', { fresh: true })).credential;
+    assert.match(refreshed, /refresh-issued-1/);
+    assertReopened(t, 'claude-consume-refresh', flow, [
+      { service: qlbKeychainService('anthropic', 'account-a'), account: QLB_KEYCHAIN_ACCOUNT, value: refreshed },
+    ], ['access-issued-1', 'refresh-issued-1']);
   });
 
   it('serializes concurrent consumers so one refresh token is POSTed once', async () => {
@@ -100,8 +106,9 @@ describe('Claude consume gate (K3 / AC6)', () => {
     assert.equal(posts(), 1);
   });
 
-  it('returns the racer credential after a post-POST CAS conflict', async () => {
-    const { slots, deps } = fixture();
+  it('returns the racer credential after a post-POST CAS conflict', async (t) => {
+    const flow = flowBackend();
+    const { slots, deps } = fixture(flow.backend);
     await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
     let postCount = 0;
     deps.postRefresh = async () => {
@@ -111,9 +118,11 @@ describe('Claude consume gate (K3 / AC6)', () => {
     };
 
     let stashes = 0;
+    let stashService = '';
     const stash = slots.stashUnclaimed.bind(slots);
     slots.stashUnclaimed = async (...args) => {
       stashes += 1;
+      stashService = qlbKeychainService('anthropic', `unclaimed:${args[0]}`);
       return stash(...args);
     };
 
@@ -123,9 +132,15 @@ describe('Claude consume gate (K3 / AC6)', () => {
     assert.equal(result.stashed, true);
     assert.equal(stashes, 1);
     assert.equal(postCount, 1);
+    const stashed = await flow.backend.get(stashService, QLB_KEYCHAIN_ACCOUNT);
+    assert.match(stashed, /refresh-issued/);
+    assertReopened(t, 'claude-consume-cas-stash', flow, [
+      { service: stashService, account: QLB_KEYCHAIN_ACCOUNT, value: stashed },
+      { service: qlbKeychainService('anthropic', 'account-a'), account: QLB_KEYCHAIN_ACCOUNT, value: credential('racer', NOW + 600_000) },
+    ], ['access-issued', 'refresh-issued', 'access-racer', 'refresh-racer']);
   });
 
-  it('adopts a CAS-conflict stash by the spent refresh token without another POST', async () => {
+  it('installs the issued successor over a same-lineage racer write, and the next consume is current without another POST', async () => {
     const { slots, deps } = fixture();
     await slots.createSlot({ accountId: 'account-a', credential: credential('before'), source: 'cswap-import' });
     const racer = JSON.stringify({ claudeAiOauth: { accessToken: 'access-racer', refreshToken: 'refresh-before', expiresAt: NOW - 1 } });
@@ -139,6 +154,7 @@ describe('Claude consume gate (K3 / AC6)', () => {
     assert.equal((await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: credential('before') })).kind, 'refreshed');
     assert.equal((await consumeClaudeSlot(deps, { accountId: 'account-a', snapshot: racer })).kind, 'current');
     assert.equal(posts, 1);
+    assert.match((await slots.readSlot('account-a', { fresh: true })).credential, /refresh-issued/);
   });
 
   it('returns busy without posting when the consume lock is unavailable', async () => {
