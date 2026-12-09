@@ -4,7 +4,7 @@ import { basename, join, relative } from 'node:path';
 
 import { locatePi } from './pi-integration';
 import type { LinuxPortSite } from './linux-stage';
-import { isNodeExecutable, piRpcCallAllowed, readPiRpcParent } from './pi-rpc-guard';
+import { isNodeExecutable, piRpcCallAllowed, readPiRpcParent, scriptFromNodeCommand } from './pi-rpc-guard';
 import { PS_DEADLINE_MS } from './process-sighting';
 
 /**
@@ -104,42 +104,11 @@ function packageRoot(env: NodeJS.ProcessEnv = process.env): string | null {
   return locatePi(env).root;
 }
 
-function commandWords(command: string): string[] {
-  return command.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((word) => word.replace(/^(?:"|')|(?:"|')$/g, '')) ?? [];
-}
-
-const NODE_OPTIONS_WITH_SEPARATE_VALUE = new Set([
-  '-r', '--require', '--import', '--loader', '--experimental-loader', '-e', '--eval',
-  '-p', '--print', '--input-type', '--conditions', '-C',
-]);
-const CODE_INJECTING_LONG_OPTIONS = [
-  '--require', '--eval', '--print', '--import', '--loader', '--experimental-loader',
-];
-
-function isCodeInjectingNodeOption(arg: string): boolean {
-  return arg === '-i' || arg === '--interactive'
-    || ['-r', '-e', '-p'].some((option) => arg === option || arg.startsWith(option))
-    || CODE_INJECTING_LONG_OPTIONS.some((option) => arg === option || arg.startsWith(`${option}=`));
-}
-
 function scriptIsInsidePiDist(command: string, root: string): boolean {
-  const [executable, ...args] = commandWords(command);
-  if (!executable || !/^node(?:js)?$/i.test(basename(executable))) return false;
-
-  let scriptWord: string | undefined;
-  for (const arg of args) {
-    if (arg.startsWith('-')) {
-      if (isCodeInjectingNodeOption(arg) || NODE_OPTIONS_WITH_SEPARATE_VALUE.has(arg)) return false;
-      continue;
-    }
-    scriptWord = arg;
-    break;
-  }
-  if (!scriptWord || !scriptWord.startsWith('/')) return false;
-
-  let packageRoot: string;
+  const scriptWord = scriptFromNodeCommand(command);
+  if (scriptWord === null) return false;
   try {
-    packageRoot = realpathSync(root);
+    const packageRoot = realpathSync(root);
     const script = realpathSync(scriptWord);
     const pathFromDist = relative(join(packageRoot, 'dist'), script);
     return Boolean(pathFromDist) && !pathFromDist.startsWith('..') && !pathFromDist.includes('../');
@@ -194,9 +163,7 @@ export function tokenCallAllowed(
   if (!parent) return false;
   const root = deps.piPackageRoot ? deps.piPackageRoot(env) : packageRoot(env);
   if (typeof root !== 'string') return false;
-  // Intact argv still has to be Node running a script inside this Pi dist,
-  // with no code-injecting option. A retitle is accepted only when that argv
-  // is gone and the executable name is still Node.
+  // A retitle is accepted only when argv is gone and the executable name is still Node.
   if (scriptIsInsidePiDist(parent.command, root)) return true;
   return retitleNames(deps.retitledProcessTitles).some((title) => isNodeProcessTitle(parent, title));
 }

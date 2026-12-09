@@ -1,8 +1,10 @@
 import '../test-support/runtime-guard';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
@@ -11,11 +13,36 @@ import {
   tokenCallAllowed,
   type ParentProcess,
 } from '../src/token-guard';
+import type { PiRpcParent } from '../src/pi-rpc-guard';
 import { createCommandContext, runExecutingCommand } from '../src/app';
 import { MockKeychain, QLB_KEYCHAIN_ACCOUNT, qlbKeychainService } from '../src/keychain';
 import { resolve as resolveKimi } from '../src/token/kimi-coding';
 import { resolve as resolveOpenRouter } from '../src/token/openrouter';
 import { resolve as resolveXai } from '../src/token/xai';
+
+const CODE_INJECTING_FORMS = [
+  '-r /tmp/preload.js', '-r/tmp/preload.js', '--require /tmp/preload.js', '--require=/tmp/preload.js',
+  '-e process.exit(0)', '-eprocess.exit(0)', '--eval process.exit(0)', '--eval=process.exit(0)',
+  '-p process.version', '-pprocess.version', '--print process.version', '--print=process.version',
+  '--import /tmp/preload.mjs', '--import=/tmp/preload.mjs',
+  '--loader /tmp/loader.mjs', '--loader=/tmp/loader.mjs',
+  '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
+  '--env-file /tmp/env', '--env-file=/tmp/env', '--env-file-if-exists /tmp/env', '--env-file-if-exists=/tmp/env',
+  '--experimental-config-file /tmp/cfg.json', '--experimental-config-file=/tmp/cfg.json', '--experimental-default-config-file',
+  '-i', '--interactive', '-',
+];
+
+function readerShapes(): Array<(command: string) => PiRpcParent> {
+  const node = realpathSync(process.execPath);
+  return [
+    function psParentShape(command: string): PiRpcParent {
+      return { comm: 'node', ucomm: 'node', command };
+    },
+    function linuxParentShape(command: string): PiRpcParent {
+      return { comm: 'node', ucomm: basename(node), command, textExecutable: node };
+    },
+  ];
+}
 
 function fakePiScript(): { root: string; script: string } {
   const dir = mkdtempSync(join(tmpdir(), 'qlb-token-guard-'));
@@ -50,7 +77,7 @@ describe('S30 token-call guard', () => {
     const base = { parent, piPackageRoot: () => root, isTty: () => false };
 
     assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, base), true);
-    assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: '/usr/local/bin/node', command: `/usr/local/bin/node ${script}` }) }), true);
+    assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: 'node', command: `${process.execPath} ${script}` }) }), true);
     assert.equal(tokenCallAllowed({}, base), false);
     assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: 'node', command: 'node /tmp/not-pi.js' }) }), false);
     assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, { ...base, parent: () => ({ comm: 'node', command: `node /tmp/other.js ${script}` }) }), false);
@@ -139,34 +166,83 @@ describe('S30 token-call guard', () => {
     assert.equal(isNodeProcessTitle({ comm: 'node', ucomm: 'node', command: 'node' }, 'node'), false);
   });
 
-  it('refuses every code-injecting or preload Node option form', () => {
+  it('refuses every code-injecting or preload Node option form, before or after the script', () => {
     const { root, script } = fakePiScript();
-    const base = {
-      parent: (command: string) => () => ({ comm: 'node', command: `node ${command}` }),
+    const withCommand = (command: string) => ({
+      parent: () => ({ comm: 'node', command: `node ${command}` }),
       piPackageRoot: () => root,
       isTty: () => false,
-    };
-    const refusedForms = [
-      '-r /tmp/preload.js', '-r/tmp/preload.js', '--require /tmp/preload.js', '--require=/tmp/preload.js',
-      '-e process.exit(0)', '-eprocess.exit(0)', '--eval process.exit(0)', '--eval=process.exit(0)',
-      '-p process.version', '-pprocess.version', '--print process.version', '--print=process.version',
-      '--import /tmp/preload.mjs', '--import=/tmp/preload.mjs',
-      '--loader /tmp/loader.mjs', '--loader=/tmp/loader.mjs',
-      '--experimental-loader /tmp/loader.mjs', '--experimental-loader=/tmp/loader.mjs',
-      '-i', '--interactive',
-    ];
+    });
 
-    for (const form of refusedForms) {
-      assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, {
-        ...base,
-        parent: base.parent(`${form} ${script}`),
-      }), false, form);
+    for (const form of CODE_INJECTING_FORMS) {
+      assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, withCommand(`${form} ${script}`)), false, `${form} before`);
+      assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, withCommand(`${script} ${form}`)), false, `${form} after`);
     }
+    assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, withCommand(`- ${script}`)), false, 'a script read from stdin');
+  });
 
-    assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, {
-      ...base,
-      parent: base.parent(`--max-old-space-size=64 --inspect=127.0.0.1:0 ${script}`),
-    }), true);
+  it('refuses any Node option before the script, so an option cannot name the Pi script while Node runs a decoy', () => {
+    const { root, script } = fakePiScript();
+    const decoy = join(mkdtempSync(join(tmpdir(), 'qlb-token-guard-decoy-')), 'decoy.js');
+    for (const shape of readerShapes()) {
+      const allowed = (command: string) => tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1' }, {
+        parent: () => shape(command),
+        piPackageRoot: () => root,
+        isTty: () => false,
+      });
+      assert.equal(allowed(`node ${script}`), true, `${shape.name}: the script alone`);
+      assert.equal(allowed(`node -- ${script}`), true, `${shape.name}: -- ends the options`);
+      assert.equal(allowed(`node ${script} --mode rpc --provider anthropic`), true, `${shape.name}: Pi's own arguments`);
+      for (const command of [
+        `node --diagnostic-dir ${script} ${decoy}`,
+        `node --report-dir ${script} ${decoy}`,
+        `node --max-old-space-size=64 ${script}`,
+        `node --inspect=127.0.0.1:0 ${script}`,
+        `node --env-file=/tmp/env ${script}`,
+        `node -- --diagnostic-dir ${script}`,
+      ]) {
+        assert.equal(allowed(command), false, `${shape.name}: ${command}`);
+      }
+    }
+  });
+
+  it('accepts how the installed Pi starts: its bin and RPC entries under a plain node, which Pi retitles before any extension runs', (t) => {
+    const located = process.env.QLB_PI_PACKAGE_ROOT;
+    if (!located) {
+      t.skip('QLB_PI_PACKAGE_ROOT does not name an installed Pi');
+      return;
+    }
+    const root = realpathSync(located);
+    const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { bin: Record<string, string> };
+    const bin = join(root, manifest.bin.pi);
+    assert.equal(readFileSync(bin, 'utf8').split('\n')[0], '#!/usr/bin/env node', 'the pi bin runs under a plain node');
+    const rpcClient = readFileSync(join(root, 'dist', 'modes', 'rpc', 'rpc-client.js'), 'utf8');
+    assert.match(rpcClient, /spawn\("node", \[cliPath, \.\.\.args\]/, 'the RPC client starts node with the script first');
+    // Pi's own -p, -e and -r flags are refused after the script; Pi's setup assigns process.title before main(),
+    // so a gate call from an extension sees the title, not these flags.
+    assert.match(readFileSync(join(root, 'dist', 'cli', 'setup.js'), 'utf8'), /process\.title = APP_NAME;/);
+    assert.match(readFileSync(join(root, 'dist', 'bundle', 'cli-runtime.js'), 'utf8'), /process\.title=APP_NAME/);
+
+    const launches = [
+      `node ${bin}`,
+      `node ${bin} --provider anthropic --model claude-opus`,
+      `node ${bin} --continue`,
+      `node ${join(root, 'dist', 'cli.js')} --mode rpc`,
+      `node ${join(root, 'dist', 'bundle', 'rpc-entry.js')}`,
+      `node ${join(root, 'dist', 'rpc-entry.js')} --mode rpc`,
+    ];
+    for (const shape of readerShapes()) {
+      for (const command of launches) {
+        assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1', QLB_PI_PACKAGE_ROOT: root }, {
+          parent: () => shape(command),
+          isTty: () => false,
+        }), true, `${shape.name}: ${command}`);
+      }
+      assert.equal(tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1', QLB_PI_PACKAGE_ROOT: root }, {
+        parent: () => shape(`node --diagnostic-dir ${bin} /tmp/decoy.js`),
+        isTty: () => false,
+      }), false, `${shape.name}: a decoy behind the bin`);
+    }
   });
 
   it('delivers the S30 credential unredacted but redacts later ordinary stdout', async () => {
@@ -201,5 +277,65 @@ describe('S30 token-call guard', () => {
       .filter((file) => file.endsWith('.ts'))
       .filter((file) => /\bdeliverSecret\(/.test(readFileSync(join(commandsDir, file), 'utf8')));
     assert.deepEqual(users, ['gate.ts']);
+  });
+});
+
+describe('S30 token-call guard on a live interactive parent', { skip: process.platform === 'win32' && 'reads ps or /proc' }, () => {
+  const PARENT_THAT_SPAWNS_PROBE = [
+    "const { spawn } = require('node:child_process');",
+    'const probe = JSON.parse(process.env.PROBE);',
+    "const child = spawn(process.execPath, probe.args, { env: probe.env, stdio: ['ignore', 'pipe', 'inherit'] });",
+    'child.stdout.pipe(process.stdout);',
+    "child.on('close', (code) => process.exit(code === null ? 1 : code));",
+    '',
+  ].join('\n');
+  const DECOY = `process.stdout.write('decoy;');\n${PARENT_THAT_SPAWNS_PROBE}`;
+
+  async function verdict(root: string, home: string, args: string[], stdin?: string): Promise<string> {
+    const probe = {
+      args: [
+        '--require', join(__dirname, '..', 'test-support', 'linux-port-open.js'),
+        '-e', `process.stdout.write(require(${JSON.stringify(join(__dirname, '..', 'src', 'token-guard.js'))}).tokenCallAllowed({ QLB_PI_TOKEN_CALL: '1', QLB_PI_PACKAGE_ROOT: ${JSON.stringify(root)} }) ? 'allowed' : 'refused')`,
+      ],
+      env: { PATH: '/usr/bin:/bin', HOME: home, QLB_TEST_MODE: '1', QLB_HOME: home },
+    };
+    const parent = spawn(process.execPath, args, {
+      stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'inherit'],
+      env: { PATH: '/usr/bin:/bin', HOME: home, PROBE: JSON.stringify(probe) },
+    });
+    if (stdin !== undefined) parent.stdin?.end(stdin);
+    let out = '';
+    parent.stdout?.setEncoding('utf8').on('data', (chunk: string) => { out += chunk; });
+    const [code] = await once(parent, 'close');
+    assert.equal(code, 0, out);
+    return out;
+  }
+
+  it('lets Node running the Pi dist script through, and refuses a parent whose Node runs something else', async () => {
+    const { root, script } = fakePiScript();
+    writeFileSync(script, PARENT_THAT_SPAWNS_PROBE);
+    const dir = mkdtempSync(join(tmpdir(), 'qlb-token-guard-live-'));
+    const home = mkdtempSync(join(tmpdir(), 'qlb-token-guard-home-'));
+    const decoy = join(dir, 'decoy.js');
+    const preload = join(dir, 'preload.js');
+    const envFile = join(dir, 'env');
+    writeFileSync(decoy, DECOY);
+    writeFileSync(preload, "process.stdout.write('decoy;');\n");
+    writeFileSync(envFile, `NODE_OPTIONS=--require ${preload}\n`);
+    const configFile = join(dir, 'node.config.json');
+    writeFileSync(configFile, JSON.stringify({ nodeOptions: { require: [preload] } }));
+    try {
+      assert.equal(await verdict(root, home, [script]), 'allowed', 'the script alone');
+      assert.equal(await verdict(root, home, ['--', script]), 'allowed', '-- before the script');
+      assert.equal(await verdict(root, home, ['--diagnostic-dir', script, decoy]), 'decoy;refused', 'an option naming the script');
+      assert.equal(await verdict(root, home, ['--max-old-space-size=64', script]), 'refused', 'an option before the script');
+      assert.equal(await verdict(root, home, [script, '--env-file', envFile]), 'decoy;refused', '--env-file after the script');
+      assert.equal(await verdict(root, home, [script, `--env-file-if-exists=${envFile}`]), 'decoy;refused', '--env-file-if-exists after the script');
+      assert.equal(await verdict(root, home, [script, `--experimental-config-file=${configFile}`]), 'decoy;refused', '--experimental-config-file after the script');
+      assert.equal(await verdict(root, home, ['-', script], DECOY), 'decoy;refused', 'a program read from stdin');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

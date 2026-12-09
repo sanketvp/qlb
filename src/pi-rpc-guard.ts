@@ -38,6 +38,13 @@ const NODE_OPTIONS_WITH_SEPARATE_VALUE = new Set([
 const CODE_INJECTING_LONG_OPTIONS = [
   '--require', '--eval', '--print', '--import', '--loader', '--experimental-loader',
 ];
+/**
+ * Node reads these even after the script, and the file they name can set `NODE_OPTIONS` or `nodeOptions.require`.
+ * Node refuses them in `NODE_OPTIONS`.
+ */
+const CONFIG_FILE_OPTIONS = [
+  '--env-file', '--env-file-if-exists', '--experimental-config-file', '--experimental-default-config-file',
+];
 const EXEC_TIMEOUT_MS = 2_000;
 const EXEC_MAX_BUFFER = 4 * 1024 * 1024;
 const PACKAGE_JSON_MAX_BYTES = 1024 * 1024;
@@ -90,6 +97,10 @@ function isCodeInjectingNodeOption(arg: string): boolean {
   return arg === '-' || arg === '-i' || arg === '--interactive'
     || ['-r', '-e', '-p'].some((option) => arg === option || arg.startsWith(option))
     || CODE_INJECTING_LONG_OPTIONS.some((option) => arg === option || arg.startsWith(`${option}=`));
+}
+
+function loadsConfigFile(arg: string): boolean {
+  return CONFIG_FILE_OPTIONS.some((option) => arg === option || arg.startsWith(`${option}=`));
 }
 
 function takesSeparateValue(arg: string): boolean {
@@ -185,18 +196,21 @@ function textExecutableAgrees(textExecutable: string | undefined, executable: st
   }
 }
 
-function scriptFromNodeCommand(command: string): string | null {
+/**
+ * Pi starts its scripts with no Node option (its `pi` bin's `#!/usr/bin/env node`, its RPC client's
+ * `spawn("node", [cliPath, ...args])`), so any option before the script refuses: a value-taking option such as
+ * `--diagnostic-dir <script> <decoy>` names the script while Node runs the decoy.
+ */
+export function scriptFromNodeCommand(command: string): string | null {
   const [executable, ...args] = commandWords(command);
   if (!executable || !isNodeBasename(executable)) return null;
   if (executable !== basename(executable) && !executable.startsWith('/')) return null;
   if (executable.startsWith('/') && !isNodeExecutable(executable)) return null;
 
-  // Pi's RPC entry has the shebang `#!/usr/bin/env node`, so no Node option may precede the script. A value-taking option
-  // such as `--diagnostic-dir <entry> <decoy>` would make the entry look like the script while Node runs the decoy.
   const scriptIndex = args[0] === '--' ? 1 : 0;
   const script = args[scriptIndex];
   if (!script?.startsWith('/')) return null;
-  if (args.slice(scriptIndex + 1).some(isCodeInjectingNodeOption)) return null;
+  if (args.slice(scriptIndex + 1).some((arg) => isCodeInjectingNodeOption(arg) || loadsConfigFile(arg))) return null;
   return script;
 }
 
