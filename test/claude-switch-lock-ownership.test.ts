@@ -827,4 +827,33 @@ describe('Claude Code takes over an A1 lock while QLB holds it (SAN-370)', () =>
       store.close();
     }
   });
+
+  for (const [name, handle] of [['a handle cc-locks never issued', {}], ['no handle', undefined]] as const) {
+    it(`a stash rescue given ${name} under Claude Code's credential locks sends no second refresh`, async () => {
+      const root = mkdtempSync(join(tmpdir(), 'qlb-a1-rescue-handle-'));
+      const slots = new ClaudeSlots({ backend: new MockKeychain(), repository: new InMemoryClaudeSlotRepository(), stashDir: join(root, 'unclaimed'), now: () => NOW });
+      const spent = credential('spent', NOW - 1);
+      await slots.createSlot({ accountId: 'account-a', credential: spent, source: 'cswap-import' });
+      await slots.stashUnclaimed('fixture-stash', credential('identity', NOW - 1), undefined, 'account-a');
+      const a1 = scratchCredentialLocks();
+      let posts = 0;
+      const result = await consumeClaudeSlotOrStash({
+        slots, now: () => NOW, stashTimestamp: () => 'fixture-stash-issued',
+        withConsumeLock: async (fn) => fn(),
+        withSwitchLock: (fn) => withClaudeSwitchLock(fn, { home: join(root, 'home') }),
+        postRefresh: async () => {
+          posts += 1;
+          return posts === 1
+            ? { status: 400, body: JSON.stringify({ error: 'invalid_grant' }) }
+            : { status: 200, body: JSON.stringify({ access_token: 'access-issued', refresh_token: 'refresh-issued', expires_in: 3600 }) };
+        },
+        loginExpired: () => false,
+        stashAdoption: async () => ({ kind: 'now', loginUnchanged: async () => true }),
+        withCredentialLocks: (fn) => a1(() => fn(handle as never)),
+      }, { accountId: 'account-a', snapshot: spent });
+
+      assert.equal(result.kind, 'claude-lock-lost');
+      assert.equal(posts, 1, 'only the first, unlocked refresh was sent');
+    });
+  }
 });
