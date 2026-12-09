@@ -185,7 +185,7 @@ theorem contentOf_absent (w : World) :
 
 /-- Everything a committing run needs: the host, an empty home, two clean passes, a usable key, no other writer, no crash. -/
 def GoodRun (sc : Scenario) (w : World) : Prop :=
-  sc.platform = .linux ∧ sc.stage ≠ .dark ∧ sc.attested = true ∧ sc.presence = .absent ∧ sc.machineReadable = true ∧
+  sc.platform = .linux ∧ sc.stage ≠ .dark ∧ sc.attested = true ∧ sc.machineReadable = true ∧
   contentOf w = .absent ∧ sc.evidence1 = .absent ∧ sc.credentialsAppear = false ∧ sc.evidence2 = .absent ∧
   sc.rowAtKeyReady = false ∧ sc.inject = .none ∧ sc.crash = none
 
@@ -198,8 +198,8 @@ theorem commitStep_initialised (sc : Scenario) (f : EntryFacts) (w : World) (h :
     cases hc : sc.crash <;> simp_all
   all_goals simp at h
 
-theorem backendOf_file (p : Platform) (q : Presence) (h : backendOf p q = .linuxFile) : p = .linux ∧ q = .absent := by
-  cases p <;> cases q <;> simp_all [backendOf]
+theorem backendOf_file (p : Platform) (h : backendOf p = .linuxFile) : p = .linux := by
+  cases p <;> simp_all [backendOf]
 
 theorem addOtherRow_present (v : StoreView) (h : ∃ s, v = .rows s) (c : Bool) : contentOf ⟨addOtherRow v, true, c⟩ = .present := by
   obtain ⟨s, rfl⟩ := h
@@ -227,15 +227,14 @@ theorem gf1_run_only_if (sc : Scenario) (w : World) (h : (run sc w).outcome = .i
   obtain ⟨hd, hcrash, -⟩ := commitStep_initialised _ _ _ h
   have := (gf1_entry_commit_iff _).mp hd
   simp only [hostFacts] at this
-  obtain ⟨hp, hs, ha, hb, hm, -, ⟨rest, hpasses⟩, hk, ht⟩ := this
-  obtain ⟨-, hq⟩ := backendOf_file _ _ hb
+  obtain ⟨hp, hs, ha, -, hm, -, ⟨rest, hpasses⟩, hk, ht⟩ := this
   simp only [List.cons.injEq, List.nil_eq, Pass.clean, Pass.mk.injEq] at hpasses
   obtain ⟨⟨hw, he1⟩, ⟨hw3, he2⟩, -⟩ := hpasses
   have hm' : sc.machineReadable = true := by cases hmr : sc.machineReadable <;> simp_all
   have hcreds := (contentOf_absent w).mp hw
   have happear : sc.credentialsAppear = false := by
     cases happ : sc.credentialsAppear <;> simp_all
-  refine ⟨hp, hs, ha, hq, hm', hw, he1, happear, he2, ?_, ?_, hcrash⟩
+  refine ⟨hp, hs, ha, hm', hw, he1, happear, he2, ?_, ?_, hcrash⟩
   · cases hr : sc.rowAtKeyReady
     · rfl
     · rcases hcreds.2 with hst | hst <;> simp_all [openStore, addOtherRow, contentOf, Store.hasRows, Store.empty]
@@ -248,11 +247,11 @@ theorem gf1_run_only_if (sc : Scenario) (w : World) (h : (run sc w).outcome = .i
 /-- The converse of GF1: such a run commits, adopting or creating the key, and its store holds the three inserts. -/
 theorem gf1_run_if (sc : Scenario) (w : World) (h : GoodRun sc w) :
     run sc w = ⟨.initialised, { store := commitTo (openStore w.store), key := true, credentials := false }⟩ := by
-  obtain ⟨platform, stage, attested, presence, machineReadable, evidence1, credentialsAppear, evidence2, rowAtKeyReady,
-    inject, crash⟩ := sc
-  obtain ⟨hp, hs, ha, hq, hm, hw, he1, hca, he2, hr, hi, hc⟩ := h
-  simp only at hp hs ha hq hm he1 hca he2 hr hi hc
-  subst hp ha hq hm he1 hca he2 hr hi hc
+  obtain ⟨platform, stage, attested, machineReadable, evidence1, credentialsAppear, evidence2, rowAtKeyReady, inject,
+    crash⟩ := sc
+  obtain ⟨hp, hs, ha, hm, hw, he1, hca, he2, hr, hi, hc⟩ := h
+  simp only at hp hs ha hm he1 hca he2 hr hi hc
+  subst hp ha hm he1 hca he2 hr hi hc
   obtain ⟨store, key, credentials⟩ := w
   obtain ⟨hcred, hst⟩ := (contentOf_absent _).mp hw
   simp only at hcred hst
@@ -278,7 +277,7 @@ theorem gf1_commit_writes_all (sc : Scenario) (w : World) (h : (run sc w).outcom
     w.store.triple = (false, none, false) ∧ (run sc w).world.store.triple = (true, some (.pin .this .this), true) := by
   have good := gf1_run_only_if sc w h
   rw [gf1_run_if sc w good]
-  rcases ((contentOf_absent w).mp good.2.2.2.2.2.1).2 with hs | hs <;>
+  rcases ((contentOf_absent w).mp good.2.2.2.2.1).2 with hs | hs <;>
     simp [hs, StoreView.triple, openStore, commitTo, StoreView.greenfield, StoreView.pinOf, StoreView.evidenceOf,
       greenfieldRow, Store.empty]
 
@@ -302,8 +301,8 @@ theorem initialisedOf_ne_pending (v : StoreView) (k : Bool) : initialisedOf v k 
       | pin m key => cases m <;> cases key <;> cases k <;> simp [comparePin]
     · simp
 
-theorem backendOf_ne_pending (p : Platform) (q : Presence) : backendOf p q ≠ .pending := by
-  cases p <;> cases q <;> simp [backendOf]
+theorem backendOf_ne_pending (p : Platform) : backendOf p ≠ .pending := by
+  cases p <;> simp [backendOf]
 
 /-- The rule never asks for more once every fact is read. -/
 theorem entry_complete (f : EntryFacts) (hb : f.backend ≠ .pending) (hm : f.machineId ≠ .pending)
@@ -343,7 +342,7 @@ theorem stalled_never (sc : Scenario) (w : World) : (run sc w).outcome ≠ .stal
   · simp
   · simp
   · rename_i hd
-    refine absurd hd (entry_complete _ (backendOf_ne_pending _ _) ?_ (initialisedOf_ne_pending _ _) ?_ _ _ [] rfl _ rfl)
+    refine absurd hd (entry_complete _ (backendOf_ne_pending _) ?_ (initialisedOf_ne_pending _ _) ?_ _ _ [] rfl _ rfl)
     · simp only [hostFacts]; split <;> simp
     · simp only; split <;> simp
 
@@ -391,7 +390,7 @@ theorem gf5_pin_names_key (sc : Scenario) (w : World) (h : (run sc w).outcome = 
     (run sc w).world.key = true ∧ (run sc w).world.store.pinOf = some (.pin .this .this) := by
   have good := gf1_run_only_if sc w h
   rw [gf1_run_if sc w good]
-  rcases ((contentOf_absent w).mp good.2.2.2.2.2.1).2 with hs | hs <;>
+  rcases ((contentOf_absent w).mp good.2.2.2.2.1).2 with hs | hs <;>
     simp [hs, openStore, commitTo, StoreView.pinOf, Store.empty]
 
 theorem write_none_after (wr : Writer) : (write wr none).after = none := by
@@ -470,7 +469,7 @@ theorem gf1_writers_never_mark (wr : Writer) (hw : wr.callerNote = true) (s : St
     · simp [StoreView.greenfield]
     · simpa [StoreView.greenfield] using hr
 
-def baseline : Scenario := ⟨.linux, .m1, true, .absent, true, .absent, false, .absent, false, .none, none⟩
+def baseline : Scenario := ⟨.linux, .m1, true, true, .absent, false, .absent, false, .none, none⟩
 def emptyHome : World := ⟨.missing, false, false⟩
 def macStore : Store := ⟨some macCutover, 0, none, false⟩
 
@@ -481,7 +480,6 @@ theorem gf1_witness :
     (run { baseline with stage := .dark } emptyHome).outcome = .refused .portDark ∧
     (run { baseline with platform := .darwin } emptyHome).outcome = .refused .linuxOnly ∧
     (run { baseline with attested := false } emptyHome).outcome = .refused .attestationMissing ∧
-    (run { baseline with presence := .present } emptyHome).outcome = .refused .backendUnsupported ∧
     (run { baseline with machineReadable := false } emptyHome).outcome = .refused .machineIdUnknown ∧
     (run baseline { emptyHome with store := .rows macStore }).outcome = .refused .storeNotEmpty ∧
     (run { baseline with evidence1 := .unknown } emptyHome).outcome = .refused .cswapTraceUnknown ∧

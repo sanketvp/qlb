@@ -524,16 +524,10 @@ def initialisedOf (v : StoreView) (keyPresent : Bool) : Initialised :=
     | some r, some p => if r.note = .greenfield then comparePin p keyPresent else .none
     | _, _ => .none
 
-/-- `secret-tool` lookup: found, not found, or the lookup failed. -/
-inductive Presence where
-  | absent | present | unknown
-  deriving Repr, DecidableEq
-
-def backendOf : Platform → Presence → Backend
-  | .darwin, _ => .macosKeychain
-  | .linux, .absent => .linuxFile
-  | .linux, .present => .linuxLibsecret
-  | .linux, .unknown => .unknown
+/-- `selectBackendKind`: Linux always gets the file store. -/
+def backendOf : Platform → Backend
+  | .darwin => .macosKeychain
+  | .linux => .linuxFile
 
 /-- `GreenfieldStep`, where the run calls `onStep`. -/
 inductive Step where
@@ -549,7 +543,6 @@ structure Scenario where
   platform : Platform
   stage : Stage
   attested : Bool
-  presence : Presence
   machineReadable : Bool
   evidence1 : Trace
   /-- A credential file appears during the first pass, after its content check. -/
@@ -601,7 +594,7 @@ def settled : Decision → Option Outcome
 
 def hostFacts (sc : Scenario) (w : World) : EntryFacts :=
   { platform := sc.platform, stage := sc.stage, attested := sc.attested,
-    backend := backendOf sc.platform sc.presence,
+    backend := backendOf sc.platform,
     machineId := if sc.machineReadable then .readable else .unreadable,
     initialised := initialisedOf w.store w.key, passes := [], key := .pending, inTransaction := none }
 

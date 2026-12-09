@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 
 import { greenfieldFencedCommand, runExecutingCommand } from '../src/app';
 import { defaultConfig } from '../src/config';
-import { readLinuxCredentialKeyId, type CommandPresence } from '../src/credential-backends';
+import { readLinuxCredentialKeyId, selectBackendKind } from '../src/credential-backends';
 import { CREDENTIAL_PIN_KEY, parseCredentialPin } from '../src/credential-pin';
 import {
   GREENFIELD_EVIDENCE_KEY, greenfieldEntryDecision, initGreenfield, type GreenfieldEntryFacts, type GreenfieldPass, type GreenfieldStep,
@@ -29,7 +29,7 @@ type ModelStore = 'missing' | 'unreadable' | {
 };
 type ModelWorld = { store: ModelStore; key: boolean; credentials: boolean };
 type Scenario = {
-  platform: 'linux' | 'darwin'; stage: 'dark' | 'm1' | 'm2'; attested: boolean; presence: CommandPresence; machineReadable: boolean;
+  platform: 'linux' | 'darwin'; stage: 'dark' | 'm1' | 'm2'; attested: boolean; machineReadable: boolean;
   evidence1: TraceState; credentialsAppear: boolean; evidence2: TraceState; rowAtKeyReady: boolean;
   inject: 'none' | 'plain-row' | 'greenfield-init'; crash: GreenfieldStep | null;
 };
@@ -46,6 +46,7 @@ const fixture = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/linux-greenfie
     commands: Array<{ command: string; runs: Array<[boolean, number]> }>;
   };
   writers: { writers: Writer[]; cases: Array<{ row: ModelOpenRow | null; results: Array<[string | null, string | null]> }> };
+  hostBackend: Array<[NodeJS.Platform, string]>;
   init: Array<{ prior: string; before: ModelWorld; scenario: Scenario; outcome: string; world: ModelWorld }>;
 };
 
@@ -275,6 +276,10 @@ describe('greenfield lifecycle writer replay', () => {
 });
 
 describe('greenfield init replay', () => {
+  it('picks the backend the model picks for each platform', () => {
+    for (const [platform, backend] of fixture.hostBackend) assert.equal(selectBackendKind({ platform }), backend, platform);
+  });
+
   class Crash extends Error {
     constructor(readonly step: GreenfieldStep) { super(`crash at ${step}`); }
   }
@@ -401,7 +406,7 @@ describe('greenfield init replay', () => {
     try {
       const result = initGreenfield(
         { attested: sc.attested, dbPath: h.dbPath, home, env: { QLB_TEST_MODE: '1', QLB_HOME: home } },
-        { ...h.host.deps(), site: { platform: sc.platform, stage: sc.stage }, commandPresence: () => sc.presence, onStep },
+        { ...h.host.deps(), site: { platform: sc.platform, stage: sc.stage }, onStep },
       );
       outcome = result.kind === 'refused' ? result.code : result.kind;
     } catch (error) {

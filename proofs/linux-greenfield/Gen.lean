@@ -4,7 +4,7 @@ import Proofs
 open LinuxGreenfield
 
 /-! Writes `test/fixtures/linux-greenfield-model-cases.json`: every entry-rule input (run-length encoded), every
-admission row and operation form, every command-entry argument list up to three words (run-length encoded), every
+admission row and operation form, every command-entry argument list up to four words (run-length encoded), every
 writer on every open row, and a pairwise covering of the `initGreenfield` scenarios. -/
 
 private def q (s : String) : String := "\"" ++ s ++ "\""
@@ -202,20 +202,23 @@ private def admissionJson : String :=
       obj [("state", q (stateName s)), ("note", noteJson n),
         ("refusals", arr (ops.map fun op => opt (q ∘ admissionRefusalName) (admission ⟨s, n⟩ op)))]))]
 
-/-! ## Command entry, every argument list up to three words -/
+/-! ## Command entry, every argument list up to four words -/
 
 private def cmds : List Cmd :=
   [.importCswap, .undoCswap, .retireCswap, .reportCutover, .cutover, .auto, .lifecycle, .keychain, .piPoolInventory, .other]
 
-/-- Every list of at most three tokens: by length, then lexicographically with the first word most significant. -/
-private def argLists : List (List Token) :=
-  let one := Token.all.map fun t => [t]
-  let two := Token.all.flatMap fun a => Token.all.map fun b => [a, b]
-  let three := Token.all.flatMap fun a => Token.all.flatMap fun b => Token.all.map fun c => [a, b, c]
-  [[]] ++ one ++ two ++ three
+private def maxArgs : Nat := 4
+
+/-- Every list of `n` tokens, lexicographically with the first word most significant. -/
+private def listsOfLength : Nat → List (List Token)
+  | 0 => [[]]
+  | n + 1 => (listsOfLength n).flatMap fun l => Token.all.map fun t => l ++ [t]
+
+/-- Every list of at most `maxArgs` tokens, by length: repeated and interleaved options included. -/
+private def argLists : List (List Token) := (List.range (maxArgs + 1)).flatMap listsOfLength
 
 private def commandEntryJson : String :=
-  obj [("tokens", arr (Token.all.map (q ∘ tokenName))), ("maxArgs", "3"),
+  obj [("tokens", arr (Token.all.map (q ∘ tokenName))), ("maxArgs", toString maxArgs),
     ("familyForms", lines (Family.all.map fun fam =>
       obj [("family", q (familyName fam)), ("command", q (cmdName fam.cli.1)), ("args", arr (fam.cli.2.map (q ∘ tokenName)))])),
     ("commands", lines (cmds.map fun c =>
@@ -281,23 +284,22 @@ private def priors : List (String × World) :=
 
 private def sites : List (Platform × Stage) :=
   [(.linux, .m1), (.linux, .m2), (.linux, .dark), (.darwin, .dark), (.darwin, .m1), (.darwin, .m2)]
-private def presences : List Presence := [.absent, .present, .unknown]
 private def injects : List Inject := [.none, .plainRow, .greenfieldInit]
 private def crashes : List (Option Step) :=
   [none, some .firstPass, some .keyReady, some .secondPass, some .rowInserted, some .pinWritten]
 
 /-- How many values each scenario dimension takes; value 0 is the baseline. -/
 private def dims : List Nat :=
-  [sites.length, 2, presences.length, 2, priors.length, traces.length, 2, traces.length, 2, injects.length, crashes.length]
+  [sites.length, 2, 2, priors.length, traces.length, 2, traces.length, 2, injects.length, crashes.length]
 
 private def decode (ix : List Nat) : String × Scenario × World :=
   let g := fun (d : Nat) => ix.getD d 0
   let (platform, stage) := sites.getD (g 0) (.linux, .m1)
-  let (priorName, world) := priors.getD (g 4) ("empty", ⟨.missing, false, false⟩)
+  let (priorName, world) := priors.getD (g 3) ("empty", ⟨.missing, false, false⟩)
   (priorName,
-   { platform, stage, attested := g 1 == 0, presence := presences.getD (g 2) .absent, machineReadable := g 3 == 0,
-     evidence1 := traces.getD (g 5) .absent, credentialsAppear := g 6 == 1, evidence2 := traces.getD (g 7) .absent,
-     rowAtKeyReady := g 8 == 1, inject := injects.getD (g 9) .none, crash := crashes.getD (g 10) none },
+   { platform, stage, attested := g 1 == 0, machineReadable := g 2 == 0,
+     evidence1 := traces.getD (g 4) .absent, credentialsAppear := g 5 == 1, evidence2 := traces.getD (g 6) .absent,
+     rowAtKeyReady := g 7 == 1, inject := injects.getD (g 8) .none, crash := crashes.getD (g 9) none },
    world)
 
 /-- The baseline, each dimension at each other value, and each pair of dimensions at each pair of other values. -/
@@ -312,9 +314,6 @@ private def coveringIndices : List (List Nat) :=
 
 private def injectName : Inject → String
   | .none => "none" | .plainRow => "plain-row" | .greenfieldInit => "greenfield-init"
-
-private def presenceName : Presence → String
-  | .absent => "absent" | .present => "present" | .unknown => "unknown"
 
 private def tagName : Tag → String
   | .this => "this" | .other => "other"
@@ -334,7 +333,7 @@ private def worldJson (w : World) : String :=
 
 private def scenarioJson (sc : Scenario) : String :=
   obj [("platform", q (platformName sc.platform)), ("stage", q (stageName sc.stage)), ("attested", jbool sc.attested),
-    ("presence", q (presenceName sc.presence)), ("machineReadable", jbool sc.machineReadable),
+    ("machineReadable", jbool sc.machineReadable),
     ("evidence1", q (traceName sc.evidence1)), ("credentialsAppear", jbool sc.credentialsAppear),
     ("evidence2", q (traceName sc.evidence2)), ("rowAtKeyReady", jbool sc.rowAtKeyReady),
     ("inject", q (injectName sc.inject)), ("crash", opt (q ∘ stepName) sc.crash)]
@@ -352,6 +351,8 @@ def main (args : List String) : IO UInt32 := do
   let decisions := decisionRuns.foldl (fun n (_, k) => n + k) 0
   IO.FS.writeFile output (obj [
     ("decision", decisionJson), ("admission", admissionJson), ("commandEntry", commandEntryJson),
-    ("writers", writersJson), ("init", lines initCases)] ++ "\n")
+    ("writers", writersJson),
+    ("hostBackend", arr ([Platform.linux, .darwin].map fun p => arr [q (platformName p), q (backendName (backendOf p))])),
+    ("init", lines initCases)] ++ "\n")
   IO.println s!"entry decisions {decisions} in {decisionRuns.size} runs; admission {states.length * notes.length} rows x {ops.length} operations; command entry {cmds.length} commands x {argLists.length} argument lists; writers {writerRows.length} rows x {writers.length} writers; init {initCases.length} scenarios"
   return 0
