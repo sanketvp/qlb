@@ -169,7 +169,7 @@ describe('pi:rpc-guard', () => {
 });
 
 /** What the Pi rows say is closed below m2; the test below checks each form against the stage gate. */
-const PI_CLOSED_TEXT = 'qlb gate, qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
+const PI_CLOSED_TEXT = 'qlb gate (every form, the legacy gate --codex spelling included), qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
 
 describe('the commands the Pi rows name as closed before m2 (SAN-405)', () => {
   it('are refused by the stage gate below m2, and the Pi forms left open are not', () => {

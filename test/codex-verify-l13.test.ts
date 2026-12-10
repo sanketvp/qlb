@@ -1659,24 +1659,75 @@ describe('qlb codex verify-l13 on Linux from stage m2 (SAN-384)', () => {
   }));
 });
 
-describe('qlb codex verify-l13 --status on Linux before stage m2 (SAN-405)', () => {
+
+describe('qlb codex verify-l13 --status on Linux before stage m2 (SAN-405, SAN-406)', () => {
+  const unreadLine = (refusal: string): string => `process list: unreadable (${refusal}: Codex processes are not read on Linux before stage m2)`;
+
+  /** The production readers at `site`, with `ps` and `lsof` failing the test if any of them runs. */
+  function readersAt(site: { platform: NodeJS.Platform; stage: 'dark' | 'm1' | 'm2' }, ran: string[]): Partial<VerifyL13Deps> {
+    const runPs: PsRunner = async (command) => { ran.push(command); throw new Error('not expected to run'); };
+    const unread = { processesUnread: () => codexSessions.codexProcessesUnread({ site, runPs }) };
+    return {
+      listProcesses: () => codexSessions.list({ site, runPs }),
+      liveness: (recorded) => recordedLiveness(recorded, { site, runPs }),
+      inspectProcess: (pid) => codexSessions.inspectCodexProcess(pid, { site, runPs, runLsof: runPs }),
+      ...unread,
+    };
+  }
+
+  async function statusAt(r: Rig, readers: Partial<VerifyL13Deps>): Promise<{ text: string[]; json: Record<string, unknown> }> {
+    r.out.length = 0;
+    assert.equal(await r.run(['--status'], readers), 0, stderrOf(r));
+    const text = [...r.out];
+    r.out.length = 0;
+    assert.equal(await r.run(['--status', '--json'], readers), 0, stderrOf(r));
+    return { text, json: JSON.parse(r.out.at(-1)!) as Record<string, unknown> };
+  }
+
   for (const [stage, refusal] of [['dark', 'linux-port-dark'], ['m1', 'linux-m2-pending']] as const) {
-    it(`at ${stage}, says the process list is unreadable and runs no ps`, async () => withRig(async (r) => {
-      const site = { platform: 'linux', stage } as const;
-      const ran: string[] = [];
-      const runPs: PsRunner = async (command) => { ran.push(command); throw new Error('not expected to run'); };
-      const readers: Partial<VerifyL13Deps> = {
-        listProcesses: () => codexSessions.list({ site, runPs }),
-        liveness: (recorded) => recordedLiveness(recorded, { site, runPs }),
-        inspectProcess: (pid) => codexSessions.inspectCodexProcess(pid, { site, runPs, runLsof: runPs }),
-      };
-      r.out.length = 0;
-      assert.equal(await r.run(['--status'], readers), 0, stderrOf(r));
-      assert.ok(r.out.includes(`process list: unreadable (${refusal}: Codex processes are not read on Linux before stage m2)`), r.out.join('\n'));
-      r.out.length = 0;
-      assert.equal(await r.run(['--status', '--json'], readers), 0, stderrOf(r));
-      assert.equal((JSON.parse(r.out.at(-1)!) as { processList?: string }).processList, 'unreadable');
-      assert.deepEqual(ran, []);
+    const site = { platform: 'linux', stage } as const;
+
+    it(`at ${stage}, says the process list is unreadable with or without a live login and a launch row, and runs no ps`, async () => {
+      for (const [name, change] of [
+        ['a live login and a launch row', () => {}],
+        ['no Codex auth.json', (r: Rig) => rmSync(r.authPath)],
+        ['no Codex auth.json and no launch row', (r: Rig) => { rmSync(r.authPath); r.setLaunch(null); }],
+        ['a live login and no launch row', (r: Rig) => r.setLaunch(null)],
+      ] as const) {
+        await withRig(async (r) => {
+          change(r);
+          const ran: string[] = [];
+          const { text, json } = await statusAt(r, readersAt(site, ran));
+          assert.ok(text.includes(unreadLine(refusal)), `${name}: ${text.join('\n')}`);
+          assert.equal(json.processList, 'unreadable', name);
+          assert.deepEqual(ran, [], name);
+        });
+      }
+    });
+
+    it(`at ${stage}, names the stage, not ps, for a launched pane 1 it does not read`, async () => withRig(async (r) => {
+      const { text, json } = await statusAt(r, readersAt(site, []));
+      assert.equal(json.binding, 'unknown');
+      assert.ok(text.includes(`pane binding: unknown (pane 1 pid ${PANE} is not read: ${refusal}: Codex processes are not read on Linux before stage m2)`),
+        text.join('\n'));
+      for (const line of text) assert.doesNotMatch(line, /\bps could not read\b/, line);
+      const procedure = json.procedure as { steps: string };
+      assert.equal(procedure.steps, `pane 1 is not read on Linux before stage m2 (${refusal}); run --status again once the stage opens`);
+      assert.equal(json.next, procedure.steps);
     }));
   }
+
+  it('on macOS and at m2, prints no process-list line, with or without a live login', async () => {
+    for (const site of [{ platform: 'darwin', stage: 'dark' }, { platform: 'linux', stage: 'm2' }] as const) {
+      for (const [name, change] of [['a live login', () => {}], ['no Codex auth.json', (r: Rig) => rmSync(r.authPath)]] as const) {
+        await withRig(async (r) => {
+          change(r);
+          assert.equal(codexSessions.codexProcessesUnread({ site }), null);
+          const { text, json } = await statusAt(r, { processesUnread: () => codexSessions.codexProcessesUnread({ site }) } as Partial<VerifyL13Deps>);
+          assert.ok(!text.some((line) => line.startsWith('process list:')), `${site.platform}/${site.stage} ${name}: ${text.join('\n')}`);
+          assert.equal('processList' in json, false, name);
+        });
+      }
+    }
+  });
 });
