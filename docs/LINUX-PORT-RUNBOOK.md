@@ -77,7 +77,7 @@ find ~/.qlb.pre-linux-port-2026-12 -type f -exec chmod 600 {} +
 1. In `~/GIT/qlb`, check that `git status` is clean, then check out the release SHA.
 2. Build and test in test mode, with a temporary home.
 3. Install with `node dist/cli.js release install`. It prints `installed <sha> at <dir>`, then the systemd restart steps of "Install a build later". Before S7 no agent is installed, so there is nothing to restart.
-4. Create the `qlb` wrapper (see "How `qlb` runs on the Linux host"). Check that `command -v qlb` prints `~/.local/bin/qlb`; if it prints another path, an older `qlb` comes first on `PATH`, so remove it from `PATH`. Check that `readlink -f ~/.qlb/app/current` ends in the release SHA.
+4. Create the `qlb` wrapper (see "How `qlb` runs on the Linux host"). Ubuntu's `~/.profile` adds `~/.local/bin` to `PATH` only at login, and only if the directory exists then, so add it to `PATH` in this shell with `export PATH="$HOME/.local/bin:$PATH"`; your next login adds it for good. Then check that `command -v qlb` prints `~/.local/bin/qlb`; if it prints another path, an older `qlb` comes first on `PATH`, so remove it from `PATH`. Check that `readlink -f ~/.qlb/app/current` ends in the release SHA.
 5. Run `qlb doctor`. Before S4 the store has no credential pin, so doctor stops at the first row that reaches the credential store and exits `3`. It prints two rows: `linux:credential-pin` WARN `no-pin`, and `doctor:credential-rows` FAIL `credential-backend-unpinned: …; the remaining rows were not evaluated`. That is the expected state before S4.
 
 ```bash
@@ -89,6 +89,7 @@ node dist/cli.js release install
 mkdir -p ~/.local/bin
 printf '#!/bin/sh\nexec /usr/bin/node "$HOME/.qlb/app/current/dist/cli.js" "$@"\n' > ~/.local/bin/qlb
 chmod 755 ~/.local/bin/qlb
+export PATH="$HOME/.local/bin:$PATH"
 command -v qlb
 readlink -f ~/.qlb/app/current
 qlb doctor

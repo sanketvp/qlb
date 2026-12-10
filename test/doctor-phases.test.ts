@@ -382,7 +382,7 @@ describe('claude:unclaimed doctor check', () => {
     });
   });
 
-  it('names restore for a live successor and discard for any other old stash once slot heads are known (H7)', async () => {
+  it('names restore for a live successor and keeps any other old stash without a warning once slot heads are known (H7, SAN-400)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-heads-'));
     const old = NOW - 31 * 24 * 60 * 60 * 1_000;
     await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId: 'a-successor', consumedFp: 'head-1', location: 'keychain', createdAt: old });
@@ -392,8 +392,21 @@ describe('claude:unclaimed doctor check', () => {
     const heads = new Map([['slot-1', 'head-1'], ['slot-2', 'head-2']]);
     assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map(), heads), {
       name: 'claude:unclaimed', level: 'WARN',
-      message: '4 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed a-successor slot-1; '
-        + 'qlb claude discard-unclaimed b-spent slot-1; qlb claude discard-unclaimed c-tagged slot-2; qlb claude restore-unclaimed d-legacy <slot>',
+      message: '2 unclaimed Claude stash(es) older than 30 days: qlb claude restore-unclaimed a-successor slot-1; qlb claude restore-unclaimed d-legacy <slot>; '
+        + '2 unclaimed Claude stash(es) older than 30 days kept, no action needed '
+        + '(qlb claude discard-unclaimed <stash> <slot> deletes one only if QLB can prove it obsolete): b-spent slot-1, c-tagged slot-2',
+    });
+  });
+
+  it('reports kept old stashes beside the younger count without a warning (SAN-400)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'qlb-doctor-unclaimed-kept-'));
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId: 'a-old', consumedFp: 'older-1', location: 'keychain', createdAt: NOW - 31 * 24 * 60 * 60 * 1_000 });
+    await recordStash(root, { provider: 'anthropic', accountId: 'slot-1', stashId: 'b-young', consumedFp: 'older-1', location: 'keychain', createdAt: NOW - 1 });
+    assert.deepEqual(await claudeUnclaimedCheck(root, 'cutover', NOW, new Map(), new Map([['slot-1', 'head-1']])), {
+      name: 'claude:unclaimed', level: 'INFO',
+      message: '1 unclaimed Claude stash(es) older than 30 days kept, no action needed '
+        + '(qlb claude discard-unclaimed <stash> <slot> deletes one only if QLB can prove it obsolete): a-old slot-1; '
+        + '1 unclaimed Claude stash(es) younger than 30 days',
     });
   });
 
