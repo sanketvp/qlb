@@ -559,6 +559,29 @@ describe('qlb pi deploy boot record (Linux)', () => {
     assert.match(row.message, /^unknown: .*Anthropic migration/);
   });
 
+  it('keeps pi:stale-sessions unknown for a migration that commits after the deploy samples its boot ticks', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-sample-race-')));
+    migrate(f.dbPath, '1600000000000');
+    let landed = false;
+    const sampleThenMigrate = (): string => {
+      const other = new DatabaseSync(f.dbPath, { timeout: 0 });
+      try {
+        other.prepare("UPDATE config SET value = ? WHERE key = 'pi.anthropic.migratedAt'").run('1699999999123');
+        landed = true;
+      } catch (error) {
+        assert.match(String(error), /locked|busy/i);
+      } finally {
+        other.close();
+      }
+      return procIdentity(1_000n);
+    };
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: sampleThenMigrate });
+    if (!landed) migrate(f.dbPath, '1699999999123');
+    const row = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: { ...pi, ticks: 1_100n } })) });
+    assert.equal(row.level, 'WARN', row.message);
+    assert.match(row.message, /^unknown: .*Anthropic migration/);
+  });
+
   it('clears an older boot record when this deploy cannot read its boot ticks', () => {
     const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-clear-')));
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => 'proc:older' });
