@@ -231,6 +231,13 @@ On Linux, `qlb doctor` adds four M1 rows (`src/checks/linux-*.ts`) and two M2 ro
 | `pi:rpc-guard` | Stage `m1` | N/A | `linux-m2-pending` |
 | `doctor:credential-rows` | Before S4: a row reached the credential store, which has no pin | FAIL | |
 
+`codex:credential-store` reads `cli_auth_credentials_store` from `/etc/codex/requirements.toml`, `/etc/codex/managed_config.toml`, `/etc/codex/config.toml`, `$CODEX_HOME/config.toml` and each `$CODEX_HOME/<name>.config.toml`. Its PASS does not cover two other places Codex 0.174.0 takes the setting from, and its message says so:
+
+- Project config: `config.toml` in the directory a Codex session starts in, and `.codex/config.toml` in each parent directory and at the git top level, when Codex trusts that project. Doctor has no session directory to read them from.
+- The enterprise cloud config bundle that Codex fetches for a ChatGPT workspace. Codex caches it in `$CODEX_HOME/cloud-config-bundle-cache.json`, signed, scoped to one account and with a short expiry, so that file is not the bundle Codex applies next.
+
+Keep `cli_auth_credentials_store` out of project config, and confirm with the workspace administrator that the managed config does not set it to `keyring` or `auto`.
+
 ## Procedures
 
 ### Install a build later

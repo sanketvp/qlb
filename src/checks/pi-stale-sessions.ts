@@ -15,8 +15,11 @@ export interface PiProcess {
   startedAtMs: number;
 }
 
-/** `pi.deployedBoot` is the deploy moment as a `/proc` start (`procNow`), which only a Linux deploy records. */
-const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.deployedBoot', 'pi.extensionHash', 'pi.anthropic.migratedAt'] as const;
+/**
+ * `pi.deployedBoot` is the deploy moment as a `/proc` start (`procNow`), and `pi.deployedBootMigratedAt` the
+ * `pi.anthropic.migratedAt` that deploy read when it recorded it. Only a Linux deploy records either.
+ */
+const PI_DEPLOY_RECORD_KEYS = ['pi.deployPending', 'pi.deployedAt', 'pi.deployedBoot', 'pi.deployedBootMigratedAt', 'pi.extensionHash', 'pi.anthropic.migratedAt'] as const;
 
 export type PiDeployRecord = Readonly<Record<(typeof PI_DEPLOY_RECORD_KEYS)[number], string | null>>;
 
@@ -145,15 +148,16 @@ function readCmdline(procRoot: string, pid: number): string | null {
 /**
  * Linux: procps renders a start time from a boot time it derives from the wall clock, so a clock step moves it. This
  * compares each Pi's `/proc/<pid>/stat` start with the boot ticks `qlb pi deploy` recorded on the same boot and time
- * namespace. A record from another boot, or an Anthropic migration (wall time only), proves nothing either way.
+ * namespace. A record from another boot, or an Anthropic migration (wall time only) the deploy did not see when it
+ * recorded, proves nothing either way. A deploy that saw the migration came after it, so its boot ticks decide.
  */
 export function scanPiStaleSessionsByBoot(record: PiDeployRecord, procRoot: string): DoctorCheck {
   const threshold = deploymentThreshold(record);
   if (threshold.state === 'pending') return unknown(PENDING);
   if (threshold.state === 'absent') return unknown(ABSENT);
   const migratedAt = Number(record['pi.anthropic.migratedAt']);
-  if (Number.isFinite(migratedAt) && migratedAt > 0) {
-    return unknown('the Anthropic migration records wall time only, which this check does not compare on Linux');
+  if (Number.isFinite(migratedAt) && migratedAt > 0 && record['pi.deployedBootMigratedAt'] !== record['pi.anthropic.migratedAt']) {
+    return unknown('the Anthropic migration records wall time only, which this check does not compare on Linux; run qlb pi deploy again');
   }
   const deployed = parseProcIdentity(record['pi.deployedBoot'] ?? '');
   if (deployed === null) return unknown('the Pi deployment has no boot-relative record; run qlb pi deploy again');
