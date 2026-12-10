@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 import { credentialWithRefresh } from '../test-support/claude-fixtures';
+import { piReleaseFixture } from '../test-support/pi-release-fixture';
 import { defaultConfig } from '../src/config';
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { createCutoverCommand } from '../src/commands/cutover';
@@ -254,6 +255,67 @@ for (const route of [['--pi-deferred'], []]) {
     } finally { f.cleanup(); }
   });
 }
+
+test('commit never commits through a database whose Pi deploy another database has since replaced', async () => {
+  for (const route of [['--pi-deferred'], []]) {
+    const f = fixture();
+    try {
+      const release = piReleaseFixture(f.root);
+      release.deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+      mkdirSync(join(f.root, 'b'));
+      release.deploy(join(f.root, 'b', 'qlb.db'), 2, 'Mon Oct 27 12:00:00 2025');
+      preparePiCommit(f.dbPath, {});
+      const command = createCutoverCommand({ piProcessList: () => '  301 Sun Oct 26 12:00:00 2025 pi\n' });
+
+      assert.equal(await command.execute!(['commit', ...route, '--json'], f.context), 3, route.join(' '));
+      assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: 'pi-stale-sessions-unknown', state: 'cutting-over' });
+    } finally { f.cleanup(); }
+  }
+});
+
+test('commit never commits when another database deploys to Pi while the sessions are checked', async () => {
+  const f = fixture();
+  try {
+    const release = piReleaseFixture(f.root);
+    release.deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+    mkdirSync(join(f.root, 'b'));
+    preparePiCommit(f.dbPath, {});
+    const command = createCutoverCommand({
+      piProcessList: () => { release.deploy(join(f.root, 'b', 'qlb.db'), 2, 'Mon Oct 27 12:00:00 2025'); return '  301 Sun Oct 26 12:00:00 2025 pi\n'; },
+    });
+
+    assert.equal(await command.execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: 'pi-stale-sessions-unknown', state: 'cutting-over' });
+  } finally { f.cleanup(); }
+});
+
+test('commit never commits when this database\'s bytes return during the check after another deploy replaced them', async () => {
+  const f = fixture();
+  try {
+    const release = piReleaseFixture(f.root);
+    const dbB = join(f.root, 'b', 'qlb.db');
+    release.deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+    mkdirSync(join(f.root, 'b'));
+    release.deploy(dbB, 2, 'Mon Oct 27 12:00:00 2025');
+    preparePiCommit(f.dbPath, {});
+    const command = createCutoverCommand({
+      piProcessList: () => { release.deploy(dbB, 1, 'Tue Oct 28 12:00:00 2025'); return '  301 Sun Oct 26 12:00:00 2025 pi\n'; },
+    });
+
+    assert.equal(await command.execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: 'pi-stale-sessions-unknown', state: 'cutting-over' });
+  } finally { f.cleanup(); }
+});
+
+test('commit commits through the database whose deploy is installed', async () => {
+  const f = fixture();
+  try {
+    piReleaseFixture(f.root).deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+    preparePiCommit(f.dbPath, {});
+
+    assert.equal(await createCutoverCommand({ piProcessList: () => '  301 Sun Oct 26 12:00:00 2025 pi\n' }).execute!(['commit', '--pi-deferred', '--json'], f.context), 0);
+  } finally { f.cleanup(); }
+});
 
 test('commit finds a stale session in any locale and past 1 MiB of process table', async () => {
   const f = fixture();

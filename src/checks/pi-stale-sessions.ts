@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import type { DoctorCheck } from '../diagnostics';
+import { qlbHomeDir } from '../home';
+import { readInstalledPiDeployment } from '../pi-deployment';
 import { listProcProcesses, parseProcIdentity, readProcScope, type ProcScope } from '../process-sighting';
 import { check } from './_check';
 
@@ -35,6 +37,16 @@ const RECORD_CHANGED: DoctorCheck = {
 
 export function confirmPiDeployRecord(scan: DoctorCheck, scanned: PiDeployRecord, current: PiDeployRecord): DoctorCheck {
   return PI_DEPLOY_RECORD_KEYS.every((key) => scanned[key] === current[key]) ? scan : RECORD_CHANGED;
+}
+
+const INSTALLED_CHANGED: DoctorCheck = {
+  name: 'pi:stale-sessions', level: 'WARN',
+  message: 'unknown: the installed qlb-pi is not the deployment this database recorded; run qlb pi deploy again',
+};
+
+/** A PASS stands only while the installed qlb-pi, read before and after the scan, is the one `record` names. */
+export function confirmInstalledPiDeployment(scan: DoctorCheck, record: PiDeployRecord, installed: ReadonlyArray<string | null | undefined>): DoctorCheck {
+  return scan.level !== 'PASS' || installed.every((hash) => hash === record['pi.extensionHash']) ? scan : INSTALLED_CHANGED;
 }
 
 const NO_DEPLOY_RECORD = Object.fromEntries(PI_DEPLOY_RECORD_KEYS.map((key) => [key, null])) as PiDeployRecord;
@@ -115,10 +127,13 @@ function deploymentThreshold(record: PiDeployRecord): DeploymentThreshold {
 }
 
 /** With `procRoot` (Linux), Pi starts are read from `/proc` as boot ticks; otherwise from `ps` as wall time. */
-export function piStaleSessionsCheck(options: { dbPath: string; list?: () => string; procRoot?: string }): DoctorCheck {
+export function piStaleSessionsCheck(options: { dbPath: string; home?: string; list?: () => string; procRoot?: string }): DoctorCheck {
+  const home = options.home ?? qlbHomeDir();
   const scanned = readPiDeployRecordAt(options.dbPath);
+  const installed = readInstalledPiDeployment(home);
   const scan = options.procRoot === undefined ? scanPiStaleSessions(scanned, options.list) : scanPiStaleSessionsByBoot(scanned, options.procRoot);
-  return confirmPiDeployRecord(scan, scanned, readPiDeployRecordAt(options.dbPath));
+  const confirmed = confirmPiDeployRecord(scan, scanned, readPiDeployRecordAt(options.dbPath));
+  return confirmInstalledPiDeployment(confirmed, scanned, [installed, readInstalledPiDeployment(home)]);
 }
 
 function unknown(why: string): DoctorCheck {

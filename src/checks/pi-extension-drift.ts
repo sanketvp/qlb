@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 
 import type { DoctorCheck } from '../diagnostics';
 import { qlbHomeDir } from '../home';
-import { piDeployPlan, piDeploymentDigest, piExtensionTarget, piReleaseAppDir, piSharedSrcDirFor } from '../pi-deploy';
+import { piDeployPlan, piReleaseAppDir } from '../pi-deploy';
+import { piDeploymentDigest, piExtensionTarget, piSharedSrcDirFor } from '../pi-deployment';
 import { check } from './_check';
 
 export default check('pi:extension-drift');

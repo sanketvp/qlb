@@ -22,7 +22,7 @@ import {
   verifyHelperIdentity,
   type HelperIdentityVerification,
   type HelperSigningState,
-} from './diagnostics';
+} from './helper-signing';
 import { SCHEMA_VERSION } from './schema-version';
 import { backupBeforeMigrate, openStoreConnection } from './store';
 

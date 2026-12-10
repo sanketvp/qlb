@@ -3,10 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
+import { confirmInstalledPiDeployment, confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
+import { qlbHomeDir } from './home';
 import { GREENFIELD_NOTE } from './lifecycle-read';
+import { readInstalledPiDeployment } from './pi-deployment';
 import { raiseRowFloorInConnection } from './row-floor';
 import type { Store } from './store';
 import type { CodexProcess } from './codex-sessions';
@@ -550,11 +552,13 @@ function hasSharedAnthropicTarget(db: DatabaseSync): boolean {
 /** Commit gates from S50, S61, and S63. */
 export function commitCutover(
   store: Store,
-  opts: { now?: number; releaseSha?: string; piDeferred?: boolean; piProcessList?: () => string } = {},
+  opts: { now?: number; releaseSha?: string; piDeferred?: boolean; piProcessList?: () => string; piHome?: string } = {},
 ): LifecycleResult {
   const admission = assertAdmitted(store, 'cutover-commit');
   if (!admission.ok) return admission;
+  const piHome = opts.piHome ?? qlbHomeDir();
   const scannedDeployRecord = withDb(store, readPiDeployRecord);
+  const installed = readInstalledPiDeployment(piHome);
   const scan = scanPiStaleSessions(scannedDeployRecord, opts.piProcessList);
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
@@ -573,7 +577,8 @@ export function commitCutover(
       }
     }
     if (hasSharedAnthropicTarget(db)) {
-      const sessions = confirmPiDeployRecord(scan, scannedDeployRecord, readPiDeployRecord(db));
+      const sessions = confirmInstalledPiDeployment(confirmPiDeployRecord(scan, scannedDeployRecord, readPiDeployRecord(db)),
+        scannedDeployRecord, [installed, readInstalledPiDeployment(piHome)]);
       if (sessions.level !== 'PASS') {
         return { ok: false, code: sessions.detail === undefined ? 'pi-stale-sessions-unknown' : 'pi-stale-sessions-shared' };
       }

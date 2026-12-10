@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { qlbHomeDir } from './home';
-import { currentReleaseSha, releaseDigest } from './release';
+import { currentReleaseSha } from './release';
+import { piDeploymentDigest, piExtensionTarget, piSharedSrcDirFor } from './pi-deployment';
 import { withPiAuthLock } from './pi-migrate';
 import { identitySource, procNow } from './process-sighting';
 import { openStore } from './store';
@@ -44,37 +44,12 @@ export function piReleaseAppDir(home: string, env: NodeJS.ProcessEnv = process.e
     : join(home, '.qlb', 'app');
 }
 
-export function piExtensionTarget(home: string): string {
-  return join(home, '.pi', 'agent', 'extensions', 'qlb-pi');
-}
-
-/** Returns the shared-source directory adjacent to an extension's resolved extensions directory. */
-export function piSharedSrcDirFor(extensionDir: string): string {
-  const extensionsDir = dirname(extensionDir);
-  try {
-    return join(dirname(realpathSync(extensionsDir)), 'src');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return join(dirname(extensionsDir), 'src');
-    throw error;
-  }
-}
-
 export function piSharedSrcDir(home: string): string {
   return piSharedSrcDirFor(piExtensionTarget(home));
 }
 
 export function piRedactTarget(home: string): string {
   return join(piSharedSrcDir(home), 'redact.ts');
-}
-
-export function piDeploymentDigest(extension: string, redact: string, ownerDocument: string): string {
-  return createHash('sha256')
-    .update(releaseDigest(extension))
-    .update('\0src/redact.ts\0')
-    .update(readFileSync(redact))
-    .update('\0src/pi-owner-document.ts\0')
-    .update(readFileSync(ownerDocument))
-    .digest('hex');
 }
 
 /** Locates and hashes the extension built into the release selected by `current`. */
