@@ -1715,6 +1715,41 @@ describe('qlb codex verify-l13 --status on Linux before stage m2 (SAN-405, SAN-4
       assert.equal(procedure.steps, `pane 1 is not read on Linux before stage m2 (${refusal}); run --status again once the stage opens`);
       assert.equal(json.next, procedure.steps);
     }));
+
+    it(`at ${stage}, names the stage in the steps only for a next-cycle that rests on the unread session list`, async () => {
+      const pastPaneDeadline = codexDoc('user-a', 'account-a', { exp: T + 2 * DAY_MS, iat: T - 5 * DAY_MS, lastRefresh: new Date(T - 9 * DAY_MS).toISOString() });
+      const nextCycle = 'this token cannot be used: let A refresh once, run qlb codex import-active, then check --status again';
+      for (const [name, change, procedureName, steps] of [
+        ['the pane deadline passed and no session was read', (r: Rig) => writeFileSync(r.authPath, JSON.stringify(pastPaneDeadline)), 'next-cycle',
+          `whether a Codex session on A started after its grant is not read on Linux before stage m2 (${refusal}); run --status again once the stage opens`],
+        ['the window closed', (r: Rig) => { r.clock.now = T + 21 * MIN; }, 'next-cycle', nextCycle],
+        ['last_refresh is missing', (r: Rig) => writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { lastRefresh: null }))), 'next-cycle', nextCycle],
+        ['the lifetime is under 20 minutes', (r: Rig) => writeFileSync(r.authPath, JSON.stringify(codexDoc('user-a', 'account-a', { exp: T + 15 * MIN, iat: T - 4 * MIN }))),
+          'unreachable', 'the access-token lifetime is under 20 minutes; stop and record it'],
+        ['A is spend-held', (r: Rig) => r.sql('INSERT INTO config (key, value) VALUES (?, ?)', `codex.spend.${A}.${codexFingerprint(r.aDoc)}`, String(T - MIN)),
+          'spend-held', 'run the recovery commands in order until one admits A, then check --status again'],
+      ] as const) {
+        await withRig(async (r) => {
+          change(r);
+          const { json } = await statusAt(r, readersAt(site, []));
+          const procedure = json.procedure as { name: string; steps: string };
+          assert.equal(procedure.name, procedureName, name);
+          assert.equal(procedure.steps, steps, name);
+          assert.equal(json.next, steps, name);
+        });
+      }
+    });
+
+    // The store refusal comes before the stage: it reads nothing, so it names no process list (docs/CLI.md says so).
+    it(`at ${stage}, refuses no-store before it names the unread process list`, async () => withRig(async (r) => {
+      for (const suffix of ['', '-wal', '-shm']) rmSync(`${r.dbPath}${suffix}`, { force: true });
+      r.out.length = 0;
+      assert.equal(await r.run(['--status'], readersAt(site, [])), 3);
+      assert.deepEqual(r.out, []);
+      assert.deepEqual(r.err, ['codex verify-l13 --status refused: no-store']);
+      assert.equal(await r.run(['--status', '--json'], readersAt(site, [])), 3);
+      assert.deepEqual(r.out, ['{"ok":false,"reason":"no-store"}']);
+    }));
   }
 
   it('on macOS and at m2, prints no process-list line, with or without a live login', async () => {
