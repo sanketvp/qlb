@@ -18,7 +18,7 @@ import {
 } from '../codex-l13-store';
 import { codexSessionEvidence, installedCodexVersion, type CodexSessionEvidence } from '../codex-session-refusal';
 import {
-  CodexProcessesUnread, codexHomeIdentity, codexPaneEnv, holderSets, inspectCodexProcess, installedCodexBinary, launchedHome, launchLiveness, list,
+  CodexProcessesUnread, codexHomeIdentity, codexProcessesUnread, codexPaneEnv, holderSets, inspectCodexProcess, installedCodexBinary, launchedHome, launchLiveness, list,
   readCodexSessionBinding, readCodexSwitchHistory, recordedLiveness, renewers, sightProcess, startTime, trustedCodexBinary, type CodexPaneLaunch, type CodexProcess,
   type CodexProcessFacts, type CodexSessionExpectation, type LaunchSighting, type Liveness, type ProcessSighting,
 } from '../codex-sessions';
@@ -43,6 +43,8 @@ export interface VerifyL13Deps {
   newAttemptId: () => string;
   journalDir: string;
   listProcesses: () => Promise<CodexProcess[]>;
+  /** Why this host reads no Codex process (Linux before stage `m2`), or null when `listProcesses` reads them. */
+  processesUnread: () => CodexProcessesUnread | null;
   sightProcess: (pid: number) => Promise<ProcessSighting>;
   liveness: (recorded: Pick<CodexProcess, 'pid' | 'lstart'>) => Promise<Liveness>;
   inspectProcess: (pid: number) => Promise<CodexProcessFacts>;
@@ -114,10 +116,11 @@ const PROCEDURE_STEPS: Record<L13Procedure['name'], string | Record<'bound' | 'u
   'spend-held': 'run the recovery commands in order until one admits A, then check --status again',
 };
 
-function stepsFor(procedure: L13Procedure, binding: L13PaneBinding): string {
+function stepsFor(procedure: L13Procedure, binding: L13PaneBinding, unread: CodexProcessesUnread | null): string {
   const steps = PROCEDURE_STEPS[procedure.name];
   if (typeof steps === 'string') return steps;
-  return binding === 'unknown' ? BINDING_UNKNOWN : steps[binding === 'bound' ? 'bound' : 'unbound'];
+  if (binding !== 'unknown') return steps[binding === 'bound' ? 'bound' : 'unbound'];
+  return unread === null ? BINDING_UNKNOWN : `pane 1 is not read on Linux before stage m2 (${unread.refusal}); run --status again once the stage opens`;
 }
 
 interface Reporter {
@@ -532,7 +535,7 @@ interface StatusReport {
   processList?: 'unreadable';
 }
 
-function nextStep(stored: L13Stored, procedure: L13Procedure | null, binding: L13PaneBinding): string {
+function nextStep(stored: L13Stored, procedure: L13Procedure | null, binding: L13PaneBinding, unread: CodexProcessesUnread | null): string {
   const { state } = stored;
   if (state.verifiedAt !== null) return 'the C9 receipt is recorded; nothing to do';
   if (state.finding !== null) return 'a finding is recorded; go back to dark (runbook "Back to dark")';
@@ -545,7 +548,7 @@ function nextStep(stored: L13Stored, procedure: L13Procedure | null, binding: L1
     case 'refreshed':
       return 'switch back to A, wait for its watch, then run --complete';
     default:
-      return procedure === null ? 'the live Codex login could not be read; check auth.json' : stepsFor(procedure, binding);
+      return procedure === null ? 'the live Codex login could not be read; check auth.json' : stepsFor(procedure, binding, unread);
   }
 }
 
@@ -556,8 +559,9 @@ async function paneBinding(launch: CodexPaneLaunch | null, ctx: CommandContext, 
   return launchedHome(launch, launch, watchedCodexHome(ctx), seen) !== null ? 'bound' : 'gone';
 }
 
-function bindingLine(binding: L13PaneBinding, launch: StatusReport['launch']): string {
+function bindingLine(binding: L13PaneBinding, launch: StatusReport['launch'], unread: CodexProcessesUnread | null): string {
   if (launch === null) return 'pane binding: launch-required; start pane 1 with qlb codex verify-l13 --launch';
+  if (binding === 'unknown' && unread !== null) return `pane binding: unknown (pane 1 pid ${launch.pid} is not read: ${unread.message})`;
   if (binding === 'unknown') return `pane binding: unknown (ps could not read pane 1 pid ${launch.pid} or the qlb that launched it); run --status again`;
   return binding === 'bound'
     ? `pane binding: bound (pane 1 pid ${launch.pid}, launched ${launch.launchedAt})`
@@ -565,17 +569,11 @@ function bindingLine(binding: L13PaneBinding, launch: StatusReport['launch']): s
       + 'start a new pane 1 with --launch';
 }
 
-/** Whether a Codex session of `identity` started after its grant; the refusal when the process list was not read. */
-async function freshSessionFor(identity: string | null, grantAt: number, deps: VerifyL13Deps, dbPath: string): Promise<boolean | CodexProcessesUnread> {
+/** Whether a Codex session of `identity` started after its grant. */
+async function freshSessionFor(identity: string | null, grantAt: number, deps: VerifyL13Deps, dbPath: string): Promise<boolean> {
   if (identity === null) return false;
   const history = readCodexSwitchHistory(dbPath, { journalDir: deps.journalDir });
-  let processes: CodexProcess[];
-  try {
-    processes = await deps.listProcesses();
-  } catch (error) {
-    if (error instanceof CodexProcessesUnread) return error;
-    throw error;
-  }
+  const processes = await deps.listProcesses();
   return renewers(identity, processes, history.rows, history.observations)
     .some((process) => { const started = startTime(process.lstart); return started !== null && started > grantAt; });
 }
@@ -605,13 +603,13 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
   const exp = live === null ? null : accessExpiry(live);
   const iat = live === null ? null : accessIssuedAt(live);
   const lastRefresh = live === null ? null : lastRefreshAt(live);
-  const fresh = live === null || exp === null ? false : await freshSessionFor(facts.liveIdentity, facts.liveGrantAt, deps, dbPath);
-  const unread = fresh instanceof CodexProcessesUnread ? fresh : null;
-  // Only a list that was read can show a fresh session; an unread one leaves the procedure on the next cycle.
+  // Decided with or without a live login, so every report names an unread list; only a list that was read shows a fresh session.
+  const unread = deps.processesUnread();
+  const fresh = unread !== null || live === null || exp === null ? false : await freshSessionFor(facts.liveIdentity, facts.liveGrantAt, deps, dbPath);
   const procedure = live === null || exp === null ? null : l13Procedure({
     now, exp, iat, lastRefresh,
     spendHeldA: facts.aSpendHeld ? facts.a : null,
-    freshASession: fresh === true,
+    freshASession: fresh,
   });
   const attempt = stored.state.attempt;
   const binding = await paneBinding(facts.launch, ctx, deps);
@@ -633,13 +631,13 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
       nextRefreshAt: iso(codexNextRefreshAt(live, now)),
       window: { opens: iso((exp ?? Number.NaN) - L13_BEGIN_WINDOW_MS.max), closes: iso((exp ?? Number.NaN) - L13_BEGIN_WINDOW_MS.min) },
     },
-    procedure: procedure === null ? null : { ...procedure, steps: stepsFor(procedure, binding) },
+    procedure: procedure === null ? null : { ...procedure, steps: stepsFor(procedure, binding, unread) },
     binding,
     launch: facts.launch === null ? null : {
       pid: facts.launch.pid, launchedAt: iso(facts.launch.launchedAt), endedAt: facts.launch.endedAt === null ? null : iso(facts.launch.endedAt),
     },
     session: { observation: 'unobserved', evidence: codexSessionEvidence(installedCodexVersion(deps.codexBinary)) },
-    next: nextStep(stored, procedure, binding),
+    next: nextStep(stored, procedure, binding, unread),
     ...(unread === null ? {} : { processList: 'unreadable' as const }),
   };
   if (json) {
@@ -655,7 +653,7 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
       ? `live login: unreadable (${read.status})`
       : `live login: ${report.live.identity ?? 'unknown'}${report.live.adopted ? '' : ' (a-not-adopted: run qlb codex import-active)'}; access token expires ${report.live.exp}, issued ${report.live.iat}, lifetime ${report.live.lifetimeMinutes ?? 'unknown'} min; last_refresh ${report.live.lastRefresh}; Codex may refresh it on use from ${report.live.nextRefreshAt}`,
     ...(report.live === null ? [] : [`--begin window: ${report.live.window.opens} to ${report.live.window.closes}`]),
-    bindingLine(report.binding, report.launch),
+    bindingLine(report.binding, report.launch, unread),
     ...(unread === null ? [] : [`process list: unreadable (${unread.message})`]),
     report.procedure === null ? 'procedure: unavailable' : `procedure: ${report.procedure.name}${'paneDeadline' in report.procedure ? ` (pane deadline ${iso(report.procedure.paneDeadline)})` : ''}`,
     ...(report.procedure?.name === 'spend-held' ? report.procedure.recovery.map((command, index) => `  ${index + 1}. ${command}`) : []),
@@ -675,6 +673,7 @@ export function productionVerifyL13Deps(ctx: CommandContext): VerifyL13Deps {
     newAttemptId: () => randomBytes(16).toString('hex'),
     journalDir: binding.journalDir,
     listProcesses: () => list(),
+    processesUnread: () => codexProcessesUnread(),
     sightProcess: (pid) => sightProcess(pid),
     liveness: (recorded) => recordedLiveness(recorded),
     inspectProcess: (pid) => inspectCodexProcess(pid),

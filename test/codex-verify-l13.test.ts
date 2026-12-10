@@ -482,6 +482,7 @@ function rig(at = T): Rig {
       newAttemptId: () => ids.shift() ?? randomBytes(16).toString('hex'),
       journalDir,
       listProcesses: async () => panes,
+      processesUnread: () => null,
       sightProcess: (pid) => sightProcess(pid, { source: 'ps', runPs, probePid }),
       liveness: (recorded) => recordedLiveness(recorded, { source: 'ps', runPs, probePid }),
       inspectProcess: async (pid) => facts.get(pid) ?? { exe: null, args: null },
@@ -1666,12 +1667,11 @@ describe('qlb codex verify-l13 --status on Linux before stage m2 (SAN-405, SAN-4
   /** The production readers at `site`, with `ps` and `lsof` failing the test if any of them runs. */
   function readersAt(site: { platform: NodeJS.Platform; stage: 'dark' | 'm1' | 'm2' }, ran: string[]): Partial<VerifyL13Deps> {
     const runPs: PsRunner = async (command) => { ran.push(command); throw new Error('not expected to run'); };
-    const unread = { processesUnread: () => codexSessions.codexProcessesUnread({ site, runPs }) };
     return {
       listProcesses: () => codexSessions.list({ site, runPs }),
+      processesUnread: () => codexSessions.codexProcessesUnread({ site, runPs }),
       liveness: (recorded) => recordedLiveness(recorded, { site, runPs }),
       inspectProcess: (pid) => codexSessions.inspectCodexProcess(pid, { site, runPs, runLsof: runPs }),
-      ...unread,
     };
   }
 
@@ -1723,7 +1723,7 @@ describe('qlb codex verify-l13 --status on Linux before stage m2 (SAN-405, SAN-4
         await withRig(async (r) => {
           change(r);
           assert.equal(codexSessions.codexProcessesUnread({ site }), null);
-          const { text, json } = await statusAt(r, { processesUnread: () => codexSessions.codexProcessesUnread({ site }) } as Partial<VerifyL13Deps>);
+          const { text, json } = await statusAt(r, { processesUnread: () => codexSessions.codexProcessesUnread({ site }) });
           assert.ok(!text.some((line) => line.startsWith('process list:')), `${site.platform}/${site.stage} ${name}: ${text.join('\n')}`);
           assert.equal('processList' in json, false, name);
         });
