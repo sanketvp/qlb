@@ -147,7 +147,7 @@ describe('codex:credential-store reads every file Codex 0.174.0 takes the store 
     write(join(s.home, 'project', '.codex', 'config.toml'), KEYRING);
     const row = codexCredentialStoreCheck(s.config, host(s));
     assert.equal(row.level, 'PASS', row.message);
-    assert.match(row.message, /not read: a project's config\.toml and \.codex\/config\.toml, and the cloud-managed config/);
+    assert.match(row.message, /not read: a project's \.codex\/config\.toml and the cloud-managed config/);
     assert.doesNotMatch(row.message, /every file Codex reads/);
   });
 });
