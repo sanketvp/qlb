@@ -289,6 +289,24 @@ test('commit never commits when another database deploys to Pi while the session
   } finally { f.cleanup(); }
 });
 
+test('commit never commits when this database\'s bytes return during the check after another deploy replaced them', async () => {
+  const f = fixture();
+  try {
+    const release = piReleaseFixture(f.root);
+    const dbB = join(f.root, 'b', 'qlb.db');
+    release.deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+    mkdirSync(join(f.root, 'b'));
+    release.deploy(dbB, 2, 'Mon Oct 27 12:00:00 2025');
+    preparePiCommit(f.dbPath, {});
+    const command = createCutoverCommand({
+      piProcessList: () => { release.deploy(dbB, 1, 'Tue Oct 28 12:00:00 2025'); return '  301 Sun Oct 26 12:00:00 2025 pi\n'; },
+    });
+
+    assert.equal(await command.execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: 'pi-stale-sessions-unknown', state: 'cutting-over' });
+  } finally { f.cleanup(); }
+});
+
 test('commit commits through the database whose deploy is installed', async () => {
   const f = fixture();
   try {
