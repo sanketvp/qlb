@@ -1,4 +1,6 @@
 import '../test-support/runtime-guard';
+// Runs the Codex tick and the resync of every provider in-process, as a Linux build does from stage m2.
+import '../test-support/linux-port-open';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -632,7 +634,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
         },
         makeCodexBinding: () => {
           const binding = harnessBinding(h, {
-            makeEngineDeps: async (store, cancel) => h.engineDeps(store, { list: () => listCodexSessions({ runPs: hung }) }, cancel),
+            makeEngineDeps: async (store, cancel) => h.engineDeps(store, { list: () => listCodexSessions({ runPs: hung, source: 'ps' }) }, cancel),
             steps: { reconcileRecovery: async () => ({ state: 'clear' }), runDueWatches: async () => {} },
           });
           return {
@@ -670,7 +672,7 @@ describe('the Codex tick in qlb auto (CX12)', () => {
       assert.ok(Date.now() - started < 3_000, `took ${Date.now() - started} ms`);
       const hung: PsRunner = (_command, args, options) => runPsDefault(ps, args, options, 200);
       assert.deepEqual(await sightProcess(process.pid, { source: 'ps', runPs: hung }), { state: 'unknown' });
-      await assert.rejects(listCodexSessions({ runPs: hung }));
+      await assert.rejects(listCodexSessions({ runPs: hung, source: 'ps' }));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

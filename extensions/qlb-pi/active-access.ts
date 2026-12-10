@@ -123,6 +123,8 @@ const FIXED_CAUSE_CODES = new Set([
   "credential-backend-changed",
   "credential-host-changed",
   "credential-key-foreign",
+  "linux-port-dark",
+  "linux-m2-pending",
   "credential-backend-unverified",
   "foreign-credential",
   "gate-context-unset",

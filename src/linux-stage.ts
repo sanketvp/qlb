@@ -36,6 +36,9 @@ const LINUX_GATED: ReadonlyArray<{ words: readonly string[]; opensAt: OpensAt; s
   { words: ['pi', 'rollback'], opensAt: 'm2' },
   { words: ['pi', 'repair'], opensAt: 'm2' },
   { words: ['pi', 'pool-inventory'], opensAt: 'm2', staysOpen: (args) => !args.includes('--record') },
+  // The Pi token gate: Pi stays native until m2 (Q94). `gate --codex` is the legacy spelling of `qlb codex gate`, and
+  // the Pi gate reads `--codex` anywhere as a usage error.
+  { words: ['gate'], opensAt: 'm2', staysOpen: (args) => args.includes('--codex') },
   // Every Codex credential write, and every path to the one Codex refresh step (`consumeCodexSlot`).
   { words: ['codex', 'add'], opensAt: 'm2' },
   { words: ['codex', 'import-active'], opensAt: 'm2' },

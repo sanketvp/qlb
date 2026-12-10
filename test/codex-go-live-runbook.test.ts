@@ -1,4 +1,6 @@
 import '../test-support/runtime-guard';
+// Runs the Codex tick and the resync of every provider in-process, as a Linux build does from stage m2.
+import '../test-support/linux-port-open';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

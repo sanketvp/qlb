@@ -26,7 +26,7 @@ import { qlbHomeDir } from './home';
 import { reconcileClaudeSwitch } from './journal';
 import { platformKeychain } from './keychain';
 import { assertAdmitted, assertAdmittedInConnection, drillActive, drillAttemptId, type LifecycleResult } from './lifecycle';
-import { linuxPortRefusal, type LinuxPortSite } from './linux-stage';
+import { linuxPortRefusal, linuxPortSite, type LinuxPortSite } from './linux-stage';
 import { isInstanceOf, redactError, redactSecrets } from './redact';
 import {
   listAnthropicAutoswitchBreakerRows, openStore, openStoreConnection, readActiveLogin, readAllSnapshots, readAutoswitchSettings,
@@ -106,7 +106,7 @@ export interface AutoDependencies {
   makeCodexBinding?: () => Promise<CodexTickBinding> | CodexTickBinding;
   /** Test-only; defaults to `CODEX_EXIT_CUT_MS`. */
   codexExitAfterMs?: number;
-  /** The Linux port site the auto command runs at; a Linux build before `m2` runs no Codex tick. In-process callers pass none. */
+  /** The Linux port site the auto command runs at, this process's when omitted; a Linux build before `m2` runs no Codex tick. */
   linuxSite?: LinuxPortSite;
   /** The paths this agent checked against its unit's `--expect-*` flags; each loop tick records them. */
   agentPaths?: AgentPaths;
@@ -340,7 +340,7 @@ export async function runAuto(options: RunAutoOptions = {}, dependencies: AutoDe
 
   const build = loadedBuild(dependencies.buildDir ?? __dirname);
   const binding = await (dependencies.makeLiveBinding?.() ?? productionLiveBinding({ env, home, config, now, log }));
-  const codexStageRefusal = dependencies.linuxSite === undefined ? null : linuxPortRefusal(dependencies.linuxSite, 'm2');
+  const codexStageRefusal = linuxPortRefusal(dependencies.linuxSite ?? linuxPortSite(), 'm2');
   if (codexFlagEnabled && codexStageRefusal !== null) redactedLog(log, `auto: codex refused: ${codexStageRefusal}`);
   // A fault-injection run is an Anthropic drill: it does no Codex work.
   const codexTickEnabled = codexFlagEnabled && options.inject === undefined && codexStageRefusal === null;

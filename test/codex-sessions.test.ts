@@ -1,4 +1,7 @@
 import '../test-support/runtime-guard';
+
+// These tests read injected ps rows; on Linux the readers read /proc, or nothing before m2, unless a test pins ps.
+process.env.QLB_TEST_PROCESS_IDENTITY = 'ps';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';

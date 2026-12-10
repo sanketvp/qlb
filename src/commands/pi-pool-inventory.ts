@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
+import { rethrowPinRefusal } from '../credential-pin';
 import { platformKeychain } from '../keychain';
 import {
   classify,
@@ -104,7 +105,8 @@ export function runPiPoolInventoryCommand(
       if (options.json) ctx.stdout(JSON.stringify(output));
       else ctx.stdout(`${result.entries.length} pool entries; ${result.targets.length} shared lineages`);
       return 0;
-    } catch {
+    } catch (error) {
+      rethrowPinRefusal(error);
       ctx.stderr('qlb pi pool-inventory: inventory unavailable');
       return 1;
     }

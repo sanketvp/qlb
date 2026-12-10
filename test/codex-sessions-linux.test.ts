@@ -220,7 +220,7 @@ describe('Codex holders across a Linux clock step (SAN-384)', () => {
 
   it('through ps the same step moves the start and flips the decision, which is why m2 reads /proc', async () => {
     const listAt = (btime: number) => list({
-      site: LINUX_M1, runPs: recorder(`${CODEX} ${procpsLstart(btime, TICKS)} codex\n`).run,
+      site: LINUX_M2, source: 'ps', runPs: recorder(`${CODEX} ${procpsLstart(btime, TICKS)} codex\n`).run,
     });
     assert.deepEqual(holds(await listAt(BTIME)), { [A]: [CODEX], [B]: [] });
     assert.deepEqual(holds(await listAt(BTIME + STEP_S)), { [A]: [], [B]: [CODEX] });

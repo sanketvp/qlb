@@ -138,7 +138,8 @@ function snapshot(dir: string): Record<string, string> {
 
 // --- every credential catch in src/ surfaces a pin refusal -----------------------------------------------------------
 
-const CREDENTIAL_CALL = /(\b(getSync|setSync|deleteSync|readNativeOpenRouterKey|readLiveClaudeCredentials)\s*\(|(eychain|ackend)\s*\.\s*(get|set|delete)\s*\()/;
+// `loadCswapLineages` is a command dependency whose production loader reads the Keychain (`readCswapInventoryLineages`).
+const CREDENTIAL_CALL = /(\b(getSync|setSync|deleteSync|readNativeOpenRouterKey|readLiveClaudeCredentials|loadCswapLineages)\s*\(|(eychain|ackend)\s*\.\s*(get|set|delete)\s*\()/;
 
 // TypeScript 7 exposes only its token scanner (see test/consume-closure.test.ts).
 const tsAst = require('typescript/unstable/ast') as {

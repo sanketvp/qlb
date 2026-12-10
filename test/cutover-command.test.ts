@@ -321,7 +321,9 @@ test('commit commits through the database whose deploy is installed', async () =
   } finally { f.cleanup(); }
 });
 
-test('commit finds a stale session in any locale and past 1 MiB of process table', async () => {
+test('commit finds a stale session in any locale and past 1 MiB of process table', {
+  skip: process.platform === 'linux' && 'outside test mode, commit reads /proc on Linux, not ps',
+}, async () => {
   const f = fixture();
   const saved = { QLB_TEST_MODE: process.env.QLB_TEST_MODE, PATH: process.env.PATH, LC_ALL: process.env.LC_ALL };
   try {
