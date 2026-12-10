@@ -294,6 +294,12 @@ export class CodexProcessesUnread extends Error {
   }
 }
 
+/** Why this host reads no Codex process (Linux before stage `m2`), or null when {@link list} reads them. Runs nothing. */
+export function codexProcessesUnread(options: CodexSessionsOptions = {}): CodexProcessesUnread | null {
+  const reader = processReader(options);
+  return reader.kind === 'none' ? new CodexProcessesUnread(reader.refusal) : null;
+}
+
 /**
  * Lists running Codex executables. The process list is injectable so callers
  * can test all liveness decisions without reading a live credential store.

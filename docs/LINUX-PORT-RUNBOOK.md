@@ -210,7 +210,7 @@ systemctl --user unset-environment QLB_DB_PATH
 
 ## Doctor rows
 
-On Linux, `qlb doctor` adds four M1 rows (`src/checks/linux-*.ts`) and two M2 rows (`codex:credential-store`, `pi:rpc-guard`), and keeps the lifecycle rows quiet on a greenfield row. Below stage `m2`, the M2 rows and every other `pi:*` row are N/A with the stage refusal as their code; their message names the Pi commands that stay closed until then (`qlb gate`, `pi migrate`, `pi rollback`, `pi repair`, `pi pool-inventory --record`). `qlb doctor` exits `1` when any row FAILs. On a store with no pin, the first row that reaches the credential store stops the report: it holds only `linux:credential-pin` and `doctor:credential-rows`, and doctor exits `3`. `test/linux-port-runbook.test.ts` evaluates each row below under its condition and compares the level and code.
+On Linux, `qlb doctor` adds four M1 rows (`src/checks/linux-*.ts`) and two M2 rows (`codex:credential-store`, `pi:rpc-guard`), and keeps the lifecycle rows quiet on a greenfield row. Below stage `m2`, the M2 rows and every other `pi:*` row are N/A with the stage refusal as their code; their message names the Pi commands that stay closed until then (`qlb gate`, every form including the legacy `gate --codex` spelling, `pi migrate`, `pi rollback`, `pi repair`, `pi pool-inventory --record`). `qlb doctor` exits `1` when any row FAILs. On a store with no pin, the first row that reaches the credential store stops the report: it holds only `linux:credential-pin` and `doctor:credential-rows`, and doctor exits `3`. `test/linux-port-runbook.test.ts` evaluates each row below under its condition and compares the level and code.
 
 | Row | When | Level | Code |
 |---|---|---|---|

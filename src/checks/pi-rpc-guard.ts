@@ -30,7 +30,7 @@ export function piRpcGuardCheck(host: LinuxDoctorHost): HealthCheck {
 }
 
 /** The Pi commands the stage gate (`LINUX_GATED`, `src/linux-stage.ts`) refuses on Linux below `m2`; every other Pi command runs. */
-const PI_CLOSED_BEFORE_M2 = 'qlb gate, qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
+const PI_CLOSED_BEFORE_M2 = 'qlb gate (every form, the legacy gate --codex spelling included), qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
 
 /** Below `m2` no Pi gets a QLB credential on Linux, so every other Pi row reports the stage refusal instead of its check. */
 export function piStageRefusalRows(refusal: LinuxPortRefusal, checkNames: readonly string[]): HealthCheck[] {
