@@ -329,8 +329,8 @@ for (const storage of ['SQLite', 'memory'] as const) {
       await fx.slots.writeSlot('account-a', credential('three'), { cause: 'post', evidence: 'post' });
       await fx.backend.inner.delete(ITEM, 'qlb');
       const before = await claudeUnclaimedCheck(fx.stashDir, 'cutover', 100 * DAY, new Map(), new Map([['account-a', await fx.head()]]));
-      assert.equal(before.level, 'WARN');
-      assert.match(before.message, new RegExp(`qlb claude discard-unclaimed ${STASH} account-a`));
+      assert.equal(before.level, 'INFO');
+      assert.match(before.message, new RegExp(`qlb claude discard-unclaimed <stash> <slot> .*: ${STASH} account-a$`));
       assert.deepEqual(await fx.slots.discardUnclaimed(STASH, 'account-a'), { proof: 'body-gone' });
       assert.equal(await fx.rowExists(), false);
     }));
@@ -385,6 +385,38 @@ describe('exchange rows written before Keychain-ahead marking (H7)', () => {
     await fx.slots.writeSlot('account-a', credential('three'), { cause: 'post', evidence: 'post' });
     assert.deepEqual(await fx.slots.discardUnclaimed(later, 'account-a'), { proof: 'spent' });
   }));
+
+  const keptAdvice = 'qlb claude discard-unclaimed <stash> <slot> deletes one only if QLB can prove it obsolete';
+  const oldStashHistories: Array<[string, (fx: Fixture) => Promise<void>]> = [
+    ['adopted and refreshed onward before the marker', async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('two'), await fx.head(), 'account-a');
+      await fx.slots.writeSlot('account-a', credential('two'), { cause: 'stash-adopt', evidence: 'lineage' });
+      await fx.slots.writeSlot('account-a', credential('three'), { cause: 'post', evidence: 'post' });
+      upgradeInPlace(fx.dbPath);
+    }],
+    ['refreshed onward before the marker without adoption', async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+      await fx.slots.writeSlot('account-a', credential('two'), { cause: 'post', evidence: 'post' });
+      upgradeInPlace(fx.dbPath);
+    }],
+    ['replaced by a new login', async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('one'), 'sha256:an-older-token', 'account-a');
+      await fx.slots.writeSlot('account-a', credential('relogin'), { cause: 'replace', evidence: 'identity' });
+    }],
+    ['tagged by a switch for a live slot', async (fx) => {
+      await fx.slots.stashUnclaimed(STASH, credential('unused'), undefined, 'account-a');
+    }],
+  ];
+  for (const [history, build] of oldStashHistories) {
+    it(`does not tell the owner to discard an old stash QLB refuses to discard (${history}, SAN-400)`, () => withFixture('SQLite', async (fx) => {
+      await build(fx);
+      await assertKept(fx, /nothing was deleted/);
+      assert.deepEqual(await claudeUnclaimedCheck(fx.stashDir, 'cutover', 100 * DAY, new Map(), new Map([['account-a', await fx.head()]])), {
+        name: 'claude:unclaimed', level: 'INFO',
+        message: `1 unclaimed Claude stash(es) older than 30 days kept, no action needed (${keptAdvice}): ${STASH} account-a`,
+      });
+    }));
+  }
 
   it('records the marker once, on the first store open by this build, and never moves it', () => withFixture('SQLite', async (fx) => {
     assert.equal(marksSince(fx.dbPath), '1', 'a new store marks every lineage row');

@@ -42,19 +42,28 @@ export async function claudeUnclaimedCheck(
 
   const forDeadSlot = entries.filter((entry) => entry.accountId !== null && deadLineageByAccount.has(entry.accountId)
     && (entry.consumedFp === '' || entry.consumedFp === deadLineageByAccount.get(entry.accountId)));
-  const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS);
-  const discardable = (entry: (typeof entries)[number]): boolean => {
+  // The index has no fingerprint of a stash's own token, so doctor cannot tell whether a discard proof holds.
+  // An old stash that restore does not fit is kept without a warning rather than named for a discard that may refuse.
+  const kept = (entry: (typeof entries)[number]): boolean => {
     const head = entry.accountId === null ? undefined : slotHeads?.get(entry.accountId);
     return head !== undefined && !forDeadSlot.includes(entry) && !(entry.consumedFp !== '' && entry.consumedFp === head);
   };
-  const commands = (stashes: typeof entries): string => stashes.map((entry) =>
-    `qlb claude ${discardable(entry) ? 'discard' : 'restore'}-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
+  const stale = entries.filter((entry) => entry.createdAt < now - STALE_AFTER_MS);
+  const staleToRestore = stale.filter((entry) => !kept(entry));
+  const staleKept = stale.filter(kept);
+  const restoreCommands = (stashes: typeof entries): string => stashes.map((entry) =>
+    `qlb claude restore-unclaimed ${entry.stashId} ${entry.accountId ?? '<slot>'}`).join('; ');
   const warnings: string[] = [];
-  if (forDeadSlot.length > 0) warnings.push(`${forDeadSlot.length} unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${commands(forDeadSlot)}`);
-  if (stale.length > 0) warnings.push(`${stale.length} unclaimed Claude stash(es) older than 30 days: ${commands(stale)}`);
-  if (warnings.length > 0) return { name: 'claude:unclaimed', level: 'WARN', message: warnings.join('; ') };
-  if (entries.length > 0) {
-    return { name: 'claude:unclaimed', level: 'INFO', message: `${entries.length} unclaimed Claude stash(es) younger than 30 days` };
+  if (forDeadSlot.length > 0) warnings.push(`${forDeadSlot.length} unclaimed Claude stash(es) for a dead slot, to restore only while Claude Code is not logged in as that account: ${restoreCommands(forDeadSlot)}`);
+  if (staleToRestore.length > 0) warnings.push(`${staleToRestore.length} unclaimed Claude stash(es) older than 30 days: ${restoreCommands(staleToRestore)}`);
+  const notes: string[] = [];
+  if (staleKept.length > 0) {
+    notes.push(`${staleKept.length} unclaimed Claude stash(es) older than 30 days kept, no action needed `
+      + `(qlb claude discard-unclaimed <stash> <slot> deletes one only if QLB can prove it obsolete): ${staleKept.map((entry) => `${entry.stashId} ${entry.accountId}`).join(', ')}`);
   }
+  if (warnings.length > 0) return { name: 'claude:unclaimed', level: 'WARN', message: [...warnings, ...notes].join('; ') };
+  const young = entries.length - stale.length;
+  if (young > 0) notes.push(`${young} unclaimed Claude stash(es) younger than 30 days`);
+  if (notes.length > 0) return { name: 'claude:unclaimed', level: 'INFO', message: notes.join('; ') };
   return { name: 'claude:unclaimed', level: 'PASS', message: 'no unclaimed Claude stashes' };
 }
