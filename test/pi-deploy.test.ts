@@ -542,9 +542,9 @@ describe('qlb pi deploy boot record (Linux)', () => {
     const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-supersede-')));
     migrate(f.dbPath, '1699999999123');
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => procIdentity(1_000n) });
-    const fresh = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: pi })) });
+    const fresh = piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, procRoot: fakeProcRoot(provenReader({ 301: pi })) });
     assert.equal(fresh.level, 'PASS', fresh.message);
-    const stale = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 302: { ...pi, ticks: 500n } })) });
+    const stale = piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, procRoot: fakeProcRoot(provenReader({ 302: { ...pi, ticks: 500n } })) });
     assert.equal(stale.level, 'WARN', stale.message);
     assert.deepEqual(stale.detail, [{ pid: 302, startedAt: procIdentity(500n) }]);
   });
@@ -554,7 +554,7 @@ describe('qlb pi deploy boot record (Linux)', () => {
     migrate(f.dbPath, '1699999999123');
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => procIdentity(1_000n) });
     migrate(f.dbPath, '1600000000000');
-    const row = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: pi })) });
+    const row = piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, procRoot: fakeProcRoot(provenReader({ 301: pi })) });
     assert.equal(row.level, 'WARN', row.message);
     assert.match(row.message, /^unknown: .*Anthropic migration/);
   });
@@ -577,7 +577,7 @@ describe('qlb pi deploy boot record (Linux)', () => {
     };
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: sampleThenMigrate });
     if (!landed) migrate(f.dbPath, '1699999999123');
-    const row = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: { ...pi, ticks: 1_100n } })) });
+    const row = piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, procRoot: fakeProcRoot(provenReader({ 301: { ...pi, ticks: 1_100n } })) });
     assert.equal(row.level, 'WARN', row.message);
     assert.match(row.message, /^unknown: .*Anthropic migration/);
   });
