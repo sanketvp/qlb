@@ -273,6 +273,32 @@ test('commit never commits through a database whose Pi deploy another database h
   }
 });
 
+test('commit never commits when another database deploys to Pi while the sessions are checked', async () => {
+  const f = fixture();
+  try {
+    const release = piReleaseFixture(f.root);
+    release.deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+    mkdirSync(join(f.root, 'b'));
+    preparePiCommit(f.dbPath, {});
+    const command = createCutoverCommand({
+      piProcessList: () => { release.deploy(join(f.root, 'b', 'qlb.db'), 2, 'Mon Oct 27 12:00:00 2025'); return '  301 Sun Oct 26 12:00:00 2025 pi\n'; },
+    });
+
+    assert.equal(await command.execute!(['commit', '--pi-deferred', '--json'], f.context), 3);
+    assert.deepEqual(JSON.parse(f.output[0]!), { ok: false, code: 'pi-stale-sessions-unknown', state: 'cutting-over' });
+  } finally { f.cleanup(); }
+});
+
+test('commit commits through the database whose deploy is installed', async () => {
+  const f = fixture();
+  try {
+    piReleaseFixture(f.root).deploy(f.dbPath, 1, 'Sat Oct 25 12:00:00 2025');
+    preparePiCommit(f.dbPath, {});
+
+    assert.equal(await createCutoverCommand({ piProcessList: () => '  301 Sun Oct 26 12:00:00 2025 pi\n' }).execute!(['commit', '--pi-deferred', '--json'], f.context), 0);
+  } finally { f.cleanup(); }
+});
+
 test('commit finds a stale session in any locale and past 1 MiB of process table', async () => {
   const f = fixture();
   const saved = { QLB_TEST_MODE: process.env.QLB_TEST_MODE, PATH: process.env.PATH, LC_ALL: process.env.LC_ALL };

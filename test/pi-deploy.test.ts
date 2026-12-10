@@ -114,7 +114,7 @@ describe('qlb pi deploy (P12)', () => {
     assert.deepEqual(readFileSync(redact), previousRedact);
     assert.deepEqual(readFileSync(ownerDocument), previousOwnerDocument);
     assert.deepEqual(readdirSync(stagingRoot).filter((entry) => entry.startsWith('.qlb-pi-')), []);
-    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '  1 Mon Oct 20 12:00:00 2025 /usr/bin/true\n' }).level, 'PASS');
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: () => '  1 Mon Oct 20 12:00:00 2025 /usr/bin/true\n' }).level, 'PASS');
   });
 
   it('returns FAIL instead of throwing when the extensions path cannot be resolved', () => {
@@ -254,7 +254,7 @@ describe('qlb pi deploy (P12)', () => {
 
     assert.equal(existsSync(target), false);
     assert.equal(existsSync(redact), false);
-    assert.match(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '' }).message, /did not record/);
+    assert.match(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: () => '' }).message, /did not record/);
   });
 
   it('sweeps legacy extension and redactor staging siblings before deploying', () => {
@@ -280,7 +280,7 @@ describe('qlb pi deploy (P12)', () => {
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025 UTC') + 900 });
 
     const check = piStaleSessionsCheck({
-      dbPath: f.dbPath,
+      dbPath: f.dbPath, home: f.home,
       list: () => [
         '  301 Sat Oct 25 12:00:00 2025 pi',
         '  302 Sat Oct 25 12:00:01 2025 pi',
@@ -299,7 +299,7 @@ describe('qlb pi deploy (P12)', () => {
     store.close();
 
     const check = piStaleSessionsCheck({
-      dbPath: f.dbPath,
+      dbPath: f.dbPath, home: f.home,
       list: () => [
         '  101 Sat Oct 25 11:59:59 2025 /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js',
         '  102 Sat Oct 25 12:00:01 2025 /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js',
@@ -320,7 +320,7 @@ describe('qlb pi deploy (P12)', () => {
     msStore.setConfig('pi.anthropic.migratedAt', String(Date.parse('Sat Oct 25 12:00:00 2025 UTC')));
     msStore.close();
     const msCheck = piStaleSessionsCheck({
-      dbPath: f.dbPath,
+      dbPath: f.dbPath, home: f.home,
       list: () => [
         '  201 Sat Oct 25 13:00:00 2025 pi',
         '  202 Sat Oct 25 11:59:00 2025 pi',
@@ -329,7 +329,7 @@ describe('qlb pi deploy (P12)', () => {
     assert.equal(msCheck.level, 'WARN');
     assert.deepEqual(msCheck.detail, [{ pid: 202, startedAt: 'Sat Oct 25 11:59:00 2025' }]);
 
-    const malformed = piStaleSessionsCheck({ dbPath: f.dbPath, list: () => 'not a ps record' });
+    const malformed = piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: () => 'not a ps record' });
     assert.equal(malformed.level, 'WARN');
     assert.match(malformed.message, /unknown/);
   });
@@ -338,7 +338,7 @@ describe('qlb pi deploy (P12)', () => {
     const f = fixture(root);
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Sat Oct 25 12:00:00 2025 UTC') });
     const piBeforeSecondDeploy = () => '  301 Sun Oct 26 12:00:00 2025 pi\n';
-    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: piBeforeSecondDeploy }).level, 'PASS');
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: piBeforeSecondDeploy }).level, 'PASS');
 
     writeFileSync(join(f.extension, 'index.ts'), 'export const version = 2;\n');
     const holder = new DatabaseSync(f.dbPath);
@@ -355,13 +355,13 @@ describe('qlb pi deploy (P12)', () => {
       if (locked) holder.exec('ROLLBACK');
       holder.close();
     }
-    const refused = piStaleSessionsCheck({ dbPath: f.dbPath, list: piBeforeSecondDeploy });
+    const refused = piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: piBeforeSecondDeploy });
     assert.equal(refused.level, 'WARN');
     assert.equal(refused.detail, undefined);
     assert.match(refused.message, /^unknown: /);
 
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Tue Oct 28 12:00:00 2025 UTC') });
-    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '  302 Wed Oct 29 12:00:00 2025 pi\n' }).level, 'PASS');
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: () => '  302 Wed Oct 29 12:00:00 2025 pi\n' }).level, 'PASS');
   });
 
   it('refuses a deploy that overlaps another, so the record always describes the installed files', () => {
@@ -401,7 +401,7 @@ describe('qlb pi deploy (P12)', () => {
     const piBetweenDeploys = '  301 Sun Oct 26 12:00:00 2025 pi\n';
 
     const during = piStaleSessionsCheck({
-      dbPath: f.dbPath,
+      dbPath: f.dbPath, home: f.home,
       list: () => {
         writeFileSync(join(f.extension, 'index.ts'), 'export const version = 2;\n');
         deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Mon Oct 27 12:00:00 2025 UTC') });
@@ -411,7 +411,7 @@ describe('qlb pi deploy (P12)', () => {
     assert.equal(during.level, 'WARN');
     assert.equal(during.detail, undefined);
     assert.match(during.message, /^unknown: .*run .*again/);
-    assert.deepEqual(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => piBetweenDeploys }).detail, [{ pid: 301, startedAt: 'Sun Oct 26 12:00:00 2025' }]);
+    assert.deepEqual(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: () => piBetweenDeploys }).detail, [{ pid: 301, startedAt: 'Sun Oct 26 12:00:00 2025' }]);
   });
 
   it('keeps the gate closed after a deploy is killed mid-publish, and the next deploy runs at once', () => {
@@ -428,13 +428,13 @@ describe('qlb pi deploy (P12)', () => {
     `], { env: process.env });
     assert.equal(killed.signal, 'SIGKILL');
     const piBeforeKilledDeploy = () => '  301 Sun Oct 26 12:00:00 2025 pi\n';
-    assert.match(piStaleSessionsCheck({ dbPath: f.dbPath, list: piBeforeKilledDeploy }).message, /did not record/);
+    assert.match(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: piBeforeKilledDeploy }).message, /did not record/);
 
     const started = performance.now();
     deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => Date.parse('Mon Oct 27 12:00:00 2025 UTC') });
     assert.ok(performance.now() - started < 4_000);
     assert.equal(readFileSync(join(f.home, '.pi', 'agent', 'extensions', 'qlb-pi', 'index.ts'), 'utf8'), 'export const version = 2;\n');
-    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, list: () => '  302 Tue Oct 28 12:00:00 2025 pi\n' }).level, 'PASS');
+    assert.equal(piStaleSessionsCheck({ dbPath: f.dbPath, home: f.home, list: () => '  302 Tue Oct 28 12:00:00 2025 pi\n' }).level, 'PASS');
   });
 
   it('leaves the installed extension untouched when the deployment record cannot be written', () => {
@@ -465,7 +465,7 @@ describe('qlb pi deploy (P12)', () => {
       for (const zone of ['IST-5:30', 'Asia/Kolkata', 'America/New_York']) {
         process.env.TZ = zone;
         const check = piStaleSessionsCheck({
-          dbPath: f.dbPath,
+          dbPath: f.dbPath, home: f.home,
           list: () => '  101 Sat Oct 25 11:59:59 2025 pi\n  102 Sat Oct 25 12:00:01 2025 pi\n',
         });
         assert.deepEqual(check.detail, [{ pid: 101, startedAt: 'Sat Oct 25 11:59:59 2025' }], zone);
@@ -483,7 +483,7 @@ describe('qlb pi deploy (P12)', () => {
     store.setConfig('pi.deployedAt', String(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000));
     store.close();
     const check = piStaleSessionsCheck({
-      dbPath: f.dbPath,
+      dbPath: f.dbPath, home: f.home,
       list: () => [
         '  401 Mon Oct 20 12:00:00 2025 node /opt/fixture/agent/bin/pi',
         '  402 Mon Oct 20 12:00:00 2025 node --no-warnings /opt/fixture/bin/pi-rpc --mode rpc',

@@ -365,6 +365,7 @@ async function execute(args: string[], ctx: CommandContext, deps: CutoverCommand
         piDeferred: commitArgs.piDeferred,
         releaseSha: currentReleaseManifestSha(ctx),
         piProcessList: deps.piProcessList,
+        piHome: ctx.home,
       });
       if (commitArgs.json) json(ctx, { ...result, state: phase(store).state });
       else ctx.stderr(result.ok ? 'cutover committed' : `cutover commit refused: ${result.code}`);

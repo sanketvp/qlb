@@ -1118,7 +1118,7 @@ async function doctorRows(config: QlbConfig, options: DoctorOptions): Promise<Do
       dbPath: config.dbPath,
     }));
     checks.push(piStaleSessionsCheck({
-      dbPath: config.dbPath, list: options.piProcessList, procRoot: linuxHost === undefined ? undefined : join(linuxHost.root, 'proc'),
+      dbPath: config.dbPath, home: piHome, list: options.piProcessList, procRoot: linuxHost === undefined ? undefined : join(linuxHost.root, 'proc'),
     }));
     checks.push(piEvidenceGapCheck(config.dbPath));
     checks.push(...piPlaceholderChecks(config.dbPath, phase, piRepairPaths(config.piAuthJsonPath, piHome)));

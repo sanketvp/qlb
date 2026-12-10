@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { DoctorCheck } from './diagnostics';
 import { qlbHomeDir } from './home';
-import { piSharedSrcDirFor } from './pi-deploy';
+import { piSharedSrcDirFor } from './pi-deployment';
 import { findQlbRepoRoot } from './setup';
 
 const PI_PACKAGE_NAME = '@earendil-works/pi-coding-agent';
