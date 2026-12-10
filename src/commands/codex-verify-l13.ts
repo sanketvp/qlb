@@ -116,7 +116,14 @@ const PROCEDURE_STEPS: Record<L13Procedure['name'], string | Record<'bound' | 'u
   'spend-held': 'run the recovery commands in order until one admits A, then check --status again',
 };
 
-function stepsFor(procedure: L13Procedure, binding: L13PaneBinding, unread: CodexProcessesUnread | null): string {
+/**
+ * The steps for `procedure`. `sessionUnread` is set only for a `next-cycle` that a read session list could have made
+ * `blackout` (Linux before stage `m2`), so those steps name the stage instead.
+ */
+function stepsFor(procedure: L13Procedure, binding: L13PaneBinding, unread: CodexProcessesUnread | null, sessionUnread: CodexProcessesUnread | null): string {
+  if (sessionUnread !== null) {
+    return `whether a Codex session on A started after its grant is not read on Linux before stage m2 (${sessionUnread.refusal}); run --status again once the stage opens`;
+  }
   const steps = PROCEDURE_STEPS[procedure.name];
   if (typeof steps === 'string') return steps;
   if (binding !== 'unknown') return steps[binding === 'bound' ? 'bound' : 'unbound'];
@@ -535,7 +542,7 @@ interface StatusReport {
   processList?: 'unreadable';
 }
 
-function nextStep(stored: L13Stored, procedure: L13Procedure | null, binding: L13PaneBinding, unread: CodexProcessesUnread | null): string {
+function nextStep(stored: L13Stored, steps: string | null): string {
   const { state } = stored;
   if (state.verifiedAt !== null) return 'the C9 receipt is recorded; nothing to do';
   if (state.finding !== null) return 'a finding is recorded; go back to dark (runbook "Back to dark")';
@@ -548,7 +555,7 @@ function nextStep(stored: L13Stored, procedure: L13Procedure | null, binding: L1
     case 'refreshed':
       return 'switch back to A, wait for its watch, then run --complete';
     default:
-      return procedure === null ? 'the live Codex login could not be read; check auth.json' : stepsFor(procedure, binding, unread);
+      return steps ?? 'the live Codex login could not be read; check auth.json';
   }
 }
 
@@ -606,13 +613,14 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
   // Decided with or without a live login, so every report names an unread list; only a list that was read shows a fresh session.
   const unread = deps.processesUnread();
   const fresh = unread !== null || live === null || exp === null ? false : await freshSessionFor(facts.liveIdentity, facts.liveGrantAt, deps, dbPath);
-  const procedure = live === null || exp === null ? null : l13Procedure({
-    now, exp, iat, lastRefresh,
-    spendHeldA: facts.aSpendHeld ? facts.a : null,
-    freshASession: fresh,
-  });
+  const input = live === null || exp === null ? null : { now, exp, iat, lastRefresh, spendHeldA: facts.aSpendHeld ? facts.a : null, freshASession: fresh };
+  const procedure = input === null ? null : l13Procedure(input);
+  // An unread list counts as no fresh session; a next-cycle that one would have made blackout rests on that list.
+  const sessionUnread = unread !== null && input !== null && procedure?.name === 'next-cycle'
+    && l13Procedure({ ...input, freshASession: true }).name === 'blackout' ? unread : null;
   const attempt = stored.state.attempt;
   const binding = await paneBinding(facts.launch, ctx, deps);
+  const described = procedure === null ? null : { ...procedure, steps: stepsFor(procedure, binding, unread, sessionUnread) };
   const report: StatusReport = {
     attempt: attempt === null ? null : {
       id: attempt.id, phase: attempt.phase, beginAt: iso(attempt.beginAt), a: attempt.aSlot, aJwtExp: iso(attempt.aJwtExp),
@@ -631,13 +639,13 @@ async function status(json: boolean, ctx: CommandContext, deps: VerifyL13Deps): 
       nextRefreshAt: iso(codexNextRefreshAt(live, now)),
       window: { opens: iso((exp ?? Number.NaN) - L13_BEGIN_WINDOW_MS.max), closes: iso((exp ?? Number.NaN) - L13_BEGIN_WINDOW_MS.min) },
     },
-    procedure: procedure === null ? null : { ...procedure, steps: stepsFor(procedure, binding, unread) },
+    procedure: described,
     binding,
     launch: facts.launch === null ? null : {
       pid: facts.launch.pid, launchedAt: iso(facts.launch.launchedAt), endedAt: facts.launch.endedAt === null ? null : iso(facts.launch.endedAt),
     },
     session: { observation: 'unobserved', evidence: codexSessionEvidence(installedCodexVersion(deps.codexBinary)) },
-    next: nextStep(stored, procedure, binding, unread),
+    next: nextStep(stored, described?.steps ?? null),
     ...(unread === null ? {} : { processList: 'unreadable' as const }),
   };
   if (json) {

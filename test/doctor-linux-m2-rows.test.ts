@@ -169,12 +169,14 @@ describe('pi:rpc-guard', () => {
 });
 
 /** What the Pi rows say is closed below m2; the test below checks each form against the stage gate. */
-const PI_CLOSED_TEXT = 'qlb gate (every form, the legacy gate --codex spelling included), qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
+const PI_CLOSED_TEXT = 'qlb gate in every form, qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
+/** The legacy Codex gate the Pi rows name as open: it is `qlb codex gate`, never a typed `qlb gate --codex`. */
+const LEGACY_OPEN_TEXT = 'the legacy Codex gate, qlb codex gate, runs at every stage';
 
 describe('the commands the Pi rows name as closed before m2 (SAN-405)', () => {
   it('are refused by the stage gate below m2, and the Pi forms left open are not', () => {
-    const closed = [['gate', 'anthropic'], ['pi', 'migrate', 'xai'], ['pi', 'rollback', 'xai'], ['pi', 'repair', 'xai'], ['pi', 'pool-inventory', '--record']];
-    const open = [['pi', 'deploy'], ['pi', 'pool-inventory'], ['pi', 'pool-inventory', '--json'], ['pi', 'signals'], ['codex', 'pi-status']];
+    const closed = [['gate', 'anthropic'], ['gate', '--codex'], ['pi', 'migrate', 'xai'], ['pi', 'rollback', 'xai'], ['pi', 'repair', 'xai'], ['pi', 'pool-inventory', '--record']];
+    const open = [['pi', 'deploy'], ['pi', 'pool-inventory'], ['pi', 'pool-inventory', '--json'], ['pi', 'signals'], ['codex', 'pi-status'], ['codex', 'gate']];
     for (const stage of ['dark', 'm1'] as const) {
       for (const args of closed) assert.notEqual(linuxPortGate(args, { platform: 'linux', stage }), null, `${stage}: ${args.join(' ')}`);
       for (const args of open) assert.equal(linuxPortGate(args, { platform: 'linux', stage }), null, `${stage}: ${args.join(' ')}`);
@@ -205,7 +207,7 @@ describe('doctor wiring (M2 rows)', () => {
         assert.equal(row.level, 'N/A', `${row.name}: ${row.message}`);
         assert.equal(row.code, code, row.name);
         // Only the Pi credential commands are closed below m2; pi deploy, pi pool-inventory and the rest still run.
-        assert.equal(row.message, `not evaluated before stage m2, when ${PI_CLOSED_TEXT} open on Linux`, row.name);
+        assert.equal(row.message, `not evaluated before stage m2, when ${PI_CLOSED_TEXT} open on Linux; ${LEGACY_OPEN_TEXT}`, row.name);
       }
       assert.deepEqual(listed, []);
       assert.equal(rows.find((row) => row.name === 'codex:credential-store')?.code, code);

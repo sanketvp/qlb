@@ -29,12 +29,16 @@ export function piRpcGuardCheck(host: LinuxDoctorHost): HealthCheck {
   return { name: NAME, level: 'PASS', message: `${procRoot} numbers pids as the gate does, so it can read a Pi parent` };
 }
 
-/** The Pi commands the stage gate (`LINUX_GATED`, `src/linux-stage.ts`) refuses on Linux below `m2`; every other Pi command runs. */
-const PI_CLOSED_BEFORE_M2 = 'qlb gate (every form, the legacy gate --codex spelling included), qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
+/**
+ * The Pi commands the stage gate (`LINUX_GATED`, `src/linux-stage.ts`) refuses on Linux below `m2`; every other Pi command
+ * runs. A typed `qlb gate --codex` is one more `qlb gate` form; the legacy Codex gate is `qlb codex gate`, which is not gated.
+ */
+const PI_CLOSED_BEFORE_M2 = 'qlb gate in every form, qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record open on Linux; '
+  + 'the legacy Codex gate, qlb codex gate, runs at every stage';
 
 /** Below `m2` no Pi gets a QLB credential on Linux, so every other Pi row reports the stage refusal instead of its check. */
 export function piStageRefusalRows(refusal: LinuxPortRefusal, checkNames: readonly string[]): HealthCheck[] {
   return checkNames
     .filter((name) => (name === 'pi' || name.startsWith('pi:')) && name !== NAME)
-    .map((name) => ({ name, level: 'N/A', code: refusal, message: `not evaluated before stage m2, when ${PI_CLOSED_BEFORE_M2} open on Linux` }));
+    .map((name) => ({ name, level: 'N/A', code: refusal, message: `not evaluated before stage m2, when ${PI_CLOSED_BEFORE_M2}` }));
 }
