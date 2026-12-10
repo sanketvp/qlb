@@ -7,16 +7,20 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
 import { credentialWithRefresh } from '../test-support/claude-fixtures';
+import { fakeProcRoot, procIdentity, provenReader } from '../test-support/fake-proc';
 import { piReleaseFixture } from '../test-support/pi-release-fixture';
 import { defaultConfig } from '../src/config';
 import { credentialFingerprint } from '../src/anthropic-oauth';
 import { createCutoverCommand } from '../src/commands/cutover';
 import { runExecutingCommand } from '../src/app';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from '../src/cswap-consume';
-import { CUTOVER_BEGIN_IN_PROGRESS, PI_PROVIDERS, beginCutover, phase } from '../src/lifecycle';
+import { CUTOVER_BEGIN_IN_PROGRESS, PI_PROVIDERS, beginCutover, commitCutover, phase } from '../src/lifecycle';
 import type { CswapAgent } from '../src/cswap-agent';
 import type { CommandContext } from '../src/registry';
 import { openStore } from '../src/store';
+
+// The other commit tests feed ps rows; on Linux, commit reads /proc unless a test pins ps.
+process.env.QLB_TEST_PROCESS_IDENTITY = 'ps';
 
 const support = join(__dirname, '..', '..', 'test-support');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -317,7 +321,9 @@ test('commit commits through the database whose deploy is installed', async () =
   } finally { f.cleanup(); }
 });
 
-test('commit finds a stale session in any locale and past 1 MiB of process table', async () => {
+test('commit finds a stale session in any locale and past 1 MiB of process table', {
+  skip: process.platform === 'linux' && 'outside test mode, commit reads /proc on Linux, not ps',
+}, async () => {
   const f = fixture();
   const saved = { QLB_TEST_MODE: process.env.QLB_TEST_MODE, PATH: process.env.PATH, LC_ALL: process.env.LC_ALL };
   try {
@@ -526,5 +532,27 @@ test('T4d-12: the cutover usage line names remeasure', async () => {
   try {
     assert.equal(await runExecutingCommand({ command: createCutoverCommand(), args: ['bogus'] }, f.context), 2);
     assert.match(f.output.join('\n'), /remeasure --note "<why>"/);
+  } finally { f.cleanup(); }
+});
+
+test('commit reads Pi starts from /proc by boot ticks when the process identity source is proc, as doctor does (SAN-405)', () => {
+  const f = fixture();
+  try {
+    preparePiCommit(f.dbPath, { ...DEPLOYED, 'pi.deployedBoot': procIdentity(1_000n) });
+    const pi = (ticks: bigint) => ({ state: 'S', ticks, cmdline: ['node', '/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js'] });
+    // What ps would show after a wall-clock step: the stale Pi as started after the deploy, the fresh one before it.
+    const steppedPs = (pid: number, at: string) => () => `  ${pid} ${at} pi\n`;
+    const stale = fakeProcRoot(provenReader({ 302: pi(500n) }));
+    const fresh = fakeProcRoot(provenReader({ 301: pi(2_000n) }));
+    const store = openStore(f.dbPath);
+    try {
+      const commit = (procRoot: string, list: () => string) =>
+        commitCutover(store, { piSource: 'proc', piProcRoot: procRoot, piProcessList: list, piHome: f.root, now: 20 });
+      assert.equal(commit(stale, steppedPs(302, 'Sat Oct 25 12:00:01 2025')).code, 'pi-stale-sessions-shared');
+      assert.equal(commit(fresh, steppedPs(301, 'Sat Oct 25 11:59:59 2025')).ok, true);
+    } finally {
+      store.close();
+      for (const root of [stale, fresh]) rmSync(root, { recursive: true, force: true });
+    }
   } finally { f.cleanup(); }
 });

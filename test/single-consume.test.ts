@@ -1,4 +1,6 @@
 import '../test-support/runtime-guard';
+// Runs native-resync of every provider in-process, as a Linux build does from stage m2.
+import '../test-support/linux-port-open';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';

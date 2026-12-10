@@ -1,4 +1,6 @@
 import './runtime-guard';
+// Runs the Codex tick, which a Linux build starts from stage m2.
+import './linux-port-open';
 
 import { writeSync } from 'node:fs';
 import { join } from 'node:path';

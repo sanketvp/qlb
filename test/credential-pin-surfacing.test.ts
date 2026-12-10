@@ -138,7 +138,8 @@ function snapshot(dir: string): Record<string, string> {
 
 // --- every credential catch in src/ surfaces a pin refusal -----------------------------------------------------------
 
-const CREDENTIAL_CALL = /(\b(getSync|setSync|deleteSync|readNativeOpenRouterKey|readLiveClaudeCredentials)\s*\(|(eychain|ackend)\s*\.\s*(get|set|delete)\s*\()/;
+// `loadCswapLineages` is a command dependency whose production loader reads the Keychain (`readCswapInventoryLineages`).
+const CREDENTIAL_CALL = /(\b(getSync|setSync|deleteSync|readNativeOpenRouterKey|readLiveClaudeCredentials|loadCswapLineages)\s*\(|(eychain|ackend)\s*\.\s*(get|set|delete)\s*\()/;
 
 // TypeScript 7 exposes only its token scanner (see test/consume-closure.test.ts).
 const tsAst = require('typescript/unstable/ast') as {
@@ -229,6 +230,8 @@ describe('the credential catch scan', () => {
     assert.deepEqual(unsurfacedCatches('try { k.getSync(s, a); } catch (e) { cleanup(); throw e; }'), []);
     assert.deepEqual(unsurfacedCatches('try { k.getSync(s, a); } catch {\n // A pin refusal recurs at the next call.\n}'), []);
     assert.deepEqual(unsurfacedCatches('try { parse("{"); } catch { return null; }'), []);
+    // A loader the command receives as a dependency reads the Keychain behind its name (SAN-405).
+    assert.deepEqual(unsurfacedCatches('try { deps.loadCswapLineages(p); } catch { return 1; }'), [1]);
     // A quote in a regular expression or a brace in template text must not hide the code after it.
     assert.deepEqual(unsurfacedCatches('const QUOTE = /["\\\\]/;\nfunction f() {\n  try { k.getSync(s, a); } catch { return null; }\n}'), [3]);
     assert.deepEqual(unsurfacedCatches('const t = `}{"${x ? `{` : y}`;\ntry { backend.set(s, a, v); } catch {\n  return { location: "file" };\n}'), [2]);

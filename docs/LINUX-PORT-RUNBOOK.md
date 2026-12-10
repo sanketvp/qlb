@@ -10,9 +10,9 @@ The Linux port opens in stages. `LINUX_PORT_STAGE` in `src/linux-stage.ts` holds
 
 | Stage | Admitted on Linux | Refused |
 |---|---|---|
-| `dark` (shipped) | The read-only commands: `qlb export --cache-only --json`, `qlb why`, `qlb doctor`, `qlb status --switches`. Also `qlb release install`. | `qlb lifecycle init-greenfield` and every form of `qlb auto`, `linux-port-dark`. `qlb migrate`, `qlb pi migrate`, `pi rollback`, `pi repair`, `pi pool-inventory --record` and every Codex credential command, also `linux-port-dark`. With no pin, every credential operation refuses `credential-backend-unpinned`. |
-| `m1` | All of the above, plus `init-greenfield`, `qlb claude add`, `qlb switch anthropic`, the gate path to Claude, `qlb auto`, `qlb auto install-agent`, `qlb auto ready`. | `qlb migrate`, the Codex credential commands and the Pi commands, `linux-m2-pending`. `qlb auto` runs the Claude tick and no Codex tick. It logs `auto: codex refused: linux-m2-pending` only in a build with the Codex switch flag on (`CODEX_SWITCH_COMMAND_ENABLED`, `src/codex-flag.ts`), which ships `false`. |
-| `m2` | Everything macOS admits. | None. |
+| `dark` (shipped) | The read-only commands: `qlb export --cache-only --json`, `qlb why`, `qlb doctor`, `qlb status --switches`. Also `qlb release install`. | `qlb lifecycle init-greenfield` and every form of `qlb auto`, `linux-port-dark`. `qlb migrate`, `qlb gate`, `qlb pi migrate`, `pi rollback`, `pi repair`, `pi pool-inventory --record` and every Codex credential command, also `linux-port-dark`. With no pin, every credential operation refuses `credential-backend-unpinned`. |
+| `m1` | All of the above, plus `init-greenfield`, `qlb claude add`, `qlb switch anthropic`, `qlb auto`, `qlb auto install-agent`, `qlb auto ready`. | `qlb migrate`, the Codex credential commands, `qlb gate` (Pi stays native until `m2`, Q94), `qlb pi migrate`, `pi rollback`, `pi repair` and `pi pool-inventory --record`, `linux-m2-pending`. Other Pi commands, such as `qlb pi deploy` and `qlb pi pool-inventory`, run. `qlb auto` runs the Claude tick and no Codex tick. It logs `auto: codex refused: linux-m2-pending` only in a build with the Codex switch flag on (`CODEX_SWITCH_COMMAND_ENABLED`, `src/codex-flag.ts`), which ships `false`. |
+| `m2` | Everything macOS admits, including the gate path from Pi to Claude. | None. |
 
 `src/cli.ts` checks the stage before it loads any adapter or plugin. Steps marked **[m1]** below refuse with `linux-port-dark` until a PR sets `LINUX_PORT_STAGE = 'm1'` (G13a-2) and the owner installs that build.
 
@@ -206,10 +206,11 @@ systemctl --user unset-environment QLB_DB_PATH
 | `qlb auto <the unit's --expect-* flags>` | `m1` | The agent resolves another database than its unit names | `qlb auto: refused: agent-env-mismatch (dbPath)` | `78` |
 | `qlb codex add` | `m1` | Any host | `qlb codex add: refused: linux-m2-pending` | `3` |
 | `qlb pi migrate` | `m1` | Any host | `qlb pi migrate: refused: linux-m2-pending` | `3` |
+| `qlb gate anthropic` | `m1` | Any host | `qlb gate: refused: linux-m2-pending` | `3` |
 
 ## Doctor rows
 
-On Linux, `qlb doctor` adds four M1 rows (`src/checks/linux-*.ts`) and two M2 rows (`codex:credential-store`, `pi:rpc-guard`), and keeps the lifecycle rows quiet on a greenfield row. Below stage `m2`, the M2 rows and every other `pi:*` row are N/A with the stage refusal as their code. `qlb doctor` exits `1` when any row FAILs. On a store with no pin, the first row that reaches the credential store stops the report: it holds only `linux:credential-pin` and `doctor:credential-rows`, and doctor exits `3`. `test/linux-port-runbook.test.ts` evaluates each row below under its condition and compares the level and code.
+On Linux, `qlb doctor` adds four M1 rows (`src/checks/linux-*.ts`) and two M2 rows (`codex:credential-store`, `pi:rpc-guard`), and keeps the lifecycle rows quiet on a greenfield row. Below stage `m2`, the M2 rows and every other `pi:*` row are N/A with the stage refusal as their code; their message names the Pi commands that stay closed until then (`qlb gate`, `pi migrate`, `pi rollback`, `pi repair`, `pi pool-inventory --record`). `qlb doctor` exits `1` when any row FAILs. On a store with no pin, the first row that reaches the credential store stops the report: it holds only `linux:credential-pin` and `doctor:credential-rows`, and doctor exits `3`. `test/linux-port-runbook.test.ts` evaluates each row below under its condition and compares the level and code.
 
 | Row | When | Level | Code |
 |---|---|---|---|

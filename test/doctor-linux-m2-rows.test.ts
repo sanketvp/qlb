@@ -11,7 +11,7 @@ import { piRpcGuardCheck } from '../src/checks/pi-rpc-guard';
 import { resolveConfig, type QlbConfig } from '../src/config';
 import type { HealthCheck } from '../src/checks/claude-slots';
 import { doctorQlb } from '../src/diagnostics';
-import type { LinuxPortStage } from '../src/linux-stage';
+import { linuxPortGate, type LinuxPortStage } from '../src/linux-stage';
 
 interface Site { home: string; root: string; config: QlbConfig; env: NodeJS.ProcessEnv }
 
@@ -168,6 +168,21 @@ describe('pi:rpc-guard', () => {
   }
 });
 
+/** What the Pi rows say is closed below m2; the test below checks each form against the stage gate. */
+const PI_CLOSED_TEXT = 'qlb gate, qlb pi migrate, qlb pi rollback, qlb pi repair and qlb pi pool-inventory --record';
+
+describe('the commands the Pi rows name as closed before m2 (SAN-405)', () => {
+  it('are refused by the stage gate below m2, and the Pi forms left open are not', () => {
+    const closed = [['gate', 'anthropic'], ['pi', 'migrate', 'xai'], ['pi', 'rollback', 'xai'], ['pi', 'repair', 'xai'], ['pi', 'pool-inventory', '--record']];
+    const open = [['pi', 'deploy'], ['pi', 'pool-inventory'], ['pi', 'pool-inventory', '--json'], ['pi', 'signals'], ['codex', 'pi-status']];
+    for (const stage of ['dark', 'm1'] as const) {
+      for (const args of closed) assert.notEqual(linuxPortGate(args, { platform: 'linux', stage }), null, `${stage}: ${args.join(' ')}`);
+      for (const args of open) assert.equal(linuxPortGate(args, { platform: 'linux', stage }), null, `${stage}: ${args.join(' ')}`);
+    }
+    for (const args of [...closed, ...open]) assert.equal(linuxPortGate(args, { platform: 'linux', stage: 'm2' }), null, args.join(' '));
+  });
+});
+
 describe('doctor wiring (M2 rows)', () => {
   const isPiRow = (row: HealthCheck): boolean => (row.name === 'pi' || row.name.startsWith('pi:')) && row.name !== 'pi:rpc-guard';
 
@@ -189,6 +204,8 @@ describe('doctor wiring (M2 rows)', () => {
       for (const row of pi) {
         assert.equal(row.level, 'N/A', `${row.name}: ${row.message}`);
         assert.equal(row.code, code, row.name);
+        // Only the Pi credential commands are closed below m2; pi deploy, pi pool-inventory and the rest still run.
+        assert.equal(row.message, `not evaluated before stage m2, when ${PI_CLOSED_TEXT} open on Linux`, row.name);
       }
       assert.deepEqual(listed, []);
       assert.equal(rows.find((row) => row.name === 'codex:credential-store')?.code, code);

@@ -5,7 +5,7 @@ import { type CodexIdentity } from './codex-auth';
 import type { L13SessionBinding } from './codex-l13';
 import { installedCodexVersion } from './codex-session-refusal';
 import { readCodexSwitchJournal } from './codex-switch-journal';
-import { linuxPortRefusal, linuxPortSite, type LinuxPortSite } from './linux-stage';
+import { linuxPortRefusal, linuxPortSite, type LinuxPortRefusal, type LinuxPortSite } from './linux-stage';
 import {
   identitySource, isProcIdentity, listProcProcesses, provenLiveness, PS_ENV, runPsDefault, sightProcess, startTime, type ProcessSighting,
   type PsRunner, type PsRunnerOptions,
@@ -274,9 +274,24 @@ function parseProcessLine(line: string): CodexProcess | null {
   return { pid, lstart: match[2].replace(/\s+/g, ' '), host: executable };
 }
 
-function readsProc({ site = linuxPortSite(), source }: CodexSessionsOptions): boolean {
-  return site.platform === 'linux' && linuxPortRefusal(site, 'm2') === null
-    && (source ?? identitySource(process.env, site.platform)) === 'proc';
+/**
+ * How this host reads Codex processes. On Linux a process start is no wall clock before stage `m2` (C4), so below it
+ * nothing is read, never `ps`; from it `/proc` is. macOS, and a test that pins `ps`, read `ps`.
+ */
+type ProcessReader = { kind: 'ps' } | { kind: 'proc' } | { kind: 'none'; refusal: LinuxPortRefusal };
+
+function processReader({ site = linuxPortSite(), source }: CodexSessionsOptions): ProcessReader {
+  if (site.platform !== 'linux' || (source ?? identitySource(process.env, site.platform)) === 'ps') return { kind: 'ps' };
+  const refusal = linuxPortRefusal(site, 'm2');
+  return refusal === null ? { kind: 'proc' } : { kind: 'none', refusal };
+}
+
+/** Why {@link list} read no Codex process: on Linux before stage `m2` it reads none. */
+export class CodexProcessesUnread extends Error {
+  constructor(readonly refusal: LinuxPortRefusal) {
+    super(`${refusal}: Codex processes are not read on Linux before stage m2`);
+    this.name = 'CodexProcessesUnread';
+  }
 }
 
 /**
@@ -284,7 +299,9 @@ function readsProc({ site = linuxPortSite(), source }: CodexSessionsOptions): bo
  * can test all liveness decisions without reading a live credential store.
  */
 export async function list(options: CodexSessionsOptions = {}): Promise<CodexProcess[]> {
-  if (readsProc(options)) {
+  const reader = processReader(options);
+  if (reader.kind === 'none') throw new CodexProcessesUnread(reader.refusal);
+  if (reader.kind === 'proc') {
     return listProcProcesses(options.procRoot)
       .filter(({ comm }) => comm === 'codex')
       .map(({ pid, identity }) => ({ pid, lstart: identity, host: 'codex' }));
@@ -310,7 +327,9 @@ export async function recordedLiveness(
   recorded: Pick<CodexProcess, 'pid' | 'lstart'>,
   options: CodexSessionsOptions = {},
 ): Promise<Liveness> {
-  if (readsProc(options)) {
+  const reader = processReader(options);
+  if (reader.kind === 'none') return 'unknown';
+  if (reader.kind === 'proc') {
     const liveness = await provenLiveness(recorded, { ...options, source: 'proc' });
     return liveness === 'dead' ? 'exited' : liveness;
   }
@@ -708,7 +727,9 @@ export async function inspectCodexProcess(
   pid: number,
   options: CodexSessionsOptions & { runLsof?: PsRunner } = {},
 ): Promise<CodexProcessFacts> {
-  const programFile = readsProc(options)
+  const reader = processReader(options);
+  if (reader.kind === 'none') return { exe: null, args: null };
+  const programFile = reader.kind === 'proc'
     ? Promise.resolve(procProgramFile(pid, options.procRoot))
     : programFileOf(options.runLsof ?? runPsDefault, pid);
   const [args, exe] = await Promise.all([psArgs(options.runPs ?? runPsDefault, pid), programFile]);

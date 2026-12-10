@@ -196,6 +196,7 @@ const SCENARIOS: Record<string, () => Outcome | Promise<Outcome>> = {
   ["qlb auto <the unit's --expect-* flags> | m1 | The agent resolves another database than its unit names"]: movedDatabase,
   ['qlb codex add | m1 | Any host']: () => cli(freshHome(), 'm1', ['codex', 'add']),
   ['qlb pi migrate | m1 | Any host']: () => cli(freshHome(), 'm1', ['pi', 'migrate']),
+  ['qlb gate anthropic | m1 | Any host']: () => cli(freshHome(), 'm1', ['gate', 'anthropic']),
 };
 
 /** Doctor table rows: `| Row | When | Level | Code |`. */

@@ -14,6 +14,7 @@ import { bindDetectAndResync, createNativeCredentialReader } from '../src/native
 import { setPolicy } from '../src/policy';
 import { LoopbackProxy } from '../src/proxy';
 import { openStore, type Store } from '../src/store';
+import { withProcessSite } from '../test-support/process-site';
 import { OPEN_PORT_SITE } from '../test-support/proxy-identity';
 
 const ACCOUNT = 'acct-1';
@@ -65,8 +66,22 @@ describe('native resync of a Pi-owned provider at the Linux port stages', () => 
     }
   });
 
-  it('at m2, on macOS, and for an in-process caller that names no site, writes the drifted grant as before', async () => {
-    for (const site of [...OPEN, undefined]) {
+  it('a caller that names no site gets this process\'s site, so it cannot skip the stage check (SAN-405)', async () => {
+    for (const [site, refusal] of REFUSED) {
+      await inRoot(async (root) => {
+        const { store, authPath } = ownedCodexHome(root);
+        const keychain = new MockKeychain();
+        try {
+          const result = await withProcessSite(site, () => resyncAt(store, keychain, authPath)(ACCOUNT, 'openai-codex'));
+          assert.deepEqual(result, { resynced: false, reason: refusal });
+          assert.throws(() => keychain.getSync(SERVICE, ACCOUNT), /item not found/);
+        } finally { store.close(); }
+      });
+    }
+  });
+
+  it('at m2 and on macOS writes the drifted grant as before', async () => {
+    for (const site of OPEN) {
       await inRoot(async (root) => {
         const { store, authPath } = ownedCodexHome(root);
         const keychain = new MockKeychain();

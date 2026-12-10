@@ -3,12 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { confirmInstalledPiDeployment, confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions } from './checks/pi-stale-sessions';
+import {
+  confirmInstalledPiDeployment, confirmPiDeployRecord, readPiDeployRecord, scanPiStaleSessions, scanPiStaleSessionsByBoot,
+} from './checks/pi-stale-sessions';
 import { CSWAP_ANTHROPIC_STORE, CONSUME_STATE } from './cswap-consume';
 import { atomicWriteText } from './fsutil';
 import { qlbHomeDir } from './home';
 import { GREENFIELD_NOTE } from './lifecycle-read';
 import { readInstalledPiDeployment } from './pi-deployment';
+import { identitySource, type IdentitySource } from './process-sighting';
 import { raiseRowFloorInConnection } from './row-floor';
 import type { Store } from './store';
 import type { CodexProcess } from './codex-sessions';
@@ -549,17 +552,25 @@ function hasSharedAnthropicTarget(db: DatabaseSync): boolean {
   return Boolean(db.prepare("SELECT 1 FROM pi_export_targets WHERE provider = 'anthropic' LIMIT 1").get());
 }
 
-/** Commit gates from S50, S61, and S63. */
+/**
+ * Commit gates from S50, S61, and S63. Pi starts are read as `pi:stale-sessions` reads them: by boot ticks from
+ * `piProcRoot` where processes are identified from `/proc` (Linux), else as wall time from `ps`.
+ */
 export function commitCutover(
   store: Store,
-  opts: { now?: number; releaseSha?: string; piDeferred?: boolean; piProcessList?: () => string; piHome?: string } = {},
+  opts: {
+    now?: number; releaseSha?: string; piDeferred?: boolean; piProcessList?: () => string; piHome?: string;
+    piSource?: IdentitySource; piProcRoot?: string;
+  } = {},
 ): LifecycleResult {
   const admission = assertAdmitted(store, 'cutover-commit');
   if (!admission.ok) return admission;
   const piHome = opts.piHome ?? qlbHomeDir();
   const scannedDeployRecord = withDb(store, readPiDeployRecord);
   const installed = readInstalledPiDeployment(piHome);
-  const scan = scanPiStaleSessions(scannedDeployRecord, opts.piProcessList);
+  const scan = (opts.piSource ?? identitySource()) === 'proc'
+    ? scanPiStaleSessionsByBoot(scannedDeployRecord, opts.piProcRoot ?? '/proc')
+    : scanPiStaleSessions(scannedDeployRecord, opts.piProcessList);
   return store.runImmediate(() => {
     const db = (store as unknown as { db: DatabaseSync }).db;
     const current = db.prepare('SELECT note FROM lifecycle WHERE id = ? AND state = ?').get(admission.row!.id, 'cutting-over') as { note?: string | null } | undefined;
