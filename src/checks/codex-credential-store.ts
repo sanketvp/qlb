@@ -69,6 +69,14 @@ function storeSettings(host: LinuxDoctorHost): Array<{ path: string; setting: Se
   return settings;
 }
 
+/**
+ * Codex 0.174.0 also takes the store from a trusted project's `.codex/config.toml` (the session directory and each one
+ * above it up to the project root; not on `PROJECT_LOCAL_CONFIG_DENYLIST`) and from the enterprise cloud bundle, whose
+ * signed, account-scoped `$CODEX_HOME/cloud-config-bundle-cache.json` it applies at startup while unexpired. Doctor has
+ * no session directory, so a PASS names both instead of reading them.
+ */
+const UNREAD = "not read: a project's .codex/config.toml and the cloud-managed config, either of which can still set keyring for a Codex session";
+
 type Finding = { code: string; message: string };
 
 function finding(path: string, setting: Setting): Finding | null {
@@ -117,6 +125,6 @@ export function codexCredentialStoreCheck(config: Pick<QlbConfig, 'codexAuthJson
     };
   }
   const set = settings.filter(({ setting }) => setting.kind === 'value').map(({ path }) => path);
-  const where = set.length === 0 ? 'unset in every file Codex reads; file is the default' : `"file" in ${set.join(', ')} and unset elsewhere`;
-  return { name: NAME, level: 'PASS', message: `Codex keeps its login in auth.json (${KEY} is ${where})` };
+  const where = set.length === 0 ? 'unset in every file this check reads; file is the default' : `"file" in ${set.join(', ')} and unset elsewhere`;
+  return { name: NAME, level: 'PASS', message: `Codex keeps its login in auth.json (${KEY} is ${where}); ${UNREAD}` };
 }

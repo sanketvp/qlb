@@ -26,8 +26,9 @@ export interface PiDeployOptions {
   deviceOf?: (path: string) => number;
   /**
    * The deploy moment as a `/proc` start, recorded in `pi.deployedBoot` (empty when it returns null), so the Linux
-   * stale-session check never compares wall clocks. Null records nothing; the default reads `/proc` where QLB reads
-   * process starts from it (Linux) and is null elsewhere.
+   * stale-session check never compares wall clocks. It is called inside the write transaction that also records, in
+   * `pi.deployedBootMigratedAt`, the `pi.anthropic.migratedAt` it reads there, which shows that migration came first.
+   * Null records nothing; the default reads `/proc` where QLB reads process starts from it (Linux) and is null elsewhere.
    */
   bootPoint?: (() => string | null) | null;
 }
@@ -212,9 +213,12 @@ function publishAndRecord(options: PiDeployOptions, plan: PiDeployPlan): PiDeplo
     );
     const deployedAt = Math.floor((options.now ?? Date.now)() / 1000);
     const bootPoint = options.bootPoint === undefined ? defaultBootPoint() : options.bootPoint;
-    const deployedBoot = bootPoint === null ? null : bootPoint() ?? '';
     store.runImmediate(() => {
-      if (deployedBoot !== null) store.setConfig('pi.deployedBoot', deployedBoot);
+      // Sampled under the write lock, so no migration can commit between this point and the read beside it.
+      if (bootPoint !== null) {
+        store.setConfig('pi.deployedBoot', bootPoint() ?? '');
+        store.setConfig('pi.deployedBootMigratedAt', store.getConfig('pi.anthropic.migratedAt') ?? '');
+      }
       store.setConfig('pi.deployedAt', String(deployedAt));
       store.setConfig('pi.extensionHash', plan.hash);
       store.setConfig('pi.deployPending', '');

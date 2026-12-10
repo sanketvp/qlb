@@ -13,6 +13,7 @@ import { piStaleSessionsCheck } from '../src/checks/pi-stale-sessions';
 import { deployPiExtension, piRedactTarget, piSharedSrcDir } from '../src/pi-deploy';
 import { openStore } from '../src/store';
 import type { CommandContext } from '../src/registry';
+import { fakeProcRoot, procIdentity, provenReader } from '../test-support/fake-proc';
 
 function fixture(root: string): { home: string; appDir: string; dbPath: string; extension: string } {
   const home = join(root, 'home');
@@ -517,8 +518,68 @@ describe('qlb pi deploy boot record (Linux)', () => {
     const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-')));
     const result = deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => 'proc:fixture-point' });
     assert.deepEqual(keys(f.dbPath), {
-      'pi.deployPending': '', 'pi.deployedAt': '1700000000', 'pi.deployedBoot': 'proc:fixture-point', 'pi.extensionHash': result.hash,
+      'pi.deployPending': '', 'pi.deployedAt': '1700000000', 'pi.deployedBoot': 'proc:fixture-point', 'pi.deployedBootMigratedAt': '', 'pi.extensionHash': result.hash,
     });
+  });
+
+  /** What `qlb pi migrate` leaves in the store (`src/pi-migrate.ts`), written here as the migration writes it. */
+  const migrate = (dbPath: string, at: string): void => {
+    const store = openStore(dbPath);
+    store.setConfig('pi.anthropic.migratedAt', at);
+    store.close();
+  };
+
+  it('records the Anthropic migration the deploy saw beside its boot ticks', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-migrated-')));
+    migrate(f.dbPath, '1699999999123');
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => 'proc:fixture-point' });
+    assert.equal(keys(f.dbPath)['pi.deployedBootMigratedAt'], '1699999999123');
+  });
+
+  const pi = { state: 'S', ticks: 2_000n, cmdline: ['node', '/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js'] };
+
+  it('lets a Linux deploy recorded after an Anthropic migration decide pi:stale-sessions', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-supersede-')));
+    migrate(f.dbPath, '1699999999123');
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => procIdentity(1_000n) });
+    const fresh = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: pi })) });
+    assert.equal(fresh.level, 'PASS', fresh.message);
+    const stale = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 302: { ...pi, ticks: 500n } })) });
+    assert.equal(stale.level, 'WARN', stale.message);
+    assert.deepEqual(stale.detail, [{ pid: 302, startedAt: procIdentity(500n) }]);
+  });
+
+  it('keeps pi:stale-sessions unknown on Linux for a migration recorded after the deploy, whatever its wall time', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-migrate-later-')));
+    migrate(f.dbPath, '1699999999123');
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: () => procIdentity(1_000n) });
+    migrate(f.dbPath, '1600000000000');
+    const row = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: pi })) });
+    assert.equal(row.level, 'WARN', row.message);
+    assert.match(row.message, /^unknown: .*Anthropic migration/);
+  });
+
+  it('keeps pi:stale-sessions unknown for a migration that commits after the deploy samples its boot ticks', () => {
+    const f = fixture(mkdtempSync(join(tmpdir(), 'qlb-pi-boot-sample-race-')));
+    migrate(f.dbPath, '1600000000000');
+    let landed = false;
+    const sampleThenMigrate = (): string => {
+      const other = new DatabaseSync(f.dbPath, { timeout: 0 });
+      try {
+        other.prepare("UPDATE config SET value = ? WHERE key = 'pi.anthropic.migratedAt'").run('1699999999123');
+        landed = true;
+      } catch (error) {
+        assert.match(String(error), /locked|busy/i);
+      } finally {
+        other.close();
+      }
+      return procIdentity(1_000n);
+    };
+    deployPiExtension({ home: f.home, appDir: f.appDir, dbPath: f.dbPath, now: () => NOW, bootPoint: sampleThenMigrate });
+    if (!landed) migrate(f.dbPath, '1699999999123');
+    const row = piStaleSessionsCheck({ dbPath: f.dbPath, procRoot: fakeProcRoot(provenReader({ 301: { ...pi, ticks: 1_100n } })) });
+    assert.equal(row.level, 'WARN', row.message);
+    assert.match(row.message, /^unknown: .*Anthropic migration/);
   });
 
   it('clears an older boot record when this deploy cannot read its boot ticks', () => {

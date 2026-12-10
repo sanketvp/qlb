@@ -138,6 +138,18 @@ describe('codex:credential-store reads every file Codex 0.174.0 takes the store 
     assert.equal(row.level, 'PASS', row.message);
     assert.match(row.message, /auth\.json/);
   });
+
+  it('PASSes naming the project and cloud config it cannot read, and never reads them', () => {
+    const s = site();
+    write(join(codexHome(s), 'config.toml'), FILE);
+    write(join(codexHome(s), 'cloud-config-bundle-cache.json'), '{"signed_payload":{},"signature":""}\n');
+    write(join(s.home, 'config.toml'), KEYRING);
+    write(join(s.home, 'project', '.codex', 'config.toml'), KEYRING);
+    const row = codexCredentialStoreCheck(s.config, host(s));
+    assert.equal(row.level, 'PASS', row.message);
+    assert.match(row.message, /not read: a project's \.codex\/config\.toml and the cloud-managed config/);
+    assert.doesNotMatch(row.message, /every file Codex reads/);
+  });
 });
 
 const PI_ARGV = ['node', '/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js'];
@@ -146,7 +158,7 @@ function pi(ticks: bigint, cmdline: string[] = PI_ARGV): FakeProcess {
   return { state: 'S', ticks, cmdline };
 }
 
-interface Deploy { deployedAt?: string; deployedBoot?: string; migratedAt?: string; pending?: string }
+interface Deploy { deployedAt?: string; deployedBoot?: string; migratedAt?: string; migrationSeen?: string; pending?: string }
 
 function deployDb(record: Deploy): string {
   const dbPath = join(mkdtempSync(join(process.env.QLB_HOME!, 'linux-m2-gaps-db-')), 'qlb.db');
@@ -154,12 +166,14 @@ function deployDb(record: Deploy): string {
   if (record.deployedAt !== undefined) store.setConfig('pi.deployedAt', record.deployedAt);
   if (record.deployedBoot !== undefined) store.setConfig('pi.deployedBoot', record.deployedBoot);
   if (record.migratedAt !== undefined) store.setConfig('pi.anthropic.migratedAt', record.migratedAt);
+  if (record.migrationSeen !== undefined) store.setConfig('pi.deployedBootMigratedAt', record.migrationSeen);
   if (record.pending !== undefined) store.setConfig('pi.deployPending', record.pending);
   store.close();
   return dbPath;
 }
 
 const DEPLOYED_AT = String(Math.floor(Date.parse('Sat Oct 25 12:00:00 2025 UTC') / 1_000));
+const MIGRATED_AT = String(Date.parse('Sat Oct 25 12:30:00 2025 UTC'));
 
 describe('pi:stale-sessions on Linux compares boot ticks, never wall clocks', () => {
   const psCalls: string[] = [];
@@ -187,6 +201,15 @@ describe('pi:stale-sessions on Linux compares boot ticks, never wall clocks', ()
     assert.equal(row.level, 'PASS', row.message);
   });
 
+  it('compares against the deploy when the deploy recorded after the Anthropic migration, whatever their wall times', () => {
+    const dbPath = deployDb({ deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), migratedAt: MIGRATED_AT, migrationSeen: MIGRATED_AT });
+    const procRoot = fakeProcRoot(provenReader({ 301: pi(2_000n), 302: pi(500n) }));
+    const row = piStaleSessionsCheck({ dbPath, procRoot });
+    assert.equal(row.level, 'WARN', row.message);
+    assert.deepEqual(row.detail, [{ pid: 302, startedAt: procIdentity(500n) }]);
+    assert.equal(piStaleSessionsCheck({ dbPath, procRoot: fakeProcRoot(provenReader({ 301: pi(2_000n) })) }).level, 'PASS');
+  });
+
   it('counts a Pi that started in the deploy tick as stale', () => {
     const dbPath = deployDb({ deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n) });
     const procRoot = fakeProcRoot(provenReader({ 301: pi(1_000n) }));
@@ -208,7 +231,11 @@ describe('pi:stale-sessions on Linux compares boot ticks, never wall clocks', ()
     { case: 'an unparseable boot record', record: { deployedAt: DEPLOYED_AT, deployedBoot: 'proc:garbage' }, why: /no boot-relative/ },
     { case: 'a deploy recorded on another boot', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n, { bootId: OTHER_BOOT }) }, why: /another boot/ },
     { case: 'a deploy recorded in another time namespace', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n, { timeNs: '4026532000' }) }, why: /another boot/ },
-    { case: 'an Anthropic migration, which records wall time only', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), migratedAt: String(Date.parse('Sat Oct 25 12:30:00 2025 UTC')) }, why: /Anthropic migration/ },
+    { case: 'an Anthropic migration, which records wall time only', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), migratedAt: MIGRATED_AT }, why: /Anthropic migration/ },
+    { case: 'an Anthropic migration the deploy did not see', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), migratedAt: MIGRATED_AT, migrationSeen: '' }, why: /Anthropic migration/ },
+    { case: 'an Anthropic migration after the one the deploy saw', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), migratedAt: MIGRATED_AT, migrationSeen: String(Number(MIGRATED_AT) - 1) }, why: /Anthropic migration/ },
+    { case: 'a deploy that saw the migration but did not record', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), migratedAt: MIGRATED_AT, migrationSeen: MIGRATED_AT, pending: 'abc' }, why: /did not record/ },
+    { case: 'a deploy that saw the migration but kept no boot ticks', record: { deployedAt: DEPLOYED_AT, deployedBoot: '', migratedAt: MIGRATED_AT, migrationSeen: MIGRATED_AT }, why: /no boot-relative/ },
     { case: 'a deploy that did not record', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n), pending: 'abc' }, why: /did not record/ },
     { case: 'a /proc that does not number pids as signal 0 does', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n) }, proc: { ...provenReader({ 301: pi(2_000n) }), nspid: `${process.pid} 7` }, why: /unable to list Pi processes/ },
     { case: 'a /proc with no boot id', record: { deployedAt: DEPLOYED_AT, deployedBoot: procIdentity(1_000n) }, proc: { ...provenReader({ 301: pi(2_000n) }), bootId: undefined }, why: /unable to list Pi processes/ },
