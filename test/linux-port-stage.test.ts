@@ -54,6 +54,8 @@ const GATED: ReadonlyArray<{ form: string[]; name: string; opensAt: 'm1' | 'm2' 
     { form: ['native-resync', '--provider', provider, '--account', 'acct'], name: 'native-resync', opensAt: 'm2' as const })),
   { form: ['native-resync', '--provider', '--json', 'openai-codex', '--account', 'acct'], name: 'native-resync', opensAt: 'm2' },
   { form: ['native-resync', '--db', 'x', '--provider', 'openai-codex', '--account', 'anthropic'], name: 'native-resync', opensAt: 'm2' },
+  // The Pi token gate: Pi stays native until m2 (Q94).
+  ...['anthropic', 'openai-codex', 'xai', 'kimi-coding', 'openrouter'].map((provider) => ({ form: ['gate', provider], name: 'gate', opensAt: 'm2' as const })),
 ];
 
 /** Read-only forms of gated commands and neighbours of them; no stage refuses them. */
@@ -65,7 +67,7 @@ const OPEN: string[][] = [
   ['native-resync', '--provider', 'anthropic', '--account', 'openai-codex'], ['native-resync', '--json', '--provider', 'anthropic', '--account', 'acct'],
   ['native-resync', '--db', 'openai-codex', '--provider', 'anthropic', '--account', 'acct'],
   ['retire', 'native', 'execute', '--harness', '--json', 'claude-code'], ['native-resync', '--db', '--provider', '--provider', 'anthropic', '--account', 'acct'],
-  ['codex', 'pi-status'], ['codex', 'pi-account', 'show'], ['codex', 'gate'], ['codex', 'probe-claims', '--json'], ['gate', 'openai-codex'],
+  ['codex', 'pi-status'], ['codex', 'pi-account', 'show'], ['codex', 'gate'], ['codex', 'probe-claims', '--json'], ['gate', '--codex'], ['gate', '--codex', '--json'],
   [], ['export', '--cache-only', '--json'], ['why'], ['doctor'], ['status', '--switches'], ['pi', 'deploy'],
   ['lifecycle', 'status'], ['autox'], ['switch', 'anthropic'], ['codex', 'adds'], ['codex', 'latch'],
 ];

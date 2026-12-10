@@ -1658,3 +1658,25 @@ describe('qlb codex verify-l13 on Linux from stage m2 (SAN-384)', () => {
     assert.deepEqual(r.l13Keys(), before);
   }));
 });
+
+describe('qlb codex verify-l13 --status on Linux before stage m2 (SAN-405)', () => {
+  for (const [stage, refusal] of [['dark', 'linux-port-dark'], ['m1', 'linux-m2-pending']] as const) {
+    it(`at ${stage}, says the process list is unreadable and runs no ps`, async () => withRig(async (r) => {
+      const site = { platform: 'linux', stage } as const;
+      const ran: string[] = [];
+      const runPs: PsRunner = async (command) => { ran.push(command); throw new Error('not expected to run'); };
+      const readers: Partial<VerifyL13Deps> = {
+        listProcesses: () => codexSessions.list({ site, runPs }),
+        liveness: (recorded) => recordedLiveness(recorded, { site, runPs }),
+        inspectProcess: (pid) => codexSessions.inspectCodexProcess(pid, { site, runPs, runLsof: runPs }),
+      };
+      r.out.length = 0;
+      assert.equal(await r.run(['--status'], readers), 0, stderrOf(r));
+      assert.ok(r.out.includes(`process list: unreadable (${refusal}: Codex processes are not read on Linux before stage m2)`), r.out.join('\n'));
+      r.out.length = 0;
+      assert.equal(await r.run(['--status', '--json'], readers), 0, stderrOf(r));
+      assert.equal((JSON.parse(r.out.at(-1)!) as { processList?: string }).processList, 'unreadable');
+      assert.deepEqual(ran, []);
+    }));
+  }
+});

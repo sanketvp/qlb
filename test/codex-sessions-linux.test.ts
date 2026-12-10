@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import {
-  codexHomeIdentity, inspectCodexProcess, launchedHome, list, recordedLiveness, renewers, type CodexPaneLaunch, type CodexProcess,
+  CodexProcessesUnread, codexHomeIdentity, inspectCodexProcess, launchedHome, list, recordedLiveness, renewers, type CodexPaneLaunch, type CodexProcess,
   type CodexSwitchLogRow,
 } from '../src/codex-sessions';
 import type { LinuxPortSite } from '../src/linux-stage';
@@ -249,15 +249,15 @@ describe('this Linux host at stage m2 (SAN-384 smoke)', { skip: process.platform
   });
 });
 
-describe('the Codex readers before stage m2 and off Linux (SAN-384)', () => {
+describe('the Codex readers before stage m2 and off Linux (SAN-384, SAN-405)', () => {
   const psRow = `${CODEX} ${PS_START} codex\n`;
   const root = () => procRoot(provenReader({ [CODEX]: codexAt(TICKS, { exe: '/bin/codex' }) }));
 
   for (const [name, options] of [
-    ['Linux at m1', { site: LINUX_M1 }],
-    ['Linux at dark', { site: { platform: 'linux', stage: 'dark' } }],
     ['macOS', { site: { platform: 'darwin', stage: 'm2' } }],
+    ['macOS at dark', { site: { platform: 'darwin', stage: 'dark' } }],
     ['a test pinning ps on Linux at m2', { site: LINUX_M2, source: 'ps' }],
+    ['a test pinning ps on Linux at dark', { site: { platform: 'linux', stage: 'dark' }, source: 'ps' }],
   ] as const) {
     it(`${name}: ps lists and lsof reads the program file`, async () => {
       const ps = recorder(psRow);
@@ -269,13 +269,17 @@ describe('the Codex readers before stage m2 and off Linux (SAN-384)', () => {
     });
   }
 
-  it('Linux at m1: a /proc record whose pid is gone or reused stays unknown, as before G6', async () => {
-    for (const spec of [provenReader(), provenReader({ [CODEX]: codexAt(TICKS + 1n) })]) {
-      const answer = await recordedLiveness(
-        { pid: CODEX, lstart: procIdentity(TICKS) },
-        { site: LINUX_M1, source: 'proc', procRoot: procRoot(spec), probePid: signal(spec.processes?.[CODEX] ? 'present' : 'absent') },
-      );
-      assert.equal(answer, 'unknown');
-    }
-  });
+  // C4: on Linux a `ps` start is a wall clock only from m2, so below it no reader runs `ps`, `lsof` or reads /proc.
+  for (const [site, refusal] of [[LINUX_M1, 'linux-m2-pending'], [{ platform: 'linux', stage: 'dark' }, 'linux-port-dark']] as const) {
+    it(`Linux at ${site.stage}: the list is unreadable, a recorded process unknown and its program unread, with no ps or lsof`, async () => {
+      const ps = recorder(psRow);
+      const lsof = recorder('p4242\nftxt\nn/bin/codex\n');
+      const options = { site, procRoot: root(), runPs: ps.run, runLsof: lsof.run, probePid: signal('present') };
+      await assert.rejects(list(options), (error: unknown) => error instanceof CodexProcessesUnread && error.refusal === refusal);
+      assert.equal(await recordedLiveness({ pid: CODEX, lstart: PS_START }, options), 'unknown');
+      assert.equal(await recordedLiveness({ pid: CODEX, lstart: procIdentity(TICKS) }, { ...options, source: 'proc' }), 'unknown');
+      assert.deepEqual(await inspectCodexProcess(CODEX, options), { exe: null, args: null });
+      assert.deepEqual([...ps.calls, ...lsof.calls], []);
+    });
+  }
 });

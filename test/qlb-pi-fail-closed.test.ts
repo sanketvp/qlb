@@ -114,6 +114,9 @@ const AUDITED_GATE_REFUSAL_CODES = [
   'credential-host-changed',
   'credential-key-foreign',
   'credential-backend-unverified',
+  // `qlb gate` on Linux before stage m2 (`src/linux-stage.ts`).
+  'linux-port-dark',
+  'linux-m2-pending',
 ] as const;
 
 const UNLISTED_STDERR = [

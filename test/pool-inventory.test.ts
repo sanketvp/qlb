@@ -18,6 +18,7 @@ import {
   type SourceLineage,
 } from '../src/pool-inventory';
 import { runPiPoolInventoryCommand } from '../src/commands/pi-pool-inventory';
+import { CredentialPinRefused } from '../src/credential-pin';
 import { cacheOnlyExport } from '../src/export';
 import { beginCutover } from '../src/lifecycle';
 import type { CommandContext } from '../src/registry';
@@ -610,5 +611,30 @@ describe('anthropic-pool inventory (P11, AC52)', () => {
     assert.doesNotMatch(rendered, /sha256:|sk-ant-[A-Za-z0-9_-]+|Bearer\s+[A-Za-z0-9._-]+/i);
     assert.equal(runPiPoolInventoryCommand(['--against', 'unknown'], context(output), deps), 2);
     assert.equal(runPiPoolInventoryCommand(['--against', 'cswap', '--against', 'slots'], context(output), deps), 2);
+  });
+});
+
+describe('qlb pi pool-inventory --against cswap and a credential pin refusal (SAN-405)', () => {
+  const deps = (loadCswapLineages: () => never) => ({
+    openStore: () => { throw new Error('the C-swap comparison opens no store'); },
+    loadCswapLineages,
+    loadSlotLineages: () => [],
+    admitRecord: () => ({ ok: true }),
+    now: () => NOW,
+    loadEntries: () => [],
+  });
+
+  it('surfaces the refusal with its code instead of reading it as an unavailable inventory', () => {
+    const refusal = new CredentialPinRefused('credential-backend-unpinned', 'fixture');
+    const output: string[] = [];
+    assert.throws(() => runPiPoolInventoryCommand(['--against', 'cswap'], context(output),
+      deps(() => { throw new Error('Keychain read failed', { cause: refusal }); })), (error: unknown) => error === refusal);
+    assert.deepEqual(output, []);
+  });
+
+  it('keeps inventory unavailable and exit 1 for any other read failure', () => {
+    const output: string[] = [];
+    assert.equal(runPiPoolInventoryCommand(['--against', 'cswap'], context(output), deps(() => { throw new Error('item not found'); })), 1);
+    assert.ok(output.some((line) => line.includes('inventory unavailable')), output.join('\n'));
   });
 });
